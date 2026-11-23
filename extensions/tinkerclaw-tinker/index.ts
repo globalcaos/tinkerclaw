@@ -284,16 +284,23 @@ function getAnatomyDb() {
 // load as source (`extensions/tinkerclaw-tinker`) or compiled
 // (`dist/extensions/...` / `dist-runtime/extensions/...`). Walk up until we
 // find a sibling `tinker-ui/dist/index.html` so a deploy layout never 503s.
+// The plugin can also run from a copy under ~/.openclaw/plugin-runtime-deps/,
+// where no tinker-ui sits above it; then walk up from the started entry script
+// (openclaw.mjs / dist/index.js), which lives in the install root.
 function resolveTinkerDist(): string {
-  let dir = __dirname;
-  for (let i = 0; i < 8; i++) {
-    const candidate = path.resolve(dir, "tinker-ui/dist");
-    if (fs.existsSync(path.join(candidate, "index.html"))) {
-      return candidate;
+  const starts = [__dirname];
+  if (process.argv[1]) starts.push(path.dirname(path.resolve(process.argv[1])));
+  for (const start of starts) {
+    let dir = start;
+    for (let i = 0; i < 8; i++) {
+      const candidate = path.resolve(dir, "tinker-ui/dist");
+      if (fs.existsSync(path.join(candidate, "index.html"))) {
+        return candidate;
+      }
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
     }
-    const parent = path.dirname(dir);
-    if (parent === dir) break;
-    dir = parent;
   }
   // Fallback: historical relative path from extensions/tinkerclaw-tinker
   return path.resolve(__dirname, "../../tinker-ui/dist");
