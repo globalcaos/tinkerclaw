@@ -108,6 +108,28 @@ export interface RunMsgKind {
    * Absent on every message of a turn no check sent back, and then nothing below changes.
    */
   sentBackAfter?: boolean;
+  /**
+   * FORK 2026-11-28: the bubble opens with the purple spoken line (`**Jarvis:** *…*`). That line is the
+   * answer's first line by contract (VOICE.md) and the agent often fires the audio call right after it,
+   * so a tool follows it and it used to fold into the Reasoning box. It is never narration.
+   */
+  spokenLine?: boolean;
+}
+
+/** True when a text opens with the purple spoken line, `**Jarvis:** *…` (any agent name before the colon). */
+export function opensSpokenLine(text: string): boolean {
+  return /^\s*\*\*[^*\n]{1,40}:\*\*\s*\*[^*\s]/.test(text);
+}
+
+/** Run-relative indices of bubbles that open with the spoken line: they are answers, never narration. */
+export function spokenLineIndices(kinds: RunMsgKind[]): number[] {
+  const out: number[] = [];
+  for (let i = 0; i < kinds.length; i++) {
+    if (kinds[i].isAssistantText && kinds[i].spokenLine === true) {
+      out.push(i);
+    }
+  }
+  return out;
 }
 
 /**
@@ -212,7 +234,7 @@ export function narrationIndices(kinds: RunMsgKind[]): number[] {
     if (i === dominant) {
       continue; // the run's largest text bubble is the answer — never collapse it
     }
-    if (kinds[i].isAssistantText && i < lastToolIdx) {
+    if (kinds[i].isAssistantText && i < lastToolIdx && kinds[i].spokenLine !== true) {
       out.push(i);
     }
   }

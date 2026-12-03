@@ -4,6 +4,7 @@ import path from "node:path";
 import type { Skill } from "@mariozechner/pi-coding-agent";
 import { writeTextAtomic } from "../../infra/json-files.js";
 import { createSubsystemLogger } from "../../logging/subsystem.js";
+import { copySessionEntry, getLazyFieldState } from "./store-lazy-fields.js";
 import type { SessionEntry, SessionSkillSnapshot } from "./types.js";
 
 /**
@@ -130,6 +131,7 @@ export function clearSkillsSnapshotRefCacheForTest(): void {
   PARSED_SKILLS_CACHE.clear();
   PROMPT_REF_MEMO.clear();
   SKILLS_REF_MEMO.clear();
+  clearWholeSkillsSnapshotCachesForTest();
 }
 
 /**
@@ -428,7 +430,9 @@ export async function externalizeSessionStoreSkillsSnapshots(params: {
       continue;
     }
     next ??= { ...params.store };
-    next[key] = { ...entry, skillsSnapshot: persisted as SessionSkillSnapshot };
+    const persistedEntry = copySessionEntry(entry);
+    persistedEntry.skillsSnapshot = persisted as SessionSkillSnapshot;
+    next[key] = persistedEntry;
   }
   return next ?? params.store;
 }
@@ -445,8 +449,13 @@ export function hydrateSessionStoreSkillsSnapshots(params: {
   storePath: string;
   store: Record<string, SessionEntry>;
 }): Record<string, SessionEntry> {
-  for (const [key, entry] of Object.entries(params.store)) {
-    const snapshot = entry?.skillsSnapshot as PersistedSessionSkillSnapshot | undefined;
+  for (const key of Object.keys(params.store)) {
+    const entry = params.store[key];
+    // FORK 2026-11-29: a lazy whole-snapshot field (split store) hydrates itself when read.
+    if (!entry || getLazyFieldState(entry, "skillsSnapshot")) {
+      continue;
+    }
+    const snapshot = entry.skillsSnapshot as PersistedSessionSkillSnapshot | undefined;
     if (!snapshot) {
       continue;
     }
@@ -454,7 +463,190 @@ export function hydrateSessionStoreSkillsSnapshots(params: {
     if (hydrated === snapshot) {
       continue;
     }
-    params.store[key] = { ...entry, skillsSnapshot: hydrated };
+    const next = copySessionEntry(entry);
+    next.skillsSnapshot = hydrated;
+    params.store[key] = next;
   }
   return params.store;
+}
+
+/**
+ * FORK 2026-11-29 — one sidecar per distinct WHOLE snapshot.
+ *
+ * MEASURED (live Pi store, 2026-11-29): after the 2026-09 field refs, `skillsSnapshot` was still
+ * 1.81 MB of a 12.6 MB sessions.json (26.1 %): the `skills` name list, `skillFilter`, `version`
+ * and the two refs, repeated in ~520 entries that hold a few dozen distinct values.
+ *
+ * The split store (store-layout.ts) persists the snapshot as it did before (field refs and all),
+ * but as one content-addressed file `<skills-snapshots>/<ref>.snapshot.json`, and the entry holds
+ * only `skillsSnapshotRef`. The lazy entry field (store-lazy-fields.ts) loads it when a caller
+ * reads `entry.skillsSnapshot`. Immutable and never collected, like the field sidecars.
+ */
+const WHOLE_SNAPSHOT_SUFFIX = ".snapshot.json";
+const WHOLE_SNAPSHOT_REF_MEMO = new Map<string, string>();
+const HYDRATED_WHOLE_SNAPSHOT_CACHE = new Map<string, SessionSkillSnapshot | undefined>();
+
+export function clearWholeSkillsSnapshotCachesForTest(): void {
+  WHOLE_SNAPSHOT_REF_MEMO.clear();
+  HYDRATED_WHOLE_SNAPSHOT_CACHE.clear();
+}
+
+export function isValidSkillsSnapshotRef(ref: unknown): ref is string {
+  return isValidRef(ref);
+}
+
+function wholeSnapshotRef(json: string): string {
+  const cached = WHOLE_SNAPSHOT_REF_MEMO.get(json);
+  if (cached !== undefined) {
+    WHOLE_SNAPSHOT_REF_MEMO.delete(json);
+    WHOLE_SNAPSHOT_REF_MEMO.set(json, cached);
+    return cached;
+  }
+  const ref = skillsSnapshotContentHash.contentRef(json);
+  WHOLE_SNAPSHOT_REF_MEMO.set(json, ref);
+  while (WHOLE_SNAPSHOT_REF_MEMO.size > CONTENT_REF_MEMO_MAX_ENTRIES) {
+    const oldest = WHOLE_SNAPSHOT_REF_MEMO.keys().next().value;
+    if (oldest === undefined) {
+      break;
+    }
+    WHOLE_SNAPSHOT_REF_MEMO.delete(oldest);
+  }
+  return ref;
+}
+
+/**
+ * Persist one in-memory snapshot as a whole-snapshot sidecar and return its ref. The prompt and
+ * `resolvedSkills` still go to their own field sidecars first (shared by every snapshot), so the
+ * whole-snapshot file is small. Externalisation of the fields follows the existing kill switch.
+ */
+export async function externalizeWholeSkillsSnapshot(params: {
+  storePath: string;
+  snapshot: SessionSkillSnapshot | PersistedSessionSkillSnapshot;
+  skillsRefsThisSave?: Map<unknown, string | null>;
+  write?: (filePath: string, text: string) => Promise<void>;
+}): Promise<string> {
+  const planned = await planWholeSkillsSnapshotSidecar(params);
+  if (planned.write) {
+    await (params.write ?? writeWholeSnapshotFile)(planned.write.filePath, planned.write.json);
+    noteWholeSkillsSnapshotSidecarWritten(planned.write.filePath);
+  }
+  return planned.ref;
+}
+
+/**
+ * The first half of externalizeWholeSkillsSnapshot, for a caller that writes many sidecars in one
+ * batch (store-layout.ts): the field sidecars are made durable here as before, the whole-snapshot
+ * sidecar is only named. `write` is set when that file is not on disk yet; the caller writes it
+ * durably and then calls noteWholeSkillsSnapshotSidecarWritten. Until then nothing records it as
+ * written, so a batch that fails leaves the next save to write it again.
+ */
+export async function planWholeSkillsSnapshotSidecar(params: {
+  storePath: string;
+  snapshot: SessionSkillSnapshot | PersistedSessionSkillSnapshot;
+  skillsRefsThisSave?: Map<unknown, string | null>;
+}): Promise<{ ref: string; write: { filePath: string; json: string } | null }> {
+  const persisted = isSkillsSnapshotExternalizationEnabled()
+    ? await externalizeSkillsSnapshot({
+        storePath: params.storePath,
+        snapshot: params.snapshot,
+        skillsRefsThisSave: params.skillsRefsThisSave,
+      })
+    : (params.snapshot as PersistedSessionSkillSnapshot);
+  const json = JSON.stringify(persisted);
+  const ref = wholeSnapshotRef(json);
+  const filePath = path.join(
+    resolveSkillsSnapshotDir(params.storePath),
+    `${ref}${WHOLE_SNAPSHOT_SUFFIX}`,
+  );
+  if (WRITTEN_REFS.has(filePath)) {
+    return { ref, write: null };
+  }
+  try {
+    const stat = fs.statSync(filePath);
+    if (stat.isFile() && stat.size > 0) {
+      WRITTEN_REFS.add(filePath);
+      return { ref, write: null };
+    }
+  } catch {
+    // Missing: the caller writes it.
+  }
+  return { ref, write: { filePath, json } };
+}
+
+/** Records a whole-snapshot sidecar planned by planWholeSkillsSnapshotSidecar as on disk. */
+export function noteWholeSkillsSnapshotSidecarWritten(filePath: string): void {
+  REF_CACHE.delete(filePath);
+  HYDRATED_WHOLE_SNAPSHOT_CACHE.delete(filePath);
+  WRITTEN_REFS.add(filePath);
+}
+
+async function writeWholeSnapshotFile(filePath: string, text: string): Promise<void> {
+  await writeTextAtomic(filePath, text, { mode: 0o600, ensureDirMode: 0o700 });
+}
+
+/**
+ * The snapshot for `ref` exactly as persisted (field refs, not hydrated), or undefined. For
+ * readers that never hydrated (store-read.ts). Shared: never mutate it.
+ */
+export function loadPersistedSkillsSnapshotByRef(
+  storePath: string,
+  ref: string,
+): PersistedSessionSkillSnapshot | undefined {
+  const filePath = path.join(resolveSkillsSnapshotDir(storePath), `${ref}${WHOLE_SNAPSHOT_SUFFIX}`);
+  const raw = readRefPayload(filePath);
+  if (!raw) {
+    return undefined;
+  }
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as PersistedSessionSkillSnapshot)
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The SHARED hydrated snapshot for `ref` (prompt and resolvedSkills filled in), or undefined when
+ * the sidecar is missing or unreadable (warned once). Never mutate it: the lazy entry field hands
+ * out a private copy.
+ */
+export function loadHydratedSkillsSnapshotByRef(
+  storePath: string,
+  ref: string,
+): SessionSkillSnapshot | undefined {
+  const filePath = path.join(resolveSkillsSnapshotDir(storePath), `${ref}${WHOLE_SNAPSHOT_SUFFIX}`);
+  if (HYDRATED_WHOLE_SNAPSHOT_CACHE.has(filePath)) {
+    const cached = HYDRATED_WHOLE_SNAPSHOT_CACHE.get(filePath);
+    HYDRATED_WHOLE_SNAPSHOT_CACHE.delete(filePath);
+    HYDRATED_WHOLE_SNAPSHOT_CACHE.set(filePath, cached);
+    return cached;
+  }
+  const raw = readRefPayload(filePath);
+  let hydrated: SessionSkillSnapshot | undefined;
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        hydrated = hydrateSkillsSnapshot({
+          storePath,
+          snapshot: parsed as PersistedSessionSkillSnapshot,
+        });
+      } else {
+        log.warn("skills snapshot sidecar is not an object; reading it as absent", { filePath });
+      }
+    } catch {
+      log.warn("skills snapshot sidecar is not valid JSON; reading it as absent", { filePath });
+    }
+  }
+  HYDRATED_WHOLE_SNAPSHOT_CACHE.set(filePath, hydrated);
+  while (HYDRATED_WHOLE_SNAPSHOT_CACHE.size > REF_CACHE_MAX_ENTRIES) {
+    const oldest = HYDRATED_WHOLE_SNAPSHOT_CACHE.keys().next().value;
+    if (oldest === undefined) {
+      break;
+    }
+    HYDRATED_WHOLE_SNAPSHOT_CACHE.delete(oldest);
+  }
+  return hydrated;
 }

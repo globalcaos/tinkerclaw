@@ -46,7 +46,7 @@ const ADMIN_SCOPES = ["operator.admin"];
  * native forked `claude` processes (which trip Anthropic's overage classifier and
  * bill metered). Default = sonnet: a sensible, cheaper middle. Dynamic workflows are
  * a STANDING capability (not a max-effort tier), so the default should not be the
- * priciest model — a script picks `claude-code/claude-haiku-4-5` per-unit for cheap
+ * priciest model — a script picks `claude-code/claude-haiku-5-5` per-unit for cheap
  * parallel scanning (separate budget) and `claude-code/claude-fable-5-2` (the flagship)
  * for hard reasoning or to break out of a going-in-circles fix loop, via agent({model})
  * (coerced to claude-code/* — see coerceClaudeCodeModel).
@@ -158,6 +158,11 @@ export interface ProductionRuntimeOpts {
   callGateway: CallGateway;
   /** Parent session key for spawned agents. Default "agent:main:main". */
   parentSessionKey?: string;
+  /**
+   * FORK 2026-11-25: the chat each spawned unit is SHOWN under as a live row (display only; the
+   * result still goes to parentSessionKey). Forwarded to fork.subagents.spawn as chatSessionKey.
+   */
+  chatSessionKey?: string;
   /** Per-agent wall-clock budget. Default 60s. */
   runTimeoutSeconds?: number;
   /** Phase sink (wire to fork.prefrontal.setRecipe at the call site for the panel). */
@@ -199,6 +204,7 @@ export async function spawnTextVia(
   model?: string,
   thinking?: string,
   spawnRetryDelayMs = 15_000,
+  chatSessionKey?: string,
 ): Promise<string> {
   // Pin a claude-code/* model on EVERY spawn here (the billing guard is centralized
   // so no caller can bypass it). Omitted/non-claude-code → DEFAULT_LEAF_MODEL.
@@ -220,6 +226,7 @@ export async function spawnTextVia(
           model: leafModel,
           thinking,
           parentSessionKey,
+          ...(chatSessionKey ? { chatSessionKey } : {}),
           runTimeoutSeconds,
           expectsCompletionMessage: false,
         },
@@ -328,6 +335,7 @@ export function createProductionOrchestrationRuntime(opts: ProductionRuntimeOpts
       model,
       thinking,
       opts.spawnRetryDelayMs,
+      opts.chatSessionKey,
     );
     return { finalText };
   };

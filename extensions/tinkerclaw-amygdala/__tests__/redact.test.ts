@@ -39,6 +39,22 @@ describe("redactText tokens", () => {
     expect(redactText(input, o)).toBe(expected);
   });
 
+  it("masks Stripe secret and restricted keys, Google keys and Cloudflare user tokens", () => {
+    // Built from parts, so no file holds a key-shaped literal. Invented values.
+    const stripe = ["sk", "test", "a1B2c3D4".repeat(3)].join("_");
+    const restricted = ["rk", "live", "Z9y8X7w6".repeat(3)].join("_");
+    const google = "AI" + "za" + "Q".repeat(35);
+    const cloudflare = "cf" + "ut_" + "m4".repeat(20);
+    expect(redactText(`k ${stripe} end`, o)).toBe("k [secret] end");
+    expect(redactText(restricted, o)).toBe("[secret]");
+    expect(redactText(`key=${google} x`, o)).toBe("key=[secret] x");
+    expect(redactText(`t ${cloudflare}`, o)).toBe("t [secret]");
+    // a publishable key is public by design and stays readable, and so does a short word with the prefix
+    const publishable = ["pk", "test", "a1B2c3D4".repeat(3)].join("_");
+    expect(redactText(publishable, o)).toBe(publishable);
+    expect(redactText("the sk_test_ prefix", o)).toBe("the sk_test_ prefix");
+  });
+
   it("strips URL query strings and userinfo", () => {
     expect(redactText("see https://user:pw@example.com/a/b?token=1&x=2 ok", {})).toBe(
       "see https://example.com/a/b?[redacted] ok",

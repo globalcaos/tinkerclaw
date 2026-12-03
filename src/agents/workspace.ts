@@ -1,7 +1,7 @@
 import syncFs from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { openBoundaryFile } from "../infra/boundary-file-read.js";
+import { openBoundaryFileSync } from "../infra/boundary-file-read.js";
 import {
   CANONICAL_ROOT_MEMORY_FILENAME,
   exactWorkspaceEntryExists,
@@ -53,11 +53,17 @@ function workspaceFileIdentity(stat: syncFs.Stats, canonicalPath: string): strin
   return `${canonicalPath}|${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}`;
 }
 
+// FORK 2026-11-29 (perf/preflight): the boundary checks run synchronously. They are the same checks
+// (resolveBoundaryPathSync is the twin of resolveBoundaryPath, and the open after them was already
+// sync), but the async form spent one thread-pool round trip per lstat/realpath of every path
+// segment, for each of the nine bootstrap files of every turn, and each round trip waited for a
+// free turn of the shared main thread: `bootstrap-files-read` p50 109 ms, p90 5.1 s, max 24 s, for
+// work that is stats of cached files. The content cache by identity is unchanged.
 async function readWorkspaceFileWithGuards(params: {
   filePath: string;
   workspaceDir: string;
 }): Promise<WorkspaceGuardedReadResult> {
-  const opened = await openBoundaryFile({
+  const opened = openBoundaryFileSync({
     absolutePath: params.filePath,
     rootPath: params.workspaceDir,
     boundaryLabel: "workspace root",
@@ -198,6 +204,15 @@ async function fileExists(filePath: string): Promise<boolean> {
   try {
     await fs.access(filePath);
     return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Sync twin of exactWorkspaceEntryExists (memory/root-memory-files.ts): exact name, any read error is absent. */
+function exactWorkspaceEntryExistsSync(dir: string, name: string): boolean {
+  try {
+    return syncFs.readdirSync(dir).includes(name);
   } catch {
     return false;
   }
@@ -371,21 +386,42 @@ export async function isWorkspaceSetupCompleted(dir: string): Promise<boolean> {
   return typeof state.setupCompletedAt === "string" && state.setupCompletedAt.trim().length > 0;
 }
 
-export async function resolveWorkspaceBootstrapStatus(
-  dir: string,
-): Promise<"pending" | "complete"> {
+// FORK 2026-11-29 (perf/preflight): the status is read synchronously. It is one read of a state
+// file of a few hundred bytes and, only while setup is unfinished, one existence check. Through
+// fs/promises that read is four thread-pool round trips (open, stat, read, close), and each one
+// waits for a free turn of a main thread that every chat shares: the `bootstrap-routing` span,
+// which is nothing but this call, took 3.1 s on a calm turn and up to 5.5 s while the work itself
+// is microseconds. Same answer, same errors (a non-ENOENT read error still rejects).
+function readWorkspaceSetupStateSync(statePath: string): WorkspaceSetupState {
+  let raw: string;
+  try {
+    raw = syncFs.readFileSync(statePath, "utf-8");
+  } catch (err) {
+    const anyErr = err as { code?: string };
+    if (anyErr.code !== "ENOENT") {
+      throw err;
+    }
+    return { version: WORKSPACE_STATE_VERSION };
+  }
+  return parseWorkspaceSetupState(raw) ?? { version: WORKSPACE_STATE_VERSION };
+}
+
+export function resolveWorkspaceBootstrapStatusSync(dir: string): "pending" | "complete" {
   const resolvedDir = resolveUserPath(dir);
-  const statePath = resolveWorkspaceStatePath(resolvedDir);
-  const state = await readWorkspaceSetupState(statePath);
+  const state = readWorkspaceSetupStateSync(resolveWorkspaceStatePath(resolvedDir));
   if (typeof state.setupCompletedAt === "string" && state.setupCompletedAt.trim().length > 0) {
     return "complete";
   }
-  const bootstrapPath = path.join(resolvedDir, DEFAULT_BOOTSTRAP_FILENAME);
-  const bootstrapExists = await fileExists(bootstrapPath);
-  if (!bootstrapExists) {
-    return "complete";
-  }
-  return "pending";
+  // fs.access(F_OK) and existsSync agree: both follow symlinks and treat any error as absent.
+  return syncFs.existsSync(path.join(resolvedDir, DEFAULT_BOOTSTRAP_FILENAME))
+    ? "pending"
+    : "complete";
+}
+
+export async function resolveWorkspaceBootstrapStatus(
+  dir: string,
+): Promise<"pending" | "complete"> {
+  return resolveWorkspaceBootstrapStatusSync(dir);
 }
 
 export async function isWorkspaceBootstrapPending(dir: string): Promise<boolean> {
@@ -468,10 +504,77 @@ async function ensureGitRepo(dir: string, isBrandNewWorkspace: boolean) {
   }
 }
 
-export async function ensureAgentWorkspace(params?: {
+/**
+ * FORK 2026-11-29 (perf/preflight): the answer ensureAgentWorkspace gives a workspace that is
+ * already set up, decided with synchronous stats, or null to run the full path.
+ *
+ * Every reply calls ensureAgentWorkspace (`pre:workspace`). On a set-up workspace the full path
+ * changes nothing, yet it awaits about twenty file operations one after another (mkdir, eight
+ * access checks, a readdir, six exclusive-create attempts that fail with EEXIST, the state read),
+ * and each waits for a free turn of the shared main thread: p50 434 ms, mean 8 s, max 122 s on the
+ * Pi. This returns what the full path returns when, and only when, the full path provably writes
+ * nothing:
+ *   - the directory exists (mkdir is a no-op) and all six template files exist (each
+ *     writeFileIfMissing hits EEXIST, so identityPathCreated is false, and the workspace is not
+ *     brand new, so ensureGitRepo returns at once);
+ *   - the six templates already loaded in this process (a missing template still throws on the
+ *     full path, as before);
+ *   - the state file names setupCompletedAt itself (no legacy migration write, no completion
+ *     repair) and, if BOOTSTRAP.md exists, bootstrapSeededAt (no seeding write).
+ * Anything else, including any read error, takes the full path unchanged.
+ */
+function settledWorkspaceResult(dir: string): EnsureAgentWorkspaceResult | null {
+  try {
+    if (!syncFs.statSync(dir).isDirectory()) {
+      return null;
+    }
+    const templateNames = [
+      DEFAULT_AGENTS_FILENAME,
+      DEFAULT_SOUL_FILENAME,
+      DEFAULT_TOOLS_FILENAME,
+      DEFAULT_IDENTITY_FILENAME,
+      DEFAULT_USER_FILENAME,
+      DEFAULT_HEARTBEAT_FILENAME,
+    ];
+    if (!templateNames.every((name) => workspaceTemplateCache.has(name))) {
+      return null;
+    }
+    const paths = templateNames.map((name) => path.join(dir, name));
+    if (!paths.every((filePath) => syncFs.existsSync(filePath))) {
+      return null;
+    }
+    const raw = syncFs.readFileSync(resolveWorkspaceStatePath(dir), "utf-8");
+    const state = parseWorkspaceSetupState(raw);
+    if (!state?.setupCompletedAt || !raw.includes('"setupCompletedAt"')) {
+      return null;
+    }
+    const bootstrapPath = path.join(dir, DEFAULT_BOOTSTRAP_FILENAME);
+    if (!state.bootstrapSeededAt && syncFs.existsSync(bootstrapPath)) {
+      return null;
+    }
+    const [agentsPath, soulPath, toolsPath, identityPath, userPath, heartbeatPath] = paths;
+    return {
+      dir,
+      agentsPath,
+      soulPath,
+      toolsPath,
+      identityPath,
+      userPath,
+      heartbeatPath,
+      bootstrapPath,
+      identityPathCreated: false,
+    };
+  } catch {
+    return null;
+  }
+}
+
+type EnsureAgentWorkspaceParams = {
   dir?: string;
   ensureBootstrapFiles?: boolean;
-}): Promise<{
+};
+
+type EnsureAgentWorkspaceResult = {
   dir: string;
   agentsPath?: string;
   soulPath?: string;
@@ -481,9 +584,29 @@ export async function ensureAgentWorkspace(params?: {
   heartbeatPath?: string;
   bootstrapPath?: string;
   identityPathCreated?: boolean;
-}> {
+};
+
+function resolveEnsureWorkspaceDir(params?: EnsureAgentWorkspaceParams): string {
   const rawDir = params?.dir?.trim() ? params.dir.trim() : DEFAULT_AGENT_WORKSPACE_DIR;
-  const dir = resolveUserPath(rawDir);
+  return resolveUserPath(rawDir);
+}
+
+export async function ensureAgentWorkspace(
+  params?: EnsureAgentWorkspaceParams,
+): Promise<EnsureAgentWorkspaceResult> {
+  if (params?.ensureBootstrapFiles) {
+    const settled = settledWorkspaceResult(resolveEnsureWorkspaceDir(params));
+    if (settled) {
+      return settled;
+    }
+  }
+  return await ensureAgentWorkspaceFull(params);
+}
+
+async function ensureAgentWorkspaceFull(
+  params?: EnsureAgentWorkspaceParams,
+): Promise<EnsureAgentWorkspaceResult> {
+  const dir = resolveEnsureWorkspaceDir(params);
   await fs.mkdir(dir, { recursive: true });
 
   if (!params?.ensureBootstrapFiles) {
@@ -652,7 +775,7 @@ export async function loadWorkspaceBootstrapFiles(dir: string): Promise<Workspac
   for (const entry of entries) {
     if (
       entry.name === DEFAULT_MEMORY_FILENAME &&
-      !(await exactWorkspaceEntryExists(resolvedDir, DEFAULT_MEMORY_FILENAME))
+      !exactWorkspaceEntryExistsSync(resolvedDir, DEFAULT_MEMORY_FILENAME)
     ) {
       continue;
     }
@@ -773,3 +896,9 @@ export async function loadExtraBootstrapFilesWithDiagnostics(
   }
   return { files, diagnostics };
 }
+
+/** Test-only: the two halves of ensureAgentWorkspace, for the parity test. */
+export const __workspaceTesting = {
+  settledWorkspaceResult,
+  ensureAgentWorkspaceFull,
+};

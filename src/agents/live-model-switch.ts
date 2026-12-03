@@ -163,8 +163,11 @@ export function shouldSwitchToLiveModel(params: {
   // FORK 2026-10-29: clone:false (failures.md M21 audit). skipCache parses a private object
   // nothing else can reach, and this reads one entry's flag after every run attempt, so the
   // whole-store structuredClone (125-135 ms on a 7.9 MB sessions.json) bought nothing.
-  // skipCache stays, so the flag is still read fresh from disk.
-  const entry = loadSessionStore(storePath, { skipCache: true, clone: false })[sessionKey];
+  // FORK 2026-11-28: and no skipCache. The object cache is checked against the file's mtime and
+  // size on every read and refreshed by every in-process writer right after its rename, so a hit
+  // is the file as it is now; skipCache re-read and re-parsed 12.5 MB from disk after every run
+  // attempt (644 ms of a 30 s profile on the Pi, as much as all store saves together). READ-ONLY.
+  const entry = loadSessionStore(storePath, { clone: false })[sessionKey];
   if (!entry?.liveModelSwitchPending) {
     return undefined;
   }

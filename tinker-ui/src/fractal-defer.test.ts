@@ -465,6 +465,11 @@ describe("Fractal deferral: pieces", () => {
         now: FRACTAL_DEFER_MAX_MS + 1,
       }),
     ).toEqual({ fire: true, why: "too-long" });
+    // Past the cap but the turn is still writing: it is not stuck, so the reflection waits for its
+    // end instead of reading half a trail (2026-11-21: a day-long chain of rounds fired mid-turn).
+    expect(
+      fractalDeferVerdict(rec, { jobs: 2, turnLive: true, now: FRACTAL_DEFER_MAX_MS + 1 }),
+    ).toEqual({ fire: false, why: "turn" });
     expect(fractalDeferVerdict(rec, { jobs: 0, turnLive: true, now: 200 })).toEqual({
       fire: false,
       why: "turn",

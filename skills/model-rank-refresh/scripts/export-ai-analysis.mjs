@@ -43,9 +43,10 @@ fs.mkdirSync(OUT, { recursive: true });
 // :18790 default was the Vite dev server, retired 2026-09-10 — it answered nothing, and
 // every cron run had to remember to override it.
 let URL = process.env.TINKER_UI_URL || "http://localhost:18793";
-const token = JSON.parse(
-  fs.readFileSync(path.join(os.homedir(), ".openclaw", "openclaw.json"), "utf8"),
-)?.gateway?.auth?.token;
+const token = resolveConfigRef(
+  JSON.parse(fs.readFileSync(path.join(os.homedir(), ".openclaw", "openclaw.json"), "utf8"))
+    ?.gateway?.auth?.token,
+);
 if (token && !URL.includes("token=")) URL += "?token=" + encodeURIComponent(token);
 
 const die = (msg) => {
@@ -1226,3 +1227,24 @@ const manifest = {
 };
 fs.writeFileSync(path.join(OUT, "manifest.json"), JSON.stringify(manifest, null, 2));
 console.log(JSON.stringify(manifest, null, 2));
+
+// Secret Keeper (2026-11-28): openclaw.json may hold "${NAME}" instead of the gateway token; resolved like the
+// gateway does (process env, then ~/.openclaw/.env). Canonical copy: ~/src/tinkerclaw/scripts/lib/config-ref.mjs
+// --- resolveConfigRef: begin (keep identical in every copy) ---
+function resolveConfigRef(v) {
+  const m = typeof v === "string" ? /^\$\{([A-Z_][A-Z0-9_]*)\}$/.exec(v) : null;
+  if (!m) return v;
+  if (process.env[m[1]]) return process.env[m[1]];
+  try {
+    const fs = process.getBuiltinModule("node:fs");
+    const p = process
+      .getBuiltinModule("node:path")
+      .join(process.getBuiltinModule("node:os").homedir(), ".openclaw", ".env");
+    for (const line of fs.readFileSync(p, "utf8").split("\n")) {
+      const k = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/.exec(line);
+      if (k && k[1] === m[1] && k[2]) return k[2].replace(/^(['"])(.*)\1$/, "$2");
+    }
+  } catch {}
+  return undefined;
+}
+// --- resolveConfigRef: end ---

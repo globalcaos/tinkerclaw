@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   applyLinkX,
   attachPresenceGraphs,
+  healthMarker,
   loadLinkX,
   longestRange,
   PG_LINK_KEY,
@@ -125,5 +126,88 @@ describe("seriesPoints cumulative", () => {
       ],
     });
     expect(pts.map((p) => p.value)).toEqual([2, 2, 7]);
+  });
+});
+
+// FORK 2026-11-21 — a graph line that stops says so in the chart header.
+describe("health marker", () => {
+  const NOW = Date.UTC(2026, 10, 21, 12);
+  const ok = { state: "ok" as const, newestTs: NOW - DAY, retiredAt: null, reason: null };
+  const stale = (since: number, reason: string | null) => ({
+    state: "stale" as const,
+    newestTs: since,
+    retiredAt: null,
+    reason,
+  });
+
+  it("a healthy graph has no marker", () => {
+    expect(healthMarker([{ label: "views", health: ok }], NOW)).toBeNull();
+    expect(healthMarker([{ label: "views" }], NOW)).toBeNull();
+    const g = { ...group("g", T0, T1), marker: undefined };
+    expect(renderPresenceGraphsHtml([g])).not.toContain("pg-health");
+  });
+
+  it("a stopped graph reads 'no data since <date>: <reason>' in its header", () => {
+    const m = healthMarker(
+      [
+        {
+          label: "subscribers",
+          health: stale(
+            Date.UTC(2026, 9, 18, 9),
+            'no credential configured for "youtubeApiKeyFile"',
+          ),
+        },
+        {
+          label: "views",
+          health: stale(
+            Date.UTC(2026, 9, 18, 9),
+            'no credential configured for "youtubeApiKeyFile"',
+          ),
+        },
+      ],
+      NOW,
+    )!;
+    expect(m.kind).toBe("stale");
+    expect(m.text).toBe('⚠ no data since 18 Oct: no credential configured for "youtubeApiKeyFile"');
+    const html = renderPresenceGraphsHtml([{ ...group("youtube", T0, T1), marker: m }]);
+    expect(html).toContain('class="pg-health pg-health-stale"');
+    expect(html).toContain("⚠ no data since 18 Oct");
+  });
+
+  it("only some lines stopped: counts them, dates the oldest, lists each in the tooltip", () => {
+    const m = healthMarker(
+      [
+        { label: "a", health: ok },
+        { label: "b", health: stale(Date.UTC(2026, 9, 29, 12), "x".repeat(90)) },
+        { label: "c", health: stale(Date.UTC(2026, 8, 17, 12), null) },
+      ],
+      NOW,
+    )!;
+    expect(m.text).toBe("⚠ 2 of 3 lines: no data since 17 Sep");
+    expect(m.title.split("\n")).toHaveLength(2);
+    expect(m.title).toContain("b: no data since 29 Oct: " + "x".repeat(90));
+  });
+
+  it("a line ended on purpose reads 'ended <date>' and never warns", () => {
+    const ended = {
+      state: "ended" as const,
+      newestTs: NOW - 60 * DAY,
+      retiredAt: Date.UTC(2026, 9, 1, 12),
+      reason: null,
+    };
+    expect(healthMarker([{ label: "a", health: ended }], NOW)).toEqual({
+      kind: "ended",
+      text: "ended 1 Oct",
+      title: "a: ended 1 Oct",
+    });
+    expect(
+      healthMarker(
+        [
+          { label: "a", health: ended },
+          { label: "b", health: ok },
+        ],
+        NOW,
+      )!.text,
+    ).toBe("1 line ended");
   });
 });

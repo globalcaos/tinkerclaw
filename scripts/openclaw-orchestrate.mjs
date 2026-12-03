@@ -27,6 +27,9 @@ import { spawnSync } from "node:child_process";
  *     [--detach [--id <slug>] [--wake-session <sessionKey>]]
  *   openclaw-orchestrate --status <id>
  *
+ * Exit 4: not started, host short of memory (swap over 80 % full AND under 1.5 GB RAM available;
+ * scripts/lib/memory-preflight.mjs). --force skips that check.
+ *
  * --detach (FORK 2026-10-01, bug-log [fanout-dies-with-its-worker]; scripts/lib/fanout-unit.mjs)
  * runs the fan-out as its own systemd user unit `tinkerclaw-fanout-<id>` and returns at once: the
  * worker that launched it can end its turn, and its process, the pool's idle sweep and the 3-hour
@@ -67,6 +70,7 @@ import {
   systemctlIsActive,
   writeJsonAtomic,
 } from "./lib/fanout-unit.mjs";
+import { judgeMemory, readMeminfo } from "./lib/memory-preflight.mjs";
 
 const argv = process.argv.slice(2);
 function flag(name, fallback = undefined) {
@@ -106,6 +110,21 @@ try {
 } catch (err) {
   console.error(`openclaw-orchestrate: cannot read --script-file ${SCRIPT_FILE}: ${String(err)}`);
   process.exit(2);
+}
+
+// Memory preflight (FORK 2026-11-21, scripts/lib/memory-preflight.mjs): on a host with swap full
+// and little RAM left, a fan-out gets the gateway OOM-killed and dies with it. Refuse with exit 4
+// (only the launch is checked, not the inner run of a detached unit). --force overrides.
+if (!flag("result-dir") && !boolFlag("force")) {
+  const meminfo = readMeminfo();
+  const mem = meminfo ? judgeMemory(meminfo) : { ok: true };
+  if (!mem.ok) {
+    console.error(
+      `openclaw-orchestrate: not starting, the host is short of memory (${mem.reason}). ` +
+        "A fan-out now would likely get the gateway killed. Free memory first, or pass --force.",
+    );
+    process.exit(4);
+  }
 }
 
 // TWO RUNNERS, TWO PLAN FORMATS -- tolerate the other one instead of dying on it.
@@ -183,6 +202,9 @@ const EMIT_JSON = boolFlag("json");
 // Inner mode of a detached fan-out (set by --detach on the unit it starts).
 const RESULT_DIR = flag("result-dir");
 const WAKE_SESSION = flag("wake-session");
+// FORK 2026-11-25: the chat every unit is shown under as a live row, with nothing announced into it.
+// $TC_SESSION_KEY in a chat worker; a detached inner run has only --wake-session, the same chat.
+const CHAT = flag("chat") ?? (process.env.TC_SESSION_KEY?.trim() || WAKE_SESSION);
 
 if (boolFlag("detach")) {
   const id = flag("id") ?? newFanoutId(LABEL);
@@ -258,7 +280,7 @@ function resolveToken() {
   const cfgPath = path.join(os.homedir(), ".openclaw", "openclaw.json");
   try {
     const cfg = JSON.parse(fs.readFileSync(cfgPath, "utf-8"));
-    const t = cfg?.gateway?.auth?.token ?? cfg?.gateway?.controlUi?.auth?.token;
+    const t = resolveConfigRef(cfg?.gateway?.auth?.token ?? cfg?.gateway?.controlUi?.auth?.token);
     if (typeof t === "string" && t) {
       return t;
     }
@@ -401,8 +423,8 @@ ws.on("message", (buf) => {
       caps: [],
       auth: { token: TOKEN },
     })
-      .then(() =>
-        req("prefrontal.recipe.orchestrate", {
+      .then(() => {
+        const params = {
           script: SCRIPT,
           args: ARGS,
           sessionKey: SESSION,
@@ -410,8 +432,21 @@ ws.on("message", (buf) => {
           // forward --timeout as the per-agent run ceiling (server default 300s
           // starves real investigation agents; 2026-07-20)
           runTimeoutSeconds: Math.min(7200, Math.max(30, TIMEOUT_S)),
-        }),
-      )
+        };
+        if (!CHAT) {
+          return req("prefrontal.recipe.orchestrate", params);
+        }
+        // A gateway from before 2026-11-25 validates the params strictly and refuses the new field
+        // before running anything: ask again without it (the units then just draw no row).
+        return req("prefrontal.recipe.orchestrate", { ...params, chatSessionKey: CHAT }).catch(
+          (err) => {
+            if (!/chatSessionKey|additional propert/i.test(String(err?.message ?? err))) {
+              throw err;
+            }
+            return req("prefrontal.recipe.orchestrate", params);
+          },
+        );
+      })
       .then((res) => done(res?.ok ? 0 : 1, res))
       .catch((err) => done(1, { ok: false, error: String(err?.message ?? err) }));
     return;
@@ -441,3 +476,24 @@ setTimeout(
   () => done(1, { ok: false, error: `timeout after ${TIMEOUT_S}s` }),
   Math.max(30, TIMEOUT_S) * 1000,
 );
+
+// Secret Keeper (2026-11-28): openclaw.json may hold "${NAME}" instead of the gateway token; resolved like the
+// gateway does (process env, then ~/.openclaw/.env). Canonical copy: ~/src/tinkerclaw/scripts/lib/config-ref.mjs
+// --- resolveConfigRef: begin (keep identical in every copy) ---
+function resolveConfigRef(v) {
+  const m = typeof v === "string" ? /^\$\{([A-Z_][A-Z0-9_]*)\}$/.exec(v) : null;
+  if (!m) return v;
+  if (process.env[m[1]]) return process.env[m[1]];
+  try {
+    const fs = process.getBuiltinModule("node:fs");
+    const p = process
+      .getBuiltinModule("node:path")
+      .join(process.getBuiltinModule("node:os").homedir(), ".openclaw", ".env");
+    for (const line of fs.readFileSync(p, "utf8").split("\n")) {
+      const k = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/.exec(line);
+      if (k && k[1] === m[1] && k[2]) return k[2].replace(/^(['"])(.*)\1$/, "$2");
+    }
+  } catch {}
+  return undefined;
+}
+// --- resolveConfigRef: end ---

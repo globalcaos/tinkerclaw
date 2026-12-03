@@ -109,8 +109,13 @@ def do_play(msg):
     with os.fdopen(fd, "wb") as f:
         f.write(b64decode(msg.get("base64") or ""))
     # Detached so Chrome is not held for the length of the sentence; the player removes the file.
+    # 2026-11-21 (the architect: two or three lines spoke at once): this answers before the line ends, so the
+    # page sent the next line over it. Every play now waits on the lock the Pi's `jarvis` uses.
     subprocess.Popen(
-        ["sh", "-c", 'paplay "$1" 2>/dev/null || aplay -q "$1"; rm -f "$1"', "play", wav],
+        ["sh", "-c",
+         'if command -v flock >/dev/null 2>&1; then exec 9>"$2" && flock 9; fi; '
+         'paplay "$1" 2>/dev/null || aplay -q "$1"; rm -f "$1"',
+         "play", wav, os.environ.get("JARVIS_AUDIO_LOCK", "/tmp/jarvis-audio.lock")],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         start_new_session=True,
     )

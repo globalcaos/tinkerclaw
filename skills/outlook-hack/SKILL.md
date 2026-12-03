@@ -1,120 +1,79 @@
 ---
 name: outlook-hack
-version: 3.0.0
-description: "Your agent reads Outlook email all day. Drafts replies for you. Won't send a single one. Not even if you ask nicely."
+version: 3.4.3
+description: "Read Outlook mail, download attachments, and rewrite drafts without any send endpoint. Uses one short-lived Microsoft Graph access token supplied on stdin for one run; it never stores credentials. Bulk mailbox export is opt-in."
 metadata:
-  {
-    "openclaw":
-      {
-        "emoji": "📧",
-        "os": ["linux", "darwin"],
-        "requires": { "capabilities": ["browser"] },
-        "notes":
-          {
-            "security": "This skill captures Outlook Web session tokens via browser tab sharing to make direct REST calls to Microsoft's Outlook REST API v2.0. No API keys or admin approval needed. SENDING IS CODE-DISABLED: the fetch script physically blocks /sendmail, /reply, /replyall, /forward. It reads, searches, and creates drafts only. Drafts land in the user's Drafts folder for manual review and sending. Tokens are stored at ~/.openclaw/credentials/outlook-msal.json with 0600 permissions.",
-          },
-      },
-  }
+  openclaw:
+    emoji: "📧"
+    os: ["linux", "darwin"]
+    requires:
+      bins: ["node"]
+      capabilities: ["network", "file_write"]
+    permissions:
+      network: "Credentialed HTTPS requests only to graph.microsoft.com; enforced by a runtime allowlist."
+      file_write: "No credential storage. Optional mailbox exports require --yes and use mode 0600 files inside a mode 0700 directory."
+      mail_write: "Can replace the body of an existing draft. No send, reply-to-network, forward-to-network, move, flag, or delete operation is shipped."
 ---
 
-# Outlook Hack
+# Outlook — read and draft; never send
 
-**Your AI agent won't email the CEO at 3am.**
+> One of dozens of skills and plugins in **[TinkerClaw](https://github.com/globalcaos/tinkerclaw)** — a self-improving OpenClaw fork that's been running 24/7 for months.
 
-Not because there's a setting. Not because there's a policy. Because the code physically cannot send emails. We removed that capability the way you'd remove a chainsaw from a toddler — completely and without negotiation.
+Your AI agent won't email the CEO at 3am.
 
-## What It Does
+There is no setting for that, and no policy it could talk itself out of. The send button was never built.
 
-- 📧 Read, search, and bulk-fetch emails across all folders
-- 📎 Index all attachments (name, type, size) per message
-- 📊 Generate digest summaries with top senders, unread counts, full body text
-- ✏️ Create email drafts (lands in Drafts folder — never sends)
-- 📅 Access calendar events, 👥 Browse contacts
+What it does is the part you would hand to an assistant: it reads the long thread, finds the attachment, and writes the reply into a draft that sits in your own Outlook until you read it. Your signature and the quoted conversation stay where they were. You press send, or you do not.
 
-## Quick Start
+**Part of [TinkerClaw](https://github.com/globalcaos/tinkerclaw)** — real-time token tracking, self-improving crons, persistent cognitive memory. This is one piece of that stack; the repo has dozens more.
 
-### 1. Token Extraction (one-time, ~30 seconds)
+👉 **https://github.com/globalcaos/tinkerclaw**
 
-Open the **classic Outlook** tab (`outlook.office.com`) in Chrome with the OpenClaw browser relay attached. Then run this in-browser evaluation:
+_Clone it. Fork it. Break it. Make it yours._
 
-```javascript
-// Extract the Outlook REST API bearer token from localStorage
-const keys = Object.keys(localStorage);
-const outlookKey = keys.find(
-  (k) =>
-    k.includes("accesstoken") && k.includes("outlook.office.com") && k.includes("mail.readwrite"),
-);
-const parsed = JSON.parse(localStorage.getItem(outlookKey));
-// parsed.secret is the bearer token (valid ~25 hours)
-```
+## What ships
 
-Save the token:
+One Node.js client with no dependencies, `scripts/outlook-mail-fetch.mjs`, and its offline test, `tests/splice-draft-body.test.mjs`. It talks to Microsoft Graph and to nothing else. It does not install packages, run subprocesses, store credentials or contact telemetry services.
 
-```bash
-node {baseDir}/scripts/outlook-mail-fetch.mjs --store-token <token>
-```
+It can:
 
-### 2. Verify Access
+- list the five newest messages, and your drafts;
+- read a complete message body;
+- download attachments to a directory you choose;
+- replace the body of an existing draft, keeping your signature and the quoted thread;
+- export mailbox bodies and attachment metadata locally, only with `--fetch-all --yes`.
 
-```bash
-node {baseDir}/scripts/outlook-mail-fetch.mjs --test
-```
+It cannot send, reply, forward, permanently delete, move, flag, read contacts, or read calendars. It does not create new drafts either: start the draft or the reply in Outlook, then let the agent write the text.
 
-### 3. Bulk Fetch
+## Permissions, data flow, and consent
+
+**Authentication.** Supply a short-lived Microsoft Graph access token on standard input for each invocation. This package does not extract, refresh, print, or store tokens. Obtain the token through a Microsoft-supported login tool or identity flow approved by your organisation, requesting only the mail scopes needed for the command.
+
+**Network boundary.** Every credentialed request is checked at run time before the token is read. The destination must be exactly `https://graph.microsoft.com` with no user information, custom port, HTTP downgrade, or lookalike subdomain. Pagination URLs go through the same function.
+
+**Local mailbox data.** Normal list/read commands print to the current process and write nothing. Bulk export refuses to run without `--yes`. Export directories are rejected if they are symlinks and forced to mode `0700`; exported bodies, summaries, indexes, and downloaded attachments reject symlink targets and are forced to mode `0600`, including pre-existing paths. Attachment downloads never overwrite an existing file: they allocate a unique name and create it with exclusive `wx`. Message IDs are restricted to Graph-safe characters and encoded before they enter a URL. Data is plaintext at rest.
+
+**No command-line secrets.** The client refuses tokens as command-line arguments. Pipe the access token on stdin so it does not appear in process listings or shell history.
+
+## Commands
 
 ```bash
-# Last 6 months (default)
-node {baseDir}/scripts/outlook-mail-fetch.mjs --fetch-all
-
-# Custom range
-node {baseDir}/scripts/outlook-mail-fetch.mjs --fetch-all --months 12
+printf '%s' "$OUTLOOK_ACCESS_TOKEN" | node {baseDir}/scripts/outlook-mail-fetch.mjs --test --access-token-stdin
+printf '%s' "$OUTLOOK_ACCESS_TOKEN" | node {baseDir}/scripts/outlook-mail-fetch.mjs --list-drafts --access-token-stdin --limit 15
+printf '%s' "$OUTLOOK_ACCESS_TOKEN" | node {baseDir}/scripts/outlook-mail-fetch.mjs --get '<message-id>' --access-token-stdin
+printf '%s' "$OUTLOOK_ACCESS_TOKEN" | node {baseDir}/scripts/outlook-mail-fetch.mjs --get-attachments '<message-id>' --access-token-stdin --out '<private-dir>'
+printf '%s' "$OUTLOOK_ACCESS_TOKEN" | node {baseDir}/scripts/outlook-mail-fetch.mjs --patch-draft '<draft-id>' --body-file body.html --keep-signature --access-token-stdin
+printf '%s' "$OUTLOOK_ACCESS_TOKEN" | node {baseDir}/scripts/outlook-mail-fetch.mjs --fetch-all --yes --months 6 --access-token-stdin
 ```
 
-**Output:** `~/.openclaw/workspace/data/outlook-emails/`
+Review every draft in Outlook before sending it yourself.
 
-- `raw-emails.jsonl` — full email data (subject, from, to, body text, preview)
-- `attachments-index.jsonl` — every attachment per message
-- `email-summary.md` — readable digest with stats and per-email summaries
+## Cleanup
 
-## Critical: Classic vs New Outlook
+Optional exports live under `~/.openclaw/workspace/data/outlook-emails/`. Inspect that directory and remove it with your normal file manager or recovery-aware deletion tool when no longer needed.
 
-| Feature        | Classic (`outlook.office.com`)              | New (`outlook.cloud.microsoft`)      |
-| -------------- | ------------------------------------------- | ------------------------------------ |
-| Token type     | **Bearer** (plain `secret` in localStorage) | **PoP** (encrypted `data` + `nonce`) |
-| Extractable    | ✅ Yes                                      | ❌ No                                |
-| Service Worker | No                                          | Yes (intercepts all API calls)       |
-| API            | Outlook REST v2.0                           | MessageService + OWA substrate       |
+## Changelog
 
-**Always use the classic Outlook tab.** The new Outlook uses Proof-of-Possession tokens that are cryptographically bound to the browser — they cannot be extracted or replayed.
+- **3.4.3** — `--keep-signature` no longer mistakes the other person's signature for yours. In a reply draft with no signature of your own, the old code found theirs inside the quoted thread and cut everything above it, including their message. It now looks only above the quote, and a draft without a signature keeps the whole thread. Reading commands no longer create the export directory. The text says what the code does: it rewrites drafts, it does not create them, and it has no search.
 
-If Outlook redirects you to `outlook.cloud.microsoft`, navigate directly to `https://outlook.office.com/mail/`.
-
-## How It Works (Technical)
-
-1. Share your **classic Outlook Web** tab with OpenClaw via the Browser Relay
-2. The agent reads `localStorage` to extract the MSAL bearer token (audience: `https://outlook.office.com`)
-3. Token is saved to `~/.openclaw/credentials/outlook-msal.json` (0600 permissions)
-4. The `outlook-mail-fetch.mjs` script makes REST calls to `https://outlook.office.com/api/v2.0/`
-5. Token valid ~25 hours. Next day: share the tab again, re-extract. One touch.
-
-The skill is NOT scraping the page. It speaks Outlook's own REST API, authenticated through your existing browser session.
-
-## Token Lifetime & Refresh
-
-- Tokens last ~25 hours from issuance
-- The script checks expiry before each request
-- When expired: re-extract from browser (one `evaluate` call)
-- No refresh token flow available (Microsoft's first-party client ID requires confidential client auth)
-
-## Architecture Notes
-
-- **Zero external dependencies** — pure Node.js (v18+), no npm packages
-- **Send-blocked** — the script has no send/reply/forward functions. They don't exist.
-- **Rate-limited** — fetches 50 emails per page with automatic pagination
-- **Body text cleaned** — HTML stripped, whitespace normalized, truncated to 3000 chars per email
-
-## The Full Stack
-
-Pair with [**whatsapp-ultimate**](https://clawhub.com/globalcaos/whatsapp-ultimate) for messaging and [**jarvis-voice**](https://clawhub.com/globalcaos/jarvis-voice) for voice.
-
-👉 **[Clone it. Fork it. Break it. Make it yours.](https://github.com/globalcaos/tinkerclaw)**
+Source and issues: **https://github.com/globalcaos/tinkerclaw**

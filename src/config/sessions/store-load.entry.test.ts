@@ -77,7 +77,10 @@ let storePath: string;
 let previousSkillsEnv: string | undefined;
 let previousTtlEnv: string | undefined;
 
+// FORK 2026-11-29: this file pins the SINGLE-FILE layout, which the split store keeps behind
+// OPENCLAW_SESSION_STORE_SPLIT=0 (store-layout.ts). The split layout has its own tests.
 beforeEach(() => {
+  vi.stubEnv("OPENCLAW_SESSION_STORE_SPLIT", "0");
   previousSkillsEnv = process.env[SKILLS_ENV];
   previousTtlEnv = process.env[TTL_ENV];
   delete process.env[SKILLS_ENV];
@@ -89,6 +92,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   vi.restoreAllMocks();
   clearSessionStoreCaches();
   clearSkillsSnapshotRefCacheForTest();

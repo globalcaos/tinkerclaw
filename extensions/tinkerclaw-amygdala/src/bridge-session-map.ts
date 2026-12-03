@@ -20,7 +20,16 @@ export interface SeenSession {
   transcriptPath: string | null;
   cwd: string | null;
   ts: number;
+  /**
+   * FORK 2026-11-28: transcripts of the tab's EARLIER Claude sessions, newest first, recorded when the hooks report a
+   * new session id (a restart, a safeguard stop, a resume-limit rollover). The bridge map keeps only the newest
+   * session per worker, so without this a rewind could not reach a prompt from before the switch ("context is already
+   * empty" while the page still showed the turns).
+   */
+  earlier?: string[];
 }
+
+const MAX_EARLIER = 20;
 
 /**
  * What the hooks told us about each tab: its Claude session id and transcript path (bounded, newest wins).
@@ -65,11 +74,23 @@ export class SeenSessions {
     if (!id) return;
     const before = this.m.get(tabKey);
     const path = typeof hook.transcript_path === "string" ? hook.transcript_path : null;
+    let earlier = before?.earlier;
+    if (
+      before &&
+      before.sessionId !== id &&
+      before.transcriptPath &&
+      before.transcriptPath !== path
+    ) {
+      earlier = [before.transcriptPath, ...(before.earlier ?? [])]
+        .filter((p, i, all) => p !== path && all.indexOf(p) === i)
+        .slice(0, MAX_EARLIER);
+    }
     this.m.set(tabKey, {
       sessionId: id,
-      transcriptPath: typeof hook.transcript_path === "string" ? hook.transcript_path : null,
+      transcriptPath: path,
       cwd: typeof hook.cwd === "string" ? hook.cwd : null,
       ts: now,
+      ...(earlier && earlier.length > 0 ? { earlier } : {}),
     });
     if (this.m.size > 200) {
       const oldest = this.m.keys().next().value;
@@ -145,6 +166,15 @@ export class BridgeSessionMap implements SessionMap {
   earlierTranscriptsFor(tabKey: string): string[] {
     const seen = this.o.seen.get(tabKey);
     if (!seen?.transcriptPath) return [];
+    const remembered = (seen.earlier ?? []).filter(
+      (p) => p !== seen.transcriptPath && existsSync(p),
+    );
+    const fromMap = this.earlierFromBridgeMap(seen);
+    return [...remembered, ...fromMap].filter((p, i, all) => all.indexOf(p) === i);
+  }
+
+  private earlierFromBridgeMap(seen: SeenSession): string[] {
+    if (!seen.transcriptPath) return [];
     try {
       const map = JSON.parse(readFileSync(this.file(), "utf-8")) as Record<
         string,

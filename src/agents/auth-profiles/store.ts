@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import { withFileLock } from "../../infra/file-lock.js";
 import { saveJsonFile } from "../../infra/json-file.js";
+import { scopedToolBuildRead } from "../tool-build-read-scope.js";
 import {
   AUTH_STORE_LOCK_OPTIONS,
   AUTH_STORE_VERSION,
@@ -299,9 +300,15 @@ export function ensureAuthProfileStore(
   agentDir?: string,
   options?: { allowKeychainPrompt?: boolean },
 ): AuthProfileStore {
-  return overlayExternalAuthProfiles(
-    ensureAuthProfileStoreWithoutExternalProfiles(agentDir, options),
-    { agentDir },
+  // FORK 2026-11-29 (perf/preflight): one overlaid store per tool build (tool-build-read-scope.ts).
+  return scopedToolBuildRead(
+    "ensureAuthProfileStore",
+    [agentDir, options?.allowKeychainPrompt],
+    () =>
+      overlayExternalAuthProfiles(
+        ensureAuthProfileStoreWithoutExternalProfiles(agentDir, options),
+        { agentDir },
+      ),
   );
 }
 

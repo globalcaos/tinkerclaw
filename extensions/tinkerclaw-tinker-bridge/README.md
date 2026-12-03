@@ -39,6 +39,7 @@ _Not legal advice. Anthropic's terms may change — see anthropic.com/legal for 
 
 - Spawns a `claude` subprocess (the real Claude Code CLI) per gateway session and shims its NDJSON stream into OpenClaw's `StreamingEvent` interface.
 - Runs that subprocess as a transient systemd user unit (`tinkerclaw-worker-<id>`) for a clean lifecycle and stdio forwarding.
+- Where `systemd-run` is not on `PATH` (a Docker container, macOS), starts `claude` as a direct child of the gateway instead, always on pipes. The gateway log says once what that install does without: per-worker memory accounting, the OOM score, the lower CPU weight for one-shot workers, and workers that survive a gateway restart.
 - Lets your fork write the model-facing system prompt — your persona and identity, not the upstream default.
 
 ## What it does NOT do

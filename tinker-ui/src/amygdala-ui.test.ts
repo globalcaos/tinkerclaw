@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { ChangeView, InterventionView, JevDecision, StatusView } from "./amygdala-types.js";
-import { createAmygdalaUi, type AmygdalaUiDeps } from "./amygdala-ui.js";
+import { createAmygdalaUi, replyNamesAllow, type AmygdalaUiDeps } from "./amygdala-ui.js";
 
 const TAB = "agent:main:tinker:tabX";
 
@@ -175,6 +175,67 @@ describe("the Allow bar speaks plainly", () => {
     expect(row.querySelector(".amy-allow-what")!.textContent).toBe("Allow deleting build?");
     expect(row.getAttribute("title")).toBe("Removing the old build folder.");
     expect(html).not.toContain("rm -rf build");
+  });
+});
+
+describe("a hook row the reply never asked for draws grey (2026-11-24)", () => {
+  const said = (text: string, over: Record<string, unknown> = {}) => ({
+    role: "assistant",
+    content: [{ type: "text", text }],
+    ...over,
+  });
+  /** The hook's own message, as a tool result carries it: it names the button too, and must not count. */
+  const denyResult = {
+    role: "toolResult",
+    content: [
+      {
+        type: "text",
+        text: "AMYGDALA hard rule (AEGIS) [DELETE_UNREQUESTED]: Blocked. An Allow button under your reply sends it.",
+      },
+    ],
+  };
+
+  it("replyNamesAllow reads only the agent's visible text", () => {
+    expect(replyNamesAllow([denyResult, said("Press Allow and I delete the two copies.")])).toBe(
+      true,
+    );
+    expect(replyNamesAllow([said("Prem el botó **Allow** i ho esborro.")])).toBe(true);
+    expect(
+      replyNamesAllow([{ role: "assistant", content: "One press of Allow and it runs." }]),
+    ).toBe(true);
+    // The deny names the button, the agent went on another way and never did.
+    expect(
+      replyNamesAllow([denyResult, said("I found the number in the people notes instead.")]),
+    ).toBe(false);
+    expect(replyNamesAllow([said("This would allow the copy to finish.")])).toBe(false);
+    expect(replyNamesAllow([said("He may press Allow.", { _isReasoning: true })])).toBe(false);
+    expect(replyNamesAllow([said("Allow: 3 ms", { _isPhaseTiming: true })])).toBe(false);
+    expect(
+      replyNamesAllow([
+        { role: "assistant", content: [{ type: "tool_use", input: { command: "echo Allow" } }] },
+      ]),
+    ).toBe(false);
+    expect(replyNamesAllow([])).toBe(false);
+  });
+
+  it("afterRun: the hook's row turns grey only when told the reply did not ask", async () => {
+    const m = await available();
+    const row = (replyAsked?: boolean) => {
+      m.ui.onHookAction(hookRow("h1", { grant: "AEGIS-ABC123", ts: Date.now() }));
+      m.ui.inlineFor("toolu_h1", "Removing the old build folder.");
+      return frag(
+        m.ui.afterRun(userRow(Date.now() - 1000), null, false, undefined, replyAsked),
+      ).querySelector(".amy-allow-row")!;
+    };
+    const quiet = row(false);
+    expect(quiet.classList.contains("amy-allow-quiet")).toBe(true);
+    expect(quiet.querySelector(".amy-allow-note")!.textContent).toBe("Not asked for");
+    expect(quiet.querySelector("button")!.getAttribute("data-code")).toBe("AEGIS-ABC123");
+    for (const asked of [true, undefined]) {
+      const r = row(asked);
+      expect(r.classList.contains("amy-allow-quiet")).toBe(false);
+      expect(r.querySelector("button")!.classList.contains("amy-primary")).toBe(true);
+    }
   });
 });
 

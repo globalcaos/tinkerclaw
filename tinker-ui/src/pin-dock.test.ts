@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { __resetPinDockForTest, snapshotBubble, syncPinDock, wirePinDock } from "./pin-dock.js";
 
 function setup(): { msgs: HTMLElement; setKey: (k: string) => void } {
@@ -17,7 +17,18 @@ function setup(): { msgs: HTMLElement; setKey: (k: string) => void } {
 const hover = (el: Element) => el.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
 
 describe("pin dock", () => {
+  // 2026-12-01: a pin is posted to Zen Mail on 127.0.0.1:18804. Unstubbed, every run wrote this file's fake pin
+  // ("Table of things to delete") into the real Zen Mail of the machine running the tests.
+  const posted: string[] = [];
   beforeEach(() => {
+    posted.length = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        posted.push(String(url));
+        return new Response("{}");
+      }),
+    );
     localStorage.clear();
     __resetPinDockForTest();
   });
@@ -30,6 +41,14 @@ describe("pin dock", () => {
     expect(document.querySelectorAll("#t1 .msg-pin-btn")).toHaveLength(0);
     hover(document.getElementById("a1")!);
     expect(document.querySelectorAll("#a1 > .msg-pin-btn")).toHaveLength(1);
+  });
+
+  it("hands a new pin to Zen Mail through fetch, never to a real service in a test", () => {
+    setup();
+    const a1 = document.getElementById("a1")!;
+    hover(a1);
+    (a1.querySelector(".msg-pin-btn") as HTMLElement).click();
+    expect(posted).toContain("http://127.0.0.1:18804/api/pins");
   });
 
   it("docks a clean copy above the chat on click", () => {
@@ -100,5 +119,43 @@ describe("pin dock", () => {
     const html = snapshotBubble(d);
     expect(html).toContain("chat-html-frame");
     expect(html).not.toContain("retry-provider-btn");
+  });
+
+  it("on a touch screen every answer carries its pin after a repaint, with no hover (2026-12-01)", () => {
+    const mm = window.matchMedia;
+    window.matchMedia = ((q: string) => ({
+      matches: q === "(hover: none)",
+    })) as typeof window.matchMedia;
+    try {
+      setup();
+      syncPinDock();
+      expect(document.querySelectorAll("#a1 > .msg-pin-btn")).toHaveLength(1);
+      expect(document.querySelectorAll("#t1 .msg-pin-btn")).toHaveLength(0);
+      syncPinDock();
+      expect(document.querySelectorAll("#a1 > .msg-pin-btn")).toHaveLength(1);
+      expect(document.getElementById("pin-dock-style")!.textContent).toContain(
+        "@media (hover:none){.msg-pin-btn{opacity:.4}",
+      );
+    } finally {
+      window.matchMedia = mm;
+    }
+  });
+
+  it("the pinned window resizes by dragging its grip, and keeps the height (2026-12-01)", () => {
+    setup();
+    const a1 = document.getElementById("a1")!;
+    hover(a1);
+    (a1.querySelector(".msg-pin-btn") as HTMLElement).click();
+    const body = document.querySelector("#pin-dock .pd-body") as HTMLElement;
+    body.getBoundingClientRect = () => ({ height: 260 }) as DOMRect;
+    const grip = document.querySelector("#pin-dock .pd-grip") as HTMLElement;
+    const ev = (type: string, y: number) =>
+      Object.assign(new MouseEvent(type, { bubbles: true, clientY: y }), { pointerId: 1 });
+    grip.dispatchEvent(ev("pointerdown", 300));
+    window.dispatchEvent(ev("pointermove", 200));
+    window.dispatchEvent(ev("pointerup", 200));
+    expect(body.style.height).toBe("160px");
+    const saved = JSON.parse(localStorage.getItem("tinker-pinned-answers")!);
+    expect(saved["agent:main:tinker:a"].height).toBe(160);
   });
 });

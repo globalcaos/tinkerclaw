@@ -71,6 +71,12 @@ export function buildEffectPrompt(
     "server, a message or mail sent, a post, a shared file or document, a payment, a published package or repo,",
     "a customer-facing service. Ignore local files, scratch, tests, commits not pushed, reads, and anything only",
     "the owner sees. A test page on a public host counts: anyone can reach it.",
+    // 2026-11-20: a push of develop to GitHub ran as a longjob. The turn that started it read it as "still running, not
+    // public yet", the turn its end woke read it as an earlier turn's, and no card was made for a public push.
+    "A step that starts a background job (`longjob.mjs run --cmd`, `systemd-run`) makes its change after the turn",
+    "ends, and no later turn runs it again. If that change is one of the above, list it here as this turn's, even",
+    "when the job or the reply says it is still running. Judge the job by its command, and by its label when the",
+    "command only runs a script. A step that only reads a job's log, status or result changed nothing.",
     "",
     "For each change give:",
     '- "what": at most 12 plain words, no jargon',
@@ -109,6 +115,20 @@ const num = (v: unknown): number => {
   return Number.isFinite(n) && n >= 0 ? Math.round(n) : 0;
 };
 const txt = (v: unknown, n: number): string => (typeof v === "string" ? v.trim().slice(0, n) : "");
+
+/** True when the answer holds the `{"effects":[...]}` object asked for (an empty list counts). */
+export function hasEffectsList(answer: string): boolean {
+  const start = answer.indexOf("{");
+  const end = answer.lastIndexOf("}");
+  if (start < 0 || end <= start) return false;
+  try {
+    return Array.isArray(
+      (JSON.parse(answer.slice(start, end + 1)) as { effects?: unknown } | null)?.effects,
+    );
+  } catch {
+    return false;
+  }
+}
 
 /** The model's answer as effect drafts; anything malformed is dropped, never thrown. */
 export function parseEffects(
@@ -220,8 +240,19 @@ export function createEffects(d: EffectsDeps): EffectsBook {
         const ac = new AbortController();
         const timer = setTimeout(() => ac.abort(), d.timeoutMs);
         try {
-          answer = await d.run(prompt, rung, ac.signal);
-          if (answer) break;
+          const got = await d.run(prompt, rung, ac.signal);
+          // 2026-11-27: any non-empty text used to stop the ladder, so a first rung that answered prose (a refusal,
+          // a summary) gave zero cards with no warning, and no card was saved after 11-23. Only the JSON asked for
+          // counts; anything else is logged and the next rung is asked.
+          if (got && hasEffectsList(got)) {
+            answer = got;
+            break;
+          }
+          if (got) {
+            d.logger.warn(
+              `[amygdala] effects: ${rung} answered no effects JSON: ${JSON.stringify(got.slice(0, 160))}`,
+            );
+          }
         } catch (err) {
           d.logger.warn(`[amygdala] effects: ${rung} failed: ${String(err)}`);
         } finally {
@@ -230,6 +261,11 @@ export function createEffects(d: EffectsDeps): EffectsBook {
       }
       const drafts = parseEffects(answer);
       if (answer === null) d.logger.warn(`[amygdala] effects: no answer for turn ${t.turnId}`);
+      // 2026-11-27: no card was saved after 11-23 22:52 and nothing said why. One line per judged turn shows which
+      // stage drops it (steps, the ladder's answer, or the parse).
+      d.logger.info(
+        `[amygdala] effects: turn ${t.turnId} steps=${changingSteps(t.steps).length} answer=${answer?.length ?? 0} cards=${drafts.length}`,
+      );
       return drafts.map((x, i) =>
         save({
           ...x,

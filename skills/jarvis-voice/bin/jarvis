@@ -1,0 +1,214 @@
+#!/bin/bash
+# jarvis — the metallic British voice, in the language you name.
+#
+#   jarvis "text"                  speak it on this machine's speaker
+#   jarvis --lang ca "text"        another language (or JARVIS_LANG=ca)
+#   jarvis --out note.ogg "text"   render to a file instead and print its path
+#                                  (.ogg/.opus = Opus for WhatsApp, else wav)
+#
+# What it does, in order:
+#   1. Speaker only: stays silent when muted, or when the turn belongs to a
+#      messaging channel, a cron or a subagent (gates below).
+#   2. Picks the voice: --lang, else English. Only with JARVIS_LANG_DETECT=1 and
+#      TYPESAFE_API_KEY set does it ask which language the text is in
+#      (bin/jarvis-lang, one HTTPS call). Any failure there is English.
+#   3. Synthesises it offline with sherpa-onnx and that language's Piper voice.
+#   4. Runs every voice through the same metallic chain, with its own pitch,
+#      pace and loudness measured against the English voice (table below).
+#   5. Plays it through PulseAudio (paplay) or ALSA, behind a lock so two calls
+#      never talk over each other, then deletes its temp files.
+#
+# Off switches (speaker only; --out ignores them):
+#   JARVIS_MUTE=1 · ~/.openclaw/jarvis-voice.mute exists ·
+#   {"muted": true} in ~/.openclaw/data/jarvis-muted.json (the Tinker UI toggle)
+# Channel gate: JARVIS_CHANNEL=whatsapp|telegram|sms|discord|slack|email|cron|subagent,
+#   or a TC_SESSION_KEY whose channel segment is not in TC_VOICE_CHANNEL
+#   (default "main tinker"). JARVIS_ALLOW_ANY_CHANNEL=1 lifts both.
+# JARVIS_SPEED=0.75 = 25% slower (default 1). JARVIS_DEBUG=1 prints the chosen
+# voice on stderr.
+
+set -uo pipefail
+
+TTS_DIR="${SHERPA_ONNX_TTS_DIR:-$HOME/.openclaw/tools/sherpa-onnx-tts}"
+HERE="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+LOCK="${JARVIS_AUDIO_LOCK:-${XDG_RUNTIME_DIR:-/tmp}/jarvis-audio.lock}"
+
+FORCE_LANG="${JARVIS_LANG:-}"
+OUT=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --lang) FORCE_LANG="${2:-}"; shift 2 ;;
+    --lang=*) FORCE_LANG="${1#--lang=}"; shift ;;
+    --out) OUT="${2:-}"; shift 2 ;;
+    --out=*) OUT="${1#--out=}"; shift ;;
+    --) shift; break ;;
+    *) break ;;
+  esac
+done
+TEXT="$*"
+if [ -z "${TEXT//[[:space:]]/}" ]; then
+  # Nothing to say. The speaker stays quiet; a caller expecting a file gets an error.
+  [ -z "$OUT" ] && exit 0
+  echo "usage: jarvis [--lang xx] [--out file] \"text\"" >&2
+  exit 2
+fi
+
+# --- gates (speaker only) -----------------------------------------------------
+if [ -z "$OUT" ]; then
+  [ -n "${JARVIS_MUTE:-}" ] && exit 0
+  [ -f "${JARVIS_MUTE_FILE:-$HOME/.openclaw/jarvis-voice.mute}" ] && exit 0
+  UI_MUTE="$HOME/.openclaw/data/jarvis-muted.json"
+  [ -f "$UI_MUTE" ] && grep -q '"muted":[[:space:]]*true' "$UI_MUTE" && exit 0
+
+  # Speaking is for someone at this machine. A WhatsApp thread, a cron at 4am or
+  # a subagent gets no audio: it is useless there, or it leaks the reply to a room.
+  if [ -z "${JARVIS_ALLOW_ANY_CHANNEL:-}" ]; then
+    case "${JARVIS_CHANNEL:-}" in
+      whatsapp|telegram|sms|discord|slack|email|cron|subagent) exit 0 ;;
+    esac
+    # Tinker passes the session key; its third segment is the channel. The home
+    # chat is agent:main:main or agent:main:tinker:<id>. No key: still speak.
+    CHANNEL="$(printf '%s' "${TC_SESSION_KEY:-}" | cut -d: -f3)"
+    if [ -n "$CHANNEL" ]; then
+      case " ${TC_VOICE_CHANNEL:-main tinker} " in
+        *" $CHANNEL "*) ;;
+        *) exit 0 ;;
+      esac
+    fi
+  fi
+  # Agents start this in the background of a tool call, and the tool's cleanup can
+  # kill it before a slow machine has finished rendering. Finish in a session of its
+  # own; the caller gets exit 0 at once.
+  if [ -z "${JARVIS_DETACHED:-}" ] && command -v setsid >/dev/null 2>&1; then
+    JARVIS_DETACHED=1 JARVIS_LANG="$FORCE_LANG" setsid -f "$(readlink -f "${BASH_SOURCE[0]}")" -- "$TEXT" \
+      >/dev/null 2>&1 < /dev/null
+    exit 0
+  fi
+fi
+
+# --- voices -------------------------------------------------------------------
+# lang -> "model length_scale pitch volume"
+# Measured against Alan at 0.59 on one paragraph said in every language. Pitch
+# brings each voice near Alan's ~97 Hz, shifting by no more than 0.85-1.05 so
+# nothing sounds like slowed tape. Length makes the same content last about as
+# long as it naturally does in that language (Pellegrino et al. 2011 information
+# rates: 9-20% longer than English). Volume puts the chain at Alan's -29.6 LUFS.
+# fr, de, it and pt are one speaker (miro), so they sound alike.
+voice() {
+  case "$1" in
+    en) echo "en_GB-alan-medium 0.59 1.0 1" ;;
+    es) echo "es_ES-davefx-medium 0.78 0.95 0.84" ;;
+    ca) echo "ca_ES-upc_pau-x_low 0.63 1.05 4.84" ;;
+    fr) echo "fr_FR-miro-high 0.49 0.90 9.89" ;;
+    de) echo "de_DE-miro-high 0.77 0.985 11.35" ;;
+    it) echo "it_IT-miro-high 0.41 0.856 7.76" ;;
+    pt) echo "pt_PT-miro-high 0.72 0.996 9.66" ;;
+    *) return 1 ;;
+  esac
+}
+installed() {
+  local spec model
+  spec="$(voice "$1")" || return 1
+  model="${spec%% *}"
+  [ -f "$TTS_DIR/models/vits-piper-$model/$model.onnx" ]
+}
+
+LANG_CODE=en
+if [ -n "$FORCE_LANG" ]; then
+  if installed "$FORCE_LANG"; then
+    LANG_CODE="$FORCE_LANG"
+  else
+    echo "jarvis: no voice installed for '$FORCE_LANG', speaking English" >&2
+  fi
+elif [ "${JARVIS_LANG_DETECT:-0}" = 1 ]; then
+  OTHERS=""
+  for l in es ca fr de it pt; do installed "$l" && OTHERS="$OTHERS,$l"; done
+  # Only English installed: nothing to choose, so no call goes out.
+  if [ -n "$OTHERS" ] && [ -f "$HERE/jarvis-lang" ]; then
+    # jarvis-lang has its own 2.5 s HTTP timeout and always prints a language;
+    # the outer timeout covers a DNS lookup that hangs before the request starts.
+    DETECTED="$(timeout 5 python3 -I "$HERE/jarvis-lang" --voices "en$OTHERS" "$TEXT" 2>/dev/null | head -1)"
+    case "$DETECTED" in
+      [a-z][a-z]) installed "$DETECTED" && LANG_CODE="$DETECTED" ;;
+    esac
+  fi
+fi
+
+read -r MODEL LENGTH PITCH VOLUME <<<"$(voice "$LANG_CODE")"
+LENGTH="$(awk -v l="$LENGTH" -v s="${JARVIS_SPEED:-1}" 'BEGIN{printf "%.3f", l/s}')"
+MODEL_DIR="$TTS_DIR/models/vits-piper-$MODEL"
+RATE="$(sed -n 's/.*"sample_rate": *\([0-9][0-9]*\).*/\1/p' "$MODEL_DIR/$MODEL.onnx.json" 2>/dev/null | head -1)"
+RATE="${RATE:-22050}"
+[ -n "${JARVIS_DEBUG:-}" ] && echo "jarvis: voice $LANG_CODE ($MODEL, length $LENGTH, pitch $PITCH, volume $VOLUME)" >&2
+
+# Callers run this in the background with stderr thrown away, so a broken set-up
+# would just be silence. A failed line leaves one dated record: the reason, never the text.
+voice_failed() {
+  local why=""
+  case $1 in 3) why="missing ffmpeg, sherpa-onnx or an audio player";; 4) why="TTS failed (model missing, or a binary for another CPU)";;
+    5) why="ffmpeg failed";; 6) why="no temp dir";; esac
+  [ -n "$why" ] && mkdir -p "$HOME/.openclaw/data/jarvis-voice" &&
+    echo "$(date -Is) exit $1: $why" >> "$HOME/.openclaw/data/jarvis-voice/failures.log"
+  return 0
+}
+trap 'voice_failed $?' EXIT
+command -v ffmpeg >/dev/null 2>&1 || { echo "jarvis: missing 'ffmpeg'" >&2; exit 3; }
+[ -x "$TTS_DIR/bin/sherpa-onnx-offline-tts" ] || {
+  echo "jarvis: sherpa-onnx not found at $TTS_DIR (set SHERPA_ONNX_TTS_DIR)" >&2; exit 3; }
+
+# Private 0700 temp dir: predictable names in /tmp could be pre-created or
+# symlinked by another process of the same user.
+WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/jarvis.XXXXXXXXXX")" || exit 6
+chmod 700 "$WORKDIR"
+cleanup() { local rc=$?; rm -rf "$WORKDIR"; voice_failed $rc; }
+trap cleanup EXIT INT TERM
+RAW="$WORKDIR/raw.wav"
+FINAL="$WORKDIR/final.wav"
+
+export LD_LIBRARY_PATH="$TTS_DIR/lib:${LD_LIBRARY_PATH:-}"
+"$TTS_DIR/bin/sherpa-onnx-offline-tts" \
+  --vits-model="$MODEL_DIR/$MODEL.onnx" \
+  --vits-tokens="$MODEL_DIR/tokens.txt" \
+  --vits-data-dir="$MODEL_DIR/espeak-ng-data" \
+  --vits-length-scale="$LENGTH" \
+  --output-filename="$RAW" \
+  "$TEXT" >/dev/null 2>&1 || { echo "jarvis: TTS failed ($MODEL)" >&2; exit 4; }
+[ -s "$RAW" ] || { echo "jarvis: TTS produced no audio" >&2; exit 4; }
+
+# The metallic chain, the same for every voice. The non-English ones add only their
+# gain and a limiter that keeps the boosted ones from clipping.
+FX="asetrate=$RATE*$PITCH,aresample=22050,\
+flanger=delay=0:depth=4:regen=80:width=71:speed=0.5,\
+aecho=0.8:0.88:10:0.25,\
+highpass=f=300,\
+treble=g=8,\
+chorus=0.5:0.9:50:0.4:0.25:2"
+[ "$VOLUME" != 1 ] && FX="$FX,volume=$VOLUME,alimiter=limit=0.95:level=disabled"
+# An idle sound card sleeps and eats the first 100-300 ms of a file, so the speech
+# starts after 250 ms of silence; half a second of tail lets the echo finish.
+FX="$FX,apad=pad_dur=0.5,adelay=250:all=1"
+
+if [ -n "$OUT" ]; then
+  codec=()
+  case "$OUT" in *.ogg|*.opus) codec=(-c:a libopus -b:a 64k) ;; esac
+  ffmpeg -nostdin -y -v error -i "$RAW" -af "$FX" "${codec[@]}" "$OUT" || exit 5
+  [ -s "$OUT" ] || exit 5
+  echo "$OUT"
+  exit 0
+fi
+
+ffmpeg -nostdin -y -v error -i "$RAW" -af "$FX" "$FINAL" || exit 5
+[ -s "$FINAL" ] || exit 5
+rm -f "$RAW"
+
+if [ -z "${JARVIS_ALSA_DEVICE:-}" ] && command -v paplay >/dev/null 2>&1; then
+  PLAY=(paplay "$FINAL")
+elif command -v aplay >/dev/null 2>&1; then
+  PLAY=(aplay -q ${JARVIS_ALSA_DEVICE:+-D "$JARVIS_ALSA_DEVICE"} "$FINAL")
+else
+  echo "jarvis: no player (paplay or aplay)" >&2
+  exit 3
+fi
+command -v flock >/dev/null 2>&1 && PLAY=(flock "$LOCK" "${PLAY[@]}")
+"${PLAY[@]}" >/dev/null 2>&1
+exit 0

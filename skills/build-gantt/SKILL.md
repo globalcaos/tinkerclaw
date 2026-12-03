@@ -61,7 +61,7 @@ shows.
 ```json
 "machines": [
   { "name": "Laptop", "host": "local", "role": "the worker", "dirs": ["~/src/product"] },
-  { "name": "Desk1", "host": "desk1", "role": "test runner", "dirs": ["~/runner"],
+  { "name": "Bench", "host": "bench1", "role": "test runner", "dirs": ["~/runner"],
     "jobs": { "label": "runner", "name_label": "runner-target" }, "images": ["runner"] },
   { "name": "Gateway", "host": "lab-gw", "role": "every ssh to the lab goes through it" }
 ]
@@ -144,7 +144,10 @@ The master owns it.
   (`#241c14`): all pass, so never add a seventh colour; fold it into one of these.
 - A segment is `[start, end]` or `{"s", "e", "kind", "note", "cut"}`. No `e` means running
   now. `"kind": "pause"` draws a grey hatch (a freeze, a reboot). `"cut": true` draws a red
-  edge (killed before it finished).
+  edge (killed before it finished). A segment that ends at the moment you write the plan takes
+  that end from the clock (`date +%FT%H:%M`, or `datetime.now()` in the script that edits the
+  plan), never a typed time: a typed end that runs a minute ahead of the clock is refused by
+  the stamp guard and the whole edit does not run (2026-11-30).
 - `workflows` lists the Claude Code Workflow ids the worker ran for that phase. `derive`
   reads their journals and each agent's own transcript and writes one lane per unit into
   `auto_tasks`: `build B3 recorder` and `review B3 recorder` become lane `B3 recorder` with
@@ -218,7 +221,7 @@ board), or the principal asks to see it in the chat. Before sending, the actual 
   a time.** (1) The plan stayed under the laptop's `~/Documents/ORBIS/OrbisVision/sv2-build/`, and
   the page server dropped a board whose plan file was missing. Since `e3c14b87dc7e` such a tab draws
   greyed and its chart names the path; fetch the file from the laptop
-  (`ssh -i ~/.ssh/id_ed25519_laptop globalcaos@100.64.0.20`), never guess other mounts. (2) With
+  (`ssh -i ~/.ssh/id_ed25519_build user@100.64.0.20`), never guess other mounts. (2) With
   the plan back, the saved chain (`loop:chains` in `~/.openclaw/data/tinker-ui-state.json`) still
   named closed tab ids, so no master was open; the page heals that by session key since
   `f0e7360852e2`. A reply said the tab "should already be back" between the two, and it was not.

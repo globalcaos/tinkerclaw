@@ -8,6 +8,7 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URI
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
 
 /**
@@ -24,6 +25,14 @@ object JarvisLocalDoor {
 
   @Volatile private var target: InetSocketAddress? = null
   private var server: ServerSocket? = null
+
+  // 2026-11-29: Android counts every byte this relay moves twice for the app, on the network and on the loopback
+  // hop, and the hop shows as received AND as sent. A 13-minute session read as 88 MB in and 42 MB out when 46 MB
+  // came in and almost nothing went out. The energy ledger takes this count out (JarvisLedger, relayBytes).
+  private val pumped = AtomicLong()
+
+  /** Bytes moved through the relay, both ways, since the process started. */
+  fun pumpedBytes(): Long = pumped.get()
 
   /** Points the relay at an http door and returns [ORIGIN]; null when it cannot serve (https door, port taken). */
   @Synchronized
@@ -83,7 +92,7 @@ object JarvisLocalDoor {
     }
   }
 
-  private fun pipe(
+  internal fun pipe(
     from: InputStream,
     to: OutputStream,
   ) {
@@ -94,6 +103,7 @@ object JarvisLocalDoor {
         if (n < 0) break
         to.write(buf, 0, n)
         to.flush()
+        pumped.addAndGet(n.toLong())
       }
     } catch (_: Exception) {
       // one side closed

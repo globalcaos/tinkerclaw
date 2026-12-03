@@ -50,8 +50,8 @@ wp_resolve_password
 METHOD="${1:?Usage: wp.sh <GET|POST|PUT|PATCH|DELETE> <endpoint> [json_body]}"
 ENDPOINT="${2:?Missing endpoint}"
 BODY="${3:-}"
-# An extra or flag-like argument is refused, never ignored: a "--dry" on a POST was dropped
-# silently and the write went LIVE (2026-10-25, post 1009 titled "x" for 25 s). There is no dry run.
+# An extra or flag-like argument is refused, never ignored: a "--dry" typed after the endpoint used to
+# be dropped, and the write went live on a real site. This script takes no flags.
 if [[ $# -gt 3 || "$BODY" == --* ]]; then
   echo "wp.sh: unexpected argument(s) after the body: ${*:3} (wp.sh has no flags such as --dry; nothing was sent)" >&2
   exit 2
@@ -112,15 +112,15 @@ esac
 URL="${WP_URL}/wp-json/wp/v2/${REQ_PATH}${QUERY}"
 
 # --- SAFETY: the method and route the gates see are the ones WordPress uses ------
-# WordPress lets a query string override both: `?_method=DELETE` turns a GET into a
-# DELETE, and `?rest_route=/wp/v2/plugins` re-routes any /wp-json/ URL. Either one
+# WordPress lets a query string override both: a _method parameter turns a GET into
+# any other method, and a rest_route parameter re-routes any /wp-json/ URL. Either one
 # made the server act on a different method or route than every gate below had
 # checked, so `GET "posts/42?_method=DELETE&force=true"` slipped past WP_READONLY and
 # the permanent-delete block. The method is already an explicit argument and the
 # route is the path, so both parameters are refused outright. Keys are compared the
 # way PHP builds $_GET: percent/plus-decoded, leading spaces dropped, '.' and ' '
 # turned into '_', and anything from '[' on stripped. PHP also takes the key with
-# strlen(), so it ends at the first NUL: `_method%00=DELETE` is $_GET['_method'].
+# strlen(), so it ends at the first NUL and a key written _method%00 becomes _method.
 # Rather than chase every C-string quirk, any key or value holding a decoded control
 # character (NUL, CR, LF, ...) is refused outright, and the key is cut at NUL too.
 # The same parse extracts every `status` and `force` value for the gates below.
@@ -174,10 +174,17 @@ import json, sys
 d = json.load(sys.stdin)
 if not isinstance(d, dict): sys.exit(1)
 f = d.get("force", "")
-print(str(d.get("status", "")).strip().lower())
-print(("true" if f is True else "false" if f is False else str(f)).strip().lower())
+out = [str(d.get("status", "")), "true" if f is True else "false" if f is False else str(f)]
+# The shell reads these two back one per line. A line break inside "status" would push
+# "force" out of its line, so the gate would judge the wrong value.
+if any(ord(c) < 32 or ord(c) == 127 for v in out for c in v): sys.exit(3)
+print("\n".join(v.strip().lower() for v in out))
 print("end")
-' 2>/dev/null)" || { echo "❌ The JSON body must be a single JSON object." >&2; exit 1; }
+' 2>/dev/null)" || {
+    if [[ $? -eq 3 ]]; then echo "❌ The body fields status and force must not contain a control character." >&2
+    else echo "❌ The JSON body must be a single JSON object." >&2; fi
+    exit 1
+  }
   { IFS= read -r BODY_STATUS; IFS= read -r BODY_FORCE; } <<<"$BODY_INFO"
 fi
 
@@ -198,16 +205,17 @@ fi
 # call needs. Routes the script does not know are treated as site administration,
 # so a new or custom endpoint fails closed instead of open.
 #   free                 POST posts | POST pages (forced to draft below)
-#                        POST categories | POST tags (a new, empty term)
 #   WP_ALLOW_PUBLISH=1   anything else on posts, pages, comments, media, categories,
-#                        tags: editing, trashing, uploading, moderating
+#                        tags: editing, trashing, uploading, moderating. A new term
+#                        counts too: terms have no draft state, so it is in the public
+#                        REST listing (and in some menus) the moment it exists.
 #   WP_ALLOW_ADMIN=1     plugins, themes, users, settings, and every other route
 NEED=""
 if [[ "$METHOD" != "GET" ]]; then
   case "$METHOD $ROUTE" in
-    "POST posts"|"POST pages"|"POST categories"|"POST tags") NEED="" ;;
+    "POST posts"|"POST pages") NEED="" ;;
     *" plugins"|*" plugins/"*|*" themes"|*" themes/"*|*" users"|*" users/"*|*" settings"|*" settings/"*) NEED="admin" ;;
-    *" posts/"*|*" pages/"*|*" comments"|*" comments/"*|*" media"|*" media/"*|*" categories/"*|*" tags/"*) NEED="publish" ;;
+    *" posts/"*|*" pages/"*|*" comments"|*" comments/"*|*" media"|*" media/"*|*" categories"|*" categories/"*|*" tags"|*" tags/"*) NEED="publish" ;;
     *) NEED="admin" ;;
   esac
 fi
@@ -254,6 +262,7 @@ fi
 if [[ -n "${WP_DRY_RUN:-}" && "${WP_DRY_RUN}" != "0" ]]; then
   echo "DRY RUN: $METHOD $URL"
   echo "ROUTE: $ROUTE"
+  echo "PASSWORD FROM: $WP_SECRET_SOURCE"
   exit 0
 fi
 

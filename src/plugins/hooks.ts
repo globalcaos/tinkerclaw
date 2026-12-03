@@ -7,6 +7,11 @@
 
 import { formatHookErrorForLog } from "../hooks/fire-and-forget.js";
 import { formatErrorMessage } from "../infra/errors.js";
+import {
+  beginMainThreadScope,
+  endMainThreadScope,
+  runSyncSection,
+} from "../infra/main-thread-scope.js";
 import { concatOptionalTextSegments } from "../shared/text/join-segments.js";
 import type { GlobalHookRunnerRegistry, HookRunnerRegistry } from "./hook-registry.types.js";
 import type {
@@ -470,9 +475,14 @@ export function createHookRunner(
     logger?.debug?.(`[hooks] running ${hookName} (${hooks.length} handlers)`);
 
     const promises = hooks.map(async (hook) => {
+      // FORK 2026-11-28: named for the stall watchdog (src/infra/main-thread-scope.ts).
+      const scopeName = `${hookName}:${hook.pluginId}`;
+      const threadScope = beginMainThreadScope("hook", scopeName);
       try {
         const promise = Promise.resolve(
-          (hook.handler as (event: unknown, ctx: unknown) => Promise<void> | void)(event, ctx),
+          runSyncSection("hook", scopeName, () =>
+            (hook.handler as (event: unknown, ctx: unknown) => Promise<void> | void)(event, ctx),
+          ),
         );
         const timeoutMs = getVoidHookTimeoutMs(hookName);
         if (timeoutMs) {
@@ -482,6 +492,8 @@ export function createHookRunner(
         }
       } catch (err) {
         handleHookError({ hookName, pluginId: hook.pluginId, error: err });
+      } finally {
+        endMainThreadScope(threadScope);
       }
     });
 
@@ -517,9 +529,14 @@ export function createHookRunner(
         // FORK 2026-08-22 — time each handler, not just the chain. See logHookHandlerSpan:
         // `before_prompt_build` alone runs eight of these, and the phase row shows their SUM.
         const handlerStartedAt = Date.now();
+        // FORK 2026-11-28: named for the stall watchdog (src/infra/main-thread-scope.ts).
+        const scopeName = `${hookName}:${hook.pluginId}`;
+        const threadScope = beginMainThreadScope("hook", scopeName);
         try {
           const handler = hook.handler as (event: unknown, ctx: unknown) => Promise<TResult>;
-          const promise = Promise.resolve(handler(event, ctx));
+          const promise = Promise.resolve(
+            runSyncSection("hook", scopeName, () => handler(event, ctx)),
+          );
           const timeoutMs = getModifyingHookTimeoutMs(hookName);
           const handlerResult = timeoutMs
             ? await withHookTimeout(promise, timeoutMs)
@@ -547,6 +564,7 @@ export function createHookRunner(
           // `finally`, so a handler that throws or times out is still timed — a hook that
           // burns its whole 15s budget and then fails is exactly the one worth seeing.
           // A `break` above runs this too.
+          endMainThreadScope(threadScope);
           const handlerMs = Date.now() - handlerStartedAt;
           logHookHandlerSpan(hookName, hook.pluginId, handlerMs, ctx);
           phaseSpan?.recordHandler(hook.pluginId, handlerMs);

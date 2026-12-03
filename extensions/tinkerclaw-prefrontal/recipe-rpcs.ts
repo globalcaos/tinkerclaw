@@ -1611,6 +1611,7 @@ export function createRecipeRpcs(deps: KitRpcsDeps) {
       const runtime = createProductionOrchestrationRuntime({
         callGateway,
         parentSessionKey: p.sessionKey,
+        chatSessionKey: p.chatSessionKey,
         runTimeoutSeconds: p.runTimeoutSeconds,
         maxInFlight: deps.orchestrationMaxInFlight,
         onPhase: (title) => {

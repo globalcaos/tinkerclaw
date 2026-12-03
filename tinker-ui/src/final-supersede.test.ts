@@ -484,6 +484,15 @@ describe("app.ts wires the duplicate fixes (source check)", () => {
     }
   });
 
+  it("a final the page cannot line up after a reload reloads history, not the joined body", () => {
+    const at = app.indexOf('"final:orphan-reload"');
+    expect(at).toBeGreaterThan(0);
+    const branch = app.slice(at, app.indexOf("} else if (!body", at));
+    expect(branch).toContain("pendingHistoryReload = true");
+    expect(branch).toContain("loadChat()");
+    expect(branch).not.toContain("pushAssistantMsgDeduped");
+  });
+
   it("every live text write stamps the bubble's last write", () => {
     expect(app.split("_lastWriteAt").length - 1).toBeGreaterThanOrEqual(6);
   });

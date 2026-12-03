@@ -1,0 +1,11 @@
+{
+  "buzz.long": 450,
+  "buzz.short": 150,
+  "buzz.gap": 120,
+  "link.idleDropMs": 180000,
+  "link.pushIdleDropMs": 45000,
+  "reader.leadSilenceMs": 0,
+  "notify.importance": "default",
+  "badge.maxTitles": 6,
+  "trail.periodMs": 600000
+}

@@ -113,7 +113,16 @@ val wantsOnlyThirdPartyRelease =
     .filter { it.contains("Release", ignoreCase = true) || Regex("""(^|:)(bundle|assemble)$""").containsMatchIn(it) }
     .all { it.contains("ThirdParty", ignoreCase = true) }
 
-if (wantsAndroidReleaseBuild && !hasAndroidReleaseSigning && !(jarvisSigning != null && wantsOnlyThirdPartyRelease)) {
+// 2026-11-29: -PjarvisUnsigned builds the thirdParty release UNSIGNED on purpose. The release build moved to
+// a machine that does not hold the key (it took about 3.2 GB and kept running the Pi out of memory).
+// scripts/jarvis-pi-publish.sh passes this only with JARVIS_BUILD_HOST, signs the APK on the machine that
+// holds the key, and refuses to publish one that is not signed with it.
+val jarvisUnsigned = providers.gradleProperty("jarvisUnsigned").isPresent
+
+if (
+  wantsAndroidReleaseBuild && !hasAndroidReleaseSigning &&
+  !((jarvisSigning != null || jarvisUnsigned) && wantsOnlyThirdPartyRelease)
+) {
   error(
     "Missing Android release signing properties. Set OPENCLAW_ANDROID_STORE_FILE, " +
       "OPENCLAW_ANDROID_STORE_PASSWORD, OPENCLAW_ANDROID_KEY_ALIAS, and " +

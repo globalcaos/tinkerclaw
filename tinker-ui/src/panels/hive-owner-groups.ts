@@ -12,6 +12,8 @@ export type HiveMe = {
   admin: boolean;
   mainSessionKey?: string;
   multiUser?: boolean;
+  /** The Main tab's name when the door sets DOOR_MAIN_TITLE (a team's shared chat). */
+  mainTitle?: string;
 };
 
 type Tagged = { hiveOwner?: string | null; hiveOwnerName?: string; hiveScope?: string };

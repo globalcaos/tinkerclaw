@@ -100,6 +100,8 @@ const METHOD_SCOPE_GROUPS: Record<OperatorScope, readonly string[]> = {
     "voicewake.get",
     "voicewake.routing.get",
     "briefing.resolve",
+    // FORK 2026-11-28: Secret Keeper unit 2.6 -- ingest on/off and "this session was redacted", never a value.
+    "keeper.status",
     // FORK 2026-10-06: Jev availability (dormant / armed), read-only, never the token.
     "jev.status",
     // FORK 2026-10-09: Fractal v2 (charter C1/C3). The gate asks Jev a question and changes nothing; the ledger is a
@@ -108,6 +110,9 @@ const METHOD_SCOPE_GROUPS: Record<OperatorScope, readonly string[]> = {
     "fractal.ledger",
     // FORK 2026-10-25: the chat's live background tasks (a list from the bridge's seam), read-only.
     "ccBridge.backgroundTasks",
+    // FORK 2026-11-25: the child runs each chat set running, and a session's root chat; registry reads.
+    "fork.subagents.children",
+    "fork.subagents.resolveChat",
     // FORK 2026-05-10: bare-filename → absolute-path resolver, used by
     // Tinker UI's `.fs-link` click handler when the link only carries the
     // basename (e.g. "BRIEFING.md") rather than a full path.

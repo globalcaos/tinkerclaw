@@ -10,6 +10,11 @@
 //   background — (2026-10-25, the architect 02:43) a Claude Code background task of this chat's worker (Bash in
 //                the background, Workflow, Task, Monitor), from the gateway's `ccBridge.backgroundTasks`:
 //                ⚙ + its description and the elapsed time, nothing else (the CLI reports no progress).
+//   child      — (2026-11-25, a chat shows everything it set running) a subagent run this chat set
+//                running, directly or through its own subagents,
+//                from the gateway's `fork.subagents.children`: model icon + label, model name, elapsed.
+//                It needs no call by the agent. When it ends it stays ~90 s as ✅ done / ❌ failed.
+//                A click opens the child's work (child-trail.ts), running or ended, as a long job's row does.
 // A stalled job (no reading change, or no state write at all) turns its row amber.
 
 export type LongjobAgent = {
@@ -36,6 +41,12 @@ export type LongjobJob = {
   etaSeconds?: number | null;
   stalledSince?: number | null;
   agents?: LongjobAgent[];
+  /** A child run's model (kind "child"). */
+  model?: string;
+  /** When a child run ended (kind "child", status done or failed). */
+  endedAt?: number;
+  /** The child run's own session (kind "child"): what its trail reads. */
+  childSessionKey?: string;
 };
 
 export type LongjobRowDeps = {
@@ -52,10 +63,29 @@ export type LongjobRowDeps = {
    * clickable and shows ▸ / ▾ (a background task has no trail to open). Absent: rows as before.
    */
   trailOpen?: (id: string) => boolean;
+  /**
+   * FORK 2026-11-25 — whether a child row's trail (child-trail.ts) is open. Given: a child row that names its
+   * session is clickable, running or ended, and shows ▸ / ▾. Absent: child rows open nothing.
+   */
+  childTrailOpen?: (id: string) => boolean;
 };
+
+/** Whether a job's row opens a trail, and whether that trail is open now (null: the row opens nothing). */
+function trailState(job: LongjobJob, deps: LongjobRowDeps): boolean | null {
+  if (job.kind === CHILD_JOB_KIND) {
+    return deps.childTrailOpen && job.childSessionKey ? deps.childTrailOpen(job.id) : null;
+  }
+  if (job.kind === BACKGROUND_JOB_KIND || !deps.trailOpen) {
+    return null;
+  }
+  return deps.trailOpen(job.id);
+}
 
 /** The kind the bridge gives a chat's live Claude Code background task (ccBridge.backgroundTasks). */
 export const BACKGROUND_JOB_KIND = "background";
+
+/** The kind the gateway gives a subagent run attributed to a chat (fork.subagents.children). */
+export const CHILD_JOB_KIND = "child";
 
 /** Dots of a job that is not a model: the gold the old longjob card used. */
 export const LONGJOB_PROCESS_COLOR = "#c9a86a";
@@ -199,19 +229,23 @@ function rowHtml(spec: RowSpec, now: number, deps: LongjobRowDeps): string {
     spec.pct === null
       ? ""
       : `<div class="job-run-line"><div class="job-run-fill" style="width:${spec.pct.toFixed(1)}%"></div></div>`;
-  // FORK 2026-11-14 — a row with a trail (job-trail.ts) opens it.
-  const openable = !!deps.trailOpen && job.kind !== BACKGROUND_JOB_KIND;
-  const open = openable && deps.trailOpen!(job.id);
+  // FORK 2026-11-14 — a row with a trail (job-trail.ts) opens it; a child's too (2026-11-25).
+  const state = trailState(job, deps);
+  const openable = state !== null;
+  const open = state === true;
   const chev = openable ? `\n  <span class="job-run-chev">${open ? "▾" : "▸"}</span>` : "";
-  const affordance = openable
-    ? ` title="${open ? "Hide the work behind this job" : "Show the work behind this job, from its start"}"`
-    : "";
-  return `<div class="thinking-run job-run${spec.stall ? " job-run-stalled" : ""}${openable ? " job-run-openable" : ""}${open ? " job-run-open" : ""}" data-job-id="${deps.esc(job.id)}" data-job-kind="${deps.esc(job.kind === "agents" || job.kind === BACKGROUND_JOB_KIND ? job.kind : "process")}"${spec.model ? ` data-job-model="${deps.esc(spec.model)}"` : ""} data-started-at="${started}"${affordance} style="--thinking-dot-color:${spec.color}">
+  const affordance = openable ? trailTitle(job, open) : "";
+  return `<div class="thinking-run job-run${spec.stall ? " job-run-stalled" : ""}${openable ? " job-run-openable" : ""}${open ? " job-run-open" : ""}" data-job-id="${deps.esc(job.id)}" data-job-kind="${deps.esc(job.kind === "agents" || job.kind === BACKGROUND_JOB_KIND || job.kind === CHILD_JOB_KIND ? job.kind : "process")}"${spec.model ? ` data-job-model="${deps.esc(spec.model)}"` : ""} data-started-at="${started}"${affordance} style="--thinking-dot-color:${spec.color}">
   <div class="thinking-dots" style="--thinking-phase:${deps.phaseMs}ms"><span></span><span></span><span></span></div>
   <span class="thinking-model">${spec.head}${tail}</span>
   <span class="thinking-elapsed">${longjobDuration((now - started) / 1000)}</span>${chev}
   ${line}
 </div>`;
+}
+
+function trailTitle(job: LongjobJob, open: boolean): string {
+  const what = job.kind === CHILD_JOB_KIND ? "this agent's work" : "the work behind this job";
+  return ` title="${open ? `Hide ${what}` : `Show ${what}, from its start`}"`;
 }
 
 function agentRows(job: LongjobJob, now: number, deps: LongjobRowDeps): string[] {
@@ -311,6 +345,43 @@ function backgroundRow(job: LongjobJob, now: number, deps: LongjobRowDeps): stri
   );
 }
 
+/** A child run: its model's dots and icon, its label, the model's name; a still ✅ / ❌ row once ended. */
+function childRow(job: LongjobJob, now: number, deps: LongjobRowDeps): string {
+  const label = job.label || job.id;
+  const model = typeof job.model === "string" ? job.model : "";
+  const provider = model ? providerOfModel(model) : "";
+  const name = model ? deps.modelLabel(model) || model : "";
+  if (job.status !== "running") {
+    // Ended: no dots and no data-started-at, so nothing bounces and the clock stops at the run's length.
+    const ok = job.status === "done";
+    const took =
+      finite(job.startedAt) && finite(job.endedAt)
+        ? longjobDuration((job.endedAt - job.startedAt) / 1000)
+        : "";
+    // Still openable while it shows: the child's work stays readable after it ends.
+    const state = trailState(job, deps);
+    const chev = state === null ? "" : `\n  <span class="job-run-chev">${state ? "▾" : "▸"}</span>`;
+    const cls = state === null ? "" : ` job-run-openable${state ? " job-run-open" : ""}`;
+    return `<div class="thinking-run job-run job-run-ended${cls}" data-job-id="${deps.esc(job.id)}" data-job-kind="${CHILD_JOB_KIND}" data-job-status="${ok ? "done" : "failed"}"${state === null ? "" : trailTitle(job, state)}>
+  <span class="thinking-model">${ok ? "✅" : "❌"} ${deps.esc(label)} &middot; ${ok ? "done" : "failed"}</span>
+  <span class="thinking-elapsed">${took}</span>${chev}
+</div>`;
+  }
+  return rowHtml(
+    {
+      job,
+      model,
+      color: model ? deps.dotColor(model, provider) : LONGJOB_PROCESS_COLOR,
+      head: `${model ? deps.modelIcon(model, provider) : "⏳"} ${deps.esc(label)}`,
+      detail: name,
+      stall: "",
+      pct: null,
+    },
+    now,
+    deps,
+  );
+}
+
 /** One layer of the indicator: the thinking row, or the rows of one job, and when it started. */
 export type IndicatorLayer = { startedAt: number; html: string };
 
@@ -322,7 +393,13 @@ export function longjobLayers(
 ): IndicatorLayer[] {
   const layers: IndicatorLayer[] = [];
   for (const job of jobs) {
-    if (!job || typeof job.id !== "string" || job.status !== "running") {
+    if (!job || typeof job.id !== "string") {
+      continue;
+    }
+    // A child shows its end (done / failed) for the short while the gateway still lists it; every other
+    // kind is listed only while it runs.
+    const ended = job.kind === CHILD_JOB_KIND && (job.status === "done" || job.status === "failed");
+    if (job.status !== "running" && !ended) {
       continue;
     }
     const rows =
@@ -330,7 +407,9 @@ export function longjobLayers(
         ? agentRows(job, now, deps)
         : job.kind === BACKGROUND_JOB_KIND
           ? [backgroundRow(job, now, deps)]
-          : [processRow(job, now, deps)];
+          : job.kind === CHILD_JOB_KIND
+            ? [childRow(job, now, deps)]
+            : [processRow(job, now, deps)];
     layers.push({ startedAt: finite(job.startedAt) ? job.startedAt : now, html: rows.join("\n") });
   }
   return layers;

@@ -1,4 +1,5 @@
 import type { SessionEntry } from "../config/sessions.js";
+import { registerCache } from "../infra/cache-accounting.js";
 import { logWarn } from "../logger.js";
 import {
   CHAT_ROW_CONTRACT_RE,
@@ -6,16 +7,19 @@ import {
 } from "../shared/appended-prompt-blocks.js";
 import {
   type ClaudeCliFallbackSeed,
+  peekClaudeCliTranscriptVersion,
   readClaudeCliFallbackSeed,
   readClaudeCliSessionMessages,
   resolveClaudeCliBindingSessionId,
   resolveClaudeCliSessionFilePath,
 } from "./cli-session-history.claude.js";
 import {
+  hasValueWithin,
   mergeImportedChatHistoryMessages,
   resolveEarliestLocalTimestamp,
 } from "./cli-session-history.merge.js";
 import { resolveTinkerBridgeCliSessionIdForOpenclawSession } from "./tinker-bridge-session-map.js";
+import { holdsReleasedRow, onTranscriptRowsReleased } from "./transcript-index-release.js";
 
 /**
  * FORK 2026-05-21, SUPERSEDED 2026-08-05: tinker-bridge's provider id ("claude-code")
@@ -194,6 +198,8 @@ export function dropImportCoveredLocalAssistants(
   if (importAssistantTimestamps.length === 0) {
     return localMessages;
   }
+  // FORK 2026-11-28: a binary search over the sorted timestamps (same answer as the scan).
+  const sortedImportTs = importAssistantTimestamps.toSorted((a, b) => a - b);
   return localMessages.filter((m) => {
     if (cliMsgRole(m) !== "assistant" || !cliMsgHasText(m)) {
       return true;
@@ -205,9 +211,7 @@ export function dropImportCoveredLocalAssistants(
     if (coveredFloorTs !== undefined && t < coveredFloorTs) {
       return true;
     }
-    return !importAssistantTimestamps.some(
-      (it) => Math.abs(it - t) <= IMPORT_ASSISTANT_SLOT_COVER_MS,
-    );
+    return !hasValueWithin(sortedImportTs, t, IMPORT_ASSISTANT_SLOT_COVER_MS);
   });
 }
 
@@ -310,6 +314,108 @@ export function withoutChatRowContract(rows: unknown[]): unknown[] {
   return changed ? out : rows;
 }
 
+// FORK 2026-11-28 — the last merges, reused while nothing they were computed from has changed.
+// Every open tab polls chat.history, and each poll re-ran the import merge (quadratic in the rows,
+// 1.1 s of every 30 s of the Pi's main thread on 2026-11-28) over the same local rows and the same
+// claude-cli messages. A merge is a pure function of: the local rows (compared by identity, so an
+// unchanged transcript's cached rows match and any re-read does not), what each claude-cli
+// transcript would serve (peekClaudeCliTranscriptVersion: a token that changes with every read
+// that changes it, undefined when the next read would touch the file), the two whole-store
+// numbers, and the flood-valve ratio. A hit hands back a copy of the same rows the miss returned;
+// the rows themselves are shared, as the local rows already are (chat.history's projection is
+// copy-on-write). Bounded: 20 sessions (about the open tabs), and per session only the variants of
+// the current versions.
+type AugmentMemoEntry = {
+  local: readonly unknown[];
+  versions: readonly string[];
+  floodValveLocalCount: number | undefined;
+  wholeStoreEarliestLocalTs: number | undefined;
+  floodRatio: number | null;
+  /** null = the merge returned the caller's own local array unchanged. */
+  result: readonly unknown[] | null;
+};
+const AUGMENT_MEMO_MAX_KEYS = 20;
+const AUGMENT_MEMO_MAX_VARIANTS = 3;
+const augmentMemo = new Map<string, AugmentMemoEntry[]>();
+
+// FORK 2026-11-29: a variant holding rows a transcript cache let go of can never hit again (the
+// next read hands out new objects) and would keep that transcript alive (transcript-index-release).
+onTranscriptRowsReleased((released) => {
+  for (const [key, variants] of augmentMemo) {
+    const kept = variants.filter(
+      (entry) =>
+        !holdsReleasedRow(entry.local, released) &&
+        !(entry.result !== null && holdsReleasedRow(entry.result, released)),
+    );
+    if (kept.length === 0) {
+      augmentMemo.delete(key);
+    } else if (kept.length !== variants.length) {
+      augmentMemo.set(key, kept);
+    }
+  }
+});
+
+registerCache("gateway.chat-history-merge-memo", () => {
+  let variants = 0;
+  let rows = 0;
+  for (const list of augmentMemo.values()) {
+    variants += list.length;
+    for (const entry of list) {
+      rows += entry.local.length + (entry.result?.length ?? 0);
+    }
+  }
+  return {
+    entries: augmentMemo.size,
+    bytes: rows * 8,
+    bytesBasis: "estimate",
+    limitBytes: null,
+    limitEntries: AUGMENT_MEMO_MAX_KEYS,
+    note: `${variants} variants, ${rows} row references (the rows belong to the transcript caches)`,
+  };
+});
+
+/** Test seam: drop the memo (never used by production code paths). */
+export function __resetCliHistoryMergeMemoForTest(): void {
+  augmentMemo.clear();
+}
+
+function sameRows(a: readonly unknown[], b: readonly unknown[]): boolean {
+  if (a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Whether memoised local rows come from the same read as `current` (the rows of this call): one of
+ * their ends is one of its rows. An empty side pins no transcript rows, so it always matches. A
+ * slice of the same read that does not overlap this call's rows is dropped too: a lost hit, never
+ * a wrong answer (a hit still needs every row identical).
+ */
+function sharesLocalRead(memoised: readonly unknown[], current: ReadonlySet<unknown>): boolean {
+  if (memoised.length === 0 || current.size === 0) {
+    return true;
+  }
+  return current.has(memoised[0]) || current.has(memoised[memoised.length - 1]);
+}
+
+function peekVersions(cliSessionIds: readonly string[], homeDir?: string): string[] | undefined {
+  const versions: string[] = [];
+  for (const cliSessionId of cliSessionIds) {
+    const version = peekClaudeCliTranscriptVersion({ cliSessionId, homeDir });
+    if (version === undefined) {
+      return undefined;
+    }
+    versions.push(version);
+  }
+  return versions;
+}
+
 export function augmentChatHistoryWithCliSessionImports(params: {
   entry: SessionEntry | undefined;
   /**
@@ -356,6 +462,60 @@ export function augmentChatHistoryWithCliSessionImports(params: {
     return params.localMessages;
   }
 
+  const memoKey = `${params.homeDir ?? ""}\0${cliSessionIds.join("\0")}`;
+  const floodRatioNow = resolveImportFloodMaxRatio();
+  const matches = (entry: AugmentMemoEntry, versions: readonly string[]): boolean =>
+    entry.floodValveLocalCount === params.floodValveLocalCount &&
+    entry.wholeStoreEarliestLocalTs === params.wholeStoreEarliestLocalTs &&
+    entry.floodRatio === floodRatioNow &&
+    sameRows(entry.versions, versions) &&
+    sameRows(entry.local, params.localMessages);
+  const versionsBefore = peekVersions(cliSessionIds, params.homeDir);
+  if (versionsBefore) {
+    const variants = augmentMemo.get(memoKey);
+    const hit = variants?.find((entry) => matches(entry, versionsBefore));
+    if (variants && hit) {
+      augmentMemo.delete(memoKey);
+      augmentMemo.set(memoKey, variants);
+      return hit.result === null ? params.localMessages : hit.result.slice();
+    }
+  }
+  const merged = mergeCliSessionImports(params, cliSessionIds);
+  const versionsAfter = peekVersions(cliSessionIds, params.homeDir);
+  if (versionsAfter) {
+    // FORK 2026-11-29: a variant whose local rows are of an older read of the transcript (no row
+    // object in common with this call's) can never hit again, and it held that whole read alive:
+    // one more parsed copy of the transcript per re-read, up to three per session.
+    const current = new Set<unknown>(params.localMessages);
+    const kept = (augmentMemo.get(memoKey) ?? []).filter(
+      (entry) => sameRows(entry.versions, versionsAfter) && sharesLocalRead(entry.local, current),
+    );
+    kept.unshift({
+      local: params.localMessages.slice(),
+      versions: versionsAfter,
+      floodValveLocalCount: params.floodValveLocalCount,
+      wholeStoreEarliestLocalTs: params.wholeStoreEarliestLocalTs,
+      floodRatio: floodRatioNow,
+      result: merged === params.localMessages ? null : merged.slice(),
+    });
+    kept.length = Math.min(kept.length, AUGMENT_MEMO_MAX_VARIANTS);
+    augmentMemo.delete(memoKey);
+    augmentMemo.set(memoKey, kept);
+    while (augmentMemo.size > AUGMENT_MEMO_MAX_KEYS) {
+      const oldest = augmentMemo.keys().next().value;
+      if (oldest === undefined) {
+        break;
+      }
+      augmentMemo.delete(oldest);
+    }
+  }
+  return merged;
+}
+
+function mergeCliSessionImports(
+  params: Parameters<typeof augmentChatHistoryWithCliSessionImports>[0],
+  cliSessionIds: readonly string[],
+): unknown[] {
   // Read all candidate imports up front so the local coalesced assistant blobs an import covers can
   // be dropped BEFORE merging (Mechanism A — see dropImportCoveredLocalAssistants above).
   const allImports: unknown[][] = [];
@@ -363,6 +523,7 @@ export function augmentChatHistoryWithCliSessionImports(params: {
     const importedMessages = readClaudeCliSessionMessages({
       cliSessionId: id,
       homeDir: params.homeDir,
+      shared: true,
     });
     if (importedMessages.length === 0) {
       continue;

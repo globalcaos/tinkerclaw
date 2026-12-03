@@ -5,6 +5,8 @@
   POST /api/tts {text, voice}    one sentence as WAV, synthesised offline by Piper
   GET  /api/bookmark?doc=<id>    where the reader stopped in that document
   PUT  /api/bookmark?doc=<id>    save it (body: JSON)
+  GET  /api/prefs?device=<phone|laptop>  reading speed and view mode kept for that device
+  PUT  /api/prefs?device=<phone|laptop>  save them (body: JSON, merged)
   PUT  /api/save?path=<url path> overwrite the original PDF behind a papers/ link (body: the PDF). With base=<version>
                                  and X-Made-Length (+ X-Since-Length) a file that moved on gets the marks carried
                                  onto it instead; a refused body is kept under state/refused/ (pdf-refused.py)
@@ -20,14 +22,24 @@
   GET  /api/watch?path=<url path>&sig=<signature>&wait=<s>  answers when the file is no longer that version
                                       or someone wants the open viewer's marks, else after the wait
   GET  /api/offline-manifest         the viewer's files, for the service worker (sw.js)
+  POST /api/transcribe              body: a voice note (any audio ffmpeg reads); answer {"text": ...}. Runs the
+                                     command in PDF_REVIEW_STT with the audio file as its last argument
+                                     (501 when unset)
   GET  /api/marks/want?path=<url path>  ask the open viewer to hand over its unsaved marks
   GET  /api/marks?path=<url path>        those marks, once the viewer has answered (404 until then)
   POST /api/origin?path=<url path>  record which chat made this file (body: {"session": "..."})
-  GET  /api/origin?path=<url path>   whether a chat is recorded (200 yes, 404 no)
-  POST /api/redo?path=<url path>     wake that chat: read the comments and redo the document
+  GET  /api/origin?path=<url path>   whether a chat is recorded (200 yes, 404 no); "applying": Applies pending
+  POST /api/redo?path=<url path>     wake that chat: read the comments and redo the document (one job per
+                                     press, also while one runs); answers "applying": Applies pending now
   POST /api/open {path}              link a PDF on disk under papers/open/ and answer its url path
   POST /api/opened?path=<url path>   the viewer opened this file: put it at the top of the history
-  GET  /api/history                  every PDF opened with the viewer that still exists, newest first
+  GET  /api/history                  every PDF opened with the viewer that still exists, newest first; `blue` = how
+                                      many paragraphs wait for ✓ Approve, where already known (never scanned here)
+  GET  /api/blue?path=<url path>&path=…  {blue: {path: n}}: paragraphs waiting for ✓ Approve in each file, scanned
+                                      when not known yet (the 🕘 Recent list paints those names blue)
+  GET  /api/books                    every PDF in the book folders (~/.config/pdf-review/books), opened or not, sorted
+                                      by name, each with its kind (chapters, notes, marked, earlier, backups) and its
+                                      url path once linked: the book tabs beside 🕘 Recent
   POST /api/hide?path=<url path>     take that file off the history list (opening it again brings it back)
   POST /api/trash?path=<url path>    move the PDF behind that link to the trash (~/.local/share/Trash, restorable)
   GET  /api/source?path=<url path>&text=1   the .md a PDF is built from, and each block's words as they show (vis)
@@ -57,10 +69,14 @@ import io
 import json
 import os
 import re
+import shlex
+import shutil
 import struct
+import subprocess
 import sys
 import threading
 import time
+import urllib.request
 import wave
 import zlib
 from functools import partial
@@ -76,9 +92,62 @@ ROOT = Path(__file__).resolve().parent
 STATE = ROOT / "state" / "bookmarks.json"
 APPLYING = ROOT / "state" / "applying"  # <pdf name>.flag: Apply comments pressed, an agent owns the next rebuild
 APPLYING_TTL = 30 * 60  # a flag older than this is ignored, so a chat that never rebuilt cannot block his edits
+
+
+# 2026-11-22: Apply can be pressed again while a round runs, so the flag holds one press time per line, oldest
+# first: one line per Apply sent and not rebuilt yet. A clean rebuild takes the oldest line off (md2pdf.py
+# release_flag) and the flag goes with the last. pdf-carry-marks.py reads the first line, the oldest press: a
+# second press no longer moves that time past the first round's marked copy (the marks made since would have been
+# dropped from the first rebuild instead of carried).
+def add_press(pdf):
+    """Write one more press into pdf's Apply flag; answers how many Applies are pending now."""
+    flag = APPLYING / (pdf.name + ".flag")
+    APPLYING.mkdir(parents=True, exist_ok=True)
+    now = time.time()
+    with file_lock(flag):
+        keep = []
+        try:
+            if now - flag.stat().st_mtime < APPLYING_TTL:
+                for line in flag.read_text(encoding="utf-8").splitlines():
+                    try:  # a press older than the TTL is a round that never rebuilt: it does not count any more
+                        if now - time.mktime(time.strptime(line.strip()[:19], "%Y-%m-%d %H:%M:%S")) < APPLYING_TTL:
+                            keep.append(line.strip()[:19])
+                    except ValueError:
+                        pass
+        except OSError:
+            pass
+        keep.append(time.strftime("%F %T", time.localtime(now)))
+        flag.write_text("\n".join(keep) + "\n", encoding="utf-8")
+    return len(keep)
+
+
+def drop_press(pdf):
+    """Take back the newest press (its wake failed): the flag goes when no press is left."""
+    flag = APPLYING / (pdf.name + ".flag")
+    with file_lock(flag):
+        try:
+            rest = [line for line in flag.read_text(encoding="utf-8").splitlines() if line.strip()][:-1]
+        except OSError:
+            return
+        if rest:
+            flag.write_text("\n".join(rest) + "\n", encoding="utf-8")
+        else:
+            flag.unlink(missing_ok=True)
+
+
+def pending_applies(pdf):
+    """How many Applies of pdf are sent and not rebuilt yet (0 when its flag is gone or older than the TTL)."""
+    flag = APPLYING / (pdf.name + ".flag")
+    try:
+        if time.time() - flag.stat().st_mtime >= APPLYING_TTL:
+            return 0
+        return max(1, sum(1 for line in flag.read_text(encoding="utf-8").splitlines() if line.strip()))
+    except OSError:
+        return 0
 ORIGINS = ROOT / "state" / "origins.json"
 # PDF_REVIEW_STATE: a test server's own folder for the files below, so its edits never reach his journal.
 TEXT_STATE = Path(os.environ.get("PDF_REVIEW_STATE") or ROOT / "state")
+PREFS = TEXT_STATE / "prefs.json"  # reading speed and view mode per device (viewer/web/prefs.js, 2026-11-21)
 EDIT_DRAFTS = TEXT_STATE / "edit-drafts.json"  # real pdf path -> the Edit paragraph box left open: index, old, text, caret, at
 EDIT_JOURNAL = TEXT_STATE / "edit-journal.jsonl"  # every saved paragraph edit, old and new block: what he changed, in order
 # Every upload or paragraph edit this server refused (409, 422, a failed carry): the body as sent plus a .json beside
@@ -88,6 +157,10 @@ REFUSED_DAYS = 30  # older ones are removed when a new one is kept
 BUILT_FROM = TEXT_STATE / "built-from.json"  # real pdf path -> {md, pdf}: the .md version (mtime_ns) each PDF was built from
 HISTORY = ROOT / "state" / "history.json"  # url path -> {file, at}: what the viewer opened, for the phone's list
 HIDDEN = ROOT / "state" / "hidden.json"  # real file -> ms it was taken off the list; a later open shows it again
+# The book folders (2026-11-19, need: every PDF of the books at hand, opened or not, by kind and by name): one folder
+# per line (~ allowed, a line starting with # is a comment), read at each request. PDF_REVIEW_BOOKS (":"-separated):
+# the tests' own folders instead; a test server without it has none. None set up: the 🕘 Recent dialog has no book tabs.
+BOOKS_CONF = Path.home() / ".config" / "pdf-review" / "books"
 # The freedesktop trash, so a file manager can put a deleted PDF back (2026-10-27). PDF_REVIEW_TRASH: the tests' own.
 TRASH = Path(os.environ.get("PDF_REVIEW_TRASH") or Path.home() / ".local/share/Trash")
 # /api/open serves a PDF from these folders only (the same roots Tinker's file links may open).
@@ -120,6 +193,63 @@ def _has_kokoro():
 HAS_KOKORO = _has_kokoro()
 DEFAULT_VOICE = "kokoro:af_heart" if HAS_KOKORO else PIPER_DEFAULT
 PORT = int(os.environ.get("PDF_REVIEW_PORT", 18820))
+# Read-aloud on a busy Pi took ~4 s a sentence; the laptop's GPU does it in ~0.15 s (the architect, 2026-11-21).
+# PDF_REVIEW_TTS_URL points at another viewer's /api/tts (an SSH tunnel to the laptop). When it does not
+# answer in time, this machine speaks the sentence itself.
+TTS_URL = os.environ.get("PDF_REVIEW_TTS_URL", "")
+
+
+def remote_tts(text, voice):
+    if not TTS_URL:
+        return None
+    import urllib.request
+    try:
+        body = json.dumps({"text": text, "voice": voice}).encode()
+        r = urllib.request.urlopen(urllib.request.Request(TTS_URL, data=body, method="POST"), timeout=4)
+        return r.read() if r.status == 200 else None
+    except Exception as e:
+        sys.stderr.write(f"remote tts failed, speaking locally: {e!r}\n")
+        return None
+
+# 2026-11-28 (need: read-aloud stays fast when the Pi is busy): a browser can speak the Piper voice
+# itself (viewer/web/localvoice-worker.js), so a busy Pi only hands out files. Its page policy loads scripts from
+# this server alone, so the pinned libraries are kept here, fetched once from jsdelivr, and the model comes
+# from VOICES_DIR. GET /voicelib/<file>.
+VOICELIB_DIR = Path.home() / ".local/share/pdf-review-voicelib"
+JARVIS_BIN = Path.home() / ".openclaw/workspace/skills/jarvis-voice/bin/jarvis"
+_ORT = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/"
+_PHON = "https://cdn.jsdelivr.net/npm/@diffusionstudio/piper-wasm@1.0.0/build/"
+VOICELIB = {
+    "ort.wasm.min.mjs": (_ORT, "text/javascript"),
+    "ort-wasm-simd-threaded.mjs": (_ORT, "text/javascript"),
+    "ort-wasm-simd-threaded.wasm": (_ORT, "application/wasm"),
+    "piper_phonemize.js": (_PHON, "text/javascript"),
+    "piper_phonemize.wasm": (_PHON, "application/wasm"),
+    "piper_phonemize.data": (_PHON, "application/octet-stream"),
+}
+_voicelib_lock = threading.Lock()
+
+
+def voicelib_file(name):
+    """(path, content type) of a /voicelib/ file, or None. A library file missing on disk is fetched once."""
+    if name in VOICELIB:
+        base, ctype = VOICELIB[name]
+        path = VOICELIB_DIR / name
+        with _voicelib_lock:
+            if not path.is_file():
+                VOICELIB_DIR.mkdir(parents=True, exist_ok=True)
+                tmp = path.with_name(name + ".part")
+                with urllib.request.urlopen(base + name, timeout=120) as r, open(tmp, "wb") as f:
+                    while chunk := r.read(1 << 20):
+                        f.write(chunk)
+                tmp.replace(path)
+        return path, ctype
+    m = re.fullmatch(r"([\w-]+)\.onnx(\.json)?", name)
+    path = VOICES_DIR / name
+    if m and path.is_file():
+        return path, "application/json" if m.group(2) else "application/octet-stream"
+    return None
+
 
 _voices = {}
 _voice_lock = threading.Lock()
@@ -186,6 +316,13 @@ def synthesize(text, name):
     return buf.getvalue()
 
 
+def load_prefs():
+    try:
+        return json.loads(PREFS.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
 def load_bookmarks():
     try:
         return json.loads(STATE.read_text())
@@ -210,12 +347,16 @@ def load_history():
         return {}
 
 
+def open_link(pdf):
+    """Where a PDF's link goes: papers/open/<hash of its folder>/<name> (the same place open-pdf uses)."""
+    import hashlib
+    return ROOT / "papers" / "open" / hashlib.sha1(str(pdf.parent).encode()).hexdigest()[:10] / pdf.name
+
+
 def link_pdf(pdf):
     """Link a PDF under papers/open/<hash of its folder>/ (the same place open-pdf uses); its url path."""
-    import hashlib
-    folder = ROOT / "papers" / "open" / hashlib.sha1(str(pdf.parent).encode()).hexdigest()[:10]
-    folder.mkdir(parents=True, exist_ok=True)
-    link = folder / pdf.name
+    link = open_link(pdf)
+    link.parent.mkdir(parents=True, exist_ok=True)
     if link.is_symlink():
         if link.resolve() != pdf:
             link.unlink()
@@ -277,6 +418,86 @@ def history_list():
             seen[target] = {"path": where, "name": target.name, "dir": str(target.parent), "at": at}
     hidden = load_hidden()  # taken off the list by a long press, unless opened again since
     return sorted((e for t, e in seen.items() if hidden.get(str(t), 0) < e["at"]), key=lambda e: -e["at"])
+
+
+def book_roots():
+    """The book folders that exist: PDF_REVIEW_BOOKS, else none on a test server (its own PDF_REVIEW_OPEN_ROOTS),
+    else BOOKS_CONF."""
+    if os.environ.get("PDF_REVIEW_BOOKS") is not None:
+        lines = os.environ["PDF_REVIEW_BOOKS"].split(":")
+    elif os.environ.get("PDF_REVIEW_OPEN_ROOTS"):
+        return []
+    else:
+        try:
+            lines = BOOKS_CONF.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            return []
+    roots = []
+    for line in (raw.strip() for raw in lines):
+        if not line or line.startswith("#"):
+            continue
+        folder = Path(line).expanduser().resolve()
+        if folder.is_dir() and folder not in roots:
+            roots.append(folder)
+    return roots
+
+
+def book_kind(rel):
+    """The book tab a PDF goes in, from its path inside the book folder: a copy under a backup* folder, a marked copy
+    kept before an Apply round (-marques-oscar-N), the build before a text edit (-before-edit), a chapter (in a folder
+    named chapters), or one of the book's other documents."""
+    if any(part.lower().startswith("backup") for part in rel.parts[:-1]):
+        return "backups"
+    if re.search(r"-marques-oscar-\d+$", rel.stem):
+        return "marked"
+    if rel.stem.endswith("-before-edit"):
+        return "earlier"
+    if rel.parent.name.lower() == "chapters":
+        return "chapters"
+    return "notes"
+
+
+def by_name(name):
+    """Sort key for a file name: letters without case, numbers by value (ch2 before ch10, -oscar-9 before -oscar-10),
+    a file before its own copies (ch01.pdf, then ch01-before-edit.pdf)."""
+    stem, _, ext = name.casefold().rpartition(".")
+    parts = re.split(r"(\d+)", stem or ext)
+    return [int(p) if i % 2 else p for i, p in enumerate(parts)], ext
+
+
+def book_list():
+    """Every PDF under the book folders, opened or not, sorted by name; one name in several folders (the backups):
+    the newest backup first. path: its url path when the link /api/open would make exists already, else None (the
+    dialog links it when he taps it). Nothing is linked here, so the 🕘 Recent list does not change. opened: when the
+    viewer last opened it (ms, the history /api/history reads), None if never: the dialog's sort switch (2026-11-20)
+    can list a tab by it."""
+    with _history_lock:
+        h = load_history()
+    out = []
+    for root in book_roots():
+        for folder, dirs, names in os.walk(root):
+            dirs[:] = [d for d in dirs if not d.startswith(".")]  # .approved/ and the like
+            for name in names:
+                if name.startswith(".") or not name.lower().endswith(".pdf"):
+                    continue
+                pdf = Path(folder) / name
+                try:
+                    at = int(pdf.stat().st_mtime * 1000)
+                except OSError:  # a link to a file that is gone
+                    continue
+                rel = pdf.relative_to(root)
+                link = open_link(pdf)
+                linked = link.is_symlink() and link.resolve() == pdf.resolve()
+                where = "/" + link.relative_to(ROOT).as_posix() if linked else None
+                # Only a real open counts: the phone's fetch-ahead (/api/folder) links every PDF of a book's folder,
+                # so a link's own date says nothing about his reading it.
+                opened = h.get(where, {}).get("at") if where else None
+                out.append({"kind": book_kind(rel), "name": name, "file": str(pdf),
+                            "dir": (Path(root.name) / rel.parent).as_posix(),
+                            "path": where, "at": at, "opened": opened})
+    out.sort(key=lambda f: f["dir"], reverse=True)  # backup folders start with their date: the newest first
+    out.sort(key=lambda f: by_name(f["name"]))
+    return out
 
 
 def signature(path, date_time_string):
@@ -758,6 +979,64 @@ def blue_paragraphs(pdf, vis):
     return out
 
 
+def source_of(pdf):
+    """The .md a PDF (its real path) is built from and may be rebuilt from here, or None: what ✏️ and ✓ Approve need."""
+    md = Path(pdf).with_suffix(".md")
+    return md if md.is_file() and rebuilds_here(pdf) else None
+
+
+def _approve_key(pdf, md):
+    """A file's version for the ✓ Approve scan: the PDF, its .md, and the approved text it paints by. OSError if gone."""
+    store = approved_store(md)
+    ps = pdf.stat()
+    return (ps.st_mtime_ns, ps.st_size, md.stat().st_mtime_ns, store.stat().st_mtime_ns if store.is_file() else 0)
+
+
+def approve_scan(pdf, md, cached_only=False):
+    """(items, head) for the ✓ Approve buttons of this PDF, built from that .md: one item per paragraph that prints blue
+    and can be approved. Kept per file until the PDF, the .md or its approved text changes. The page's buttons and the
+    file lists' blue names both read it here, so they never disagree (2026-11-18). None when cached_only and not known
+    yet; raises when the PDF cannot be read (one being written as this reads it)."""
+    try:
+        key = _approve_key(pdf, md)
+    except OSError:
+        return [], None
+    hit = _approve_cache.get(str(pdf))
+    if hit and hit[0] == key:
+        return hit[1], hit[2]
+    if cached_only:
+        return None
+    text = md.read_text(encoding="utf-8")
+    blocks = MD_SPLIT.split(text)[0::2]
+    t0 = time.time()
+    found = blue_paragraphs(pdf, blocks_visible(md, text, blocks))
+    head = first_line(pdf) if found else None
+    has_store = approved_store(md).is_file()
+    items = []
+    for it in found:
+        i = it["index"]
+        if has_store or nw_strip(blocks[i]) is not None or nw_wrapper(blocks, i):
+            items.append({**it, "old": blocks[i]})
+    _approve_cache[str(pdf)] = (key, items, head)
+    print(f"[approve] {pdf.name}: {len(items)} blue paragraphs ({time.time() - t0:.2f} s)", flush=True)
+    return items, head
+
+
+def blue_count(where, cached_only=False):
+    """How many paragraphs of the PDF behind a served path wait for ✓ Approve: 0 for a file with no .md to approve in,
+    None when not known (cached_only and not scanned yet, or the PDF could not be read this time)."""
+    pdf = (ROOT / where.lstrip("/")).resolve()
+    md = source_of(pdf)
+    if not md:
+        return 0
+    try:
+        got = approve_scan(pdf, md, cached_only)
+    except Exception as err:  # a PDF being written as this reads it: unknown this time, the next list asks again
+        print(f"[approve] reading {pdf.name} failed: {err}", flush=True)
+        return None
+    return None if got is None else len(got[0])
+
+
 def keep_refused(target, body, meta):
     """Keep a refused upload (or paragraph edit) under state/refused/: <file>.<UTC>.bin (or .paragraph.json) and
     <file>.<UTC>.json. Never raises: a failure here must not change the answer the device gets."""
@@ -806,6 +1085,52 @@ class Handler(SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _voicefx(self):
+        """2026-11-28: a browser made Jarvis's line with Piper itself (tinker-ui voice-in-browser.ts); only the
+        jarvis script's metallic chain runs here (`jarvis --raw`), so the voice matches the Pi's lines exactly."""
+        n = int(self.headers.get("Content-Length") or 0)
+        if not 44 < n <= 8 << 20:
+            return self.send_error(400, "a wav up to 8 MB")
+        raw = self.rfile.read(n)
+        with tempfile.TemporaryDirectory(prefix="voicefx.") as d:
+            src, out = Path(d) / "raw.wav", Path(d) / "out.wav"
+            src.write_bytes(raw)
+            try:
+                subprocess.run([str(JARVIS_BIN), "--lang", "en", "--raw", str(src), "--out", str(out), "x"],
+                               timeout=30, check=True, capture_output=True)
+                body = out.read_bytes()
+            except (OSError, subprocess.SubprocessError) as err:
+                print(f"[voicefx] failed: {err!r}", flush=True)
+                return self.send_error(500, "voice chain failed")
+        self.send_response(200)
+        self.send_header("Content-Type", "audio/wav")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _voicelib(self, name):
+        try:
+            found = voicelib_file(name)
+        except OSError as err:
+            print(f"[voicelib] fetching {name} failed: {err!r}", flush=True)
+            return self.send_error(502, "voice library not available")
+        if not found:
+            return self.send_error(404)
+        path, ctype = found
+        st = path.stat()
+        tag = f'"{st.st_size}-{int(st.st_mtime)}"'
+        if self.headers.get("If-None-Match") == tag:
+            self.send_response(304)
+            self.send_header("ETag", tag)
+            return self.end_headers()
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(st.st_size))
+        self.send_header("ETag", tag)
+        self.end_headers()
+        with open(path, "rb") as f:
+            shutil.copyfileobj(f, self.wfile, 1 << 20)
+
     def _static_gz(self):
         """A viewer file, compressed, when the caller accepts gzip. True when it was answered here."""
         route = urlparse(self.path).path
@@ -844,6 +1169,10 @@ class Handler(SimpleHTTPRequestHandler):
     def _body(self):
         return json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
 
+    def _device(self):
+        d = (parse_qs(urlparse(self.path).query).get("device") or [""])[0]
+        return d if d in ("phone", "laptop") else ""
+
     def _doc(self):
         return (parse_qs(urlparse(self.path).query).get("doc") or [""])[0]
 
@@ -853,12 +1182,16 @@ class Handler(SimpleHTTPRequestHandler):
             # What this server's /api/save understands (2026-11-15). A viewer newer than the running server (the files
             # are served from disk, the server restarts later) sends X-Since-Length only to a server that names it.
             return self._json({"save": ["keep", "base-length", "made", "since", "refused-kept"]})
+        if route.startswith("/voicelib/"):
+            return self._voicelib(route[len("/voicelib/"):])
         if route == "/api/voices":
             names = [f"kokoro:{v}" for v in KOKORO_VOICES] if HAS_KOKORO else []
             names += sorted(p.stem for p in VOICES_DIR.glob("*.onnx"))
             return self._json({"default": DEFAULT_VOICE, "voices": names})
         if route == "/api/bookmark":
             return self._json(load_bookmarks().get(self._doc()) or {})
+        if route == "/api/prefs":
+            return self._json(load_prefs().get(self._device()) or {})
         if route == "/api/marks/want":
             return self._marks_want()
         if route == "/api/marks":
@@ -872,7 +1205,26 @@ class Handler(SimpleHTTPRequestHandler):
         if route == "/api/editdraft":
             return self._editdraft_get()
         if route == "/api/history":
-            return self._json({"files": history_list()})
+            # The blue count rides along only where the scan already knows it, so the list never waits for one
+            # (2026-11-18); the 🕘 Recent list asks /api/blue for the rest after it draws.
+            files = history_list()
+            for f in files:
+                n = blue_count(f["path"], cached_only=True)
+                if n is not None:
+                    f["blue"] = n
+            return self._json({"files": files})
+        if route == "/api/books":
+            # The book tabs (2026-11-19): every PDF of the books, opened or not. Blue counts as in /api/history, only
+            # where the scan already knows them; a copy (marked, earlier, backup) has no .md to approve in.
+            files = book_list()
+            for f in files:
+                if f["path"] and f["kind"] in ("chapters", "notes"):
+                    n = blue_count(f["path"], cached_only=True)
+                    if n is not None:
+                        f["blue"] = n
+            return self._json({"files": files})
+        if route == "/api/blue":
+            return self._blue()
         if route == "/api/folder":
             return self._folder()
         if route == "/api/offline-manifest":
@@ -1003,6 +1355,10 @@ class Handler(SimpleHTTPRequestHandler):
             return self._trash()
         if route == "/api/clientlog":
             return self._clientlog()
+        if route == "/api/transcribe":
+            return self._transcribe()
+        if route == "/api/voicefx":
+            return self._voicefx()
         if urlparse(self.path).path != "/api/tts":
             return self.send_error(404)
         req = self._body()
@@ -1012,12 +1368,41 @@ class Handler(SimpleHTTPRequestHandler):
         text = re.sub(r"\b[A-Z][A-Z'’]+\b", lambda m: m.group(0).lower(), text)
         if not text:
             return self.send_error(400, "empty text")
-        audio = synthesize(text, str(req.get("voice") or DEFAULT_VOICE))
+        voice = str(req.get("voice") or DEFAULT_VOICE)
+        audio = remote_tts(text, voice) or synthesize(text, voice)
         self.send_response(200)
         self.send_header("Content-Type", "audio/wav")
         self.send_header("Content-Length", str(len(audio)))
         self.end_headers()
         self.wfile.write(audio)
+
+    def _transcribe(self):
+        # 🎤 in the comment box (viewer/web/tools.js, 2026-11-25). The host's speech-to-text is a command
+        # named in PDF_REVIEW_STT (e.g. a faster-whisper script); it gets the audio path and prints the
+        # words. A leading "[en 0.94] " language tag, if the command prints one, is dropped.
+        import subprocess
+        cmd = os.environ.get("PDF_REVIEW_STT", "").strip()
+        if not cmd:
+            return self._json({"error": "no speech-to-text on this host (set PDF_REVIEW_STT)"}, 501)
+        n = int(self.headers.get("Content-Length") or 0)
+        if not 0 < n <= 50_000_000:
+            return self._json({"error": "empty or too large"}, 400)
+        audio = self.rfile.read(n)
+        fd, path = tempfile.mkstemp(prefix="pdf-review-voice-", suffix=".audio")
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(audio)
+            r = subprocess.run([*shlex.split(cmd), path], capture_output=True, text=True, timeout=600)
+        except subprocess.TimeoutExpired:
+            return self._json({"error": "speech-to-text timed out"}, 504)
+        finally:
+            Path(path).unlink(missing_ok=True)
+        if r.returncode != 0:
+            print(f"transcribe failed rc={r.returncode}: {r.stderr[-800:]}", file=sys.stderr, flush=True)
+            return self._json({"error": "speech-to-text failed"}, 502)
+        text = re.sub(r"^\[[a-z]{2,3} [0-9.]+\]\s*", "", r.stdout.strip())
+        print(f"transcribe: {n} bytes -> {len(text)} chars", file=sys.stderr, flush=True)
+        return self._json({"text": text})
 
     def _clientlog(self):
         # What a viewer sees on its own screen (viewer/web/clientlog.js, 2026-10-22): the phone's WebView
@@ -1110,7 +1495,8 @@ class Handler(SimpleHTTPRequestHandler):
             session = load_origins().get(where)
         if not session:
             return self.send_error(404, "no chat recorded for this file")
-        self._json({"session": session})
+        # applying: Applies sent and not rebuilt yet, the count on the viewer's Apply button (2026-11-22)
+        self._json({"session": session, "applying": pending_applies((ROOT / where.lstrip("/")).resolve())})
 
     def _origin_post(self):
         # A chat registers itself as the maker of a file, so the viewer's Redo button knows which
@@ -1137,10 +1523,8 @@ class Handler(SimpleHTTPRequestHandler):
         where = self._served_path()
         if not where:
             return None
-        pdf = (ROOT / where.lstrip("/")).resolve()
-        md = pdf.with_suffix(".md")
         # /api/paragraph hands this .md to md2pdf.py, which runs the folder's own build*.sh: no Edit text outside.
-        return md if md.is_file() and rebuilds_here(pdf) else None
+        return source_of((ROOT / where.lstrip("/")).resolve())
 
     def _source_get(self):
         # The viewer shows ✏️ Edit text only when the PDF has a sibling .md it is built from.
@@ -1345,33 +1729,28 @@ class Handler(SimpleHTTPRequestHandler):
         if not md:
             return self._json({"has": False, "items": []})
         pdf = (ROOT / self._served_path().lstrip("/")).resolve()
-        store = approved_store(md)
         try:
-            ps = pdf.stat()
-            key = (ps.st_mtime_ns, ps.st_size, md.stat().st_mtime_ns, store.stat().st_mtime_ns if store.is_file() else 0)
-        except OSError:
-            return self._json({"has": True, "items": []})
-        hit = _approve_cache.get(str(pdf))
-        if hit and hit[0] == key:
-            return self._json({"has": True, "items": hit[1], "head": hit[2]})
-        text = md.read_text(encoding="utf-8")
-        blocks = self._md_blocks(text)
-        t0 = time.time()
-        try:
-            found = blue_paragraphs(pdf, blocks_visible(md, text, blocks))
-            head = first_line(pdf) if found else None
+            items, head = approve_scan(pdf, md)
         except Exception as err:  # a PDF being written as this reads it: no buttons this time, the next load asks again
             print(f"[approve] reading {pdf.name} failed: {err}", flush=True)
             return self._json({"has": True, "items": [], "error": "the PDF could not be read"})
-        has_store = store.is_file()
-        items = []
-        for it in found:
-            i = it["index"]
-            if has_store or nw_strip(blocks[i]) is not None or nw_wrapper(blocks, i):
-                items.append({**it, "old": blocks[i]})
-        _approve_cache[str(pdf)] = (key, items, head)
-        print(f"[approve] {pdf.name}: {len(items)} blue paragraphs ({time.time() - t0:.2f} s)", flush=True)
         self._json({"has": True, "items": items, "head": head})
+
+    def _blue(self):
+        """{blue: {path: n}} for each served path asked: n paragraphs wait for ✓ Approve in it (0: none, or no .md to
+        approve in). A path that is not a served paper, or a PDF that could not be read this time, is left out."""
+        out = {}
+        papers = (ROOT / "papers").resolve()
+        for where in parse_qs(urlparse(self.path).query).get("path", [])[:200]:
+            rel = unquote(where).lstrip("/")
+            link = ROOT / rel
+            if not rel.startswith("papers/") or ".." in Path(rel).parts or not link.is_file() \
+                    or not link.absolute().is_relative_to(papers):
+                continue
+            n = blue_count("/" + rel)
+            if n is not None:
+                out["/" + rel] = n
+        self._json({"blue": out})
 
     def _approve_post(self):
         """✓ Approve: block {index, old} has been read. Into the approved text, or its nw marker off; then rebuilt."""
@@ -1604,36 +1983,40 @@ class Handler(SimpleHTTPRequestHandler):
         if not session:
             return self._json({"error": "no chat recorded for this file"}, 409)
         target = (ROOT / where.lstrip("/")).resolve()
+        # 2026-11-22 (an Apply should start editing at once, with its context ready): the job runs the
+        # prep before the wake, so the woken turn starts with the copy made and every note printed beside its source
+        # paragraph, and its first call can be the edit. The prep waits until he has stopped saving for 20 s.
+        # Milliseconds too: two presses in one second (Apply is never locked now) must not share a job id.
+        jid = f"pdfredo-{time.strftime('%m%d-%H%M%S')}-{int(time.time() * 1000) % 1000:03d}"
+        prep_out = Path("/tmp/jarvis") / f"{jid}.prep.txt"
+        prep = Path.home() / ".openclaw/workspace/scripts/pdf-apply-prep.sh"
         text = (
             f"[pdf-review] Apply comments pressed on {target.name} at {time.strftime('%H:%M')}. "
-            f"The comments are saved in {target}. First copy it aside as the next FREE '<name>-marques-oscar-N.pdf' "
-            f"(never overwrite an existing copy), then run "
-            f"python3 {ROOT}/pdf-comments.py '{target}', apply every comment to the source and "
-            f"rebuild the PDF OVER THIS SAME FILE ({target}) with "
-            f"python3 {ROOT}/md2pdf.py <source.md> '{target}' (no flag: it rebuilds clean), so the open viewer "
-            f"reloads it with no processed comment left on it. Never pass --keep-marks here. A comment you could not apply: name it in the chat. "
-            f"A highlight with no note is one he could not delete: ignore it, no edit and no question (the architect 2026-11-14; pdf-comments.py leaves it out). "
-            f"An ink mark with NO text (a bare '?', a circle): do not guess an edit and do not rebuild; ask what it means "
-            f"(2026-10-23: a guessed edit on a bare '?' was undone, and the rebuild wiped comments still being typed). "
-            f"Right before rebuilding, compare the PDF's mtime with your copy; newer = the architect saved again, re-read the comments first. "
-            f"After rebuilding, wait ~15 s and confirm with pdftotext that the PDF still holds your edit: an open viewer once saved its stale copy over a rebuild (2026-10-23 11:54, fixed 8421563). "
-            f"Raw annotations: {ROOT}/.venv/bin/python (system python has no PyMuPDF). Update the PDF only: "
-            f"no website, no other files, no publishing, until the architect says so."
+            f"The prep below has ALREADY run: the marked file is copied aside (the copy line), and each note is printed "
+            f"with the line it marks and its source paragraph. Do not re-read the comments or grep for context unless the "
+            f"prep says SOURCE not found. Apply every note to the source and rebuild OVER {target} (for a the book "
+            f"chapter: the apply-edits.py call the prep names, which also checks a newer save, verifies the PDF and syncs "
+            f"the books repo; otherwise python3 {ROOT}/md2pdf.py <source.md> '{target}', no --keep-marks, then confirm "
+            f"with pdftotext ~15 s later). A highlight with no note: ignore. An ink mark with NO text: ask, do not "
+            f"guess and do not rebuild. A note you could not apply: name it. Update the PDF only: no website, no "
+            f"publishing, until the architect says so."
         )
-        APPLYING.mkdir(parents=True, exist_ok=True)
-        (APPLYING / (target.name + ".flag")).write_text(time.strftime("%F %T"))  # the watcher leaves this PDF to the agent
+        pending = add_press(target)  # the watcher leaves this PDF to the agent while a press is pending
         import subprocess
         cmd = ["node", str(Path.home() / ".claude/skills/longjob/scripts/longjob.mjs"), "run",
-               "--id", f"pdfredo-{time.strftime('%m%d-%H%M%S')}", "--label", "Apply PDF comments",
-               "--session", session, "--cmd", "true", "--wake-text", text]
+               "--id", jid, "--label", "Apply PDF comments", "--session", session,
+               "--cmd", f"mkdir -p /tmp/jarvis && bash {shlex.quote(str(prep))} {shlex.quote(str(target))} 20 > {prep_out} 2>&1",
+               "--wake-text", text, "--wake-file", str(prep_out)]
         try:
             r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
         except (OSError, subprocess.TimeoutExpired) as err:
+            drop_press(target)
             return self._json({"error": str(err)}, 500)
         if r.returncode != 0:
+            drop_press(target)
             return self._json({"error": (r.stderr or "wake failed").strip()[:300]}, 500)
-        self.log_message("redo %s -> %s", target.name, session)
-        self._json({"ok": True})
+        self.log_message("redo %s -> %s (%d pending)", target.name, session, pending)
+        self._json({"ok": True, "applying": pending})
 
     def _marks_post(self):
         where = self._served_path()
@@ -1766,6 +2149,18 @@ class Handler(SimpleHTTPRequestHandler):
     def do_PUT(self):
         if urlparse(self.path).path == "/api/save":
             return self._save()
+        if urlparse(self.path).path == "/api/prefs":
+            device, body = self._device(), self._body()
+            if not device or not isinstance(body, dict):
+                return self.send_error(400)
+            with _state_lock:
+                prefs = load_prefs()
+                prefs[device] = {**prefs.get(device, {}), **{k: str(v) for k, v in body.items() if k in ("speed", "mode", "scrollMode")}}
+                PREFS.parent.mkdir(exist_ok=True)
+                tmp = PREFS.with_suffix(".tmp")
+                tmp.write_text(json.dumps(prefs, indent=1))
+                os.replace(tmp, PREFS)
+            return self._json({"ok": True})
         doc = self._doc()
         if urlparse(self.path).path != "/api/bookmark" or not doc:
             return self.send_error(404)
@@ -1810,9 +2205,26 @@ def watch_sources():
         time.sleep(2)
 
 
+def warm_blue():
+    """Keep every listed file's ✓ Approve count known, so /api/books and /api/history carry it and a device that never
+    saw a count paints the blue names at once. 2026-11-28, the architect on the Spark: no name in blue, the phone had them.
+    The cache is memory only: after the 23:32 restart the first list waited ~10 s for /api/blue to scan 24 chapters,
+    and the Spark, with no counts saved, stayed plain all that time. A known file costs one stat here."""
+    while True:
+        try:
+            paths = [f["path"] for f in book_list() if f["path"] and f["kind"] in ("chapters", "notes")]
+            paths += [f["path"] for f in history_list()]
+            for where in dict.fromkeys(paths):
+                blue_count(where)
+        except Exception as err:  # never let the warmer die
+            print(f"[approve] warmer error: {err}", flush=True)
+        time.sleep(float(os.environ.get("PDF_REVIEW_WARM_S", "30")))  # tests run it faster
+
+
 if __name__ == "__main__":
     if HAS_KOKORO:
         threading.Thread(target=lambda: [kokoro(l) for l in "ab"], daemon=True).start()
     threading.Thread(target=BUILDER.run, daemon=True).start()
     threading.Thread(target=watch_sources, daemon=True).start()
+    threading.Thread(target=warm_blue, daemon=True).start()
     ThreadingHTTPServer(("127.0.0.1", PORT), partial(Handler, directory=str(ROOT))).serve_forever()

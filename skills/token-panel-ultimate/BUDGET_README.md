@@ -20,8 +20,8 @@ Standalone service for tracking AI provider usage and costs.
                                │
                     ┌──────────┼──────────┐
                     ▼          ▼          ▼
-              Transcripts   Anthropic    Manus
-              (local)       Usage API    Tracker
+              Transcripts   Anthropic    Your POSTs
+              (opt-in)      Usage API    (usage, Manus tasks)
 ```
 
 ## Quick Start
@@ -42,18 +42,18 @@ uvicorn api:app --port 8765
 
 ## API Endpoints
 
-This API is **not read-only.** It serves reads *and* writes; the two are separated by
+This API is **not read-only.** It serves reads _and_ writes; the two are separated by
 authentication, not by absence. Read the Auth column before you expose the port.
 
-| Endpoint | Method | Auth | Description |
-|----------|--------|------|-------------|
-| `/status` | GET | none | Overall budget status (for agent) |
-| `/budgets` | GET | none | All budget configurations |
-| `/summary/monthly` | GET | none | Monthly usage summary |
-| `/summary/daily/{provider}` | GET | none | Daily breakdown |
-| `/budgets` | POST | **token** | Set/update a budget |
-| `/usage` | POST | **token** | Record a usage event |
-| `/manus/task` | POST | **token** | Record a Manus task (id, credits, status) |
+| Endpoint                    | Method | Auth      | Description                               |
+| --------------------------- | ------ | --------- | ----------------------------------------- |
+| `/status`                   | GET    | none      | Overall budget status (for agent)         |
+| `/budgets`                  | GET    | none      | All budget configurations                 |
+| `/summary/monthly`          | GET    | none      | Monthly usage summary                     |
+| `/summary/daily/{provider}` | GET    | none      | Daily breakdown                           |
+| `/budgets`                  | POST   | **token** | Set/update a budget                       |
+| `/usage`                    | POST   | **token** | Record a usage event                      |
+| `/manus/task`               | POST   | **token** | Record a Manus task (id, credits, status) |
 
 **token** = the request must carry `X-Token-Panel-Token` matching the server's
 `TOKEN_PANEL_API_TOKEN`. When that variable is unset, every mutating endpoint returns
@@ -88,8 +88,9 @@ Admin usage API. The keychain helper (`secret-tool` / `security`) is run from `/
 
 `--login` reads from stdin, so the secret never lands in your shell history or in any
 process's command line. With no keychain available (`secret-tool` on Linux, the login
-Keychain on macOS) the value goes to a `0600` file inside a `0700` directory and the
-tool warns you every single run.
+Keychain on macOS), or one that refuses the write, nothing is stored and the command says
+why. Add `--allow-plaintext-file` to accept a `0600` file inside a `0700` directory
+instead; the tool then names that file on every run.
 
 **Handling the secrets themselves.** These keys read your billing and usage data, and an
 Anthropic **admin** key is far broader than that — prefer the narrowest key the endpoint
@@ -106,13 +107,19 @@ Whichever you use:
 
 **Environment variables** are a fallback for CI and one-shot runs:
 
-| Variable | Read by default? |
-|---|---|
-| `TOKEN_PANEL_ANTHROPIC_TOKEN`, `TOKEN_PANEL_ANTHROPIC_ADMIN_KEY`, `TOKEN_PANEL_OPENAI_KEY`, `TOKEN_PANEL_GEMINI_KEY`, `TOKEN_PANEL_MANUS_KEY` | yes — these are ours |
-| `ANTHROPIC_ADMIN_API_KEY` (Admin slot only), `OPENAI_API_KEY`, `GEMINI_API_KEY`, `MANUS_API_KEY` | **no** — only with `TOKEN_PANEL_ALLOW_PROVIDER_ENV=1` |
+| Variable                                                                                                                                      | Read by default?                                      |
+| --------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
+| `TOKEN_PANEL_ANTHROPIC_TOKEN`, `TOKEN_PANEL_ANTHROPIC_ADMIN_KEY`, `TOKEN_PANEL_OPENAI_KEY`, `TOKEN_PANEL_GEMINI_KEY`, `TOKEN_PANEL_MANUS_KEY` | yes — these are ours                                  |
+| `ANTHROPIC_ADMIN_API_KEY` (Admin slot only), `OPENAI_API_KEY`, `GEMINI_API_KEY`, `MANUS_API_KEY`                                              | **no** — only with `TOKEN_PANEL_ALLOW_PROVIDER_ENV=1` |
 
 The second row belongs to other tools. Consuming it silently would mean this dashboard
 spending a credential nobody handed it, so it takes an explicit opt-in.
+
+### Network calls
+
+`claude-usage-fetch.py` and `manus-usage-fetch.py` make one free usage request per run, with
+the credential you stored for them. `collector.py` asks Anthropic's organization usage report
+once per pass, only with an `anthropic-admin` key stored.
 
 ### Network calls you have to ask for
 
@@ -135,16 +142,13 @@ manus: 500 credits/month
 openai: $50/month
 ```
 
-## Systemd Service
+## Optional: keep the API running
 
-Install it as a **user** unit. Do not `sudo cp` it into `/etc/systemd/system`: the unit
-has no `User=` line and uses `%h` for your home directory, so system-wide it would run
-**as root** with `%h` resolving to `/root` — the collector would run privileged and put
-the database somewhere you are not looking. `systemctl --user` supplies the account, which
-is why the file carries no username.
+Nothing here is installed for you. If you want the API to stay up, create this **user** unit
+by hand. A system-wide unit would run as root and put the database under root's home, so use
+`systemctl --user` only.
 
 ```bash
-# Install as YOUR user — no sudo anywhere
 mkdir -p ~/.config/systemd/user
 cat > ~/.config/systemd/user/budget-collector.service <<'UNIT'
 [Unit]
@@ -181,17 +185,22 @@ systemctl --user enable --now budget-collector
 # Check status / logs
 systemctl --user status budget-collector
 journalctl --user -u budget-collector -f
+
+# Stop it and take it out again
+systemctl --user disable --now budget-collector
+rm ~/.config/systemd/user/budget-collector.service
 ```
 
-Mutating endpoints stay closed until `TOKEN_PANEL_API_TOKEN` is set. To keep the collector
-running when you are not logged in: `loginctl enable-linger $USER`.
+Mutating endpoints stay closed until `TOKEN_PANEL_API_TOKEN` is set. The service
+runs the API. It does not collect: run `python3 collector.py` yourself, or `--daemon` to repeat it
+every 30 minutes until you stop it.
 
 ## Database Location
 
 `~/.openclaw/data/budget.db`, created `0600` in a `0700` directory.
 
-It holds counts and identifiers only: provider, model, token totals, cost, credit totals,
-opaque task ids, statuses and timestamps. Earlier versions stored a 200-character slice
+It holds provider, model, token totals, estimated cost, credit totals, opaque session and
+task ids, statuses and timestamps. Earlier versions stored a 200-character slice
 of each Manus task prompt; on first connect this version blanks those values and never
 writes them again.
 
@@ -222,7 +231,6 @@ token-panel-ultimate/
 ├── parsers/
 │   ├── anthropic.py    # Anthropic Usage API
 │   ├── gemini.py       # Gemini cost calculator
-│   ├── manus.py        # Manus task tracker
 │   └── transcript.py   # OpenClaw log parser
 ├── secretstore.py      # keychain-backed credential store
 ├── scripts/            # per-provider usage fetchers + browser widget
@@ -234,9 +242,10 @@ token-panel-ultimate/
 ## Independence from OpenClaw
 
 This service is **completely standalone**:
+
 - Own codebase
 - Own SQLite database (owner-only, `0600` inside a `0700` directory)
-- Own systemd service
+- Optional systemd user service
 - No modifications to OpenClaw core
 - Survives OpenClaw updates/merges
 

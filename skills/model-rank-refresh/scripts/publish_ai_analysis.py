@@ -105,9 +105,9 @@ def api(method, path, want_json: bool = False, **kw):
 # The key comes from TZ_SSH_KEY (environment, else the same .env as the WP creds). Unset =
 # no -i: ssh falls back to its own ~/.ssh/config / agent, and a failed probe drops to REST.
 SSH_KEY  = os.path.expanduser(os.environ.get("TZ_SSH_KEY") or cfg.get("TZ_SSH_KEY", "").strip())
-SSH_DEST = os.environ.get("TZ_SSH_DEST", "msgqrrte@108.167.183.48")
+SSH_DEST = os.environ.get("TZ_SSH_DEST", "webuser@203.0.113.10")
 SSH_PORT = os.environ.get("TZ_SSH_PORT", "2222")
-WP_ROOT  = os.environ.get("TZ_WP_ROOT", "~/public_html/website_b3f2b1a0")
+WP_ROOT  = os.environ.get("TZ_WP_ROOT", "~/public_html/website_0a1b2c3d")
 TRANSPORT = os.environ.get("AI_ANALYSIS_TRANSPORT", "auto")  # auto | ssh | rest
 
 import subprocess, shlex

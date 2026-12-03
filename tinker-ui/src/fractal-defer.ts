@@ -187,7 +187,8 @@ export function fractalDeferVerdict(
   live: { jobs: number; background?: number; turnLive: boolean; now: number },
 ): FractalDeferVerdict {
   if (live.now - rec.since > FRACTAL_DEFER_MAX_MS) {
-    return { fire: true, why: "too-long" };
+    // The cap is for a stuck job. A turn still writing is not stuck: firing now forks half a trail.
+    return live.turnLive ? { fire: false, why: "turn" } : { fire: true, why: "too-long" };
   }
   if (live.jobs > 0) {
     return { fire: false, why: "jobs" };

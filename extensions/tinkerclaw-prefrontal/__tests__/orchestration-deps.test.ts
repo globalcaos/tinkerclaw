@@ -231,3 +231,45 @@ describe("a child that ended in a provider error", () => {
     expect(await rt.agent("task")).toBe("the answer");
   });
 });
+
+describe("a fan-out launched from a chat (2026-11-25: a chat shows every child it set running)", () => {
+  function spawnParamsOf(chatSessionKey?: string) {
+    const spawns: Array<Record<string, unknown>> = [];
+    const call = (async (args: { method: string; params?: Record<string, unknown> }) => {
+      if (args.method === "fork.subagents.spawn") {
+        spawns.push(args.params ?? {});
+        return { ok: true, childSessionKey: "cs", runId: "r1" };
+      }
+      if (args.method === "agent.wait") {
+        return { status: "ok" };
+      }
+      if (args.method === "chat.history") {
+        return { messages: [{ role: "assistant", content: "x" }] };
+      }
+      return {};
+    }) as unknown as CallGateway;
+    return { spawns, call, chatSessionKey };
+  }
+
+  it("spawns every unit with the launching chat as chatSessionKey and the requester unchanged", async () => {
+    const t = spawnParamsOf();
+    const rt = createProductionOrchestrationRuntime({
+      callGateway: t.call,
+      parentSessionKey: "agent:main:orchestrator",
+      chatSessionKey: "agent:main:tinker:t1",
+    });
+    await rt.parallel([() => rt.agent("a"), () => rt.agent("b")]);
+    expect(t.spawns).toHaveLength(2);
+    for (const p of t.spawns) {
+      expect(p.parentSessionKey).toBe("agent:main:orchestrator");
+      expect(p.chatSessionKey).toBe("agent:main:tinker:t1");
+    }
+  });
+
+  it("sends no chatSessionKey when the fan-out names no chat", async () => {
+    const t = spawnParamsOf();
+    const rt = createProductionOrchestrationRuntime({ callGateway: t.call });
+    await rt.agent("a");
+    expect(t.spawns[0]).not.toHaveProperty("chatSessionKey");
+  });
+});

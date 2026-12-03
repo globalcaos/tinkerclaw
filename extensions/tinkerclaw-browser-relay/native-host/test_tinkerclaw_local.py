@@ -39,4 +39,19 @@ with tempfile.TemporaryDirectory() as home:
     assert ask({"action": "rm"}, home)["ok"] is False
     import time; time.sleep(0.5)
     print(open(log).read().strip().replace(home, "~"))
+
+# Two lines sent back to back play one after the other, never on top of each other (2026-11-21).
+with tempfile.TemporaryDirectory() as home:
+    os.makedirs(f"{home}/bin")
+    log = f"{home}/play.log"
+    with open(f"{home}/bin/paplay", "w") as f:
+        f.write(f'#!/bin/sh\necho "start $(date +%s.%N)" >> {log}\nsleep 1\necho "end $(date +%s.%N)" >> {log}\n')
+    os.chmod(f"{home}/bin/paplay", 0o755)
+    os.environ["JARVIS_AUDIO_LOCK"] = f"{home}/audio.lock"
+    assert ask({"action": "play", "base64": "UklGRg=="}, home)["playing"]
+    assert ask({"action": "play", "base64": "UklGRg=="}, home)["playing"]
+    import time; time.sleep(3)
+    rows = [l.split() for l in open(log).read().split("\n") if l]
+    assert [r[0] for r in rows] == ["start", "end", "start", "end"], rows
+    assert float(rows[2][1]) >= float(rows[1][1]), rows
 print("helper tests ok")

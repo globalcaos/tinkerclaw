@@ -16,18 +16,24 @@ import path from "node:path";
  */
 import { chromium } from "playwright-core";
 
+// FORK 2026-11-21: the Pi has no Playwright browser cache and Vite :18790 is retired.
+// Fall back to the system chromium, and default to the production page on :18793.
+const PW_CHROME = path.join(os.homedir(), ".cache/ms-playwright/chromium-1134/chrome-linux/chrome");
 const CHROME =
   process.env.UI_SHOT_CHROME ||
-  path.join(os.homedir(), ".cache/ms-playwright/chromium-1134/chrome-linux/chrome");
-let URL = process.env.UI_SHOT_URL || "http://localhost:18790";
+  [PW_CHROME, "/usr/bin/chromium", "/usr/bin/chromium-browser"].find((p) => fs.existsSync(p)) ||
+  PW_CHROME;
+let URL = process.env.UI_SHOT_URL || "http://127.0.0.1:18793/tinker/";
 // The dev UI authenticates via a ?token= param; pull the gateway token from
 // openclaw.json so the headless instance connects like the real browser.
 // (Token is appended to the URL but never printed.)
 try {
   const tok =
     process.env.UI_SHOT_TOKEN ||
-    JSON.parse(fs.readFileSync(path.join(os.homedir(), ".openclaw", "openclaw.json"), "utf8"))
-      ?.gateway?.auth?.token;
+    resolveConfigRef(
+      JSON.parse(fs.readFileSync(path.join(os.homedir(), ".openclaw", "openclaw.json"), "utf8"))
+        ?.gateway?.auth?.token,
+    );
   if (tok && !URL.includes("token="))
     URL += (URL.includes("?") ? "&" : "?") + "token=" + encodeURIComponent(tok);
 } catch {
@@ -81,7 +87,14 @@ try {
     try {
       await page.click('.exec-tab[data-tab="pulse"]', { timeout: 5000 });
     } catch (e) {
-      logs.push(`[warn] click pulse tab: ${e.message}`);
+      // FORK 2026-11-21: the tab strip is built after the plugin probes and the
+      // button can match while not "visible"; a DOM click still switches the tab.
+      const ok = await page.evaluate(() => {
+        const b = document.querySelector('.exec-tab[data-tab="pulse"]');
+        if (b) b.click();
+        return !!b;
+      });
+      if (!ok) logs.push(`[warn] click pulse tab: ${e.message.split("\n")[0]}`);
     }
     // Metrics arrive over the gateway WS (several seconds) — wait for the
     // charts (or an error block) rather than a fixed delay.
@@ -130,3 +143,24 @@ try {
 console.log("--- console errors/warnings + page errors ---");
 console.log(logs.length ? logs.join("\n") : "(none)");
 await browser.close();
+
+// Secret Keeper (2026-11-28): openclaw.json may hold "${NAME}" instead of the gateway token; resolved like the
+// gateway does (process env, then ~/.openclaw/.env). Canonical copy: ~/src/tinkerclaw/scripts/lib/config-ref.mjs
+// --- resolveConfigRef: begin (keep identical in every copy) ---
+function resolveConfigRef(v) {
+  const m = typeof v === "string" ? /^\$\{([A-Z_][A-Z0-9_]*)\}$/.exec(v) : null;
+  if (!m) return v;
+  if (process.env[m[1]]) return process.env[m[1]];
+  try {
+    const fs = process.getBuiltinModule("node:fs");
+    const p = process
+      .getBuiltinModule("node:path")
+      .join(process.getBuiltinModule("node:os").homedir(), ".openclaw", ".env");
+    for (const line of fs.readFileSync(p, "utf8").split("\n")) {
+      const k = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/.exec(line);
+      if (k && k[1] === m[1] && k[2]) return k[2].replace(/^(['"])(.*)\1$/, "$2");
+    }
+  } catch {}
+  return undefined;
+}
+// --- resolveConfigRef: end ---

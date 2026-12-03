@@ -75,12 +75,21 @@ function mix(h: number, value: number): number {
 
 /** FNV-1a over one event's id and content length, folded onto `h`. */
 export function extendFingerprint(h: number, event: MemoryEvent): number {
-  const id = String(event.id);
+  return extendFingerprintParts(
+    h,
+    String(event.id),
+    typeof event.content === "string" ? event.content.length : -1,
+  );
+}
+
+/** FORK 2026-11-29: `extendFingerprint` from the two fields, for a store that keeps only those. */
+export const FNV_OFFSET_BASIS = FNV_OFFSET;
+
+export function extendFingerprintParts(h: number, id: string, length: number): number {
   let out = mix(h, id.length);
   for (let i = 0; i < id.length; i++) {
     out = mix(out, id.charCodeAt(i));
   }
-  const length = typeof event.content === "string" ? event.content.length : -1;
   out = mix(out, length & 0xffff);
   out = mix(out, length >>> 16);
   return out >>> 0;

@@ -76,6 +76,32 @@ What the Jarvis app does (code in `app/src/main/java/ai/openclaw/app/jarvis`, `u
   pack carries the same file. Pack scripts run in androidx `javascriptengine` (the WebView's sandbox) and see only
   the APK's `assets/jarvis-script/prelude.js`. Node commands: `jarvis.pack.status`, `jarvis.pack.update`,
   `jarvis.pack.run {event, data}`.
+- Verbs version 2 (2026-11-25, `JarvisVerbs.VERSION`): `notify` takes every option, `buzz` any waveform with
+  amplitudes, and `config` / `jarvis.config` stores key-values over the pack's `config.json` (`JarvisConfig.kt`),
+  which also holds the tunables that used to be constants. **Rule: classify a change before building an APK**
+  (`scripts/phone-door/apk-needed.sh`); ship a pack when possible; batch native changes into at most one APK a
+  week unless the owner asks. Details: `scripts/phone-door/README.md`.
+- Notification taps (2026-11-29, round 5): a `notify {tap}` whose target is a door path (`/zen/?card=<id>`), or a
+  full URL on a known door or the phone's relay, opens in the app's own Tinker web view, on the origin that page
+  uses, in all three states: the activity alive in the background (it loads at once), the process alive with no
+  activity (after a push wake), and a cold start. Until the door answers the path waits in `JarvisOpen.pending`
+  (10 minutes, a newer tap replaces it); a tap closes the offline PDF reader. A door address never goes to the
+  phone's browser, which has no device cookie; a URL off the door still does. Back from a card that is alone in
+  the history (a cold tap) shows the chat. Each notification's tap and buttons carry their own intent
+  identifier, so two notifications never share a `PendingIntent`. The door logs `card-open` when the card loads.
+- Location trail (2026-11-29, round 5, `jarvis/JarvisTrail.kt`): the phone takes its own fix every 10 minutes (the owner needs one at least every 15),
+  screen off included, on an exact `AlarmManager` alarm (`setExactAndAllowWhileIdle` with `USE_EXACT_ALARM`; the inexact one ran 15 to 26 minutes apart on a sleeping phone),
+  queues one line in `filesDir/trail.jsonl` (5000 lines at most) and posts the queue to the door's
+  `POST /api/trail` over the tailnet. Config key `trail.periodMs` (in the pack's `config.json`, so a content pack changes it with no install): default 600000, `0` switches it off, else kept
+  within 5 to 60 minutes. The alarm is re-armed at every process start, app open, reboot and app update.
+  Off screen the fix needs location set to **Allow all the time** (`ACCESS_BACKGROUND_LOCATION`); the app opens
+  Android's location page for it once per installed version, and without it writes one
+  `no-background-permission` line an hour. A tick costs a few seconds: a last-known fix under 2 minutes is free;
+  in deep Doze only the last-known fix is read; else a balanced fix (12 s at most), then GPS (8 s at most), then
+  the post. It holds a partial wake lock of 30 s at most and never starts the node link or the foreground
+  service. Each line carries the energy ledger's battery reading. `location.get` off screen answers with that
+  permission too, and `device.permissions` reports `locationBackground`. The permission sits in the `main`
+  manifest, so the `play` flavor declares it as well (see the Play section below).
 
 Cleartext is allowed only to the hosts in `app/src/thirdParty/res/xml/network_security_config.xml`; a door on
 a new address needs its IP there or a `*.ts.net` name. A pair link from outside the app is taken only for a door

@@ -352,34 +352,84 @@ export function recentExchange(
   } = {},
 ): string {
   try {
-    const want = o.turns ?? 4;
-    // A long turn can write megabytes of tool output after the owner's last prompt (2026-11-13: 1.9 MB in one turn,
-    // so a 256 KB tail held no prompt and the screen saw no conversation). Widen until enough prompts are in view.
-    const steps = o.maxBytes ? [o.maxBytes] : EXCHANGE_TAILS;
-    let turns: ExchangeTurn[] = [];
-    for (const bytes of steps) {
-      const { text, start } = readTailText(path, bytes);
-      turns = exchangeTurns(text);
-      if (turns.length > want || start === 0) break;
-    }
-    const last = turns[turns.length - 1];
-    if (last && !last.reply && o.skipLastAsk) {
-      const skip = stripPromptEnvelope(o.skipLastAsk).replace(/\s+/g, " ").trim();
-      if (skip && last.ask === skip) turns.pop();
-    }
-    const keep = turns.slice(-want);
-    const lines: string[] = [];
-    for (const t of keep) {
-      lines.push(`${t.who}: ${clipEnd(t.ask, o.ownerMax ?? 400)}`);
-      if (t.reply) lines.push(`agent: ${clipEnd(t.reply, o.agentMax ?? 700)}`);
-    }
-    let out = lines.join("\n");
-    const total = o.totalMax ?? 3500;
-    if (out.length > total) out = `…${out.slice(out.length - total + 1)}`;
-    return out;
+    return exchangeText(turnsBefore(path, o), o);
   } catch {
     return "";
   }
+}
+
+/**
+ * The conversation before the current prompt in the three forms the prompt seam needs, from one read of the transcript
+ * tail (2026-11-20): `text` is what the judge reads (`recentExchange`'s form), `wide` is a longer view of the same turns
+ * for the redundancy profile (redundancy.ts: more of the conversation means fewer words read as new; it is never sent
+ * anywhere), and `lastAt` is when the last of it was written, so a short go-ahead can be told from an old one.
+ * Never throws; empty when there is nothing to read.
+ */
+export function conversationBefore(
+  path: string,
+  o: { skipLastAsk?: string; maxBytes?: number } = {},
+): { text: string; wide: string; lastAt?: number } {
+  try {
+    const turns = turnsBefore(path, { ...o, turns: WIDE_TURNS });
+    const last = turns[turns.length - 1];
+    const lastAt = last ? Math.max(last.at ?? 0, last.repliedAt ?? 0) : 0;
+    return {
+      text: exchangeText(turns, {}),
+      wide: exchangeText(turns, {
+        turns: WIDE_TURNS,
+        ownerMax: 1500,
+        agentMax: 3000,
+        totalMax: 60_000,
+      }),
+      ...(lastAt > 0 ? { lastAt } : {}),
+    };
+  } catch {
+    return { text: "", wide: "" };
+  }
+}
+
+/** How many turns back the wide view of the conversation reaches. */
+const WIDE_TURNS = 30;
+
+/** The turns before the current prompt, oldest first; the tail read widens until `turns` of them are in view. */
+function turnsBefore(
+  path: string,
+  o: { turns?: number; maxBytes?: number; skipLastAsk?: string },
+): ExchangeTurn[] {
+  const want = o.turns ?? 4;
+  // A long turn can write megabytes of tool output after the owner's last prompt (2026-11-13: 1.9 MB in one turn,
+  // so a 256 KB tail held no prompt and the screen saw no conversation). Widen until enough prompts are in view.
+  // The wide view never asks for more than the judge's four turns need: it takes what that read already holds.
+  const enough = Math.min(want, 4);
+  const steps = o.maxBytes ? [o.maxBytes] : EXCHANGE_TAILS;
+  let turns: ExchangeTurn[] = [];
+  for (const bytes of steps) {
+    const { text, start } = readTailText(path, bytes);
+    turns = exchangeTurns(text);
+    if (turns.length > enough || start === 0) break;
+  }
+  const last = turns[turns.length - 1];
+  if (last && !last.reply && o.skipLastAsk) {
+    const skip = stripPromptEnvelope(o.skipLastAsk).replace(/\s+/g, " ").trim();
+    if (skip && last.ask === skip) turns.pop();
+  }
+  return turns.slice(-want);
+}
+
+/** Turns as `owner: …` / `job: …` / `agent: …` lines, each clipped, the whole cut from the front when too long. */
+function exchangeText(
+  all: readonly ExchangeTurn[],
+  o: { turns?: number; ownerMax?: number; agentMax?: number; totalMax?: number },
+): string {
+  const lines: string[] = [];
+  for (const t of all.slice(-(o.turns ?? 4))) {
+    lines.push(`${t.who}: ${clipEnd(t.ask, o.ownerMax ?? 400)}`);
+    if (t.reply) lines.push(`agent: ${clipEnd(t.reply, o.agentMax ?? 700)}`);
+  }
+  let out = lines.join("\n");
+  const total = o.totalMax ?? 3500;
+  if (out.length > total) out = `…${out.slice(out.length - total + 1)}`;
+  return out;
 }
 
 /** How far back `recentExchange` reads, step by step: 256 KB, 4 MB, 16 MB. */
@@ -389,6 +439,29 @@ interface ExchangeTurn {
   who: string;
   ask: string;
   reply: string;
+  /** When the prompt was written, and when the last thing said after it was (ms); absent on rows with no time. */
+  at?: number;
+  repliedAt?: number;
+}
+
+/** A prompt as its row carries it: a `user` row's text, or a message that arrived while a turn ran. */
+function promptOf(e: {
+  type?: string;
+  message?: { content?: unknown };
+  attachment?: { type?: string; commandMode?: string; prompt?: unknown };
+}): string | undefined {
+  if (e?.type === "user") {
+    const content = e.message?.content;
+    return isPrompt(content) ? textOf(content) : undefined;
+  }
+  // Claude Code writes a message that arrives mid-turn as a `queued_command` attachment, never as a `user` row
+  // (2026-11-14: an Allow typed while the turn ran was not read). Without it the conversation loses that message:
+  // 19 of the 178 prompts the owner typed from 11-13 to 11-20 were screened with no conversation in view.
+  const a = e?.type === "attachment" ? e.attachment : undefined;
+  if (a?.type === "queued_command" && a.commandMode === "prompt" && typeof a.prompt === "string") {
+    return a.prompt.trim() === "" ? undefined : a.prompt;
+  }
+  return undefined;
 }
 
 /** The prompts in a transcript text and the last thing said after each. Tool output is never parsed. */
@@ -396,17 +469,24 @@ function exchangeTurns(text: string): ExchangeTurn[] {
   const turns: ExchangeTurn[] = [];
   for (const line of text.split("\n")) {
     if (!line.trim() || line.includes('"tool_result"')) continue;
-    const user = line.includes('"type":"user"');
-    if (!user && !(line.includes('"type":"assistant"') && line.includes('"type":"text"'))) continue;
-    let e: { type?: string; isMeta?: boolean; message?: { content?: unknown } };
+    const asks = line.includes('"type":"user"') || line.includes('"queued_command"');
+    if (!asks && !(line.includes('"type":"assistant"') && line.includes('"type":"text"'))) continue;
+    let e: {
+      type?: string;
+      isMeta?: boolean;
+      timestamp?: string;
+      message?: { content?: unknown };
+      attachment?: { type?: string; commandMode?: string; prompt?: unknown };
+    };
     try {
       e = JSON.parse(line);
     } catch {
       continue;
     }
+    const at = e?.timestamp ? Date.parse(e.timestamp) : Number.NaN;
+    const raw = promptOf(e);
     const content = e?.message?.content;
-    if (e?.type === "user" && isPrompt(content)) {
-      const raw = textOf(content);
+    if (raw !== undefined) {
       if (isHarnessLine(e, raw)) continue;
       const ask = stripPromptEnvelope(raw).replace(/\s+/g, " ").trim();
       if (!ask) continue;
@@ -414,12 +494,17 @@ function exchangeTurns(text: string): ExchangeTurn[] {
         who: /^\s*⟦AGENT:/u.test(ask) || isAgentPrompt(raw) ? "job" : "owner",
         ask,
         reply: "",
+        ...(Number.isFinite(at) ? { at } : {}),
       });
     } else if (e?.type === "assistant" && Array.isArray(content) && turns.length > 0) {
       for (const b of content as Block[]) {
         if (b?.type !== "text" || typeof b.text !== "string") continue;
         const said = b.text.replace(FENCE_RE, " ").replace(/\s+/g, " ").trim();
-        if (said) (turns[turns.length - 1] as ExchangeTurn).reply = said;
+        if (said) {
+          const turn = turns[turns.length - 1] as ExchangeTurn;
+          turn.reply = said;
+          if (Number.isFinite(at)) turn.repliedAt = at;
+        }
       }
     }
   }
@@ -554,6 +639,56 @@ export function stepsAfter(
   } catch {
     return [];
   }
+}
+
+/**
+ * Which of these tool calls a PreToolUse hook refused, found by id however far back they sit (2026-11-22). `stepsAfter`
+ * reads the last 256 KB, so on a long turn the refusal of an early call is not in it, and the pass judge read that
+ * passed step as one that ran. From 11-17 to 11-22 that happened to 9 passed steps a hook had refused, 316 KB to 2.0 MB
+ * before the end (one image result alone was 443 KB), and one of them was judged "missed" for a sync that never ran.
+ * Reads the last 256 KB, then 4 MB, then 16 MB, and stops once every call asked for is in view: its result comes after
+ * it. Never throws.
+ */
+export function refusedCallIds(path: string, ids: readonly string[]): Set<string> {
+  const want = [...new Set(ids.filter(Boolean))];
+  const out = new Set<string>();
+  if (want.length === 0) return out;
+  for (const maxBytes of EXCHANGE_TAILS) {
+    let read: { text: string; start: number };
+    try {
+      read = readTailText(path, maxBytes);
+    } catch {
+      return out;
+    }
+    const seen = new Set<string>();
+    for (const line of read.text.split("\n")) {
+      if (!want.some((id) => line.includes(id))) continue;
+      let e: { type?: string; message?: { content?: unknown } };
+      try {
+        e = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      const content = e?.message?.content;
+      if (!Array.isArray(content)) continue;
+      for (const b of content as Block[]) {
+        if (e.type === "assistant" && b?.type === "tool_use" && b.id && want.includes(b.id)) {
+          seen.add(b.id);
+        } else if (
+          e.type === "user" &&
+          b?.type === "tool_result" &&
+          b.tool_use_id &&
+          want.includes(b.tool_use_id) &&
+          b.is_error &&
+          HOOK_REFUSED.test(resultText(b.content))
+        ) {
+          out.add(b.tool_use_id);
+        }
+      }
+    }
+    if (read.start === 0 || seen.size === want.length) break;
+  }
+  return out;
 }
 
 /** What a native run's messages say: the prompt that started it, its calls and the host of its model. */

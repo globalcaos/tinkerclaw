@@ -36,6 +36,19 @@ def marked_text(page, annot):
     return " ".join(" ".join(parts).split())
 
 
+def on_image(page, rect):
+    """The picture a marking covers (over half the marking's area), as 'W x H pt', or None."""
+    rect = fitz.Rect(rect)
+    if rect.is_empty:
+        return None
+    for info in page.get_image_info():
+        box = fitz.Rect(info["bbox"]) & rect
+        if not box.is_empty and box.get_area() > 0.5 * rect.get_area():
+            ib = fitz.Rect(info["bbox"])
+            return f"{ib.width:.0f} x {ib.height:.0f} pt"
+    return None
+
+
 def comments(path):
     out = []
     with fitz.open(path) as doc:
@@ -50,6 +63,9 @@ def comments(path):
                     quote = marked_text(page, annot)
                 elif kind in ("Ink", "Square", "Circle", "Line", "Polygon", "PolyLine"):
                     quote = " ".join(page.get_textbox(annot.rect).split())
+                img = on_image(page, annot.rect) if kind == "Highlight" else None
+                if img:
+                    quote = f"[image on page {page.number + 1}, {img}]"
                 out.append({
                     "page": page.number + 1,
                     "kind": kind,

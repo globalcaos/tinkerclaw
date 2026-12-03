@@ -22,6 +22,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createSubsystemLogger } from "openclaw/plugin-sdk/runtime-env";
+import { canStartSystemdUnit } from "./systemd-run.js";
 import type { SessionWorkerPool } from "./worker-pool.js";
 import {
   ownedUnits,
@@ -109,7 +110,8 @@ export function armAdoptionScan(pool: () => SessionWorkerPool): void {
 
 /** Run the adoption once per process; every caller shares the same result. */
 export function ensureAdoptionScan(): Promise<AdoptReport> {
-  if (!scanPool) {
+  // No systemd here (FORK 2026-12-02): no unit can have outlived the last gateway.
+  if (!scanPool || !canStartSystemdUnit()) {
     return Promise.resolve(NO_ADOPTION);
   }
   const pool = scanPool;

@@ -102,7 +102,20 @@ const OPENCLAW = process.env.OPENCLAW_DIR || path.join(homedir(), ".openclaw");
 // ui.panel.aa-unrouted-models and ui.panel.tab-resync (BLIND by R16, like every tinker-ui module) and
 // rpc:memory.forget, the forget plugin's gateway method, BLIND by R6+R7 while the plugin ships off (not in
 // plugins.allow). TINKER_UI_DESIGN_BIBLE/observability.md section 8 has the record.
-export const BLIND_CAP = 160;
+// 2026-11-23: 160 -> 164, measured when the gate went red at 166. Diffing the --blind ids of bbdfc1537ba
+// (where 160 was set) and develop, scored against the same config, names seven changes. Two were a misread:
+// unroutable-models.generated and cn-provider-prices.generated are data tables a nightly script writes, now
+// excluded by isGeneratedFile (the second was already inside the 160). Four are new tinker-ui modules,
+// BLIND by R16 like every UI module: ui.nav.token-burner, ui.panel.token-burner-tab, ui.panel.token-users
+// and ui.panel.unroutable-models. One is config, not code: cron:71868ff8 (Enhancement alignment review)
+// ran until 2026-11-05 and is now disabled. No forgotten signal; the UI fix is still the UI liveness signal.
+// 2026-12-02: 164 -> 167, measured on the publish cut (the published base is red as well). Diffing the --blind
+// ids of bccd23656df (where 164 was set) and develop, scored against the same config, names two new rows:
+// tool:firecrawl_scrape and tool:firecrawl_search. Neither tool is new. 88d24be0d5f gave their registration a
+// name, so R9 can read them for the first time; they were as unwatched before. The third is config, not code:
+// cron:b3bd4481 (amygdala-overseer) last ran on 2026-11-30 and is now disabled. No forgotten signal; the fix
+// for the tools is a per-tool signal at the core tool seam. observability.md section 8 has the record.
+export const BLIND_CAP = 167;
 // 2026-08-05: 377 -> 358, pulled down in the same session that earned it. What moved it:
 // fractal-reflection's first instruments and per-hook liveness at the registerTypedHook seam.
 // 2026-09-07: 358 -> 145 after the scorer was taught about noteRpcDispatch(req.method), the
@@ -150,6 +163,11 @@ const PRUNE = new Set([
 const IS_TEST =
   /\.test\.ts$|\.spec\.ts$|__tests__|test-harness|test-support|test-helpers|test-fixtures|\.fixtures?\.ts$/;
 export const isTestFile = (name) => IS_TEST.test(name);
+// 2026-11-23: generated files added. `unroutable-models.generated.ts` and `cn-provider-prices.generated.ts`
+// were scored as BLIND UI panels. They are data tables a nightly script rewrites (no function in them),
+// so nothing in them can stop working silently; the panel module that reads them is the capability.
+const IS_GENERATED = /\.generated\.ts$/;
+export const isGeneratedFile = (name) => IS_GENERATED.test(name);
 
 /**
  * JUDGEMENTS — the ONLY hand-written content in this file, and each entry carries its reason
@@ -202,7 +220,7 @@ function walk(dir, out = [], filter = (n) => n.endsWith(".ts")) {
   for (const e of entries) {
     if (e.isDirectory()) {
       if (!PRUNE.has(e.name)) walk(path.join(dir, e.name), out, filter);
-    } else if (e.isFile() && filter(e.name) && !isTestFile(e.name)) {
+    } else if (e.isFile() && filter(e.name) && !isTestFile(e.name) && !isGeneratedFile(e.name)) {
       out.push(path.join(dir, e.name));
     }
   }

@@ -606,7 +606,7 @@ describe("getModelUsage", () => {
   });
 });
 
-// FORK 2026-11-14 (the architect): the second Claude subscription rides in the lower half of each bar,
+// FORK 2026-11-14 (the architect): the second Claude subscription has its own line (2026-12-02),
 // and the hover names both. Shaped on the night it was asked for: the Pi on orbisvision (week
 // 50 %, Fable's own cap 67 %), gmail in reserve (week 66 %, Fable spent until Thursday).
 describe("getModelUsage with a reserve Claude account", () => {
@@ -671,7 +671,7 @@ describe("getModelUsage with a reserve Claude account", () => {
     expect(row?.tooltip).toMatch(/\ngmail · reserve\n7d: 66% \(read 23:34\)\n/);
   });
 
-  it("a reserve 5-hour window fills the top bar's lower half", () => {
+  it("a reserve 5-hour window fills the top half of its own line", () => {
     const budget = {
       ...twoAccounts,
       claudeReserve: {
@@ -684,6 +684,29 @@ describe("getModelUsage with a reserve Claude account", () => {
     };
     const row = usage("claude-code/claude-opus-5-5", budget);
     expect(row?.reserve).toMatchObject({ topPct: 40, bottomPct: 66 });
+  });
+
+  it("gives every reserve its own line and hover block (2026-12-02)", () => {
+    const first = twoAccounts.claudeReserve;
+    const row = usage("claude-code/claude-opus-5-5", {
+      ...twoAccounts,
+      claudeReserves: [
+        first,
+        {
+          label: "third",
+          limits: { seven_day: { utilization: 99, resets_at: "2026-08-01T06:00:00.000Z" } },
+        },
+      ],
+    });
+    expect(row?.tooltip).toMatch(
+      /\ngmail · reserve\n7d: 66%[^]*\nthird · reserve\n7d: 99%\nreset: /,
+    );
+    expect(row?.reserve).toMatchObject({ topPct: 66, bottomPct: 66 });
+    expect(row?.reserve?.resetIsos).toEqual([RESERVE_RESET, "2026-08-01T06:00:00.000Z"]);
+    expect(row?.reserve?.lines).toEqual([
+      { topPct: 66, bottomPct: 66 },
+      { topPct: 99, bottomPct: 99 },
+    ]);
   });
 
   it("without a known account name the top block still reads as the one in use", () => {
@@ -706,5 +729,60 @@ describe("getModelUsage with a reserve Claude account", () => {
     expect(rows[0]).not.toBe(rows[1]);
     // an instant with no countdown leaves its row as painted
     expect(refreshTooltipResets(tip, [LIVE_RESET], NOW).split("\n")[5]).toBe("reset: old");
+  });
+});
+
+// 2026-11-18 (the owner: a red cross on every model we cannot route). The shape is the live
+// report of that morning: the sign-in died on 10 November, the producer kept the last windows,
+// and both had rolled over, so Terra read as a live row for eight days.
+describe("a ChatGPT report that cannot read the account", () => {
+  const AFTER_RESETS = Date.parse("2026-11-18T08:00:00.000Z");
+  const report = (extra: Record<string, unknown>) => ({
+    chatgpt: {
+      fetchedAt: "2026-11-18T07:54:56.831Z",
+      models: {
+        "5h": { utilization_pct: 100, resets_at: "2026-11-08T22:53:06.000Z" },
+        Weekly: { utilization_pct: 17, resets_at: "2026-11-14T02:16:05.000Z" },
+      },
+      ...extra,
+    },
+  });
+  const usageOf = (budget: unknown) =>
+    getModelUsage(
+      "openai-codex",
+      "openai-codex/gpt-6-terra",
+      undefined,
+      budget,
+      null,
+      AFTER_RESETS,
+    );
+
+  it("a dead sign-in cannot serve: disconnected, with the re-login in the hover", () => {
+    const usage = usageOf(
+      report({
+        api_key_status: "error",
+        error:
+          "token expired and refresh failed: oauth refresh HTTP 401 (refresh_token_invalidated)",
+      }),
+    );
+    expect(usage?.disconnected).toBe(true);
+    expect(usage?.tooltip).toContain("refresh_token_invalidated");
+    expect(usage?.tooltip).toContain("openclaw models auth login --provider openai-codex");
+  });
+
+  it("a passing network failure keeps the last windows", () => {
+    const usage = usageOf(
+      report({ api_key_status: "error", error: "fetch failed: getaddrinfo EAI_AGAIN" }),
+    );
+    expect(usage?.disconnected).toBeUndefined();
+    expect(usage?.topPct).toBe(100);
+  });
+
+  it("a gateway that sends no reason still crosses the row", () => {
+    expect(usageOf(report({ api_key_status: "error" }))?.disconnected).toBe(true);
+  });
+
+  it("a healthy report is untouched", () => {
+    expect(usageOf(report({ api_key_status: "oauth:plus" }))?.disconnected).toBeUndefined();
   });
 });

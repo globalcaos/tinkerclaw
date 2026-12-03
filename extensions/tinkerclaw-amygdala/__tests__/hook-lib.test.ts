@@ -44,6 +44,13 @@ describe("evalFloor", () => {
     expect(off.floorActive).toBe(false);
     expect(lib.evalFloor(off, "Bash", { command: "rm -rf /home/x" })).toBeNull();
   });
+  it("steps aside when the AEGIS hook enforces the same rules, so its Allow code is not hidden", () => {
+    const both = compilePolicy({ mode: "enforce", v31Enforcing: true });
+    expect(both.floorActive).toBe(true);
+    expect(
+      lib.evalFloor(both, "Bash", { command: "cat /work/demo/secrets/credentials.env" }),
+    ).toBeNull();
+  });
   it("fails closed on a match with no endpoint at all", () => {
     const dir = tmp();
     writeFileSync(join(dir, "policy.json"), JSON.stringify(policy));

@@ -292,4 +292,22 @@ describe("sessions.usage", () => {
       }),
     );
   });
+
+  it("joins a running call with the same parameters instead of starting a second one (FORK 2026-11-28)", async () => {
+    vi.mocked(loadSessionCostSummary).mockClear();
+    const params = { ...BASE_USAGE_RANGE, startDate: "2026-03-01", endDate: "2026-03-07" };
+    const [first, second] = await Promise.all([
+      runSessionsUsage(params),
+      runSessionsUsage({ endDate: "2026-03-07", limit: 10, startDate: "2026-03-01" }),
+    ]);
+    // One call's worth of per-session work (two sessions), not two.
+    expect(vi.mocked(loadSessionCostSummary)).toHaveBeenCalledTimes(2);
+    expect(second.mock.calls[0]).toStrictEqual(first.mock.calls[0]);
+    expect(first.mock.calls[0]?.[0]).toBe(true);
+
+    // A different question is not joined.
+    vi.mocked(loadSessionCostSummary).mockClear();
+    await Promise.all([runSessionsUsage(params), runSessionsUsage({ ...params, limit: 1 })]);
+    expect(vi.mocked(loadSessionCostSummary)).toHaveBeenCalledTimes(3);
+  });
 });

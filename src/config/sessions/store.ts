@@ -19,22 +19,23 @@ import type { DeliveryContext } from "../../utils/delivery-context.types.js";
 import { getFileStatSnapshot } from "../cache-utils.js";
 import { enforceSessionDiskBudget, type SessionDiskBudgetSweepResult } from "./disk-budget.js";
 import { deriveSessionMetaPatch } from "./metadata.js";
-import {
-  externalizeSessionStoreSkillsSnapshots,
-  hydrateSessionStoreSkillsSnapshots,
-} from "./skills-snapshot-store.js";
+import { hydrateSessionStoreSkillsSnapshots } from "./skills-snapshot-store.js";
 import {
   dropSessionStoreObjectCache,
   getSerializedSessionStore,
   isSessionStoreCacheEnabled,
+  readSessionStoreCache,
   setSerializedSessionStore,
   writeSessionStoreCache,
 } from "./store-cache.js";
 import { normalizeStoreSessionKey, resolveSessionStoreEntry } from "./store-entry.js";
+import { planSessionStorePersist } from "./store-layout.js";
+import { cloneSessionEntry, measurableSessionEntry } from "./store-lazy-fields.js";
 import {
   type LoadSessionStoreOptions,
   loadSessionStore as loadSessionStoreRaw,
   normalizeSessionStore,
+  normalizeSessionStoreEntry,
 } from "./store-load.js";
 import {
   clearSessionStoreCacheForTest,
@@ -275,7 +276,7 @@ function updateSessionStoreWriteCaches(params: {
   if (isolateKey !== undefined && Object.hasOwn(params.store, isolateKey)) {
     const reachable = params.store[isolateKey];
     if (reachable) {
-      params.store[isolateKey] = structuredClone(reachable);
+      params.store[isolateKey] = cloneSessionEntry(reachable);
     }
   }
   writeSessionStoreCache({
@@ -613,23 +614,51 @@ async function saveSessionStoreUnlockedInner(
   // and usage contextWeight, cli-compaction). Stripping here would wipe a live
   // session's report on every save. Clear `deletedAt` on resume first, then
   // revisit. Pinned by store.maintenance-throttle.test.ts.
-  // FORK 2026-09-03 — externalise skills snapshots to content-addressed sidecars
-  // before serialising: 7.02 MB of a 10.32 MB sessions.json was duplicated
-  // snapshot text, and the whole file is rewritten under the lock on every
-  // update. `store` itself stays hydrated, so the in-memory object cache and
-  // every live reader are unaffected — only the bytes on disk shrink.
-  const persisted = await externalizeSessionStoreSkillsSnapshots({ storePath, store });
+  // FORK 2026-11-29 — the bytes on disk come from the layout planner (store-layout.ts): by
+  // default a small hot file, a cold file for closed chats and content-addressed sidecars for
+  // the reports and skills snapshots; with OPENCLAW_SESSION_STORE_SPLIT=0 on a single-file store,
+  // exactly the old single file (skills snapshots as field refs, see skills-snapshot-store.ts).
+  // `store` itself is never rewritten: the object cache and live readers keep their values.
+  let writtenHotJson: string | null = null;
+  const plan = await planSessionStorePersist({
+    storePath,
+    store,
+    previousHotRaw: getSerializedSessionStore(storePath),
+    writeHot: async (json) => {
+      await writeSessionStoreAtomic({ storePath, store, serialized: json, handoff });
+      writtenHotJson = json;
+    },
+  });
   endPhase("sidecars");
   // Only a `skipMaintenance` save pays for its own key count (~28-80 us at the 500-entry
   // default cap, under 1.5% of the stringify below on a 3 MB store); a maintained save
   // reuses the count maintenance already computed.
-  metrics.entries ??= Object.keys(persisted).length;
-  const json = JSON.stringify(persisted, null, 2);
-  const unchanged = getSerializedSessionStore(storePath) === json;
+  metrics.entries ??= Object.keys(store).length;
+  const json = plan.hotJson;
+  const unchanged = plan.unchanged;
   endPhase("stringify");
   if (unchanged) {
     // Writing nothing IS the save here, which is not the same as giving up.
     metrics.unchanged = true;
+    // FORK 2026-11-28: the file did not change, so a cached object that the file's current
+    // mtime and size still validate is already what a reload would give (the serialized form is
+    // byte-equal: that is what "unchanged" tested). Keep it instead of deep-cloning this store into
+    // the cache: 45% of the Pi's saves (182 of 409 in an hour) changed nothing and still paid a
+    // 12.5 MB structuredClone. A cold or stale cache is refreshed as before.
+    const fileStat = getFileStatSnapshot(storePath);
+    const stillCached =
+      isSessionStoreCacheEnabled() &&
+      fileStat !== undefined &&
+      readSessionStoreCache({
+        storePath,
+        mtimeMs: fileStat.mtimeMs,
+        sizeBytes: fileStat.sizeBytes,
+        clone: false,
+      }) !== null;
+    if (stillCached) {
+      setSerializedSessionStore(storePath, json);
+      return;
+    }
     updateSessionStoreWriteCaches({ storePath, store, serialized: json, handoff });
     return;
   }
@@ -637,9 +666,9 @@ async function saveSessionStoreUnlockedInner(
   // `store.save` reports the bytes ACTUALLY written, so the byte source is recorded in
   // one place, only once the atomic write has resolved.
   const writeOnce = async (): Promise<void> => {
-    await writeSessionStoreAtomic({ storePath, store, serialized: json, handoff });
+    await plan.write();
     endPhase("write");
-    metrics.written = json;
+    metrics.written = writtenHotJson ?? json;
   };
 
   // Windows: keep retry semantics because rename can fail while readers hold locks.
@@ -710,8 +739,30 @@ export async function updateSessionStore<T>(
     mutator,
     opts,
     () => undefined,
-    opts?.lockSite ?? "updateSessionStore",
+    opts?.lockSite ?? callerLockSite("updateSessionStore"),
   );
+}
+
+/**
+ * FORK 2026-11-28 — the `store.lock.held` site of an untagged writer: `<writer><<caller>@<file>`,
+ * read from the stack (~20 us, a few times a minute). On 2026-11-28 the Pi's sessions.json was
+ * saved 409 times in an hour and 294 of them were labelled just "updateSessionStore", which
+ * cannot say who writes; this names the caller of the exported writer. Bundle hashes are cut from
+ * the file name so the label stays bounded.
+ */
+function callerLockSite(writer: string): string {
+  const frames = new Error().stack?.split("\n") ?? [];
+  // [0] "Error", [1] this function, [2] the exported writer, [3] its caller.
+  const frame = frames[3]?.trim() ?? "";
+  const m =
+    /^at (?:async )?(?:(\S+) \()?(?:[^()]*\/)?([^/()]+?)(?:-[A-Za-z0-9_]{8})?\.[cm]?[jt]s:\d+:\d+\)?$/.exec(
+      frame,
+    );
+  if (!m) {
+    return writer;
+  }
+  const tag = `${writer}<${m[1] ?? "?"}@${m[2] ?? "?"}`.replace(/[^\x21-\x7e]/g, "?");
+  return tag.slice(0, 64);
 }
 
 /**
@@ -1076,25 +1127,68 @@ export async function updateSessionStoreEntry(params: {
   update: (entry: SessionEntry) => Promise<Partial<SessionEntry> | null>;
 }): Promise<SessionEntry | null> {
   const { storePath, sessionKey, update } = params;
-  return await withSessionStoreLockAt("updateSessionStoreEntry", storePath, async () => {
-    const store = loadSessionStore(storePath, { skipCache: true, clone: false });
-    const resolved = resolveSessionStoreEntry({ store, sessionKey });
-    const existing = resolved.existing;
-    if (!existing) {
-      return null;
+  return await withSessionStoreLockAt(
+    callerLockSite("updateSessionStoreEntry"),
+    storePath,
+    async () => {
+      const store = loadSessionStore(storePath, { skipCache: true, clone: false });
+      const resolved = resolveSessionStoreEntry({ store, sessionKey });
+      const existing = resolved.existing;
+      if (!existing) {
+        return null;
+      }
+      const patch = await update(existing);
+      if (!patch) {
+        return existing;
+      }
+      const next = mergeSessionEntry(existing, patch);
+      return await persistResolvedSessionEntry({
+        storePath,
+        store,
+        resolved,
+        next,
+      });
+    },
+  );
+}
+
+/**
+ * FORK 2026-11-29 — a write that would change nothing takes no lock and reads nothing new.
+ *
+ * MEASURED (Pi, 2026-11-28, events.sqlite): 182 of 409 saves in an hour changed nothing, and
+ * each still queued for the cross-process lock and re-read the whole store under it. Every
+ * inbound message runs `recordSessionMetaFromInbound` and then `updateLastRoute`
+ * (channels/session.ts), and for an ongoing chat both usually find nothing new.
+ *
+ * `compute` is the writer's own pure computation (no side effects, safe to run again) against
+ * a READ-ONLY borrow of the current store, the same borrow every reader trusts (the cache is
+ * validated by the hot file's mtime and size). It returns a result only when the write it would
+ * make leaves the entry equal in its persisted form; then that result is returned as if the
+ * locked write had run at the moment of the read. Anything else (a change, legacy keys to fold,
+ * an error) falls through to the locked read-modify-write, which recomputes from a fresh read.
+ * What a no-op save also did before, entry maintenance and the disk-budget sweep, waits for the
+ * next save that writes.
+ */
+export const sessionStoreWriteStats = { lockFreeNoops: 0 };
+
+function tryLockFreeNoop<T>(
+  storePath: string,
+  compute: (store: Record<string, SessionEntry>) => { result: T } | null,
+): { result: T } | null {
+  try {
+    const outcome = compute(loadSessionStore(storePath, { clone: false }));
+    if (outcome) {
+      sessionStoreWriteStats.lockFreeNoops += 1;
     }
-    const patch = await update(existing);
-    if (!patch) {
-      return existing;
-    }
-    const next = mergeSessionEntry(existing, patch);
-    return await persistResolvedSessionEntry({
-      storePath,
-      store,
-      resolved,
-      next,
-    });
-  });
+    return outcome;
+  } catch {
+    return null;
+  }
+}
+
+/** Entries equal as the store would persist them, without reading lazy fields. */
+function persistedEntryEquals(a: SessionEntry, b: SessionEntry): boolean {
+  return JSON.stringify(measurableSessionEntry(a)) === JSON.stringify(measurableSessionEntry(b));
 }
 
 export async function recordSessionMetaFromInbound(params: {
@@ -1106,6 +1200,32 @@ export async function recordSessionMetaFromInbound(params: {
 }): Promise<SessionEntry | null> {
   const { storePath, sessionKey, ctx } = params;
   const createIfMissing = params.createIfMissing ?? true;
+  const noop = tryLockFreeNoop(storePath, (store) => {
+    const resolved = resolveSessionStoreEntry({ store, sessionKey });
+    if (resolved.legacyKeys.length > 0) {
+      return null;
+    }
+    const existing = resolved.existing;
+    const patch = deriveSessionMetaPatch({
+      ctx,
+      sessionKey: resolved.normalizedKey,
+      existing,
+      groupResolution: params.groupResolution,
+    });
+    if (!patch) {
+      return { result: existing ? cloneSessionEntry(existing) : null };
+    }
+    if (!existing) {
+      return createIfMissing ? null : { result: null };
+    }
+    const next = mergeSessionEntryPreserveActivity(existing, patch);
+    return persistedEntryEquals(normalizeSessionStoreEntry(next), existing)
+      ? { result: cloneSessionEntry(next) }
+      : null;
+  });
+  if (noop) {
+    return noop.result;
+  }
   // Every object this mutator hands back (the entry, and the ctx-derived patch
   // values inside it) lives at resolved.normalizedKey: that is the one entry the
   // cache must copy.
@@ -1163,72 +1283,30 @@ export async function updateLastRoute(params: {
   groupResolution?: import("./types.js").GroupKeyResolution | null;
   createIfMissing?: boolean;
 }): Promise<SessionEntry | null> {
-  const { storePath, sessionKey, channel, to, accountId, threadId, ctx } = params;
-  const createIfMissing = params.createIfMissing ?? true;
-  return await withSessionStoreLockAt("updateLastRoute", storePath, async () => {
-    const store = loadSessionStore(storePath);
-    const resolved = resolveSessionStoreEntry({ store, sessionKey });
-    const existing = resolved.existing;
-    if (!existing && !createIfMissing) {
+  const { storePath } = params;
+  const noop = tryLockFreeNoop(storePath, (store) => {
+    const computed = computeLastRouteUpdate(store, params);
+    if (computed === null) {
+      return { result: null };
+    }
+    const { resolved, existing, next } = computed;
+    if (!existing || resolved.legacyKeys.length > 0) {
       return null;
     }
-    const explicitContext = normalizeDeliveryContext(params.deliveryContext);
-    const inlineContext = normalizeDeliveryContext({
-      channel,
-      to,
-      accountId,
-      threadId,
-    });
-    const mergedInput = mergeDeliveryContext(explicitContext, inlineContext);
-    const explicitDeliveryContext = params.deliveryContext;
-    const explicitThreadFromDeliveryContext =
-      explicitDeliveryContext != null &&
-      Object.prototype.hasOwnProperty.call(explicitDeliveryContext, "threadId")
-        ? explicitDeliveryContext.threadId
-        : undefined;
-    const explicitThreadValue =
-      explicitThreadFromDeliveryContext ??
-      (threadId != null && threadId !== "" ? threadId : undefined);
-    const explicitRouteProvided = Boolean(
-      explicitContext?.channel ||
-      explicitContext?.to ||
-      inlineContext?.channel ||
-      inlineContext?.to,
-    );
-    const clearThreadFromFallback = explicitRouteProvided && explicitThreadValue == null;
-    const fallbackContext = clearThreadFromFallback
-      ? removeThreadFromDeliveryContext(deliveryContextFromSession(existing))
-      : deliveryContextFromSession(existing);
-    const merged = mergeDeliveryContext(mergedInput, fallbackContext);
-    const normalized = normalizeSessionDeliveryFields({
-      deliveryContext: {
-        channel: merged?.channel,
-        to: merged?.to,
-        accountId: merged?.accountId,
-        threadId: merged?.threadId,
-      },
-    });
-    const metaPatch = ctx
-      ? deriveSessionMetaPatch({
-          ctx,
-          sessionKey: resolved.normalizedKey,
-          existing,
-          groupResolution: params.groupResolution,
-        })
+    return persistedEntryEquals(normalizeSessionStoreEntry(next), existing)
+      ? { result: cloneSessionEntry(next) }
       : null;
-    const basePatch: Partial<SessionEntry> = {
-      deliveryContext: normalized.deliveryContext,
-      lastChannel: normalized.lastChannel,
-      lastTo: normalized.lastTo,
-      lastAccountId: normalized.lastAccountId,
-      lastThreadId: normalized.lastThreadId,
-    };
-    // Route updates must not refresh activity timestamps; idle/daily reset
-    // evaluation relies on updatedAt from actual session turns (#49515).
-    const next = mergeSessionEntryPreserveActivity(
-      existing,
-      metaPatch ? { ...basePatch, ...metaPatch } : basePatch,
-    );
+  });
+  if (noop) {
+    return noop.result;
+  }
+  return await withSessionStoreLockAt("updateLastRoute", storePath, async () => {
+    const store = loadSessionStore(storePath);
+    const computed = computeLastRouteUpdate(store, params);
+    if (computed === null) {
+      return null;
+    }
+    const { resolved, next } = computed;
     return await persistResolvedSessionEntry({
       storePath,
       store,
@@ -1236,4 +1314,79 @@ export async function updateLastRoute(params: {
       next,
     });
   });
+}
+
+type UpdateLastRouteParams = Parameters<typeof updateLastRoute>[0];
+
+/** updateLastRoute's computation; pure. Null when there is nothing to create. */
+function computeLastRouteUpdate(
+  store: Record<string, SessionEntry>,
+  params: UpdateLastRouteParams,
+): {
+  resolved: ReturnType<typeof resolveSessionStoreEntry>;
+  existing: SessionEntry | undefined;
+  next: SessionEntry;
+} | null {
+  const { sessionKey, channel, to, accountId, threadId, ctx } = params;
+  const createIfMissing = params.createIfMissing ?? true;
+  const resolved = resolveSessionStoreEntry({ store, sessionKey });
+  const existing = resolved.existing;
+  if (!existing && !createIfMissing) {
+    return null;
+  }
+  const explicitContext = normalizeDeliveryContext(params.deliveryContext);
+  const inlineContext = normalizeDeliveryContext({
+    channel,
+    to,
+    accountId,
+    threadId,
+  });
+  const mergedInput = mergeDeliveryContext(explicitContext, inlineContext);
+  const explicitDeliveryContext = params.deliveryContext;
+  const explicitThreadFromDeliveryContext =
+    explicitDeliveryContext != null &&
+    Object.prototype.hasOwnProperty.call(explicitDeliveryContext, "threadId")
+      ? explicitDeliveryContext.threadId
+      : undefined;
+  const explicitThreadValue =
+    explicitThreadFromDeliveryContext ??
+    (threadId != null && threadId !== "" ? threadId : undefined);
+  const explicitRouteProvided = Boolean(
+    explicitContext?.channel || explicitContext?.to || inlineContext?.channel || inlineContext?.to,
+  );
+  const clearThreadFromFallback = explicitRouteProvided && explicitThreadValue == null;
+  const fallbackContext = clearThreadFromFallback
+    ? removeThreadFromDeliveryContext(deliveryContextFromSession(existing))
+    : deliveryContextFromSession(existing);
+  const merged = mergeDeliveryContext(mergedInput, fallbackContext);
+  const normalized = normalizeSessionDeliveryFields({
+    deliveryContext: {
+      channel: merged?.channel,
+      to: merged?.to,
+      accountId: merged?.accountId,
+      threadId: merged?.threadId,
+    },
+  });
+  const metaPatch = ctx
+    ? deriveSessionMetaPatch({
+        ctx,
+        sessionKey: resolved.normalizedKey,
+        existing,
+        groupResolution: params.groupResolution,
+      })
+    : null;
+  const basePatch: Partial<SessionEntry> = {
+    deliveryContext: normalized.deliveryContext,
+    lastChannel: normalized.lastChannel,
+    lastTo: normalized.lastTo,
+    lastAccountId: normalized.lastAccountId,
+    lastThreadId: normalized.lastThreadId,
+  };
+  // Route updates must not refresh activity timestamps; idle/daily reset
+  // evaluation relies on updatedAt from actual session turns (#49515).
+  const next = mergeSessionEntryPreserveActivity(
+    existing,
+    metaPatch ? { ...basePatch, ...metaPatch } : basePatch,
+  );
+  return { resolved, existing, next };
 }

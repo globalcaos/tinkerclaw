@@ -220,6 +220,21 @@ describe("SeenSessions survives a restart when given a file", () => {
     expect(new SeenSessions(file).get("tab-1")?.sessionId).toBe("fork-1");
   });
 
+  it("a new Claude session for the tab keeps the old transcript as an earlier one, so a rewind can reach it (2026-11-28)", () => {
+    const d = tmp();
+    const t1 = join(d, "s1.jsonl");
+    const t2 = join(d, "s2.jsonl");
+    writeFileSync(t1, "{}\n");
+    writeFileSync(t2, "{}\n");
+    const seen = new SeenSessions(join(d, "seen.json"));
+    seen.note("tab-1", { session_id: "s1", transcript_path: t1 }, 1);
+    seen.note("tab-1", { session_id: "s2", transcript_path: t2 }, 2);
+    seen.note("tab-1", { session_id: "s2", transcript_path: t2 }, 3);
+    expect(new SeenSessions(join(d, "seen.json")).get("tab-1")?.earlier).toEqual([t1]);
+    const map = new BridgeSessionMap({ mapFile: join(d, "missing-map.json"), seen });
+    expect(map.earlierTranscriptsFor("tab-1")).toEqual([t1]);
+  });
+
   it("a missing or broken file starts empty, and with no file nothing is written", () => {
     const d = tmp();
     const file = join(d, "seen.json");

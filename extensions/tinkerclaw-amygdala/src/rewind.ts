@@ -356,6 +356,25 @@ export class RewindRegistry {
     return undefined;
   }
 
+  /**
+   * FORK 2026-11-28: transcript paths this tab's rewinds touched (each fork and the session it replaced), newest first.
+   * A rewind to an old prompt searches them when the bridge map has already forgotten those sessions.
+   */
+  transcriptsFor(sessionKey: string): string[] {
+    const out: string[] = [];
+    for (let i = this.records.length - 1; i >= 0; i--) {
+      const r = this.records[i];
+      if (r.sessionKey !== sessionKey) continue;
+      if (r.forkPath) {
+        out.push(r.forkPath);
+        if (r.originalSessionId && !r.originalSessionId.startsWith(REWOUND_ALL_PREFIX)) {
+          out.push(join(dirname(r.forkPath), `${r.originalSessionId}.jsonl`));
+        }
+      }
+    }
+    return out.filter((p, i, all) => all.indexOf(p) === i);
+  }
+
   /** Turns of this tab whose exchange is currently rewound (not undone). */
   rewoundTurns(sessionKey: string): Set<string> {
     return new Set(
@@ -460,7 +479,7 @@ export function rewindTurn(o: {
   // FORK 2026-11-13: a named prompt the current session does not hold may sit in an earlier session of this tab.
   if (o.fromPrompt) {
     if (!path || !holdsPrompt(path, o.fromPrompt, o.fromPromptAt)) {
-      const earlier = earlierFork(map, o.sessionKey, o.fromPrompt, o.fromPromptAt);
+      const earlier = earlierFork(map, o.registry, o.sessionKey, o.fromPrompt, o.fromPromptAt);
       if (earlier)
         return finishFork(map, o, capability, earlier, map.currentSessionId(o.sessionKey) ?? "");
     }
@@ -514,11 +533,17 @@ function holdsPrompt(path: string, words: string, at?: number): boolean {
 /** The newest earlier session of the tab that holds the named prompt, cut before it; null when none does. */
 function earlierFork(
   map: SessionMap,
+  registry: RewindRegistry,
   sessionKey: string,
   words: string,
   at?: number,
 ): ForkResult | null {
-  for (const p of map.earlierTranscriptsFor?.(sessionKey) ?? []) {
+  const current = map.transcriptPathFor(sessionKey);
+  const candidates = [
+    ...(map.earlierTranscriptsFor?.(sessionKey) ?? []),
+    ...registry.transcriptsFor(sessionKey),
+  ].filter((p, i, all) => p !== current && all.indexOf(p) === i && existsSync(p));
+  for (const p of candidates) {
     const f = forkTruncatedTranscript(p, {
       fromPrompt: words,
       ...(at !== undefined ? { fromPromptAt: at } : {}),

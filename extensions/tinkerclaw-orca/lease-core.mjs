@@ -168,8 +168,10 @@ function withLeaseLock(file, fn) {
       if (!err || err.code !== "EEXIST") throw err;
       // Lock is held. Reclaim it if stale (holder crashed mid-section).
       try {
-        const ts = Number(fs.readFileSync(lock, "utf8"));
-        if (!Number.isFinite(ts) || Date.now() - ts > LOCK_TTL_MS) {
+        // The age is the file's own time, never its text: the holder creates the lock and writes the
+        // text in two steps, and an empty text read between them counted as a lock from 1970, so a
+        // waiter removed a live lock and two acquirers stole the same lease (2026-12-02).
+        if (Date.now() - fs.statSync(lock).mtimeMs > LOCK_TTL_MS) {
           fs.rmSync(lock, { force: true });
           continue;
         }

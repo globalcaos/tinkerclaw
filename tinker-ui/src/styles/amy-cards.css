@@ -51,6 +51,9 @@
 .amy-allow-icon,.amy-q-icon{flex:none;font-size:15px;line-height:1}
 .amy-allow-row .amy-btn{flex:none}
 .amy-allow-row .amy-btn[disabled]{opacity:.7;cursor:default}
+/* FORK 2026-11-24: a hook's row the reply never asked for (renderAllowBar `replyAsked` false): grey, still pressable. */
+.amy-allow-quiet .amy-allow-what{color:var(--muted)}
+.amy-allow-note{flex:none;font-size:12px;font-style:italic;color:var(--muted)}
 /* FORK 2026-11-03: a hold is one question with its two answers, the hand as the mark. */
 .amy-card.amy-q{display:flex;align-items:center;gap:8px;padding:7px 11px;width:auto;max-width:560px}
 .amy-q-text{flex:1 1 auto;font-size:13px;line-height:1.35;min-width:0;overflow-wrap:anywhere}

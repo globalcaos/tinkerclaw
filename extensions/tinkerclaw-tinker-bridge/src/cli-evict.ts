@@ -22,6 +22,8 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { ownerWords } from "openclaw/plugin-sdk/fork-prompt-envelope";
+// P11's one chars→tokens estimate, ceil(chars / 3.5); canonical-derivations.md caps its copies.
+import { estimateTokens } from "openclaw/plugin-sdk/fork-telemetry";
 
 /** Same cap rewind uses (tinkerclaw-amygdala rewind.ts): past it the file is not parsed in the gateway. */
 export const MAX_EVICT_BYTES = 256 * 1024 * 1024;
@@ -30,11 +32,6 @@ const OWNER_WORDS_MAX_CHARS = 6_000;
 const OWNER_PROMPT_MAX_CHARS = 600;
 const EXACT_STRINGS_MAX = 40;
 const EXACT_STRINGS_MAX_CHARS = 3_000;
-
-/** The ladder EVICT already uses on the embedded lane (P11): ceil(chars / 3.5), an estimate. */
-function estimateTokens(chars: number): number {
-  return Math.ceil(chars / 3.5);
-}
 
 type Block = Record<string, unknown>;
 type Entry = Record<string, unknown> & {

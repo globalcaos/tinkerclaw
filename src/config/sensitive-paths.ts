@@ -30,6 +30,9 @@ const SENSITIVE_PATTERNS = [
   /encrypt.?key/i,
   /private.?key/i,
   /serviceaccount(?:ref)?$/i,
+  // 2026-11-21: `openclaw config get env` printed a live claude.ai session key in clear (env.*_SESSION_KEY matched
+  // no pattern above). The underscore keeps camelCase `sessionKey` routing fields readable.
+  /session_key$/i,
 ];
 
 function isWhitelistedSensitivePath(path: string): boolean {

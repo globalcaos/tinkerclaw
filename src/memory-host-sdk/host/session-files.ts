@@ -1,4 +1,3 @@
-import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { stripInternalRuntimeContext } from "../../agents/internal-runtime-context.js";
@@ -12,6 +11,7 @@ import {
   isUsageCountedSessionTranscriptFileName,
 } from "../../config/sessions/artifacts.js";
 import { resolveSessionTranscriptsDirForAgent } from "../../config/sessions/paths.js";
+import { readSessionStoreReadOnly } from "../../config/sessions/store-read.js";
 import { isExecCompletionEvent } from "../../infra/heartbeat-events-filter.js";
 import { redactSensitiveText } from "../../logging/redact.js";
 import { hasInterSessionUserProvenance } from "../../sessions/input-provenance.js";
@@ -193,18 +193,13 @@ export function loadSessionTranscriptClassificationForSessionsDir(
   };
 }
 
+// FORK 2026-11-29: through the store's read-only reader, which also returns the entries kept in
+// the split store's cold file (config/sessions/store-layout.ts). A plain parse of sessions.json
+// misses closed chats, so their dreaming and cron transcripts would read as ordinary chats.
 function readSessionTranscriptClassificationStore(
   storePath: string,
 ): Record<string, SessionTranscriptStoreEntry> {
-  try {
-    const parsed = JSON.parse(fsSync.readFileSync(storePath, "utf-8")) as unknown;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return {};
-    }
-    return parsed as Record<string, SessionTranscriptStoreEntry>;
-  } catch {
-    return {};
-  }
+  return readSessionStoreReadOnly(storePath) as Record<string, SessionTranscriptStoreEntry>;
 }
 
 export function loadDreamingNarrativeTranscriptPathSetForAgent(

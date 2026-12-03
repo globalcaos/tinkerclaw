@@ -328,6 +328,9 @@ describe("session store lock (Promise chain mutex)", () => {
       [key]: { sessionId: "s-noop", updatedAt: Date.now() },
     });
 
+    // FORK 2026-11-29: the first save of a single-file store converts it to the split layout
+    // (store-layout.ts); every no-op save after that writes nothing.
+    await updateSessionStore(storePath, async () => {}, { skipMaintenance: true });
     const writeSpy = vi.spyOn(jsonFiles, "writeTextAtomic");
     await updateSessionStore(
       storePath,

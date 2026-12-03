@@ -48,5 +48,58 @@
         <receiver
             android:name="ai.openclaw.app.update.AppUpdateReceiver"
             android:exported="false" />
+        <!-- 2026-11-23: side-key voice recorder. "Jarvis Rec" toggles a recording and closes at once;
+             Good Lock RegiStar opens it on a side-key hold, also with the phone locked. -->
+        <activity
+            android:name="ai.openclaw.app.jarvis.JarvisSideRecActivity"
+            android:exported="true"
+            android:label="Jarvis Rec"
+            android:icon="@mipmap/ic_launcher"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:showWhenLocked="true"
+            android:turnScreenOn="true"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:launchMode="singleInstance"
+            android:resizeableActivity="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <!-- 2026-11-24 v2: the recorder screen (timer, level, Pause, Stop), over the lock screen;
+             opened by every side-key start and by the notification. Folded, it goes to the cover display. -->
+        <activity
+            android:name="ai.openclaw.app.jarvis.JarvisSideRecScreen"
+            android:exported="false"
+            android:label="Jarvis Rec"
+            android:theme="@android:style/Theme.Material.NoActionBar"
+            android:showWhenLocked="true"
+            android:turnScreenOn="true"
+            android:excludeFromRecents="true"
+            android:taskAffinity="ai.openclaw.app.siderec"
+            android:launchMode="singleTask"
+            android:resizeableActivity="true"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|density" />
+        <!-- The same recorder as a cover-screen widget (Samsung sub_screen), time + Pause + Stop. -->
+        <receiver
+            android:name="ai.openclaw.app.jarvis.JarvisSideRecCoverWidget"
+            android:exported="true"
+            android:label="Jarvis Rec">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/cover_side_rec_info" />
+            <meta-data
+                android:name="com.samsung.android.appwidget.provider"
+                android:resource="@xml/cover_side_rec_samsung" />
+        </receiver>
+        <service
+            android:name="ai.openclaw.app.jarvis.JarvisSideRecService"
+            android:exported="false"
+            android:foregroundServiceType="microphone" />
     </application>
 </manifest>

@@ -88,7 +88,9 @@ function resolveToken() {
     const cfg = JSON.parse(
       fs.readFileSync(path.join(os.homedir(), ".openclaw", "openclaw.json"), "utf8"),
     );
-    return cfg?.gateway?.auth?.token ?? cfg?.gateway?.controlUi?.auth?.token ?? null;
+    return (
+      resolveConfigRef(cfg?.gateway?.auth?.token ?? cfg?.gateway?.controlUi?.auth?.token) ?? null
+    );
   } catch {
     return null;
   }
@@ -308,3 +310,24 @@ async function historyFallback(sentAt, why, runId = null) {
 
 ws.on("error", (e) => finish(1, { error: `ws: ${String(e?.message ?? e)}` }));
 setTimeout(() => finish(1, { error: "hard timeout" }), WAIT_MS + 15000);
+
+// Secret Keeper (2026-11-28): openclaw.json may hold "${NAME}" instead of the gateway token; resolved like the
+// gateway does (process env, then ~/.openclaw/.env). Canonical copy: ~/src/tinkerclaw/scripts/lib/config-ref.mjs
+// --- resolveConfigRef: begin (keep identical in every copy) ---
+function resolveConfigRef(v) {
+  const m = typeof v === "string" ? /^\$\{([A-Z_][A-Z0-9_]*)\}$/.exec(v) : null;
+  if (!m) return v;
+  if (process.env[m[1]]) return process.env[m[1]];
+  try {
+    const fs = process.getBuiltinModule("node:fs");
+    const p = process
+      .getBuiltinModule("node:path")
+      .join(process.getBuiltinModule("node:os").homedir(), ".openclaw", ".env");
+    for (const line of fs.readFileSync(p, "utf8").split("\n")) {
+      const k = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/.exec(line);
+      if (k && k[1] === m[1] && k[2]) return k[2].replace(/^(['"])(.*)\1$/, "$2");
+    }
+  } catch {}
+  return undefined;
+}
+// --- resolveConfigRef: end ---

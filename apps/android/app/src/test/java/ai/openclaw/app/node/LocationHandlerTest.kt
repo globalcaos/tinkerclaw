@@ -47,6 +47,29 @@ class LocationHandlerTest : NodeHandlerRobolectricTest() {
 
       assertFalse(result.ok)
       assertEquals("LOCATION_BACKGROUND_UNAVAILABLE", result.error?.code)
+      assertEquals(
+        "LOCATION_BACKGROUND_UNAVAILABLE: off screen, location needs the permission set to Allow all the time",
+        result.error?.message,
+      )
+
+      // 2026-11-29 (round 5): with "Allow all the time" the Pi gets a fix while the app is off screen.
+      val allowed =
+        LocationHandler.forTesting(
+          appContext = appContext(),
+          dataSource =
+            FakeLocationDataSource(
+              fineGranted = true,
+              coarseGranted = true,
+              backgroundGranted = true,
+              payload = LocationCaptureManager.Payload("""{"ok":true}"""),
+            ),
+          isForeground = { false },
+        )
+
+      val answered = allowed.handleLocationGet(null)
+
+      assertTrue(answered.ok)
+      assertEquals("""{"ok":true}""", answered.payloadJson)
     }
 
   @Test
@@ -162,6 +185,7 @@ class LocationHandlerTest : NodeHandlerRobolectricTest() {
 private class FakeLocationDataSource(
   private val fineGranted: Boolean,
   private val coarseGranted: Boolean,
+  private val backgroundGranted: Boolean = false,
   private val payload: LocationCaptureManager.Payload? = null,
   private val failure: Throwable? = null,
   private val timeout: Boolean = false,
@@ -174,6 +198,8 @@ private class FakeLocationDataSource(
   override fun hasFinePermission(context: Context): Boolean = fineGranted
 
   override fun hasCoarsePermission(context: Context): Boolean = coarseGranted
+
+  override fun hasBackgroundPermission(context: Context): Boolean = backgroundGranted
 
   override suspend fun fetchLocation(
     desiredProviders: List<String>,

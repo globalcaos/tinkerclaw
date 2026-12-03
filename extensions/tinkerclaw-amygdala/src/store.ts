@@ -1055,6 +1055,21 @@ export class AmygdalaStore {
     });
   }
 
+  /**
+   * FORK 2026-11-28: per question, the verdicts with ts >= `sinceTs` that were not skipped. What
+   * `queryVerdicts({ questionId, sinceTs }).filter((v) => !v.skipped).length` gave for each question, in one read
+   * through v_ts: the per-question form walked every verdict a question ever had (v_q cannot range on ts without a
+   * version) and parsed each row, about 1 s of the event loop per feed on the Pi.
+   */
+  verdictCountsByQuestionSince(sinceTs: number): Map<string, number> {
+    const rows = this.db
+      .prepare(
+        "SELECT question_id AS q, COUNT(*) AS n FROM verdicts WHERE ts >= ? AND skipped IS NULL GROUP BY question_id",
+      )
+      .all(sinceTs) as Row[];
+    return new Map(rows.map((r): [string, number] => [String(r.q), r.n as number]));
+  }
+
   /** Sums over verdicts with ts in [fromTs, toTs). `calls` = reached Jev (not skipped, not a cache hit). */
   verdictSpend(fromTs: number, toTs: number): VerdictSpend {
     const r = this.db

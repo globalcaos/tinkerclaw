@@ -1,5 +1,6 @@
 ---
 name: human-voice
+version: 1.0.0
 description: >
   Write like a clear, natural person in English, Spanish (Spain) and Catalan, for anything a human
   will read. Use it BEFORE drafting or sending any email, WhatsApp/Teams message, reply or post to
@@ -21,23 +22,48 @@ metadata:
       security: "Local only, standard library only. voicecheck.py reads the draft and the optional thread and profile files you pass it. selfaudit.py reads local session transcripts and an optional baseline you point it at, read-only. Nothing is sent anywhere. A voice profile is personal data: keep it outside this folder."
 ---
 
-# Human voice
+# Human Voice
 
-**What this is for.** Making text a person reads, from the agent or in the owner's name, sound like
-someone wrote it for them, in EN, ES or CA. **How it was derived.** 2026-09-24: the owner called two
-WhatsApp posts "very AI-ish" that a vocabulary detector had scored 0/100 "human". The problem was
-genre, not words. First wave: Wikipedia _Signs of AI writing_, Russell et al. ACL 2025, Kobak
-2024–25, Reinhart PNAS 2025, The Economist Jul 2026, Fundéu/RAE, the UPF 2026 Catalan study, Rogers &
-Lasky-Fink, Gopen & Swan, McCulloch, and the owner's own message archive. 2026-09-25, on the owner's
-push ("gather what humans are very good at catching… the rest of the population will catch up"), a
-second wave was added. It covered what real readers catch: a measured corpus of 291k words of AI
-video narration, ~6,200 HN comments, Reddit, Graphite's 100k-article study (Sep 2026), StoryScope,
-and Spanish/Catalan forums. It also re-measured the agent's own replies against the owner's
-messages. Sources: `references/research/`. **What would change it.** Tells have a half-life of
-months (only 45% overlap between consecutive GPT versions). Twice a year, and after every model
-upgrade, re-run the briefs and `scripts/selfaudit.py`. When the owner corrects a draft, add it to the
-matching reference (dated) and, if mechanical, to `scripts/lexicon.json` (general rules) or to the
-owner's voice profile (their personal corrections). Then run `scripts/selftest.py`.
+> One of dozens of skills and plugins in **[TinkerClaw](https://github.com/globalcaos/tinkerclaw)** — a self-improving OpenClaw fork that's been running 24/7 for months.
+
+Your reader knew by the second line.
+
+Nobody told them a machine wrote it. The message was tidy, warm and polite, and nothing in it could only have come from you.
+
+Every list you can find bans "delve", and readers moved on long ago. What gives a text away now is three bold bullets in a two-line chat, sentences that all run to the same length, and a friendly offer of more help at the end. Human Voice teaches your agent to write the email, the reply or the post the way you would say it across a table, in English, Spanish and Catalan. Before anything leaves, a small checker on your own machine reads the draft, next to the other person's last messages if you give it them, and names the lines a reader would stop at.
+
+It is no trick for getting past AI detectors. A text with something true in it rarely needs one.
+
+**Part of [TinkerClaw](https://github.com/globalcaos/tinkerclaw)** — real-time token tracking, self-improving crons, persistent cognitive memory. This is one piece of that stack; the repo has dozens more.
+
+👉 **https://github.com/globalcaos/tinkerclaw**
+
+_Clone it. Fork it. Break it. Make it yours._
+
+## What this is for
+
+Making text a person reads, from the agent or in the owner's name, sound like someone wrote it for
+them, in English, Spanish (Spain) or Catalan.
+
+**How it was derived.** In September 2026 two group posts read as machine-written to their owner,
+although a vocabulary detector had scored them 0/100. The problem was genre, not words. First wave of
+sources: Wikipedia _Signs of AI writing_, Russell et al. ACL 2025, Kobak 2024–25, Reinhart PNAS 2025,
+The Economist Jul 2026, Fundéu/RAE, the UPF 2026 Catalan study, Rogers & Lasky-Fink, Gopen & Swan,
+McCulloch, and one person's own message archive. A second wave covered what real readers catch: a
+measured corpus of 291k words of AI video narration, ~6,200 HN comments, Reddit, Graphite's
+100k-article study (Sep 2026), StoryScope, and Spanish and Catalan forums. It also measured the
+agent's own replies against a person's messages.
+
+The full research reports, with every URL, are in the repo:
+[skills/human-voice/references/research](https://github.com/globalcaos/tinkerclaw/tree/main/skills/human-voice/references/research).
+They are about 480 KB, so the ClawHub package leaves them out; where a card says `research/…`, it means
+that folder.
+
+**What would change it.** Tells have a half-life of months (only 45% overlap between consecutive GPT
+versions). Twice a year, and after every model upgrade, re-run the briefs and `scripts/selfaudit.py`.
+When the owner corrects a draft, add it to the matching reference (dated) and, if mechanical, to
+`scripts/lexicon.json` (general rules) or to the owner's voice profile (their personal corrections).
+Then run `scripts/selftest.py`.
 
 ## The one idea
 
@@ -137,12 +163,11 @@ humanity, and the writing gets worse.
 A voice profile is the owner's measured writing habits plus their own corrections. It is optional
 and personal: the skill ships only a neutral template (`profiles/example.json` and
 `profiles/example.md`). To set one up, copy both files **outside this folder** (they are personal
-data), fill them from the `voice` brief in `references/research/briefs.md`, and set
+data), fill them with the brief in `profiles/voice-brief.md`, and set
 `HUMAN_VOICE_PROFILE` to the JSON. Its `notes` key names the prose fingerprint next to it.
 
 **The fingerprint gives defaults, not rules.** It is measured over thousands of messages to
-everyone, so it averages away the thing that matters most: who this one is for ("you don't
-necessarily know the intended tone, familiarity or feeling of the message", the owner, 2026-09-24).
+everyone, so it averages away the thing that matters most: who this one is for.
 **The thread comes first.** How the owner already writes to this person, and how they write back,
 beats any average. A condolence, a complaint or a message to family will break every number in the
 profile, and it should. Use the numbers only where the thread says nothing.
@@ -181,11 +206,12 @@ Each has a matching command-line flag; run a script with `--help` for the list.
 
 - `scripts/voicecheck.py` + `scripts/lexicon.json`: the checker; add general rules to the lexicon,
   not the code, and one writer's rules to their profile, not the lexicon.
-- `scripts/selftest.py`: 20 controls (machine texts must fail, human texts must pass, per language,
+- `scripts/selftest.py`: 21 controls (machine texts must fail, human texts must pass, per language,
   plus thread match/mismatch and the example voice profile). **Run after any lexicon edit.**
 - `scripts/selfaudit.py`: the agent's own last N days of replies against a human baseline, per
   million words. Run after a model upgrade and update `references/claudeisms.md`.
 - `profiles/example.json`, `profiles/example.md`: the voice-profile template (made-up values).
+  `profiles/voice-brief.md`: how to measure a real one.
 - Corpus check, 2026-09-25, on one deployment: of 400 of the owner's own messages, 8.5% flagged, all
   by the dash and bold rules and mostly lines the agent drafted for them; none by the new rules. Of
   400 agent messages sent from the owner's account (marked 🤖), 78% flagged. Of 400 of the agent's
@@ -195,14 +221,24 @@ Each has a matching command-line flag; run a script with `--help` for the list.
   reading tone, familiarity and feeling off the thread.
 - `references/tells-en.md`, `tells-es.md`, `tells-ca.md`: per-language cards (read the one you write in).
 - `references/registers.md`: channel shapes, checklists, bad/good pairs.
-- `references/research/`: the full reports with URLs (first wave: en, es, ca, craft; second wave:
-  video, social, studies, esca) and the briefs that produced them (`briefs.md`).
+- `references/research/` (in the repo, not in the ClawHub package): the full reports with URLs (first
+  wave: en, es, ca, craft; second wave: video, social, studies, esca) and the briefs that produced
+  them (`briefs.md`).
 
 ## Maintenance
 
-Twice a year, and after every model upgrade: re-run the briefs in `references/research/briefs.md`
-as parallel research subagents (write reports under your agent workspace, not `/tmp`, which a
+Twice a year, and after every model upgrade: re-run the briefs in the repo's
+`references/research/briefs.md` as parallel research subagents (write reports under your agent workspace, not `/tmp`, which a
 reboot wipes), diff the new tells against `lexicon.json`, keep what has a source, then run
-`selftest.py`, the corpus check and `selfaudit.py`. Refresh the owner's fingerprint with the `voice`
-brief. It reads only their local archive, and the result goes to their private profile, never into
+`selftest.py`, the corpus check and `selfaudit.py`. Refresh the owner's fingerprint with
+`profiles/voice-brief.md`. It reads only their local archive, and the result goes to their private profile, never into
 this folder.
+
+## Pairs Well With
+
+- [jarvis-voice](https://clawhub.ai/globalcaos/jarvis-voice) — the same agent, out loud
+- [outlook-hack](https://clawhub.ai/globalcaos/outlook-hack) — puts the text into an Outlook draft and cannot send it
+
+## Changelog
+
+- 1.0.0 — First release on ClawHub. The research reports stay in the repo; the package carries the rules, the language cards, the checker and its tests.

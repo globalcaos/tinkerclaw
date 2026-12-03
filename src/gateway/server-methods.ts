@@ -5,12 +5,18 @@ import { forkPrefrontalStateHandlers } from "../fork/prefrontal-state-rpc.js";
 import { forkReasoningHandlers } from "../fork/reasoning-runtime.js";
 import { forkSkillHandlers } from "../fork/skill-rpc.js";
 import { forkSubagentsHandlers } from "../fork/subagents-rpc.js";
+import {
+  beginMainThreadScope,
+  endMainThreadScope,
+  runSyncSection,
+} from "../infra/main-thread-scope.js";
 import { withPluginRuntimeGatewayRequestScope } from "../plugins/runtime/gateway-request-scope.js";
 import { formatControlPlaneActor, resolveControlPlaneActor } from "./control-plane-audit.js";
 import { consumeControlPlaneWriteBudget } from "./control-plane-rate-limit.js";
 import { ADMIN_SCOPE, authorizeOperatorScopesForMethod } from "./method-scopes.js";
 import { ErrorCodes, errorShape } from "./protocol/index.js";
 import { isRoleAuthorizedForMethod, parseGatewayRole } from "./role-policy.js";
+import { getRpcAdmission } from "./rpc-admission.js";
 import {
   noteRpcDispatch,
   noteRpcHandlerDuration,
@@ -46,6 +52,7 @@ import { gatewayDrainHandlers } from "./server-methods/gateway-drain.js";
 import { gatewayProbesHandlers } from "./server-methods/gateway-probes.js";
 import { healthHandlers } from "./server-methods/health.js";
 import { jevHandlers } from "./server-methods/jev.js";
+import { keeperHandlers } from "./server-methods/keeper.js";
 import { logsHandlers } from "./server-methods/logs.js";
 import { modelsAuthStatusHandlers } from "./server-methods/models-auth-status.js";
 import { modelsHandlers } from "./server-methods/models.js";
@@ -112,6 +119,7 @@ export const coreGatewayHandlers: GatewayRequestHandlers = {
   ...voicewakeRoutingHandlers,
   ...healthHandlers,
   ...briefingHandlers,
+  ...keeperHandlers,
   ...jevHandlers,
   // FORK 2026-10-09: fractal.gate / fractal.ledger — Fractal v2 trigger gate and run ledger (charter C1/C3).
   ...fractalHandlers,
@@ -277,13 +285,36 @@ export async function handleGatewayRequest(
   // its handler". Firing after `await` would silently undercount every method that throws, which
   // is precisely the population worth seeing.
   noteRpcDispatch(req.method);
+  // FORK 2026-11-29: heavy reads wait for a slot of their class, and an equal call already waiting
+  // answers this one (rpc-admission.ts). Cheap methods get no ticket and run as before.
+  const ticket = getRpcAdmission()?.admit({
+    method: req.method,
+    params: req.params,
+    client,
+    isWebchatConnect: isWebchatConnect(client?.connect),
+    respond,
+  });
+  if (ticket?.kind === "joined") {
+    context.logGateway?.info?.(`[rpc-admission] ${req.method} answered by an equal waiting call`);
+    await ticket.done;
+    return;
+  }
+  if (ticket?.waited) {
+    const waitStartedMs = Date.now();
+    await ticket.ready;
+    const waitedMs = Date.now() - waitStartedMs;
+    if (waitedMs >= 1000) {
+      context.logGateway?.info?.(`[rpc-admission] ${req.method} waited ${waitedMs} ms for a slot`);
+    }
+  }
+  const answer = ticket?.respond ?? respond;
   const invokeHandler = () =>
     handler({
       req,
       params: (req.params ?? {}) as Record<string, unknown>,
       client,
       isWebchatConnect,
-      respond,
+      respond: answer,
       context,
     });
   // FORK 2026-09-25 (logging.md §4.2) — the handler is TIMED at the same chokepoint, which is the
@@ -294,16 +325,25 @@ export async function handleGatewayRequest(
   // documented never to throw (§7.5) — so a handler's error propagates exactly as before.
   const handlerStartedMs = Date.now();
   let completed = false;
+  // FORK 2026-11-28: named for the stall watchdog (src/infra/main-thread-scope.ts).
+  const threadScope = beginMainThreadScope("rpc", req.method);
+  let thrown: unknown;
   try {
     // All handlers run inside a request scope so that plugin runtime
     // subagent methods (e.g. context engine tools spawning sub-agents
     // during tool execution) can dispatch back into the gateway.
-    await withPluginRuntimeGatewayRequestScope(
-      { context, client, isWebchatConnect },
-      invokeHandler,
+    await withPluginRuntimeGatewayRequestScope({ context, client, isWebchatConnect }, () =>
+      ticket
+        ? ticket.runInSlot(() => runSyncSection("rpc", req.method, invokeHandler))
+        : runSyncSection("rpc", req.method, invokeHandler),
     );
     completed = true;
+  } catch (err) {
+    thrown = err;
+    throw err;
   } finally {
+    ticket?.release(thrown);
+    endMainThreadScope(threadScope);
     noteRpcHandlerDuration(req.method, Date.now() - handlerStartedMs, !completed);
   }
 }

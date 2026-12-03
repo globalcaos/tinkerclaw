@@ -54,6 +54,9 @@ const SESSION_D = "agent:main:tinker:mockd";
 // Session E (2026-10-03, a peer's review): every answer opens with narration the splitter folds into a
 // closed "▸ Commentary" whose body is stamped with the row's data-oc-id.
 const SESSION_E = "agent:main:tinker:mocke";
+// Session F (2026-12-01, e2e/voice-scroll): every answer opens with a spoken purple line and holds paragraphs and a
+// list, so the voice has lines to read and the selection reader has blocks to walk.
+const SESSION_F = "agent:main:tinker:mockf";
 const ROWS = 120;
 const IMAGE_DELAY_MS = 900;
 /** Rows per archive reply: smaller than an archive, so the page must read one in several pages. */
@@ -110,6 +113,31 @@ const LOREM =
   "The bench run finished and the numbers are in. Each line here is filler with enough words to wrap " +
   "across the bubble a few times, so the transcript is tall and a scroll offset means something. ";
 
+const VOICE_LINE = (i) => `Voice line F${i}, said aloud for the scroll check.`;
+const VOICE_STREAM_LINE = "The stream line, said aloud while the answer is still being written.";
+// Every eighth answer carries a slow picture, so a tab opens with late growth as a real one does.
+const fAnswer = (i) =>
+  `**Jarvis:** *${VOICE_LINE(i)}*\n\nF${i} first paragraph. ${LOREM}\n\nF${i} second paragraph. ${LOREM}${LOREM}` +
+  (i % 8 === 0 ? `\n\n![shot F${i}](/tinker/__img/F${i}.svg)` : "") +
+  `\n\n- F${i} item one. ${LOREM}\n- F${i} item two. ${LOREM}\n\nF${i} last paragraph. ${LOREM}`;
+// The closing card every real answer ends with: no script, so the page draws it inline.
+const CLOSING_CARD =
+  "```html-render\n" +
+  '<div style="font-family:Georgia,serif;background:#fbf6ec;border:1px solid #d6c7a8;border-radius:10px;padding:14px 16px">\n' +
+  '<div style="font-size:16px;font-weight:bold;margin-bottom:8px">Mock summary</div>\n' +
+  '<table style="border-collapse:collapse;font-size:13px;width:100%">\n' +
+  Array.from(
+    { length: 5 },
+    (_, k) =>
+      `<tr><td style="padding:4px 8px">Row ${k + 1}</td><td style="padding:4px 8px">Value ${k + 1}</td></tr>\n`,
+  ).join("") +
+  "</table>\n</div>\n```";
+// Opens with a blank line: in the run it follows the narration, and the purple line must start its own paragraph.
+const VOICE_ANSWER =
+  `\n\n**Jarvis:** *${VOICE_STREAM_LINE}*\n\n` +
+  Array.from({ length: 10 }, (_, k) => `Stream paragraph ${k + 1}. ${LOREM}${LOREM}`).join("\n\n") +
+  `\n\n${CLOSING_CARD}`;
+
 /** The transcript of `key`: ROWS rows plus any extra appended through the control port. */
 /** One turn of session D: 10 rows from `startMs`, 30 s apart, ids `<tag>-<n>`. */
 function dTurn(tag, startMs) {
@@ -123,6 +151,25 @@ function dTurn(tag, startMs) {
 const D_T0 = Date.parse("2026-10-02T08:00:00Z");
 
 function history(key) {
+  if (key === SESSION_F) {
+    const t0 = Date.parse("2026-10-02T08:00:00Z");
+    const out = Array.from({ length: 40 }, (_, k) => {
+      const i = k + 1;
+      const user = i % 2 === 1;
+      return {
+        role: user ? "user" : "assistant",
+        content: [{ type: "text", text: user ? `F${i} — question number ${i}?` : fAnswer(i) }],
+        timestamp: t0 + i * 60_000,
+        __openclaw: { id: `F-${i}` },
+      };
+    });
+    for (const r of runs) {
+      if (r.key === key) {
+        out.push(...r.rows);
+      }
+    }
+    return out;
+  }
   if (key === SESSION_E) {
     const t0 = Date.parse("2026-10-02T08:00:00Z");
     return Array.from({ length: 80 }, (_, k) => {
@@ -295,6 +342,12 @@ function startRun(params) {
   // The script below starts the turn at 300 ms; `runStartDelayMs` moves all of it later (check 13).
   const shift = Math.max(0, Number(state.runStartDelayMs ?? 300) - 300);
   const at = (ms, fn) => setTimeout(fn, ms + shift);
+  // 2026-12-01 (e2e/voice-scroll): session F answers with a purple line and paragraphs; {runQuietMs, answerSteps,
+  // answerStepMs} set the run's quiet start and the pace of its answer (a real stream sends a delta every 50-150 ms).
+  const ANSWER_TEXT = key === SESSION_F ? VOICE_ANSWER : ANSWER;
+  const QUIET_MS = Number(state.runQuietMs ?? RUN_QUIET_MS);
+  const STEPS = Number(state.answerSteps ?? ANSWER_STEPS);
+  const STEP_MS = Number(state.answerStepMs ?? ANSWER_STEP_MS);
   const model = { model: "mock", modelProvider: "mock" };
 
   at(300, () => {
@@ -320,16 +373,16 @@ function startRun(params) {
       __openclaw: { id: `${runId}-prompt` },
     });
   });
-  at(RUN_QUIET_MS, () => {
+  at(QUIET_MS, () => {
     agent("thinking", { text: THOUGHT_1, delta: THOUGHT_1 });
     done.thought1 = Date.now();
   });
-  at(RUN_QUIET_MS + 400, () => say(NARRATION.slice(0, 16), NARRATION.slice(0, 16)));
-  at(RUN_QUIET_MS + 600, () => {
+  at(QUIET_MS + 400, () => say(NARRATION.slice(0, 16), NARRATION.slice(0, 16)));
+  at(QUIET_MS + 600, () => {
     say(NARRATION, NARRATION.slice(16));
     done.narration = Date.now();
   });
-  at(RUN_QUIET_MS + 1000, () =>
+  at(QUIET_MS + 1000, () =>
     agent("tool", {
       phase: "start",
       name: TOOL_CALL.name,
@@ -337,16 +390,16 @@ function startRun(params) {
       args: TOOL_CALL.args,
     }),
   );
-  at(RUN_QUIET_MS + 1600, () => {
+  at(QUIET_MS + 1600, () => {
     agent("tool", { phase: "result", toolCallId: TOOL_CALL.id, result: "ok", isError: false });
     done.tool = Date.now();
   });
-  at(RUN_QUIET_MS + 2200, () => {
+  at(QUIET_MS + 2200, () => {
     // (THOUGHT_1 + "\n\n" + THOUGHT_2 + "\n\n").trim(): the thinking buffer so far, trimmed.
     agent("thinking", { text: `${THOUGHT_1}\n\n${THOUGHT_2}`, delta: `\n\n${THOUGHT_2}` });
     done.thought2 = Date.now();
   });
-  at(RUN_QUIET_MS + 2600, () =>
+  at(QUIET_MS + 2600, () =>
     agent("lifecycle", {
       phase: "text-block-break",
       fromIndex: "msg_1:text:0",
@@ -354,17 +407,17 @@ function startRun(params) {
       ...model,
     }),
   );
-  const answerAt = RUN_QUIET_MS + 2800;
-  const shown = (i) => ANSWER.slice(0, Math.round((ANSWER.length * i) / ANSWER_STEPS));
-  for (let i = 1; i <= ANSWER_STEPS; i++) {
-    at(answerAt + (i - 1) * ANSWER_STEP_MS, () => {
+  const answerAt = QUIET_MS + 2800;
+  const shown = (i) => ANSWER_TEXT.slice(0, Math.round((ANSWER_TEXT.length * i) / STEPS));
+  for (let i = 1; i <= STEPS; i++) {
+    at(answerAt + (i - 1) * STEP_MS, () => {
       r.phase = "answering";
       say(NARRATION + shown(i), shown(i).slice(shown(i - 1).length));
       done.answer = Date.now();
     });
   }
-  const body = NARRATION + ANSWER;
-  const endAt = answerAt + (ANSWER_STEPS - 1) * ANSWER_STEP_MS + 300;
+  const body = NARRATION + ANSWER_TEXT;
+  const endAt = answerAt + (STEPS - 1) * STEP_MS + 300;
   at(endAt, () => {
     const imported = (part, timestamp, content) => ({
       role: "assistant",
@@ -386,7 +439,7 @@ function startRun(params) {
         },
       ]),
       imported("thought-2", done.thought2, [{ type: "thinking", thinking: THOUGHT_2 }]),
-      imported("answer", done.answer, [{ type: "text", text: ANSWER }]),
+      imported("answer", done.answer, [{ type: "text", text: ANSWER_TEXT }]),
     );
     agent("effort", { phase: "final", model: "mock" });
     agent("lifecycle", { phase: "end", endedAt: Date.now(), ...model, sessionKey: key });
@@ -424,9 +477,94 @@ function runLive(key) {
   return runs.some((r) => r.key === key && (r.phase === "started" || r.phase === "answering"));
 }
 
+// ── e2e/voice-scroll (2026-12-01): the spoken-line endpoints and a stand-in voice worker ─────────────────────
+// POST /__mock/state {voiceLines: [{id: "<epoch ms>.wav", session, text}]} publishes lines; the page polls
+// /tinker/api/jarvis-voice/recent, claims a line with /heard and plays it. The stand-in worker answers silence
+// as long as the text would take to say, so a line or a paragraph is "spoken" for a real length of time.
+const heardLines = new Set();
+function silentWav(ms, rate = 22050) {
+  const n = Math.round((rate * ms) / 1000);
+  const b = Buffer.alloc(44 + n * 2);
+  b.write("RIFF", 0);
+  b.writeUInt32LE(36 + n * 2, 4);
+  b.write("WAVEfmt ", 8);
+  b.writeUInt32LE(16, 16);
+  b.writeUInt16LE(1, 20);
+  b.writeUInt16LE(1, 22);
+  b.writeUInt32LE(rate, 24);
+  b.writeUInt32LE(rate * 2, 28);
+  b.writeUInt16LE(2, 32);
+  b.writeUInt16LE(16, 34);
+  b.write("data", 36);
+  b.writeUInt32LE(n * 2, 40);
+  return b;
+}
+const VOICE_WORKER = `self.onmessage = ({ data: { id, text } }) => {
+  const ms = Math.max(700, Math.min(2500, String(text || "").length * 12));
+  const rate = 22050, n = Math.round(rate * ms / 1000);
+  const v = new DataView(new ArrayBuffer(44 + n * 2));
+  const s = (o, t) => [...t].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+  s(0, "RIFF"); v.setUint32(4, 36 + n * 2, true); s(8, "WAVEfmt ");
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  s(36, "data"); v.setUint32(40, n * 2, true);
+  setTimeout(() => self.postMessage({ id, wav: v.buffer }, [v.buffer]), 80);
+};`;
+function voiceRoute(req, res, url) {
+  const p = url.pathname;
+  const json = (obj) =>
+    res
+      .writeHead(200, { "content-type": "application/json", "cache-control": "no-store" })
+      .end(JSON.stringify(obj));
+  if (p === "/tinker/api/jarvis-mute") {
+    json({ muted: false });
+    return true;
+  }
+  if (p === "/tinker/api/jarvis-voice/recent") {
+    json({ lines: (state.voiceLines ?? []).map((l) => ({ ...l, heard: heardLines.has(l.id) })) });
+    return true;
+  }
+  if (p === "/tinker/api/jarvis-voice/heard" || p === "/tinker/api/jarvis-voice/away") {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      let ids = [];
+      try {
+        ids = JSON.parse(body).ids ?? [];
+      } catch {
+        ids = [];
+      }
+      const heard = p.endsWith("/heard");
+      const already = heard ? ids.filter((id) => heardLines.has(id)) : [];
+      if (heard) ids.forEach((id) => heardLines.add(id));
+      json({ ok: true, already });
+    });
+    return true;
+  }
+  if (/^\/tinker\/api\/jarvis-voice\/\d+\.wav$/.test(p)) {
+    res.writeHead(200, { "content-type": "audio/wav", "cache-control": "no-store" });
+    res.end(req.method === "HEAD" ? undefined : silentWav(Number(state.voiceWavMs ?? 2500)));
+    return true;
+  }
+  if (p === "/pdf/viewer/web/localvoice-worker.js") {
+    res.writeHead(200, { "content-type": "text/javascript" }).end(VOICE_WORKER);
+    return true;
+  }
+  if (p === "/pdf/api/voicefx") {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () =>
+      res.writeHead(200, { "content-type": "audio/wav" }).end(Buffer.concat(chunks)),
+    );
+    return true;
+  }
+  return false;
+}
+
 const server = createServer((req, res) => {
   const url = new URL(req.url, "http://x");
   if (url.pathname.startsWith("/__mock/")) return control(req, res, url);
+  if (voiceRoute(req, res, url)) return;
   if (url.pathname.startsWith("/tinker/__img/")) {
     // A 600×400 picture that answers late and is never cached: it lays out at zero height first.
     setTimeout(() => {
@@ -462,7 +600,22 @@ function control(req, res, url) {
   req.on("data", (c) => (body += c));
   req.on("end", () => {
     const j = body ? JSON.parse(body) : {};
+    // 2026-12-01 (e2e/voice-scroll): POST /__mock/send {sessionKey, message} starts a scripted run no open page
+    // asked for, as a wake or a prompt typed on another device does.
+    if (url.pathname === "/__mock/send") {
+      startRun({
+        sessionKey: j.sessionKey,
+        message: j.message,
+        idempotencyKey: `ext-${Date.now()}`,
+      });
+    }
     if (url.pathname === "/__mock/state") {
+      // {resetRuns: true} forgets every scripted run, so one check's rows do not pile into the next one's history.
+      if (j.resetRuns) {
+        runs.length = 0;
+        run = null;
+        delete j.resetRuns;
+      }
       Object.assign(state, j);
       if (typeof j.refuseHistoryMs === "number") {
         state.refuseHistoryUntil = Date.now() + j.refuseHistoryMs;
@@ -520,8 +673,9 @@ function answer(method, params) {
         session(SESSION_C, "Third"),
         session(SESSION_D, "Worker"),
         session(SESSION_E, "Folds"),
+        session(SESSION_F, "Voice"),
       ],
-      count: 5,
+      count: 6,
     };
   if (method === "chat.history") {
     const key = String(params?.sessionKey ?? SESSION_A);

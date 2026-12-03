@@ -23,11 +23,11 @@
 // (idempotent per ts). --cli <bin> picks the gateway CLI; the default is `openclaw`,
 // and a TinkerClaw install also answers to `tinkerclaw`.
 
-import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { recordPoint } from "./programs.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const USER_SERIES = path.join(os.homedir(), ".config", "backlink-audit", "history-series.json");
@@ -135,9 +135,7 @@ for (const [metric, points] of Object.entries(SERIES)) {
       continue;
     }
     try {
-      execFileSync(cli, ["gateway", "call", "control-panel.record", "--params", params], {
-        encoding: "utf8",
-      });
+      recordPoint(cli, params);
       console.log(`  ${metric}  ${p.date} = ${p.cumulative}${note}`);
       wrote++;
     } catch (e) {

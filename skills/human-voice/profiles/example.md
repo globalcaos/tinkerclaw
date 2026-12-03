@@ -1,7 +1,7 @@
 # Voice fingerprint — the example writer (template, made-up values)
 
 **For:** drafting a message that goes out in this person's name. **From:** their own sent
-messages, measured with the `voice` brief in `../references/research/briefs.md`. **Changes when:**
+messages, measured with `voice-brief.md` in this folder. **Changes when:**
 they correct a draft (add the correction to the profile JSON's `rules`, dated) or twice a year
 when the brief is re-run.
 

@@ -8,9 +8,10 @@
 
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { loadOrtForInference, type OrtLike } from "./ort-worker.js";
+import type { AmygdalaConfig } from "./types.js";
 
 type OrtModule = typeof import("onnxruntime-node");
-import type { AmygdalaConfig } from "./types.js";
 
 /**
  * Ring buffer for maintaining the last K situation embeddings (temporal window).
@@ -104,7 +105,11 @@ interface TokenizerOutput {
  *
  * In production, replace with @xenova/transformers AutoTokenizer.
  */
-function naiveTokenize(text: string, maxLength: number, ort: OrtModule): TokenizerOutput {
+function naiveTokenize(
+  text: string,
+  maxLength: number,
+  ort: Pick<OrtModule, "Tensor">,
+): TokenizerOutput {
   const chars = Array.from(text).slice(0, maxLength - 2);
   const ids = new BigInt64Array(maxLength);
   const mask = new BigInt64Array(maxLength);
@@ -199,7 +204,7 @@ function wordpieceTokenize(
   text: string,
   maxLength: number,
   vocab: Map<string, number>,
-  ort: OrtModule,
+  ort: Pick<OrtModule, "Tensor">,
 ): TokenizerOutput {
   const body: number[] = [];
   outer: for (const w of basicTokenize(text)) {
@@ -237,7 +242,7 @@ export class EmbeddingPipeline {
   private encoderSession: any = null;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   private projectionSession: any = null;
-  private ort: OrtModule | null = null;
+  private ort: OrtLike | null = null;
   private readonly config: AmygdalaConfig["embedding"];
   private _available = false;
   /** Real WordPiece vocab (null → char-level fallback). FORK 2026-05-30. */
@@ -261,9 +266,9 @@ export class EmbeddingPipeline {
    * Gracefully handles missing onnxruntime-node or missing model files.
    */
   async initialize(): Promise<void> {
-    try {
-      this.ort = (await import("onnxruntime-node")) as OrtModule;
-    } catch {
+    // FORK 2026-11-28: sessions run in a worker thread (src/ort-worker.ts), off the gateway's loop.
+    this.ort = await loadOrtForInference();
+    if (!this.ort) {
       // onnxruntime-node not installed -- pipeline runs in stub mode
       return;
     }

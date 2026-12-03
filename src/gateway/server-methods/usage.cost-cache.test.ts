@@ -65,6 +65,16 @@ describe("loadSessionCostSummary identity memo", () => {
       openedFiles.push(String(filePath));
       return realCreateReadStream(filePath, options);
     }) as typeof fs.createReadStream);
+    // FORK 2026-11-28: the memo now folds the bytes appended since its last read
+    // (jsonl-slices.ts), which opens the file through fs.promises.open; count those too.
+    const realOpen = fs.promises.open.bind(fs.promises);
+    vi.spyOn(fs.promises, "open").mockImplementation(((
+      filePath: fs.PathLike,
+      ...rest: Parameters<typeof fs.promises.open> extends [unknown, ...infer R] ? R : never
+    ) => {
+      openedFiles.push(String(filePath));
+      return realOpen(filePath, ...rest);
+    }) as typeof fs.promises.open);
   });
 
   afterEach(() => {

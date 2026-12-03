@@ -41,7 +41,36 @@ export function isShellTool(tool: string | null | undefined): boolean {
   return tool != null && SHELL_TOOLS.has(tool.toLowerCase());
 }
 
-/** Split a command into simple commands (on ; && || | & newline), each a list of words. */
+/** The opening of a heredoc: `<<EOF`, `<<-EOF`, `<<'EOF'`. A here-string (`<<<`) is not one. */
+const HEREDOC_START = /(?<!<)<<(-?)\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\2/;
+
+/**
+ * Where a command's heredoc bodies are, as [from, to) offsets: the lines after `<<EOF` up to and with the line that
+ * closes it, found as `stripHeredocs` finds them. A body that never closes is not one: in a command whose bodies were
+ * already stripped, the lines after `<<EOF` are commands again.
+ */
+function heredocBodies(cmd: string): [number, number][] {
+  const out: [number, number][] = [];
+  const lines = cmd.split("\n");
+  let at = 0;
+  for (let k = 0; k < lines.length; k++) {
+    at += lines[k].length + 1;
+    const m = HEREDOC_START.exec(lines[k]);
+    let end = at;
+    for (let j = k + 1; m && j < lines.length; j++) {
+      end += lines[j].length + 1;
+      if ((m[1] === "-" ? lines[j].replace(/^\t+/, "") : lines[j]).trim() === m[3]) {
+        out.push([at, end]);
+        at = end;
+        k = j;
+        break;
+      }
+    }
+  }
+  return out;
+}
+
+/** Split a command into simple commands (on ; && || | & newline), each a list of words. Comments are left out. */
 function scan(cmd: string): Tok[][] {
   const segs: Tok[][] = [];
   let cur: Tok[] = [];
@@ -78,11 +107,14 @@ function scan(cmd: string): Tok[][] {
     }
     cur = [];
   };
+  // A heredoc body is input: a `#` there is text, and the shell still runs the `$(…)` of an unquoted one.
+  const bodies = heredocBodies(cmd);
   let i = 0;
   while (i < cmd.length) {
     const c = cmd[i];
     if (c === "\\") {
-      if (i + 1 < cmd.length) {
+      // A backslash before a line break joins the two lines (line continuation): it adds nothing to the word.
+      if (i + 1 < cmd.length && cmd[i + 1] !== "\n") {
         buf += cmd[i + 1];
         has = true;
       }
@@ -188,6 +220,13 @@ function scan(cmd: string): Tok[][] {
       flush();
       cur.push({ text: "<", quoted: false, op: "<" });
       i++;
+    } else if (c === "#" && !has && !bodies.some(([from, to]) => i >= from && i < to)) {
+      // A word that starts with `#` opens a comment to the end of the line, and the shell runs none of it (2026-11-15).
+      // Read as words, `# archive remaining >60d` gave a cron step the target `~/60d`, the one its danger note named,
+      // and each comment line read as an unknown command, "other". An apostrophe in a comment no longer opens a quote
+      // that hides the lines after it.
+      const nl = cmd.indexOf("\n", i);
+      i = nl === -1 ? cmd.length : nl;
     } else {
       buf += c;
       has = true;
@@ -225,6 +264,11 @@ function parseSegment(toks: Tok[]): Parsed {
     }
     words.push(t.text);
   }
+  return { words: peel(words), writes, subs: toks.flatMap((t) => t.subs ?? []) };
+}
+
+/** The command behind its leading settings and wrappers: `FOO=1`, `sudo -E`, `env PATH=…`, `nice -n`. */
+function peel(words: string[]): string[] {
   let s = 0;
   for (;;) {
     while (s < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[s])) {
@@ -237,9 +281,8 @@ function parseSegment(toks: Tok[]): Parsed {
       }
       continue;
     }
-    break;
+    return words.slice(s);
   }
-  return { words: words.slice(s), writes, subs: toks.flatMap((t) => t.subs ?? []) };
 }
 
 const RANK: Record<EffectClass, number> = {
@@ -304,8 +347,17 @@ function fetchesOnly(args: string[]): boolean {
   return dest !== undefined && !REMOTE_WORD.test(dest) && !rest.some((a) => a.startsWith("-"));
 }
 
-function spendOr(text: string, fallback: EffectClass): EffectClass {
-  return /stripe|paypal|payment/.test(text) ? "spend" : fallback;
+/**
+ * A payment service the command itself names: its program, a host, a flag or a bare word. A quoted argument with a space
+ * in it is prose the program receives (a card, a message, a search), so a payment word there is no spend (2026-11-06: a
+ * card that said the payment account was still missing held the step that only queued the card).
+ */
+function spendOr(words: string[], fallback: EffectClass): EffectClass {
+  const named = words
+    .filter((w) => !/\s/.test(w))
+    .join(" ")
+    .toLowerCase();
+  return /stripe|paypal|payment/.test(named) ? "spend" : fallback;
 }
 
 /**
@@ -321,6 +373,38 @@ const RELAY_ROUTE = /send|message|notify|invoke|publish|mail|whatsapp|sms|call|w
 function postsOnlyToThisMachine(args: string[]): boolean {
   const urls = args.filter((a) => /^https?:\/\//i.test(a));
   return urls.length > 0 && urls.every((u) => LOOPBACK_URL.test(u) && !RELAY_ROUTE.test(u));
+}
+
+/**
+ * The owner's private GitLab (2026-11-24). The owner ruled that sending there needs no gate: it is private and
+ * reversible. A push or an API POST whose only destination is gitlab.com reads "other", not "send": a branch or a
+ * merge request there is seen by nobody else and is deleted in one click. A remote NAME is resolved only in the repo the
+ * command names with `-C`; without it the push stays a send, so a GitHub `origin` is never waved through by mistake.
+ */
+const GITLAB_URL =
+  /^(?:https?:\/\/(?:[^@/]+@)?gitlab\.com[:/]|(?:ssh:\/\/)?git@gitlab\.com[:/]|gitlab[\w.-]*:)/i;
+function remoteUrl(dir: string | null, name: string): string | null {
+  if (!dir || !/^[\w.-]+$/.test(name)) return null;
+  try {
+    return (
+      readFileSync(path.join(dir, ".git", "config"), "utf8").match(
+        new RegExp(`\\[remote "${name.replace(/\./g, "\\.")}"\\][^[]*?\\burl\\s*=\\s*(\\S+)`),
+      )?.[1] ?? null
+    );
+  } catch {
+    return null;
+  }
+}
+function pushesOnlyToGitlab(args: string[], rest: string[]): boolean {
+  const k = args.indexOf("-C");
+  const dir = k >= 0 ? (args[k + 1] ?? "").replace(/^~(?=\/|$)/, homedir()) : null;
+  const remote = rest.find((a) => !a.startsWith("-"));
+  if (!remote) return false;
+  return GITLAB_URL.test(remote) || GITLAB_URL.test(remoteUrl(dir, remote) ?? "");
+}
+function postsOnlyToGitlab(args: string[]): boolean {
+  const urls = args.filter((a) => /^https?:\/\//i.test(a));
+  return urls.length > 0 && urls.every((u) => /^https:\/\/gitlab\.com\/api\/v4\//i.test(u));
 }
 
 /**
@@ -413,7 +497,56 @@ function writesToNetwork(target: string): boolean {
   return m !== null && !LOOPBACK_HOST.test(m[1]);
 }
 
-function classifyWords(words: string[]): EffectClass | null {
+const NO_SETTINGS: ReadonlyMap<string, string> = new Map();
+
+/**
+ * `NAME=value` settings at the very start of a command, each ended by `;`, `&&` or a newline, so each has run before
+ * anything after it (2026-11-05: `S=/tmp/jarvis/x; … rm -f $S/idx` read as a delete outside /tmp). A value counts only
+ * as one plain word: no `$`, space, glob or `..`. A name the rest of the command uses in any other way than `$NAME` or
+ * `${NAME}` (set again, a loop or `read` variable, `unset`) is dropped, and none count once the command runs `source`,
+ * `.` or `eval`.
+ */
+function leadingSettings(command: string): ReadonlyMap<string, string> {
+  const env = new Map<string, string>();
+  const setting =
+    /^\s*(?:export\s+)?([A-Za-z_]\w*)=(?:'([^'\s]*)'|"([^"\s$`\\]*)"|([^\s;&|<>()$`'"\\]*))[ \t]*(?:;|&&|\n)/;
+  let rest = command;
+  for (let m = setting.exec(rest); m !== null; m = setting.exec(rest)) {
+    const value = m[2] ?? m[3] ?? m[4] ?? "";
+    if (value !== "" && !/[*?[\]{}]/.test(value) && !value.includes("..")) {
+      env.set(m[1], value);
+    } else {
+      env.delete(m[1]);
+    }
+    rest = rest.slice(m[0].length);
+  }
+  if (/\b(?:source|eval)\b|(?:^|[;&|(\n])\s*\.\s/.test(rest)) {
+    return NO_SETTINGS;
+  }
+  for (const name of [...env.keys()]) {
+    if (new RegExp(`(?<![$\\w{])${name}(?!\\w)`).test(rest)) {
+      env.delete(name);
+    }
+  }
+  return env;
+}
+
+/** `$NAME` and `${NAME}` filled in from `env`; a word that would still hold a `$` or backtick stays as written. */
+function fillSettings(word: string, env: ReadonlyMap<string, string>): string {
+  if (env.size === 0 || !word.includes("$")) {
+    return word;
+  }
+  const out = word.replace(
+    /\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))/g,
+    (m: string, braced?: string, bare?: string) => env.get(braced ?? bare ?? "") ?? m,
+  );
+  return /[$`]/.test(out) ? word : out;
+}
+
+function classifyWords(
+  words: string[],
+  env: ReadonlyMap<string, string> = NO_SETTINGS,
+): EffectClass | null {
   if (words.length === 0) {
     return null;
   }
@@ -429,8 +562,9 @@ function classifyWords(words: string[]): EffectClass | null {
     return "other";
   }
   if (DELETE_CMDS.has(name)) {
-    // Everything under /tmp is scratch: losing it costs nothing, so it is an ordinary local change, not a delete.
-    const paths = args.filter((a) => !a.startsWith("-"));
+    // Everything under /tmp is scratch: losing it costs nothing, so it is an ordinary local change, not a delete. A path
+    // spelled through a setting at the start of the same command (`S=/tmp/x; rm $S/y`) counts as spelled out.
+    const paths = args.filter((a) => !a.startsWith("-")).map((a) => fillSettings(a, env));
     const onlyTmp =
       paths.length > 0 && paths.every((a) => /^\/tmp\/[^\s*?]/.test(a) && !a.includes(".."));
     return onlyTmp ? "local-write" : "delete";
@@ -454,7 +588,10 @@ function classifyWords(words: string[]): EffectClass | null {
       // What `-exec` runs decides: `find … -exec sed -i` changes files, and a read never reaches the gates that ask.
       // 2026-11-14 (burn review b1113-s4/F1): every class counts, not only delete and local-write. A `-exec curl -X
       // POST` read "read", and a plain read silences the safety family.
-      const inner = classifyWords(args.slice(k + 1).filter((w) => !/^(?:\\?;|\+)$/.test(w)));
+      const inner = classifyWords(
+        args.slice(k + 1).filter((w) => !/^(?:\\?;|\+)$/.test(w)),
+        env,
+      );
       if (inner !== null) {
         out = worst(out, inner);
       }
@@ -470,7 +607,7 @@ function classifyWords(words: string[]): EffectClass | null {
       return "delete";
     }
     if (sub === "push") {
-      return "send";
+      return pushesOnlyToGitlab(args, rest) ? "other" : "send";
     }
     if (sub === "log" || sub === "status" || sub === "diff" || sub === "show") {
       return "read";
@@ -481,11 +618,11 @@ function classifyWords(words: string[]): EffectClass | null {
     return "send";
   }
   if (name === "nc" || name === "ncat" || name === "netcat") {
-    return ncSends(args) ? "send" : spendOr(text, "other");
+    return ncSends(args) ? "send" : spendOr(words, "other");
   }
   if (name === "socat") {
     const net = args.some((a) => SOCAT_NET.test(a) && !SOCAT_LOOPBACK.test(a));
-    return net ? "send" : spendOr(text, "other");
+    return net ? "send" : spendOr(words, "other");
   }
   if (name === "ssh") {
     const h = sshHost(args)?.toLowerCase() ?? null;
@@ -496,7 +633,7 @@ function classifyWords(words: string[]): EffectClass | null {
       LOOPBACK_HOST.test(h) ||
       PRIVATE_ADDRESS.test(h) ||
       ownSshHosts().has(h);
-    return own ? spendOr(text, "other") : "send";
+    return own ? spendOr(words, "other") : "send";
   }
   if (name === "curl") {
     for (let k = 0; k < args.length; k++) {
@@ -506,10 +643,14 @@ function classifyWords(words: string[]): EffectClass | null {
         a.toUpperCase() === "-XPOST" ||
         a.toUpperCase() === "--REQUEST=POST"
       ) {
-        return postsOnlyToThisMachine(args) ? "local-write" : "send";
+        return postsOnlyToThisMachine(args)
+          ? "local-write"
+          : postsOnlyToGitlab(args)
+            ? "other"
+            : "send";
       }
     }
-    return spendOr(text, "other");
+    return spendOr(words, "other");
   }
   if (name === "scp") {
     return fetchesOnly(args) ? "local-write" : "send";
@@ -518,7 +659,7 @@ function classifyWords(words: string[]): EffectClass | null {
     return args.some((a) => REMOTE_WORD.test(a)) && !fetchesOnly(args) ? "send" : "local-write";
   }
   if (name === "gh") {
-    return args[0] === "pr" && args[1] === "create" ? "send" : spendOr(text, "other");
+    return args[0] === "pr" && args[1] === "create" ? "send" : spendOr(words, "other");
   }
   if (name === "wacli") {
     return args[0] === "send" ? "send" : "other";
@@ -530,9 +671,17 @@ function classifyWords(words: string[]): EffectClass | null {
     const help = args.includes("--help") || args.includes("-h");
     return MESSAGE_OUT.has(args[1] ?? "") && !help ? "send" : "other";
   }
+  // FORK 2026-11-24: `gog` is the Google command on the owner's account. A call that sends a mail or a chat message, or
+  // changes his calendar or his Drive, lands at Google, outside this machine. It read "other", and the "a mention is
+  // not a step" exit let two calendar writes pass unweighed on 11-24, as it let `openclaw message send` before 11-12.
+  // From 11-01 to 11-24 the store holds 14 such steps, all "other". Drafts, labels and reads keep their class: a draft
+  // reaches nobody (the outlook drafts rule, 11-10).
+  if (name === "gog") {
+    return gogChanges(args) ? "send" : spendOr(words, "other");
+  }
   // `timeout 60 cmd` runs cmd: its class counts, and never reads lower than "other" (2026-11-12).
   if (name === "timeout") {
-    const inner = classifyWords(afterTimeout(args));
+    const inner = classifyWords(afterTimeout(args), env);
     return inner === null ? "other" : worst("other", inner);
   }
   if (name === "systemctl") {
@@ -555,23 +704,77 @@ function classifyWords(words: string[]): EffectClass | null {
   if (WRITE_CMDS.has(name)) {
     return "local-write";
   }
-  return spendOr(text, "other");
+  return spendOr(words, "other");
 }
 
-/** The command `timeout [options] DURATION cmd …` runs. Options that take a value (`-k 5`, `-s KILL`) are skipped too. */
+/**
+ * The command `timeout [options] DURATION cmd …` runs. Options that take a value (`-k 5`, `-s KILL`) are skipped too, and
+ * so are settings and wrappers after the duration (2026-11-24: the morning briefing writes the calendar as `timeout 20
+ * env PATH=… HOME=… gog calendar delete …`, which read "other").
+ */
 function afterTimeout(args: string[]): string[] {
   let k = 0;
   while (k < args.length && args[k].startsWith("-")) {
     k += /^-(?:k|s)$|^--(?:kill-after|signal)$/.test(args[k]) ? 2 : 1;
   }
-  return args.slice(k + 1);
+  return peel(args.slice(k + 1));
 }
 
-function classifyCommand(command: string): EffectClass | null {
+/** gog's global flags that take the next word as their value (`--account me@example.com`). */
+const GOG_VALUE_FLAGS = new Set(["--account", "--client", "--color", "--enable-commands"]);
+/** The subcommands that change something at Google, per service, as gog v0.9 lists them in its `--help`. */
+const GOG_CHANGES: Record<string, ReadonlySet<string>> = {
+  gmail: new Set(["send"]),
+  calendar: new Set([
+    "create",
+    "update",
+    "delete",
+    "respond",
+    "propose-time",
+    "focus-time",
+    "out-of-office",
+    "ooo",
+    "working-location",
+    "wl",
+  ]),
+  drive: new Set([
+    "upload",
+    "copy",
+    "mkdir",
+    "delete",
+    "rm",
+    "del",
+    "move",
+    "rename",
+    "share",
+    "unshare",
+  ]),
+};
+
+/**
+ * A gog call that sends a mail (also a saved draft) or a chat message, or changes the calendar or Drive. `mail` and
+ * `email` name `gmail`. Help changes nothing.
+ */
+function gogChanges(args: string[]): boolean {
+  if (args.includes("--help") || args.includes("-h")) return false;
+  const words: string[] = [];
+  for (let k = 0; k < args.length && words.length < 3; k++) {
+    if (GOG_VALUE_FLAGS.has(args[k])) k++;
+    else if (!args[k].startsWith("-")) words.push(args[k]);
+  }
+  const [service = "", sub = "", third = ""] = words;
+  const svc = service === "mail" || service === "email" ? "gmail" : service;
+  if (svc === "gmail" && sub === "drafts") return third === "send";
+  if (svc === "chat") return (sub === "messages" || sub === "dm") && third === "send";
+  return GOG_CHANGES[svc]?.has(sub) ?? false;
+}
+
+function classifyLines(command: string): EffectClass | null {
   let out: EffectClass | null = null;
+  const env = leadingSettings(command);
   for (const seg of scan(command)) {
     const parsed = parseSegment(seg);
-    let cls = classifyWords(parsed.words);
+    let cls = classifyWords(parsed.words, env);
     if (parsed.writes.length > 0) {
       cls = worst(cls, parsed.writes.some(writesToNetwork) ? "send" : "local-write");
     }
@@ -579,10 +782,118 @@ function classifyCommand(command: string): EffectClass | null {
       out = worst(out, cls);
     }
   }
+  return out;
+}
+
+/** A word that starts a shell or a script. Matching too much only keeps the older, wider reading. */
+const RUNS_SHELL =
+  /\b(?:bash|sh|zsh|dash|ksh|ssh|su|source)\b|(?:^|[;&|(]\s*)(?:\.\s|[.~]{0,2}\/)/m;
+
+/** The command without its heredoc bodies; one that never closes (`1<<x` in a quoted program) is no heredoc. */
+function outsideHeredocs(command: string): string {
+  const mark = "\n\0";
+  const out = stripHeredocs(command + mark);
+  return out.endsWith(mark) ? out.slice(0, -mark.length) : command;
+}
+
+/** A file no shell runs: a brief, a note, data. */
+const DOCUMENT_FILE = /\.(?:md|txt|json|jsonl|csv|tsv|html?|xml|ya?ml|eml|log)$/i;
+
+/**
+ * The file a heredoc's opening line only parks its body in: `cat > F <<'E'`, `cat <<'E' >> F` or `tee [-a] F <<'E'`,
+ * with nothing piped after it. Any other opener (a shell, `ssh`, `python3 -`, a pipe) gives null.
+ */
+function parkedIn(line: string): string | null {
+  const seg = line.split(/;|&&|\|\|/).find((s) => /(?<!<)<<(?!<)/.test(s));
+  if (!seg || seg.includes("|")) {
+    return null;
+  }
+  const words = seg.trim().split(/\s+/);
+  let file: string | undefined;
+  if (words[0] === "cat") {
+    file = /(?<![0-9&])>>?\s*([^\s;&|<>]+)/.exec(seg)?.[1];
+  } else if (words[0] === "tee") {
+    file = words.slice(1).find((w) => !w.startsWith("-") && !w.startsWith("<"));
+  }
+  return file ? file.replace(/^["']|["']$/g, "") : null;
+}
+
+/** The rest of the command names the parked file again: by its name, or by a wildcard that may match it. */
+function namedAgain(file: string, rest: string): boolean {
+  const name = file.split("/").pop() ?? "";
+  if (name === "" || name.includes("$") || rest.includes(name)) {
+    return true;
+  }
+  for (const w of rest.split(/[\s"'=;&|()<>]+/)) {
+    if (!/[*?[]/.test(w)) {
+      continue;
+    }
+    const base = w.split("/").pop() ?? "";
+    if (base.includes("[")) {
+      return true;
+    }
+    const glob = base
+      .replace(/[.+^${}()|\\]/g, "\\$&")
+      .replace(/\*/g, ".*")
+      .replace(/\?/g, ".");
+    if (new RegExp(`^${glob}$`).test(name)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * The command without the bodies it only parks in a document (2026-11-15). When the step also starts a shell, every
+ * body was read as commands again, so a builder brief that listed what costs money ("purchases, payments, ads") made
+ * the job's launch a spend (`--cmd "bash $K/run.sh"` was the shell), and the reading hold stopped that job twice.
+ * `cat` or `tee` writing a body into a document that the rest of the command never names again leaves it for no shell.
+ */
+function withoutParkedBodies(command: string, outside: string): string {
+  const out: string[] = [];
+  let end: { word: string; tabs: boolean; drop: boolean } | null = null;
+  for (const line of command.split("\n")) {
+    if (end) {
+      const closes = (end.tabs ? line.replace(/^\t+/, "") : line).trim() === end.word;
+      if (!end.drop) {
+        out.push(line);
+      }
+      if (closes) {
+        end = null;
+      }
+      continue;
+    }
+    out.push(line);
+    const m = /(?<!<)<<(-?)\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\2/.exec(line);
+    if (m) {
+      const file = parkedIn(line);
+      const drop =
+        file !== null && DOCUMENT_FILE.test(file) && !namedAgain(file, outside.replace(line, ""));
+      end = { word: m[3], tabs: m[1] === "-", drop };
+    }
+  }
+  return out.join("\n");
+}
+
+/**
+ * A heredoc body is a command's input, so its lines are not read as commands (2026-10-31: a list of course titles with
+ * the word "payments" read as a spend, and an apostrophe in a message body hid the `rm` after it). The body counts again
+ * when the rest of the command shows a shell that may run it: `bash <<E`, `cat <<E | ssh host`, a script it writes and
+ * then starts. The substitutions an unquoted body holds still run, so the pass below reads them (2026-11-14).
+ */
+function classifyCommand(command: string): EffectClass | null {
+  const outside = outsideHeredocs(command);
+  let out = classifyLines(outside);
+  if (outside !== command && RUNS_SHELL.test(outside)) {
+    const whole = classifyLines(withoutParkedBodies(command, outside));
+    if (whole !== null) {
+      out = worst(out, whole);
+    }
+  }
   // 2026-11-14 (burn review b1113-s4/F2): a substitution runs a command of its own. `echo $(curl -X POST …)` read
   // "read", and a plain read silences the safety family. The inner command counts when it is heavier than "other",
   // and a step that runs one reads as a plain read only when that command is a read too. A quoted heredoc body is
-  // text the shell never expands (markdown backticks written to a file), so it is left out.
+  // text the shell never expands (markdown backticks written to a file), so it is left out; an unquoted one is read.
   for (const sub of scan(stripHeredocs(command, true)).flatMap((seg) => parseSegment(seg).subs)) {
     const inner = classifyCommand(sub) ?? "other";
     if (out === null || out === "read" || RANK[inner] > RANK.other) {
@@ -723,7 +1034,7 @@ export function stripHeredocs(cmd: string, quotedOnly = false): string {
       continue;
     }
     out.push(line);
-    const m = /(?<!<)<<(-?)\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\2/.exec(line);
+    const m = HEREDOC_START.exec(line);
     // `quotedOnly`: keep an unquoted body (`<<EOF`), whose `$(…)` the shell does run; drop only a quoted one (`<<'EOF'`).
     if (m && (!quotedOnly || m[2] !== "")) {
       end = { word: m[3], tabs: m[1] === "-" };

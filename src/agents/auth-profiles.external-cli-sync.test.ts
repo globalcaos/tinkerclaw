@@ -224,7 +224,7 @@ describe("external cli oauth resolution", () => {
     });
   });
 
-  it("does not use codex as a runtime bootstrap source anymore", () => {
+  it("uses the Codex CLI file as the runtime source for the codex profile", () => {
     mocks.readCodexCliCredentialsCached.mockReturnValue(
       makeOAuthCredential({
         provider: "openai-codex",
@@ -238,7 +238,9 @@ describe("external cli oauth resolution", () => {
       credential: makeOAuthCredential({ provider: "openai-codex" }),
     });
 
-    expect(credential).toBeNull();
+    expect(credential).toEqual(
+      expect.objectContaining({ access: "codex-access-token", refresh: "codex-refresh-token" }),
+    );
   });
 
   it("bootstraps the default codex profile from Codex CLI credentials when missing locally", () => {
@@ -267,7 +269,7 @@ describe("external cli oauth resolution", () => {
     ]);
   });
 
-  it("keeps usable default codex oauth over Codex CLI bootstrap credentials", () => {
+  it("uses the Codex CLI login over a usable-looking local codex copy (one owner)", () => {
     mocks.readCodexCliCredentialsCached.mockReturnValue(
       makeOAuthCredential({
         provider: "openai-codex",
@@ -291,7 +293,15 @@ describe("external cli oauth resolution", () => {
       ),
     );
 
-    expect(profiles).toEqual([]);
+    expect(profiles).toEqual([
+      {
+        profileId: OPENAI_CODEX_DEFAULT_PROFILE_ID,
+        credential: expect.objectContaining({
+          access: "codex-cli-fresh-access",
+          refresh: "codex-cli-fresh-refresh",
+        }),
+      },
+    ]);
   });
 
   it("replaces expired default codex oauth with Codex CLI credentials", () => {

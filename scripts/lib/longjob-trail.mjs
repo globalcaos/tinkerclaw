@@ -552,3 +552,16 @@ export function parseCursors(param) {
   }
   return out;
 }
+
+/**
+ * FORK 2026-11-25 (a chat shows everything it set running) — a job a SUBAGENT started
+ * carries the human chat at the top of its chain in `chat` (longjob.mjs asks the gateway at launch);
+ * its `session` is the subagent, which no tab shows. The row belongs to `chat`; the wake still goes to
+ * the launcher, kept as `launcherSession`.
+ */
+export function shownInChat(job) {
+  if (!job || typeof job.chat !== "string" || !job.chat || job.chat === job.session) {
+    return job;
+  }
+  return { ...job, session: job.chat, launcherSession: job.session };
+}

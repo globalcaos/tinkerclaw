@@ -18,12 +18,18 @@
  * stripped). Every WebSocket gets the same headers; the door then reads each frame:
  *   client -> gateway: `connect` gets the real token; any request naming a chat the person may not see
  *     is refused; a regular user's `sessions.delete` only hides the chat for them (nothing is deleted);
+ *     a regular user connects with read+write scopes and may make only the calls in
+ *     REGULAR_WS_METHODS, text or binary frame alike (regularMayCall);
  *   gateway -> client: the hello names the person's own Main chat; `sessions.list` keeps only visible
- *     chats and tags each with its owner; events about chats the person may not see are dropped.
- * Admin API (admins only): /tinker/door/api/{me,users,users/<id>/{rotate,revoke,delete,admin}}.
+ *     chats and tags each with its owner; events about chats the person may not see are dropped, and
+ *     a regular user gets chat events only (regularMaySee).
+ * Admin API (admins only): /tinker/door/api/{me,users,users/<id>/{rotate,revoke,delete,admin},usage}.
+ *   `usage` = model tokens per person from the gateway's LLM ledger, the asking admin left out; see
+ *   usage.mjs.
  *
  * Run: node door.mjs   (env: DOOR_PORT=18795 DOOR_BIND=127.0.0.1 DOOR_UPSTREAM=127.0.0.1:18789
- *       DOOR_STATE_DIR=... DOOR_TITLE=Agent DOOR_LEGACY_USERS=id1,id2 DOOR_SESSIONS_STORE=... )
+ *       DOOR_STATE_DIR=... DOOR_TITLE=Agent DOOR_LEGACY_USERS=id1,id2 DOOR_SESSIONS_STORE=...
+ *       DOOR_SHARED_MAIN=<session key everyone shares as Main> DOOR_MAIN_TITLE=<its tab name> )
  */
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -43,6 +49,7 @@ import {
   sha256Hex,
   newToken,
 } from "./table.mjs";
+import { defaultLedgerFile, readLedgerGroups, usageReport } from "./usage.mjs";
 
 export { sha256Hex };
 export const PLACEHOLDER_TOKEN = "door-session";
@@ -135,6 +142,15 @@ export function rewriteClientFrame(text, gatewayToken, person) {
     if (person?.displayName && obj.params.client && typeof obj.params.client === "object") {
       obj.params.client.displayName = person.displayName;
     }
+    if (person && !person.admin) {
+      // A regular person connects as an operator that may read and write chats, never as admin:
+      // with `operator.admin` the gateway treats the sender of chat.send as the owner (slash
+      // commands, /exec defaults, owner-only agent tools; src/auto-reply/command-auth.ts).
+      // No `node` role and no device identity of their own either.
+      obj.params.role = "operator";
+      obj.params.scopes = ["operator.read", "operator.write"];
+      delete obj.params.device;
+    }
     return JSON.stringify(obj);
   }
   return text;
@@ -170,6 +186,168 @@ export function eventSessionKey(payload) {
   if (typeof payload.key === "string" && /^(agent|tinker):/i.test(payload.key)) return payload.key;
   if (payload.session && typeof payload.session.key === "string") return payload.session.key;
   return null;
+}
+
+/**
+ * What a regular (non-admin) person may call over the WebSocket. Default-deny: any other method is
+ * refused by the door and never reaches the gateway.
+ * WHAT IT IS FOR: the door forwards every call with the gateway's own token; the page asks for
+ * `operator.admin` (tinker-ui/src/app.ts, its `connect` request), which the gateway keeps for a
+ * shared-token operator. rewriteClientFrame lowers a regular person to read+write; this list is the
+ * door's own gate on top, so config, exec approvals, nodes, cron and host files stay out of reach.
+ * HOW IT WAS DERIVED: the methods tinker-ui/src passes to `req()` (2026-11-18, params re-checked
+ * 2026-11-20), keeping what an ordinary chat needs; params from
+ * src/gateway/protocol/schema/{sessions,logs-chat}.ts.
+ * Per method: `keys` = the params that name a chat (each must be one this person may use);
+ * `need` = one of them must be present; `fields` = every param the call may carry. The set is
+ * closed: a chat named in any other field, or a field such as `execHost`, is refused.
+ * WHAT WOULD CHANGE IT: the page needing a new call for ordinary people: add it here with its params.
+ */
+const rule = (keys, more, need = true) => ({ keys, fields: new Set([...keys, ...more]), need });
+export const REGULAR_WS_METHODS = new Map([
+  // A chat of this person's.
+  [
+    "chat.send",
+    rule(["sessionKey"], ["message", "idempotencyKey", "thinking", "model", "attachments"]),
+  ],
+  [
+    "chat.history",
+    rule(
+      ["sessionKey"],
+      [
+        "limit",
+        "maxChars",
+        "afterSeq",
+        "beforeSeq",
+        "epoch",
+        "resetArchiveBefore",
+        "archiveOffset",
+        "archiveFloor",
+      ],
+    ),
+  ],
+  ["chat.abort", rule(["sessionKey"], ["runId"])],
+  ["sessions.fork", rule(["key"], ["label"])],
+  ["sessions.delete", rule(["key"], ["deleteTranscript"])], // only hidden for them, see below
+  // Name, model and effort only: `execHost`, `execSecurity`, `elevatedLevel`, `spawnedBy` or
+  // `sendPolicy` would hand this person the host's shell or rewire the chat.
+  [
+    "sessions.patch",
+    rule(["key"], ["label", "model", "thinkingLevel", "cookiePhrase", "cookiePhraseUserSet"]),
+  ],
+  ["sessions.reset", rule(["key"], ["reason"])],
+  ["sessions.compact", rule(["key"], ["maxLines", "keepFraction"])],
+  ["sessions.suggestTitle", rule(["sessionKey"], ["prompt"])],
+  ["sessions.attachments", rule(["sessionKey"], [])],
+  ["sessions.attachmentStop", rule(["sessionKey"], ["attachmentId"])],
+  ["prefrontal.plan.close", rule(["sessionKey"], ["status"])],
+  // A new chat: the door claims the key the gateway answers with. `agentId` is not offered.
+  ["sessions.create", rule(["key", "parentSessionKey"], ["label"], false)],
+  ["agent.identity.get", rule(["sessionKey"], [], false)],
+  // No chat named: the door filters the answer (sessions.list) and the events (sessions.subscribe).
+  [
+    "sessions.list",
+    rule(
+      [],
+      [
+        "limit",
+        "activeMinutes",
+        "includeGlobal",
+        "includeUnknown",
+        "includeDerivedTitles",
+        "includeLastMessage",
+        "label",
+        "search",
+        "includeHive",
+        "operatorId",
+      ],
+      false,
+    ),
+  ],
+  ["sessions.subscribe", rule([], [], false)],
+  // Read-only, no chat, no secret: the model picker.
+  ["models.list", rule([], [], false)],
+  ["config.models", rule([], [], false)],
+]);
+
+/**
+ * May a regular person make this WebSocket call? Judges the method, the param names and where each
+ * chat key points; whose chat it is stays with the ACL. Returns `keys`, the chats named, in the
+ * ACL's long form: the caller runs acl.authorize on each. Those also listed in `shared` are the
+ * gateway's shared Main chat: the caller must not let anyone claim it (acl.canSee, not authorize).
+ * Refused as well: another agent's chats, and `hive:<id>:` keys of another person (their Main,
+ * which acl.authorize would let the first caller claim before its owner ever connects).
+ * `mainKey` and `scope` are the gateway's session.mainKey and session.scope (the door reads them
+ * from the hello); `hiveIds` are the operator ids of everyone in the table.
+ */
+export function regularMayCall(
+  method,
+  params,
+  { operatorId, canon, defaultAgent = "main", mainKey = "main", scope, hiveIds = [] },
+) {
+  const no = (message) => ({ ok: false, message });
+  const r = typeof method === "string" ? REGULAR_WS_METHODS.get(method) : undefined;
+  if (!r) return no(`${method} is for admins only.`);
+  const p = params ?? {};
+  if (typeof p !== "object" || Array.isArray(p)) return no(`${method}: params must be an object.`);
+  for (const f of Object.keys(p))
+    if (!r.fields.has(f)) return no(`${method}: "${f}" is for admins only.`);
+  const agent = `agent:${String(defaultAgent).toLowerCase()}:`;
+  const me = String(operatorId).toLowerCase();
+  const main = String(mainKey || "main").toLowerCase();
+  const keys = [];
+  const shared = [];
+  for (const f of r.keys) {
+    if (p[f] === undefined) continue;
+    const k = typeof p[f] === "string" ? canon(p[f]) : null;
+    if (!k) return no(`${method}: "${f}" must name a chat.`);
+    // The gateway reads `global`/`unknown` as its own shared keys (src/gateway/session-store-key.ts),
+    // not as the `agent:<id>:global` the ACL would judge; it also drops empty segments when it
+    // parses a key (src/sessions/session-key-utils.ts), so `a::b` and `a:b` are one chat there.
+    const raw = p[f].trim().toLowerCase();
+    if (raw === "global" || raw === "unknown" || k.includes("::") || k.endsWith(":"))
+      return no(`${method}: "${f}" must name one of your chats.`);
+    if (!k.startsWith(agent)) return no("Only this agent's chats are open to you.");
+    const rest = k.slice(agent.length);
+    if (rest === "main" || rest === main) {
+      // `main`, the configured main key and their `agent:<id>:` forms are ONE chat at the gateway:
+      // the shared Main, or `global` when session.scope is "global" (canonicalizeMainSessionAlias,
+      // src/config/sessions/main-session.ts). Judged under its real key, and never claimed.
+      if (scope === "global") return no(`${method}: "${f}" must name one of your chats.`);
+      keys.push(`${agent}${main}`);
+      shared.push(`${agent}${main}`);
+      continue;
+    }
+    if (rest.startsWith("hive:")) {
+      // A hive key belongs to the person whose id is the longest that fits: with ids `a` and `a:b`,
+      // `hive:a:b:main` is the Main of `a:b`, not a chat of `a`.
+      const owner = [me, ...hiveIds.map((id) => String(id).toLowerCase())]
+        .filter((id) => rest.startsWith(`hive:${id}:`))
+        .sort((x, y) => y.length - x.length)[0];
+      if (owner !== me) return no("This chat belongs to someone else.");
+    }
+    keys.push(k);
+  }
+  if (r.need && keys.length === 0) return no(`${method}: say which of your chats.`);
+  return { ok: true, keys, shared };
+}
+
+/** Events a regular person receives: the connection's own, and chat events about chats they may see. */
+const REGULAR_EVENTS = new Set(["connect.challenge", "tick", "shutdown"]);
+const REGULAR_CHAT_EVENTS = new Set([
+  "chat",
+  "chat.notice",
+  "chat.side_result",
+  "agent",
+  "session.message",
+  "session.tool",
+  "sessions.changed",
+]);
+export function regularMaySee(event, payload, canSee) {
+  if (REGULAR_EVENTS.has(event)) return true;
+  if (!REGULAR_CHAT_EVENTS.has(event)) return false;
+  const k = eventSessionKey(payload);
+  return Boolean(k) && canSee(k);
 }
 
 const CONTEXT_ANATOMY = "/tinker/api/context-anatomy/";
@@ -277,9 +455,12 @@ function publicPerson(r, counts) {
  * @param {string} opts.upstream          "host:port" of the gateway
  * @param {string} opts.gatewayToken
  * @param {string} [opts.gatewayStoreFile] the gateway's sessions.json (legacy migration, parent lookup)
+ * @param {string} [opts.sharedMain]    one chat that is everyone's Main (DOOR_SHARED_MAIN)
+ * @param {string} [opts.mainTitle]     the Main tab's name on the page (DOOR_MAIN_TITLE)
  * @param {string[]} [opts.legacyUsers]   people who keep seeing the chats that predate multi-user mode
  * @param {string} [opts.seatsFile]        operators.json the page reads for display names
  * @param {string} [opts.defaultAgent]
+ * @param {string} [opts.ledgerFile]       the gateway's LLM ledger, read by the usage report
  */
 export function createDoor(opts) {
   const stateDir = opts.stateDir;
@@ -298,6 +479,7 @@ export function createDoor(opts) {
     gatewayStoreFile: opts.gatewayStoreFile,
     legacyUsers: opts.legacyUsers ?? [],
     defaultAgent: opts.defaultAgent ?? "main",
+    sharedMain: opts.sharedMain,
   });
 
   // The table is re-read when its file changes, and the file is checked at most every 500 ms: the
@@ -372,6 +554,16 @@ export function createDoor(opts) {
       .writeHead(code, { "Content-Type": "application/json", "Cache-Control": "no-store" })
       .end(JSON.stringify(body));
 
+  async function usageFor(me, timeZone) {
+    return usageReport({
+      groups: await readLedgerGroups(opts.ledgerFile),
+      people: rows(),
+      ownerOf: (key) => acl.peek(key),
+      viewer: me.operatorId,
+      timeZone,
+    });
+  }
+
   /** Admin API. Returns true when it handled the request. */
   async function handleApi(req, res, url, me) {
     const sub = url.pathname.slice(API.length).replace(/\/+$/, "");
@@ -382,11 +574,20 @@ export function createDoor(opts) {
         admin: Boolean(me.admin),
         mainSessionKey: acl.mainKeyFor(me.operatorId),
         multiUser: true,
+        // FORK 2026-11-25: the name the page gives the Main tab (unset: the page keeps its own).
+        ...(opts.mainTitle ? { mainTitle: opts.mainTitle } : {}),
       });
       return true;
     }
     if (!me.admin) {
       json(res, 403, { error: "admins only" });
+      return true;
+    }
+    // FORK 2026-11-18 (requested: compare the model tokens the other people spent). Admins only: it
+    // names every person's spend. The asking admin is left out of their own report.
+    if (sub === "usage" && req.method === "GET") {
+      // ?tz= is the viewer's zone: the week restarts on Monday 07:00 on THEIR clock, not the server's.
+      json(res, 200, await usageFor(me, url.searchParams.get("tz") ?? undefined));
       return true;
     }
     if (
@@ -658,6 +859,9 @@ export function createDoor(opts) {
     return { hiveOwner: e.owner ?? null, hiveOwnerName: name + gone, hiveScope: scope };
   }
 
+  // The gateway's session.mainKey and session.scope, as its hello states them (the defaults until the
+  // first hello; the gateway answers no call on a connection before that connection's hello).
+  const gatewayMain = { mainKey: "main", scope: "per-sender" };
   const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 * 1024 });
   server.on("upgrade", (req, socket, head) => {
     const row = rowFor(req);
@@ -680,6 +884,9 @@ export function createDoor(opts) {
       const upstream = new WebSocket(`ws://${upHost}:${upPort}${req.url}`, { headers });
       const pending = [];
       const tracked = new Map(); // request id -> method, for replies the door rewrites
+      const pendingIds = new Set(); // a regular person's requests still waiting for their answer
+      let connectSent = false;
+      let connectedAsAdmin = false; // the rights the upstream connection was opened with
       let open = false;
       audit({ ev: "ws_open", operatorId: row.operatorId, tokenId: row.tokenId });
       upstream.on("open", () => {
@@ -717,30 +924,88 @@ export function createDoor(opts) {
           return;
         }
         const user = userOf(live);
-        if (isBinary) {
-          toUpstream(data, true);
+        if (connectedAsAdmin && !user.admin) {
+          // Admin rights taken away while connected: the upstream connection still holds
+          // `operator.admin` (chat.send would run as the owner). Close it; the page reconnects and
+          // the new connection goes up with a regular person's scopes.
+          audit({ ev: "ws_closed_demoted", operatorId: user.operatorId });
+          closeBoth();
           return;
         }
+        // Binary frames too: the gateway reads any frame's bytes as JSON (rawDataToString in
+        // src/gateway/server/ws-connection/message-handler.ts), so a binary frame passed on untouched
+        // skipped every check below. Every frame is judged here and goes up as text.
         const text = data.toString("utf8");
         let frame;
         try {
           frame = JSON.parse(text);
         } catch {
-          toUpstream(text, false);
-          return;
+          frame = null;
         }
-        if (!frame || frame.type !== "req" || typeof frame.method !== "string") {
-          toUpstream(text, false);
+        if (
+          !frame ||
+          typeof frame !== "object" ||
+          frame.type !== "req" ||
+          typeof frame.method !== "string"
+        ) {
+          // The page only sends requests; anything else from a regular person is dropped.
+          if (user.admin) toUpstream(text, false);
+          else audit({ ev: "ws_dropped_frame", operatorId: user.operatorId, binary: isBinary });
           return;
         }
         const { id, method, params } = frame;
+        if (!user.admin) {
+          // One answer per request id: the door rewrites answers by id, so a reused id would let a
+          // second, unfiltered answer through. A missing or still-pending id, or a second connect,
+          // is refused.
+          if (
+            typeof id !== "string" ||
+            !id ||
+            pendingIds.has(id) ||
+            (method === "connect" && connectSent)
+          ) {
+            audit({ ev: "ws_denied_id", operatorId: user.operatorId, method });
+            reply(typeof id === "string" ? id : "invalid", false, {
+              code: "INVALID_REQUEST",
+              message: "Not allowed: a request needs a new id.",
+            });
+            return;
+          }
+        }
         if (method === "connect") {
+          connectSent = true;
+          connectedAsAdmin = user.admin;
+          if (!user.admin) pendingIds.add(id);
           tracked.set(id, method);
           toUpstream(rewriteClientFrame(text, gatewayToken, live), false);
           return;
         }
-        for (const k of sessionKeysOf(method, params)) {
-          const d = acl.authorize(user, k);
+        let keys = sessionKeysOf(method, params);
+        let shared = [];
+        if (!user.admin) {
+          const v = regularMayCall(method, params, {
+            operatorId: user.operatorId,
+            canon: acl.canon,
+            defaultAgent: opts.defaultAgent ?? "main",
+            mainKey: gatewayMain.mainKey,
+            scope: gatewayMain.scope,
+            hiveIds: rows().map((r) => r.operatorId),
+          });
+          if (!v.ok) {
+            audit({ ev: "ws_denied_method", operatorId: user.operatorId, method });
+            reply(id, false, { code: "INVALID_REQUEST", message: `Not allowed: ${v.message}` });
+            return;
+          }
+          // Only the keys the rule declares, in the form the gateway resolves them to: the closed
+          // param list leaves no other field that could name a chat.
+          ({ keys, shared } = v);
+        }
+        for (const k of keys) {
+          // The shared Main is never claimed: a regular person gets it only if the ACL already
+          // shows it to them (the people who used the agent before multi-user mode).
+          const d = shared.includes(k)
+            ? { ok: acl.canSee(user, k), key: k }
+            : acl.authorize(user, k);
           if (!d.ok) {
             audit({ ev: "ws_denied", operatorId: user.operatorId, method, key: d.key });
             reply(id, false, {
@@ -752,7 +1017,7 @@ export function createDoor(opts) {
         }
         if (method === "sessions.delete" && !user.admin) {
           // A regular user's delete hides the chat for them only. The chat and its history stay.
-          const k = params?.key ?? params?.sessionKey;
+          const k = keys[0];
           acl.hideFor(user, k);
           audit({ ev: "chat_hidden", operatorId: user.operatorId, key: acl.canon(k) });
           reply(id, true, { ok: true, key: acl.canon(k), deleted: true, hiddenOnlyForYou: true });
@@ -766,21 +1031,24 @@ export function createDoor(opts) {
         ) {
           tracked.set(id, { method, params, user });
         }
+        if (!user.admin) pendingIds.add(id);
         toUpstream(text, false);
       });
 
       upstream.on("message", (data, isBinary) => {
         if (client.readyState !== WebSocket.OPEN) return;
-        if (isBinary) {
-          client.send(data, { binary: true });
-          return;
-        }
         const live = rowById(row.tokenId);
         if (!live) {
           closeBoth();
           return;
         }
         const user = userOf(live);
+        // An admin's binary frame passes as it came; a regular person's is read like a text frame,
+        // so no frame reaches them unjudged.
+        if (isBinary && user.admin) {
+          client.send(data, { binary: true });
+          return;
+        }
         const text = data.toString("utf8");
         let frame;
         try {
@@ -790,11 +1058,16 @@ export function createDoor(opts) {
           return;
         }
         if (frame?.type === "event") {
+          // A regular person gets only chat events about chats they may see (regularMaySee); approvals,
+          // pairing, nodes, presence, cron, health and plugin events stay with the admins.
+          if (!user.admin && !regularMaySee(frame.event, frame.payload, (k) => acl.canSee(user, k)))
+            return;
           const k = eventSessionKey(frame.payload);
           if (k && !acl.canSee(user, k)) return; // someone else's chat: not for this person
           client.send(text);
           return;
         }
+        if (frame?.type === "res") pendingIds.delete(frame.id);
         if (frame?.type === "res" && tracked.has(frame.id)) {
           const t = tracked.get(frame.id);
           tracked.delete(frame.id);
@@ -804,7 +1077,19 @@ export function createDoor(opts) {
             if (method === "connect") {
               const mine = acl.mainKeyFor(user.operatorId);
               acl.claim(user, mine);
+              const sd = p.snapshot?.sessionDefaults;
+              if (sd && typeof sd === "object") {
+                // What the gateway calls its shared Main chat, for regularMayCall.
+                if (typeof sd.mainKey === "string" && sd.mainKey.trim())
+                  gatewayMain.mainKey = sd.mainKey.trim().toLowerCase();
+                if (typeof sd.scope === "string") gatewayMain.scope = sd.scope;
+              }
               if (p.snapshot?.sessionDefaults) p.snapshot.sessionDefaults.mainSessionKey = mine;
+              if (!user.admin && p.snapshot && typeof p.snapshot === "object") {
+                // The hello's admin parts: host paths, auth mode, who else is connected, health.
+                for (const f of ["configPath", "stateDir", "authMode", "presence", "health"])
+                  delete p.snapshot[f];
+              }
             } else if (method === "sessions.list" && Array.isArray(p.sessions)) {
               p.sessions = p.sessions
                 .filter((s) => s && typeof s.key === "string" && acl.canSee(user, s.key))
@@ -849,7 +1134,7 @@ if (isMain) {
   let gatewayToken = process.env.DOOR_GATEWAY_TOKEN ?? "";
   if (!gatewayToken) {
     const cfg = JSON.parse(fs.readFileSync(path.join(home, ".openclaw", "openclaw.json"), "utf8"));
-    gatewayToken = cfg?.gateway?.auth?.token ?? "";
+    gatewayToken = resolveConfigRef(cfg?.gateway?.auth?.token) ?? "";
   }
   if (!gatewayToken) {
     console.error(
@@ -867,13 +1152,37 @@ if (isMain) {
     gatewayStoreFile:
       process.env.DOOR_SESSIONS_STORE ??
       path.join(home, ".openclaw", "agents", "main", "sessions", "sessions.json"),
+    sharedMain: process.env.DOOR_SHARED_MAIN || undefined,
+    mainTitle: process.env.DOOR_MAIN_TITLE || undefined,
     legacyUsers: (process.env.DOOR_LEGACY_USERS ?? "")
       .split(",")
       .map((s) => s.trim())
       .filter(Boolean),
     seatsFile: path.join(home, ".openclaw", "data", "seats", "operators.json"),
+    ledgerFile: defaultLedgerFile(),
   });
   server.listen(port, bind, () =>
     console.log(`[door] ${bind}:${port} -> ${upstream}, state ${stateDir}`),
   );
 }
+
+// Secret Keeper (2026-11-28): openclaw.json may hold "${NAME}" instead of the gateway token; resolved like the
+// gateway does (process env, then ~/.openclaw/.env). Canonical copy: ~/src/tinkerclaw/scripts/lib/config-ref.mjs
+// --- resolveConfigRef: begin (keep identical in every copy) ---
+function resolveConfigRef(v) {
+  const m = typeof v === "string" ? /^\$\{([A-Z_][A-Z0-9_]*)\}$/.exec(v) : null;
+  if (!m) return v;
+  if (process.env[m[1]]) return process.env[m[1]];
+  try {
+    const fs = process.getBuiltinModule("node:fs");
+    const p = process
+      .getBuiltinModule("node:path")
+      .join(process.getBuiltinModule("node:os").homedir(), ".openclaw", ".env");
+    for (const line of fs.readFileSync(p, "utf8").split("\n")) {
+      const k = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/.exec(line);
+      if (k && k[1] === m[1] && k[2]) return k[2].replace(/^(['"])(.*)\1$/, "$2");
+    }
+  } catch {}
+  return undefined;
+}
+// --- resolveConfigRef: end ---

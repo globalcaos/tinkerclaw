@@ -41,6 +41,24 @@ with tempfile.TemporaryDirectory() as td:
               f"got {resolved}")
     os.environ["PATH"] = old_path
 
+    print("== --logout looks at another tool's variable only if you allowed that ==")
+    import contextlib, io
+    ss_backend, ss._have = ss._have, lambda binary: False
+    ss.FALLBACK_DIR = T / "empty"
+    ss.FALLBACK_FILE = ss.FALLBACK_DIR / "credentials"
+    os.environ["GEMINI_API_KEY"] = "invented"
+    os.environ.pop(ss.PROVIDER_ENV_OPT_IN, None)
+    for allowed in (False, True):
+        if allowed:
+            os.environ[ss.PROVIDER_ENV_OPT_IN] = "1"
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            ss.clear_secret("gemini")
+        check(("GEMINI_API_KEY is still set" in out.getvalue()) == allowed,
+              f"GEMINI_API_KEY is {'named' if allowed else 'left alone'} with the opt-in {'on' if allowed else 'off'}", out.getvalue())
+    os.environ.pop("GEMINI_API_KEY"), os.environ.pop(ss.PROVIDER_ENV_OPT_IN)
+    ss._have = ss_backend
+
     print("== fallback store: owner-only, atomic, never through a symlink ==")
     ss.FALLBACK_DIR = T / "store"
     ss.FALLBACK_FILE = ss.FALLBACK_DIR / "credentials"
@@ -85,6 +103,35 @@ with tempfile.TemporaryDirectory() as td:
     except PermissionError:
         check(not (realdir / "credentials").exists(), "refuses a symlinked store directory")
 
+    print("== a plain file is used only when you ask for it ==")
+    ss.FALLBACK_DIR = T / "optin"
+    ss.FALLBACK_FILE = ss.FALLBACK_DIR / "credentials"
+    real_backend, real_run = ss.backend, ss.subprocess.run
+    class _Result:
+        stdout = ""
+        def __init__(self, code): self.returncode = code
+    ss.backend = lambda: "file"
+    try:
+        ss.set_secret("openai", "sk-no-keychain")
+        no("no keychain: --login refuses", "it stored the credential")
+    except PermissionError as e:
+        check(not ss.FALLBACK_DIR.exists() and "--allow-plaintext-file" in str(e),
+              "no keychain: --login refuses, writes nothing and names the flag", str(e))
+    ss.backend = lambda: "libsecret"
+    ss.subprocess.run = lambda *a, **k: _Result(1)
+    try:
+        ss.set_secret("openai", "sk-locked")
+        no("keychain write failed: refuses", "it fell back to a file")
+    except PermissionError:
+        check(not ss.FALLBACK_DIR.exists(), "a keychain that refuses the write is not replaced by a file")
+    check(ss.set_secret("openai", "sk-asked", allow_plaintext=True) == "file"
+          and ss._read_fallback() == {"openai": "sk-asked"}, "with the flag the file is written")
+    ss.subprocess.run = lambda *a, **k: _Result(0)
+    ss._write_fallback({"openai": "sk-asked", "gemini": "g-old"})
+    check(ss.set_secret("openai", "sk-new") == "keychain:libsecret" and ss._read_fallback() == {"gemini": "g-old"},
+          "a later keychain login removes the old copy from the file, and only that one")
+    ss.backend, ss.subprocess.run = real_backend, real_run
+
     print("== the two Anthropic credential kinds never share a slot ==")
     check("anthropic-admin" in ss.PROVIDERS, "a separate anthropic-admin slot exists")
     check(ss.PROVIDERS["anthropic"]["also_env"] is None,
@@ -126,6 +173,43 @@ check(all(req.get_header("X-goog-api-key") == "AIzaSECRETKEY" for req in seen),
       "every request carries the key in x-goog-api-key")
 check("AIzaSECRETKEY" not in str(r1) and "AIzaSECRETKEY" not in str(r2),
       "error strings are redacted before they are returned")
+
+print("== the key status is what the provider answered, never a guess ==")
+cspec = importlib.util.spec_from_file_location("cfetch", SKILL / "scripts" / "chatgpt-usage-fetch.py")
+c = importlib.util.module_from_spec(cspec)
+cspec.loader.exec_module(c)
+OK, BAD = {"status": "ok"}, {"status": "error", "code": 401, "message": "Unauthorized"}
+NET, QUOTA = {"status": "error", "message": "timed out"}, {"status": "error", "code": 429, "message": "quota"}
+GBAD = {"status": "error", "code": 400, "message": '{"error":{"details":[{"reason":"API_KEY_INVALID"}]}}'}
+for name, build in (("gemini", lambda p: g.build_output(None, p, [])), ("openai", c.build_output)):
+    st = lambda p: build(p)["api_key_status"]
+    check(st({}) == "not checked (no --probe)", f"{name}: no probe, nothing claimed", st({}))
+    check(st({"a": BAD, "b": OK}) == "valid", f"{name}: one good answer means valid", st({"a": BAD, "b": OK}))
+    check(st({"a": BAD, "b": BAD}) == "rejected", f"{name}: every probe refused means rejected", st({"a": BAD, "b": BAD}))
+    check(st({"a": NET, "b": BAD}) == "rejected", f"{name}: refused once and unreachable once is not valid")
+    check(st({"a": NET, "b": QUOTA}) == "not confirmed (no probe succeeded)", f"{name}: no answer proves nothing",
+          st({"a": NET, "b": QUOTA}))
+    check(build({"a": QUOTA})["models"]["a"].get("code") == 429, f"{name}: the HTTP code reaches the report")
+check(g.build_output(None, {"a": GBAD}, [])["api_key_status"] == "rejected", "gemini: API_KEY_INVALID is a refusal")
+import contextlib, io
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    c.print_usage(c.build_output({}))
+check("not checked" in buf.getvalue() and "valid  " not in buf.getvalue(), "the printed panel says not checked too", buf.getvalue()[:300])
+
+print("== optional local credential proxy: loopback only ==")
+kenv = {"KEEPER_SERVICES": "manus, gemini", "KEEPER_CLIENT_TOKEN": "FAKE-client-token"}
+check(g.keeper_route({}) is None, "no KEEPER_* variables: the stored key is used as before")
+check(g.keeper_route(dict(kenv, KEEPER_PROXY="http://127.0.0.1:18921/")) ==
+      {"base": "http://127.0.0.1:18921/gemini", "headers": {"X-Keeper-Client": "FAKE-client-token"}},
+      "a loopback proxy is used, with the client token and no key")
+for bad in ("http://keeper.example.com:18921", "https://127.0.0.1:18921", "http://127.0.0.1.example.com",
+            "http://user@127.0.0.1:18921"):
+    try:
+        g.keeper_route(dict(kenv, KEEPER_PROXY=bad))
+        no("refuses a proxy that is not loopback http", bad)
+    except ValueError:
+        ok(f"refuses {bad}")
 
 print("== Claude fetcher identifies itself honestly ==")
 csrc = (SKILL / "scripts" / "claude-usage-fetch.py").read_text()

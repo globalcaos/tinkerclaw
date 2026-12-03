@@ -1,0 +1,13 @@
+# Secret Keeper plumber: nightly full pass + report (plan 4.8, part 1). User unit; installed by the master.
+# Exit status non-zero = a canary was missed (systemctl --user status keeper-plumber shows it failed).
+[Unit]
+Description=Secret Keeper plumber, full pass and report
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I %h/src/tinkerclaw/extensions/tinkerclaw-secret-keeper/scrubber/plumber.py run
+Nice=19
+IOSchedulingClass=idle
+CPUSchedulingPolicy=idle
+MemoryMax=600M
+TimeoutStartSec=6h

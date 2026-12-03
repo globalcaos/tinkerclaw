@@ -189,6 +189,14 @@ class DeviceHandler(
               promptableWhenDenied = true,
             ),
           )
+          // 2026-11-29 (round 5): "Allow all the time"; the trail and location.get off screen need it.
+          put(
+            "locationBackground",
+            permissionStateJson(
+              granted = hasPermission(Manifest.permission.ACCESS_BACKGROUND_LOCATION),
+              promptableWhenDenied = true,
+            ),
+          )
           put(
             "sms",
             buildJsonObject {

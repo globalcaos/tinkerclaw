@@ -1,8 +1,8 @@
 // categorize.mjs — LLM categorizer + qualifying-question generator.
-import { callLLM } from "./llm.mjs";
+import { callLLM, llmEnabled } from "./llm.mjs";
 
 const SYSTEM = `\
-You are categorizing Amazon product search results into a small set of meaningful
+You get the first products of an Amazon.es search. You are categorizing Amazon product search results into a small set of meaningful
 axes (form, concentration, package size, etc) and generating UP TO 2 qualifying
 questions for the user.
 
@@ -21,24 +21,33 @@ Return ONLY a JSON object matching:
   ]
 }`;
 
-function userPrompt(products) {
-  const sample = products
-    .slice(0, 20)
-    .map((p, i) => `${i + 1}. [${p.asin}] ${p.title}`)
-    .join("\n");
-  return `Products from the Amazon.es search (top ${Math.min(products.length, 20)}):\n\n${sample}\n\nReturn axes + ≤2 qualifying questions per the schema.`;
+const short = (value, max) =>
+  String(value ?? "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, max);
+
+// The questions are written by an LLM that has just read sellers' text, and are shown to the user. So an id
+// is a plain word, and the rest has the length of a question and of an option.
+function cleanQuestion(q) {
+  if (!/^[A-Za-z][A-Za-z0-9_-]{0,39}$/.test(String(q?.id ?? ""))) return null;
+  if (!q.text || !Array.isArray(q.options) || !(short(q.why_load_bearing, 200).length > 5))
+    return null;
+  return {
+    id: q.id,
+    text: short(q.text, 200),
+    options: q.options.slice(0, 6).map((o) => short(o, 60)),
+    why_load_bearing: short(q.why_load_bearing, 200),
+  };
 }
 
 export async function categorize(products) {
-  const r = await callLLM({
-    call_site: "categorize",
-    system: SYSTEM,
-    user: userPrompt(products),
-  });
-  const axes = Array.isArray(r.axes) ? r.axes : [];
-  const qs = Array.isArray(r.qualifying_questions) ? r.qualifying_questions.slice(0, 2) : [];
-  const valid = qs.filter(
-    (q) => q.id && q.text && Array.isArray(q.options) && q.why_load_bearing?.length > 5,
-  );
-  return { axes, qualifying_questions: valid };
+  if (!llmEnabled()) return { axes: [], qualifying_questions: [] };
+  const data = { products: products.slice(0, 20).map((p) => ({ asin: p.asin, title: p.title })) };
+  const r = await callLLM({ call_site: "categorize", system: SYSTEM, data });
+  const questions = Array.isArray(r.qualifying_questions) ? r.qualifying_questions : [];
+  return {
+    axes: Array.isArray(r.axes) ? r.axes : [],
+    qualifying_questions: questions.map(cleanQuestion).filter(Boolean).slice(0, 2),
+  };
 }

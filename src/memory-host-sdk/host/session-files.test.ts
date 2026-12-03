@@ -423,6 +423,36 @@ describe("buildSessionEntry", () => {
     expect(entry?.lineMap).toEqual([]);
   });
 
+  it("flags cron run transcripts whose entry sits in the split store's cold file", async () => {
+    const sessionsDir = path.join(tmpDir, "agents", "main", "sessions");
+    fsSync.mkdirSync(sessionsDir, { recursive: true });
+    const filePath = path.join(sessionsDir, "cold-cron-run-session.jsonl");
+    fsSync.writeFileSync(
+      filePath,
+      JSON.stringify({
+        type: "message",
+        message: { role: "user", content: "[cron:job-2 Example] Run the weekly sync" },
+      }),
+    );
+    fsSync.writeFileSync(path.join(sessionsDir, "sessions.json"), "{}", "utf-8");
+    fsSync.writeFileSync(
+      path.join(sessionsDir, "sessions.cold.json"),
+      JSON.stringify({
+        "agent:main:cron:job-2:run:run-9": {
+          sessionId: "cold-cron-run-session",
+          sessionFile: filePath,
+          updatedAt: 1,
+        },
+      }),
+      "utf-8",
+    );
+
+    const entry = await buildSessionEntry(filePath);
+
+    expect(entry?.generatedByCronRun).toBe(true);
+    expect(entry?.content).toBe("");
+  });
+
   it("flags dreaming narrative transcripts from the sibling session store before bootstrap lands", async () => {
     const sessionsDir = path.join(tmpDir, "agents", "main", "sessions");
     fsSync.mkdirSync(sessionsDir, { recursive: true });

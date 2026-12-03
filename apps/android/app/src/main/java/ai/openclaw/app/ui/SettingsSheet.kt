@@ -328,6 +328,11 @@ fun SettingsSheet(viewModel: MainViewModel) {
           PackageManager.PERMISSION_GRANTED,
       )
     }
+  // FORK 2026-11-28 (SMS switch seemed dead) — after two refusals Android
+  // answers a permission request at once, with no dialog, so the switch snapped back and nothing
+  // happened. An answer faster than a human tap means no dialog was shown: open the app's settings,
+  // where SMS can still be allowed by hand.
+  var smsPermissionAskedAt by remember { mutableStateOf(0L) }
   val smsPermissionLauncher =
     rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
       smsPermissionGranted =
@@ -335,6 +340,9 @@ fun SettingsSheet(viewModel: MainViewModel) {
         PackageManager.PERMISSION_GRANTED ||
         ContextCompat.checkSelfPermission(context, Manifest.permission.READ_SMS) ==
         PackageManager.PERMISSION_GRANTED
+      if (!smsPermissionGranted && android.os.SystemClock.elapsedRealtime() - smsPermissionAskedAt < 600) {
+        openAppSettings(context)
+      }
       viewModel.refreshGatewayConnection()
     }
 
@@ -630,6 +638,7 @@ fun SettingsSheet(viewModel: MainViewModel) {
                     if (smsPermissionGranted) {
                       openAppSettings(context)
                     } else {
+                      smsPermissionAskedAt = android.os.SystemClock.elapsedRealtime()
                       smsPermissionLauncher.launch(
                         arrayOf(Manifest.permission.SEND_SMS, Manifest.permission.READ_SMS),
                       )

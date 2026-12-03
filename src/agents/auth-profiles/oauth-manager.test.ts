@@ -209,4 +209,44 @@ describe("createOAuthManager", () => {
       }),
     });
   });
+
+  it("hands a refreshed CLI-owned key to writeBackCredential", async () => {
+    const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), "oauth-manager-writeback-"));
+    tempDirs.push(tempRoot);
+    process.env.OPENCLAW_STATE_DIR = tempRoot;
+    const agentDir = path.join(tempRoot, "agents", "main", "agent");
+    process.env.OPENCLAW_AGENT_DIR = agentDir;
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    await fs.mkdir(agentDir, { recursive: true });
+    const profileId = "openai-codex:default";
+    const expired = createCredential({ refresh: "cli-refresh", expires: Date.now() - 60_000 });
+    saveAuthProfileStore({ version: 1, profiles: { [profileId]: expired } }, agentDir, {
+      filterExternalAuthProfiles: false,
+    });
+    const writeBackCredential = vi.fn(() => true);
+    const manager = createOAuthManager({
+      buildApiKey: async (_provider, credential) => credential.access,
+      refreshCredential: vi.fn(async () => ({
+        access: "renewed-access",
+        refresh: "renewed-refresh",
+        expires: Date.now() + 60_000,
+      })),
+      readBootstrapCredential: () => null,
+      isRefreshTokenReusedError: () => false,
+      writeBackCredential,
+    });
+
+    const result = await manager.resolveOAuthAccess({
+      store: ensureAuthProfileStore(agentDir),
+      profileId,
+      credential: expired,
+      agentDir,
+    });
+
+    expect(result?.apiKey).toBe("renewed-access");
+    expect(writeBackCredential).toHaveBeenCalledWith({
+      profileId,
+      credential: expect.objectContaining({ access: "renewed-access", refresh: "renewed-refresh" }),
+    });
+  });
 });

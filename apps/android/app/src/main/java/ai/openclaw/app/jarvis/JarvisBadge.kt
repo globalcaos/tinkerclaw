@@ -47,7 +47,8 @@ object JarvisBadge {
       )
     }
     val title = if (count == 1) "1 chat has a new answer" else "$count chats have a new answer"
-    val text = titles.map { it.trim() }.filter { it.isNotEmpty() }.take(6).joinToString(" · ").ifEmpty { "Open Jarvis to read it" }
+    val maxTitles = JarvisConfig.long(app, "badge.maxTitles", 0, 20).toInt()
+    val text = titles.map { it.trim() }.filter { it.isNotEmpty() }.take(maxTitles).joinToString(" · ").ifEmpty { "Open Jarvis to read it" }
     val open =
       PendingIntent.getActivity(
         app,

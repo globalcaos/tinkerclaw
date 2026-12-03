@@ -1,12 +1,12 @@
 ---
 name: smart-model-router
-version: 2.0.2
+version: 2.0.4
 description: "Stop sending 'format this JSON' to Opus. Stop sending 'cron job' to GPT. Billing-aware routing guide for choosing among the models already configured in your OpenClaw setup when assigning an agent, sub-agent or cron task — flat-rate first, metered only when justified, budget pressure respected. Not for picking models outside your configuration, and not a runtime proxy."
 metadata:
   openclaw:
     emoji: "🧭"
     notes:
-      security: "Instructions only, no scripts. Routing is decided in the current agent context from the tables below and outputs a model name; by default no task text is sent anywhere for classification. The optional classifier is off unless MODEL_ROUTER_CLASSIFIER=local is set, and then sends only a short abstract task summary to a local model on loopback. The model you route to receives the task when your agent spawns it, as with any spawn."
+      security: "Instructions only, no scripts. Routing is decided in the current agent context from the tables below and outputs a model name; by default no task text is sent anywhere for classification. The optional classifier is off unless MODEL_ROUTER_CLASSIFIER=local is set, and then sends only a short abstract task summary to a local model on loopback. The model you route to receives the task when your agent spawns it, so a route or a review stays with a provider that already has the material unless the user approved another one."
 ---
 
 > One of dozens of skills and plugins in **[TinkerClaw](https://github.com/globalcaos/tinkerclaw)** — a self-improving OpenClaw fork that's been running 24/7 for months.
@@ -45,6 +45,16 @@ Before routing, understand the cost structure:
 Route to `flat` or `free` by default. `metered` requires explicit justification from the scenarios below — assume flat-rate has headroom unless the budget data says otherwise.
 </default_policy>
 
+<who_gets_the_text>
+Choosing a model is also choosing who receives the task. Check this before cost and before quality:
+
+1. Stay with the provider that already has the material, or use a local model. Within one provider you can still change model: Sonnet can review what Opus wrote.
+2. Another provider gets the material only when the user asked for it for this piece of work, or the operator has written down that this provider may receive this kind of material. A provider being configured is not that approval.
+3. When you do send it, send the part that needs the second look, without credentials, personal data or customer names.
+4. A cron job or a background task has nobody to ask, so there the other provider is not an option. Review with a second model of the same provider, or say that the review was not done.
+
+</who_gets_the_text>
+
 ---
 
 ## Quick Decision: Can You Route Without a Classifier?
@@ -75,13 +85,13 @@ All tiers default to flat-rate models. Metered alternatives are only used when j
 
 ## Tier → Model Mapping (Billing-Aware)
 
-| Tier          | Default model (flat-rate)   | Metered alternative | When metered is allowed                               |
-| ------------- | --------------------------- | ------------------- | ----------------------------------------------------- |
-| **flash**     | `qwen3` (local/free)        | —                   | Never                                                 |
-| **fast**      | `haiku` (flat)              | —                   | Never                                                 |
-| **mid**       | `sonnet` (flat)             | —                   | Never                                                 |
-| **strong**    | `opus` (flat)               | `gpt-5.2-pro`       | Cross-model review, second opinion on critical output |
-| **reasoning** | `opus` with thinking (flat) | `o3`                | Complex formal logic where o3 measurably outperforms  |
+| Tier          | Default model (flat-rate)   | Metered alternative | When metered is allowed                              |
+| ------------- | --------------------------- | ------------------- | ---------------------------------------------------- |
+| **flash**     | `qwen3` (local/free)        | —                   | Never                                                |
+| **fast**      | `haiku` (flat)              | —                   | Never                                                |
+| **mid**       | `sonnet` (flat)             | —                   | Never                                                |
+| **strong**    | `opus` (flat)               | `gpt-5.2-pro`       | Approved second opinion on critical output           |
+| **reasoning** | `opus` with thinking (flat) | `o3`                | Complex formal logic where o3 measurably outperforms |
 
 <rule>
 Tiers `flash`, `fast`, and `mid` always use flat-rate or free models. Metered alternatives are only relevant at `strong` and `reasoning`, and only with justification.
@@ -138,7 +148,7 @@ Only route here when the task genuinely requires deep reasoning or creativity th
 ---
 
 <metered_justification>
-The exhaustive list. Use a metered model (`gpt-5.2-pro`, `o3`) only when the scenario matches one of these:
+The exhaustive list. Use a metered model (`gpt-5.2-pro`, `o3`) only when `who_gets_the_text` allows that provider and the scenario matches one of these:
 
 1. **High-stakes cross-model review** — reviewing own output for a paper, proposal, or important external communication where a different model's perspective genuinely adds value.
 2. **Cross-model validation under uncertainty** — you're genuinely unsure about correctness and a second opinion from a different architecture would catch errors.
@@ -198,7 +208,7 @@ A task is **ambiguous** when it matches rows in two or more tiers of the Fast Ro
 
 **Default (no configuration):** decide the tier yourself using the tier definitions below and the Generosity Rule. Nothing is sent to another model for this.
 
-**Optional local classifier — off by default.** Only when the operator has set `MODEL_ROUTER_CLASSIFIER=local`, you may ask a local model (e.g. Ollama `qwen3` on `127.0.0.1`) to pick the tier. Never send the raw task: send a one-line abstract summary (task type, expected output, complexity signals) with no code, credentials, names, URLs, customer or personal data. If the variable is unset, has any other value, or no local model is reachable, skip this and use the default. This skill never sends classification requests to a remote provider.
+**Optional local classifier — off by default.** Only when the operator has set `MODEL_ROUTER_CLASSIFIER=local`, you may ask a model running on this machine (e.g. Ollama `qwen3` on the loopback address) to pick the tier. Never send the raw task: send a one-line abstract summary (task type, expected output, complexity signals) with no code, credentials, names, URLs, customer or personal data. If the variable is unset, has any other value, or no local model is reachable, skip this and use the default. This skill never sends classification requests to a remote provider.
 
 Tier definitions (used by you, or by the opt-in local classifier):
 
@@ -246,8 +256,9 @@ sessions_spawn({ task: "Review this PR", model: "sonnet" });
 
 // Cross-model review (metered justified):
 // 1. High-stakes deliverable + cross-model perspective needed
-// 2. Check budget: seven_day < 85%
-// 3. Use gpt-5.2-pro only then
+// 2. The user said this text may go to that provider
+// 3. Check budget: seven_day < 85%
+// 4. Use gpt-5.2-pro only then
 sessions_spawn({
   task: "Review my architecture proposal for external publication",
   model: "gpt-5.2-pro",
@@ -272,7 +283,8 @@ research reports: mid          → sonnet (flat, NEVER metered)
 ## Model Routing
 
 - All automated/cron work: flat-rate models only (opus/sonnet/haiku/local)
-- Metered models (GPT, o3): only for cross-model review or user-initiated request
+- Metered models (GPT, o3): only when the user asks for one or approves a review by one
+- Another provider gets the task text only with the user's approval; otherwise review with a second model of the same provider
 - Budget pressure: check utilization before spawning. >85% seven_day → sonnet max. >95% → haiku/local only.
 - Missing data → assume conservative (75%). Never assume headroom you can't prove.
 - If your gateway enforces billing caps, it may reroute a metered request once over budget — check its logs.
@@ -354,7 +366,8 @@ Match CoT technique to tier for maximum ROI. See `references/chain-of-thought.md
 ```
 ## Model Routing
 - All automated/cron work: flat-rate models only (opus/sonnet/haiku/local)
-- Metered models (GPT, o3): only for cross-model review or user-initiated request
+- Metered models (GPT, o3): only when the user asks for one or approves a review by one
+- Another provider gets the task text only with the user's approval; otherwise review with a second model of the same provider
 - Budget pressure: check utilization before spawning. >85% seven_day → sonnet max. >95% → haiku/local only.
 - Missing data → assume conservative (75%). Never assume headroom you can't prove.
 - If your gateway enforces billing caps, it may reroute a metered request once over budget — check its logs.
@@ -368,7 +381,7 @@ Match CoT technique to tier for maximum ROI. See `references/chain-of-thought.md
 - `references/task-orchestration.md` — big task decomposition, Claude Code architecture
 - `references/chain-of-thought.md` — CoT techniques matched to tiers
 
-This follows the progressive disclosure principle: 5 lines always loaded, full skill on demand (~6KB), deep references only when the task requires them.
+This follows the progressive disclosure principle: 6 lines always loaded, full skill on demand (~6KB), deep references only when the task requires them.
 
 ---
 
@@ -382,7 +395,8 @@ This follows the progressive disclosure principle: 5 lines always loaded, full s
 - Sending a raw task description to another model just to pick a tier — decide in context
 - Putting the full routing table in bootstrap files — wastes tokens every prompt
 - Skipping the router on cron sub-agents — they spend tokens too
-- Self-reviewing output with the same model — use a different model for review to catch blind spots
+- Self-reviewing output with the same model — use a second model of the same provider to catch blind spots, and another provider only with approval
+- Sending a draft to another provider because it is configured — configured is not approved
 - Routing a cron job to a metered model — no automated task justifies pay-per-use
 - Using GPT when flat-rate has headroom — flat-rate is literally free within quota
 - Ignoring budget pressure signals — check utilization before every spawn
@@ -393,6 +407,8 @@ This follows the progressive disclosure principle: 5 lines always loaded, full s
 
 ## Changelog
 
+- 2.0.4 — Review by another model no longer means another provider. The orchestration reference told the agent to always send output to a different model, with GPT as the example; it now stays with the provider that already has the text unless the user approved another one. The same rule is stated once in `SKILL.md` for every route.
+- 2.0.3 — Says where to read your utilization and what to do when you cannot, generic names for the example cron jobs, and the review pattern is spelled out instead of naming an internal step.
 - 2.0.2 — Removed the ambiguous-case step that sent the task description to another model; ambiguous tasks are now tiered in context, with an optional loopback-only classifier behind `MODEL_ROUTER_CLASSIFIER=local` that receives only an abstract summary. Corrected the security note to match, defined "ambiguous", and scoped the description to models you have configured.
 
 ## Pairs Well With

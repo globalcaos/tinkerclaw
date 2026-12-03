@@ -81,6 +81,8 @@ your change touched (one call, about a second for two optics on 2026-11-14):
 BIBLE_DIR=<checkout>/TINKER_UI_DESIGN_BIBLE node scripts/test-invariants.mjs <optic>.md [<optic>.md …]
 ```
 
+Name `pii-boundary.md` beside your optics every time: its privacy scan reads every optic in about a second, and the named form skips it otherwise. The pre-commit hook also runs that scan on any commit that stages an optic (2026-12-02).
+
 Named files run only their own verify blocks; the meta-verify still reads the whole bible, so a
 named run is green or red for real (no scope folder, nothing to remove afterwards). Point
 `BIBLE_DIR` at the worktree that holds your edit. A worktree checked out sparse fails a check that
@@ -104,6 +106,7 @@ yours to fix; name the rest as pre-existing.
 
 ## Failures Overcome
 
+- 2026-12-02: a panel change ran the full suite under a 200 s limit (cut, nothing printed), then one hand-run check of its own entry; the recipe was not opened. A full run afterwards was cut at 570 s on the Pi before its last optics and showed the privacy scan red: three commits of the day before had put four refused lines into two optics, and the scan had been red since. Fix: step 4 names `pii-boundary.md` on every named run, and the pre-commit hook runs the scan when an optic is staged.
 - 2026-11-14: the unread-glow fix (three optics, a sparse worktree) could not use the scope folder: removing a folder made inside the repo through a shell variable is held by the delete guard. The turn wrote its own runner for the three optics' verify blocks, then a second one for six checks that read paths outside the sparse set, then the full suite (12 red checks, all already red). `test-invariants.mjs` now takes optic names; Step 4 is one call with a whole-bible meta-verify, and the scope folder is gone.
 - 2026-10-16: two bible entries (bug-log, tinker-ui §5.8AE) were checked without this recipe being opened: the full suite was cut at 280 s again, a second run took 7 min, and 13 red checks had to be sorted by hand into 1 mine and 12 already there. Step 4 now covers several optics and the `HEAD` baseline; next time 2 runs of minutes become 2 scoped runs of seconds.
 

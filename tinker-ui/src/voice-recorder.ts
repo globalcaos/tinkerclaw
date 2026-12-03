@@ -90,13 +90,18 @@ export function recordingFileName(mime: string, startedAt: Date): string {
  * typed, the line tells the agent the recording is the whole prompt. Either way the bubble shows a
  * visible mark that a recording went with it.
  */
-export function recordingPromptText(typed: string, durationMs: number): string {
-  const length = formatRecordingDuration(durationMs);
-  // A failed send puts its text back in the composer, mark included; drop it so a retry has one.
-  const instruction = typed
+/** A prompt with its recording marks removed; "" for a voice-only prompt (the words are in the audio). */
+export function stripRecordingMarks(text: string): string {
+  return text
     .replace(/🎙️ Voice prompt \([^)]*\)\. The recording is my whole prompt\.\s*$/u, "")
     .replace(/\s*🎙️ Recording attached \([^)]*\)\.\s*$/u, "")
     .trim();
+}
+
+export function recordingPromptText(typed: string, durationMs: number): string {
+  const length = formatRecordingDuration(durationMs);
+  // A failed send puts its text back in the composer, mark included; drop it so a retry has one.
+  const instruction = stripRecordingMarks(typed);
   if (!instruction) {
     return `🎙️ Voice prompt (${length}). The recording is my whole prompt.`;
   }

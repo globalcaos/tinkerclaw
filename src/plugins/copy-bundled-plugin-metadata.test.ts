@@ -416,6 +416,24 @@ describe("copyBundledPluginMetadata", () => {
     expect(fs.existsSync(staleDistDir)).toBe(false);
   });
 
+  it.each(["clickclack", "clickclack.disabled-hostver"])(
+    "does not ship metadata for the uncompiled overlay %s",
+    (id) => {
+      const repoRoot = makeRepoRoot("openclaw-disabled-overlay-");
+      createPlugin(repoRoot, {
+        id,
+        packageName: "@openclaw/clickclack",
+        packageOpenClaw: { extensions: ["./index.ts"] },
+      });
+      const staleDistDir = path.join(repoRoot, "dist", "extensions", id);
+      fs.mkdirSync(staleDistDir, { recursive: true });
+
+      copyBundledPluginMetadata({ repoRoot });
+
+      expect(fs.existsSync(staleDistDir)).toBe(false);
+    },
+  );
+
   it("removes non-packaged private QA plugin metadata unless private QA build is enabled", () => {
     const repoRoot = makeRepoRoot("openclaw-private-qa-metadata-");
     createPlugin(repoRoot, {
@@ -451,11 +469,11 @@ describe("copyBundledPluginMetadata", () => {
     },
     {
       name: "still bundles previously released optional plugins without the opt-in env",
-      pluginId: "whatsapp",
-      packageName: "@openclaw/whatsapp",
+      pluginId: "matrix",
+      packageName: "@openclaw/matrix",
       packageOpenClaw: {
         extensions: ["./index.ts"],
-        install: { npmSpec: "@openclaw/whatsapp" },
+        install: { npmSpec: "@openclaw/matrix" },
       },
       env: {},
       expectedExists: true,

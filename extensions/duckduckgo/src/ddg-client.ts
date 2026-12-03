@@ -1,4 +1,5 @@
 import type { OpenClawConfig } from "openclaw/plugin-sdk/config-types";
+import { createSubsystemLogger } from "openclaw/plugin-sdk/logging-core";
 import {
   DEFAULT_CACHE_TTL_MINUTES,
   DEFAULT_SEARCH_COUNT,
@@ -17,6 +18,20 @@ import { resolveDdgRegion, resolveDdgSafeSearch, type DdgSafeSearch } from "./co
 
 const DDG_HTML_ENDPOINT = "https://html.duckduckgo.com/html";
 const DEFAULT_TIMEOUT_SECONDS = 20;
+// FORK 2026-11-29 — a bot-detection challenge is DuckDuckGo limiting how fast this address
+// searches. One challenge reached the agent as a bare error, the agent told the owner that web
+// search was "out of service", and the same search answered in 774 ms a minute later. So ask once
+// more after a pause, but only when no other challenge came in the last minute: on 2026-11-21 a
+// burst of parallel searches kept the home line behind the challenge for hours, and a second
+// request per challenged search would double such a burst. The error then says what to do.
+const BOT_CHALLENGE_RETRY_DELAY_MS = 3_000;
+const BOT_CHALLENGE_QUIET_MS = 60_000;
+const BOT_CHALLENGE_ERROR =
+  "DuckDuckGo returned a bot-detection challenge. This is DuckDuckGo limiting how fast this " +
+  "address searches, not a network outage, so do not report the web as down: send searches one " +
+  "at a time, wait about a minute and call web_search again, or open a known page with web_fetch.";
+const log = createSubsystemLogger("duckduckgo");
+let lastBotChallengeAt = 0;
 const DDG_SAFE_SEARCH_PARAM: Record<DdgSafeSearch, string> = {
   strict: "1",
   moderate: "-1",
@@ -153,33 +168,55 @@ export async function runDuckDuckGoSearch(params: {
   url.searchParams.set("kp", DDG_SAFE_SEARCH_PARAM[safeSearch]);
 
   const startedAt = Date.now();
-  const results = await withTrustedWebSearchEndpoint(
-    {
-      url: url.toString(),
-      timeoutSeconds,
-      init: {
-        method: "GET",
-        headers: {
-          "User-Agent":
-            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+  // Resolves to null when DuckDuckGo answers with a bot-detection challenge instead of results.
+  const fetchResults = () =>
+    withTrustedWebSearchEndpoint(
+      {
+        url: url.toString(),
+        timeoutSeconds,
+        init: {
+          method: "GET",
+          headers: {
+            "User-Agent":
+              "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+          },
         },
       },
-    },
-    async (response) => {
-      if (!response.ok) {
-        const detail = (await readResponseText(response, { maxBytes: 64_000 })).text;
-        throw new Error(
-          `DuckDuckGo search error (${response.status}): ${detail || response.statusText}`,
-        );
-      }
+      async (response) => {
+        if (!response.ok) {
+          const detail = (await readResponseText(response, { maxBytes: 64_000 })).text;
+          throw new Error(
+            `DuckDuckGo search error (${response.status}): ${detail || response.statusText}`,
+          );
+        }
 
-      const html = await response.text();
-      if (isBotChallenge(html)) {
-        throw new Error("DuckDuckGo returned a bot-detection challenge.");
-      }
-      return parseDuckDuckGoHtml(html).slice(0, count);
-    },
-  );
+        const html = await response.text();
+        if (isBotChallenge(html)) {
+          return null;
+        }
+        return parseDuckDuckGoHtml(html).slice(0, count);
+      },
+    );
+
+  let results = await fetchResults();
+  if (results === null) {
+    const quietBefore = Date.now() - lastBotChallengeAt >= BOT_CHALLENGE_QUIET_MS;
+    lastBotChallengeAt = Date.now();
+    if (quietBefore) {
+      await new Promise((resolve) => setTimeout(resolve, BOT_CHALLENGE_RETRY_DELAY_MS));
+      results = await fetchResults();
+      log.warn(
+        `bot-detection challenge, second try ${results === null ? "challenged again" : "answered"} ` +
+          `(${BOT_CHALLENGE_RETRY_DELAY_MS} ms later)`,
+      );
+    } else {
+      log.warn("bot-detection challenge less than a minute after the last one, no second try");
+    }
+    if (results === null) {
+      lastBotChallengeAt = Date.now();
+      throw new Error(BOT_CHALLENGE_ERROR);
+    }
+  }
 
   const payload = {
     query: params.query,

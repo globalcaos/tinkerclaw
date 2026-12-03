@@ -35,6 +35,8 @@ Tinker's `/pdf` proxy as that device sees it in `~/.config/pdf-review/door`, e.g
    tool drops a free-text note anywhere. Marks save themselves as you type.
 3. Press **↻ Apply comments**. The agent reads them with `pdf-comments.py <file.pdf>` (page, quoted
    words, note), edits the `.md`, and rebuilds over the same PDF, which reloads in your window.
+   The button never locks: press it again while a round runs and the comments made since go as a
+   new round, worked after the first. A small badge on it counts the rounds sent and not rebuilt yet.
    New or changed text goes in `<span class="nw">` or `<div class="nw" markdown="1">` and prints
    light blue (`#1e90ff`). It stays blue until you approve it (step 5): an agent never takes an
    earlier round's marker off. Check it in the built PDF: `pdf-colours.py <file.pdf>` prints the share
@@ -51,6 +53,7 @@ Tinker's `/pdf` proxy as that device sees it in `~/.config/pdf-review/door`, e.g
 4. Wording you can fix yourself: **✏️ Write**, tap a paragraph and type in it, on the page. The PDF catches up
    by itself.
 5. Read a blue paragraph, then press **✓ Approve** at its end: it prints black from then on.
+   In **🕘 Recent** a file whose blue text still waits for approval shows its name in that blue.
 
 Runtime data stays beside the code and out of git: `papers/` (links to the PDFs being served) and
 `state/` (bookmarks, which chat owns which PDF, history).
@@ -82,6 +85,20 @@ when it wakes. `test/reader-native.mjs` checks the page's half with a stand-in b
 
 On a phone held sideways the toolbar is a rail on the right edge; with the dark look the pages are dark too, and a picture keeps its own colours (the dark veil has a hole over each picture; `node test/dark-pictures.mjs`).
 
+**Edits, approvals and the rebuilt PDF never stop it (2026-11-20).** A ✏️ Write save, a ✓ Approve or ✓ Approve
+all rebuilds the PDF on the Pi, and the new file swaps in a few seconds later at the same address. Before, every
+swap stopped the voice, forgot the place and started reading again from the saved sentence once the new file had
+been read: the sentence being spoken was cut, and its start came back 5 to 10 seconds after the edit. Now the
+sentence being spoken goes on to its end, its place is found in the new file by its words (or by its number on the
+page when the edit changed those very words), and the next sentence comes from the new file. Paused stays paused on
+the same sentence, and ▶ Read goes on from there. Words typed with ✏️ Write are read from the moment they are saved,
+before the rebuilt PDF prints them: `writer.js` sends what the page printed and what it says now
+(`pdfreview:edited`), and each sentence of that paragraph is read as the sentence in the same place of the new text.
+In the phone app, whose reading list holds the old words, the list is sent again as the app starts its next sentence,
+so nothing is cut. A word selected in the Write editor is no longer a place to read from (⏸ right after an edit used
+to jump there). The code is `carryOver`, `spoken` and `findSaid` in `viewer/web/reader.js`. Test:
+`node test/read-through-edit.mjs` (and `PHONE=1`, and `NATIVE=1` for the app's reader).
+
 Reading order runs down the main column. A margin note (a narrow column beside the text) is read
 after the paragraph next to it; if that paragraph runs on overleaf, the note waits until it ends
 there. A sentence cut by the page break is read whole, in the text and in the notes, and the page
@@ -103,6 +120,13 @@ that page and marks the next sentence to read; ▶ Read starts there.
 The default voice is Kokoro-82M (`kokoro:af_heart`; six Kokoro voices in `KOKORO_VOICES`), run by the
 PyTorch `kokoro` package on the GPU, which reads with far better intonation than Piper. Piper voices are
 still listed: the `.onnx` files in `~/.local/share/piper-voices`; drop another one there and it shows up.
+
+A browser can also make the Piper voice itself ("💻 … (this computer)" in the menu, the default on every non-app
+browser unless the server speaks Kokoro): `viewer/web/localvoice-worker.js` runs ONNX Runtime WASM and the piper
+phonemizer, and the server only serves the files under `/voicelib/` (pinned libraries cached in
+`~/.local/share/pdf-review-voicelib`, fetched once from jsdelivr; models from the Piper folder). A busy Pi then
+costs nothing per sentence: on the Spark, 0.6 s for a 5.7 s sentence against 13 s from the Pi (2026-11-28).
+`/api/tts` stays the fallback. Test it in real Chrome with `test/spark-probe.sh`.
 
 ## Auto-reload
 
@@ -150,7 +174,11 @@ What happens on a save:
 4. The viewer swaps the rebuilt PDF in when it holds every edit typed here (`/api/built` says which version of the
    `.md` the file on disk was built from), never under an open editor, and under a still copy of the page, so
    nothing blinks. While Write is on it waits until no paragraph has been touched for 30 s: a swap reloads the
-   whole document, seconds on a phone. Write off swaps at once.
+   whole document, seconds on a phone. Write off swaps at once. The swap is meant to be invisible (2026-11-20):
+   pdf.js opens the new file at the kept zoom and place (its `initialBookmark`, in the page's own units) instead of
+   its default zoom on page 1, the phone keeps a pinch zoom through it (`window.__pdfSwapping`, `phone.js`), the
+   exact scroll is put back when the pages are loaded, and the still copy goes once the page is drawn there.
+   Read-aloud goes on through it (§ Read aloud). Test: `node test/instant-swap.mjs` (and `PHONE=1`).
 
 A paragraph is found in the `.md` by its letters, exactly, never by a fuzzy match: in the book, the character
 cards, picture prompts and "From here on" lists are printed in the chapter but live elsewhere, and a fuzzy match
@@ -163,7 +191,8 @@ to save, and the old Markdown card came up on top of everything).
 The `.md` is the one source: agents applying comments edit it too. Rebuilds are clean by default, so comments an
 agent applied leave the PDF; only his own text edits (the writer, the box, or his editor saving the `.md`)
 rebuild with `--keep-marks`. Apply comments drops a flag in `state/applying/` so the Builder leaves that PDF to
-the agent's clean rebuild (flag cleared by it, ignored after 30 min). Tests: `node test/mdmap.test.mjs`,
+the agent's clean rebuild: one press time per line, oldest first; each clean rebuild takes one line off, the flag
+goes with the last, and it is ignored after 30 min. Tests: `node test/mdmap.test.mjs`,
 `.venv/bin/python test/writer-server.py`, `node test/writer.mjs` (and `PHONE=1`), `python3 test/marks.py`.
 Does it line up on a real document? `node test/writer-align.mjs <its .pdf> [--phone]` (copies it to /tmp).
 
@@ -183,13 +212,14 @@ top of that line, so it hangs into the space under the paragraph and covers no w
 the margin it shrinks to a tick in the margin, and where even that does not fit it goes under the line's end. A
 paragraph cut by a page break has its button where it ends.
 
-Press it and the button goes at once. As soon as the Pi has the approval (a fraction of a second), the paragraph
-turns black on the page: `approve.js` `blacken` paints its blue pixels in the body's grey (#404040) on every canvas
+Press it and the button goes and the paragraph turns black at once, before the Pi answers (2026-11-20; it used to
+wait for the Pi's answer, seconds on a weak link): `approve.js` `blacken` paints its blue pixels in the body's grey (#404040) on every canvas
 pdf.js drew the page on, inside that paragraph's printed lines only, and does it again after every redraw (a
 zoom, a page drawn again). Only the new-text blue changes: over the white page its pixels keep a full blue channel
 while red and green fade in step, so grey and brown ink, pictures and highlights stay as they are. The rebuilt PDF,
 which prints it black itself, swaps in once no approval has come for 8 s, so a run of approvals is one swap. If the
-Pi refuses or does not answer, the button comes back and a note says why. It works in ✏️ Write too, and opens no
+Pi refuses or does not answer, the page is drawn again from the PDF, so the blue and the button come back, and a note
+says why. ✓ Approve all does the same for every paragraph at once. It works in ✏️ Write too, and opens no
 editor. A page with a paragraph typed in and not rebuilt yet hides its buttons, because the text under them has
 moved.
 
@@ -223,10 +253,25 @@ names the ones that changed meanwhile (`missed`) and an undo token; `{undo: toke
 their versions are still the ones the Approve all wrote (else 409). Offline there are no buttons: an approval is made on the Pi.
 The viewer code is `viewer/web/approve.js`, loaded so that its absence leaves the page as it was.
 
+**Blue names in 🕘 Recent (2026-11-18).** The Recent list (laptop and phone, and the phone's offline start, which
+opens the same list) shows a file's name in the new-text blue `#1e90ff` while its PDF has paragraphs waiting for
+✓ Approve, with the count in the row's tooltip ("3 blue paragraphs to approve"); other names stay as they are. The
+count is the length of the list the page's own buttons come from (`server.py` `approve_scan`, shared with `GET
+/api/approve`), cached per PDF on its mtime and size, the `.md`'s mtime and the approved text's mtime, so the list
+and the open page agree. `GET /api/history` adds `blue: n` only where that cache already knows it and never scans;
+the list draws first, then asks `GET /api/blue?path=…&path=…` for the rest (about 0.1 s per chapter not scanned yet)
+and paints them (`autoreload.js` `blueNames`). An approval or a rebuild changes what the cache is keyed on, so the
+last approval turns the name back and a rebuild that adds blue turns it blue at the next list open. With no answer
+(offline, a failed scan) the names keep the last counts this device saw (`localStorage` `pdfreview.blue`), or stay as
+they are; the list never waits for the scan. `/api/folder` shows no names (it feeds the offline keep), so it carries
+no count.
+
 Tests: `.venv/bin/python test/approve-server.py` (both ways, the rebuilt PDF's colours, a list item alone, his own
 edit, the 409, the journal, Approve all on both kinds), `node test/approve-all.mjs` and `PHONE=1 node
 test/approve-all.mjs` (its place above page 1's first line, the count, one request, all black at once, the Undo note,
-Undo bringing the blue and the buttons back, then all black after the rebuild), `node test/approve.mjs` and `PHONE=1 node test/approve.mjs` (placement, the quiet look,
+Undo bringing the blue and the buttons back, then all black after the rebuild), `MODE=desktop node test/blue-names.mjs` and `MODE=phone node test/blue-names.mjs`
+(the blue name in Recent, its count, Approve all turning it back, a rebuild turning one blue, a failed scan, offline),
+`node test/approve.mjs` and `PHONE=1 node test/approve.mjs` (placement, the quiet look,
 a press turning the paragraph black at once and through a zoom, one swap for two presses, Write), and on a real
 document `node test/approve-align.mjs <its .pdf> [--phone]` (copies it to /tmp; checks every button's place and that
 it covers no word, Approve all included, then previews every paragraph approved: no blue may be left in their lines, and the darkest
@@ -263,6 +308,25 @@ from `~/Documents`, `~/Downloads`, `~/Desktop`, `~/Pictures`, `~/src`, `~/.openc
 the top of the history. **🕘 Recent** lists every PDF opened with the viewer that still exists, newest
 first (`state/history.json`; only links under `papers/` to a PDF inside the folders the viewer may open
 count, so the tests' fixtures and a test's file in `/tmp` stay out; `test/history-roots.py`).
+
+**Book tabs (2026-11-19).** Beside Recent the dialog has a tab per kind of book file, **Chapters**, **Notes**,
+**Marked**, **Earlier** and **Backups**, each sorted by name with numbers by value (ch2 before ch10, a file before
+its own copies), and it opens on the tab used last. `GET /api/books` lists every PDF under the book folders, opened
+or not: one folder per line in `~/.config/pdf-review/books` (`~` allowed, a line starting with `#` is a comment; read
+at each request, so a new folder needs no restart). A file under a `backup*` folder is a backup, `-marques-oscar-N`
+a marked copy, `-before-edit` the build kept before an edit, a file in a `chapters` folder a chapter, the rest
+notes. Listing links nothing, so Recent does not change; a file never opened is linked through `POST /api/open` when
+tapped. Chapters and notes paint blue like Recent. No book folder: no tabs, the dialog is Recent alone. The phone
+keeps the last list offline (`sw.js`). A test server (its own `PDF_REVIEW_OPEN_ROOTS`) sees no books unless it sets
+`PDF_REVIEW_BOOKS`. Tested with `test/book-tabs.mjs` (MODE=desktop and MODE=phone).
+
+**Sort by name or by last opened (2026-11-20).** One switch, **By name**, sits in the dialog's head and shows in
+every tab, on the phone too. On, every tab lists by name with numbers by value (ch2 before ch10, as `server.py`
+`by_name`; `autoreload.js` `byName` is the same rule). Off, every tab lists by the date each file was last opened in
+the viewer, newest first; files never opened go after them, by name. Never touched, each tab keeps its old order:
+Recent by date, the book tabs by name. The choice is kept on the device (`localStorage` `pdfreview.recentSort`,
+`name` or `date`). A book file's last open comes from the Pi (`GET /api/books` `opened`, from the same history as
+Recent; none for a file never opened). Tested with `test/recent-sort.mjs` (MODE=desktop and MODE=phone).
 On a narrow screen (`viewer/web/phone.js`) the viewer's own controls move to a bar along the bottom, the
 outline starts closed, and − / + and the zoom menu go (pinch zooms). The ↕ / ⇆ button picks how to read,
 and the choice is kept: **↕ Scroll**, one column of pages at the screen's width with 10 px between them,
@@ -443,8 +507,10 @@ Read this before grepping; a viewer change took 12 probe calls to map on 2026-10
   in node), `server.py` `Builder`, `md_visible` and `_paragraph_post`. The ✏️ button and the swap itself:
   `viewer/web/autoreload.js`.
 - ✓ Approve: `viewer/web/approve.js` (the buttons, where they go, the press), `server.py` `blue_paragraphs`,
-  `nw_approve`, `store_add`, `_approve_get` and `_approve_post`; the swap waits for `approver.ready()` in
-  `autoreload.js`. The book chapters' approved text: `book1/bible/assemble.py` `approved_text`.
+  `nw_approve`, `store_add`, `approve_scan`, `_approve_get` and `_approve_post`; the swap waits for `approver.ready()` in
+  `autoreload.js`. Blue names in 🕘 Recent: `server.py` `blue_count`, `_blue`; `autoreload.js` `blueNames`. The book chapters' approved text: `book1/bible/assemble.py` `approved_text`.
+- Book tabs in 🕘 Recent: `server.py` `book_roots`, `book_kind`, `by_name`, `book_list`; `autoreload.js` `TABS`, `drawBook`, `openBookFile`; `reader.css` `.recentTab`. The sort switch: `autoreload.js` `SORT_KEY`, `byName`, `sortFiles`; `reader.css` `.recentSort`.
+- Read-aloud through an edit or a swap: `viewer/web/reader.js` `carryOver`, `spoken`, `findSaid`; `writer.js` sends `pdfreview:edited`; the swap's view: `autoreload.js` `reload` (`initialBookmark`, `__pdfSwapping`), `phone.js`.
 - Offline: `sw.js` (service worker), `viewer/web/offline.js` (copies, sync queue), `viewer/web/offline-ui.js` (the Online/Offline note and its list), `viewer/web/offline.html` (the app's offline page).
 - Marks on the device until the Pi has them: `viewer/web/journal.js` (storage), `autoreload.js` § "the journal" (snapshot, send, show); refused uploads: `server.py` `keep_refused`, `pdf-refused.py`.
 - Phone app bridge verbs: `apps/android/app/src/main/java/ai/openclaw/app/jarvis/JarvisBridge.kt` (speak, synth, voices, share, vibrate, notify, verb…). No speech-to-text verb yet. The WebView grants the mic (`RESOURCE_AUDIO_CAPTURE` in `apps/android/.../ui/TinkerScreen.kt`), so `getUserMedia` works inside the app.
@@ -472,6 +538,11 @@ test/writer-server.py`, `node test/writer.mjs` and `PHONE=1 node test/writer.mjs
 `node test/approve-align.mjs <pdf> [--phone]` on a real document (2026-11-15: the book's ch00, 192 buttons on 45
 pages, ch01 and ch03, desktop and phone: all placed, none over a word; repainted, no blue left and the darkest
 pixel the body grey).
+Edits and approvals at once, and read-aloud through them (2026-11-20; each starts its own server, under
+`/tmp/jarvis/pdf-native-edit/`): `node test/instant-swap.mjs` and `PHONE=1` (black at the press with the Pi made
+slow, the swap's zoom, scroll and frames), `node test/read-through-edit.mjs`, `PHONE=1` and `NATIVE=1` (a stand-in
+voice; no sentence cut, none again or skipped, the new words read, paused stays paused). The sort switch:
+`MODE=desktop node test/recent-sort.mjs` and `MODE=phone`.
 `python3 test/phone-open.py` checks the phone's way in against the live server: open from an allowed
 folder, refusal outside them, the history order, a deleted file dropping off, the default voice.
 `node test/rotate-keep.mjs` turns a phone several times (starts its own server): the zoom fits the settled page area,

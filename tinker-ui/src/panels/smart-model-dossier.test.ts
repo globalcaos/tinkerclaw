@@ -634,7 +634,9 @@ describe("CN supplier × model matrix", () => {
     );
     expect(labs.size).toBeGreaterThanOrEqual(10);
     // Readability is the other half of the brief: a table nobody scans answers nothing.
-    expect(Object.keys(CN_PROVIDER_PRICES.models).length).toBeLessThanOrEqual(20);
+    // Bound = MAX_ROWS in fetch_cn_provider_prices.mjs (20 -> 21 on 2026-11-16 when the pins outgrew 20;
+    // this test kept 20 until the roster filled the cap on 2026-12-01). Change both together.
+    expect(Object.keys(CN_PROVIDER_PRICES.models).length).toBeLessThanOrEqual(21);
     // Every row must say WHY it is in the table, so a retired model is a visible edit.
     for (const m of Object.values(CN_PROVIDER_PRICES.models)) {
       expect(m.why.length).toBeGreaterThan(0);
@@ -939,5 +941,18 @@ describe("smart-model dossier — places 1–5 per column, AA index on the CN ta
   it("joins only standalone version numbers in CN names", () => {
     expect(cnPrettyName("qwen/qwen3.8-2.4t-a95b")).toBe("Qwen3.8 2.4t A95B");
     expect(cnPrettyName("bytedance-seed/seed-2-1-turbo")).toBe("Seed 2.1 Turbo");
+  });
+});
+
+describe("smart-model dossier — Amazon Ergo (onboarded 2026-12-02)", () => {
+  it("resolves to its own US rule and grades only what is measured", () => {
+    const d = scDossierFor("openrouter/amazon/ergo-1.0");
+    expect(d?.bloc).toBe("US");
+    expect(d?.skills.context.v).toBe("strong"); // 1M window, read from the OpenRouter listing
+    expect(d?.skills.vision.v).toBe("weak"); // text input only
+    // Nothing but the AA index is on file, so the unmeasured columns say "none" instead of guessing.
+    for (const k of ["cad", "ml", "health", "security"] as const)
+      expect(d?.skills[k].v).toBe("none");
+    expect(d?.topics.cbrn.v).toBe("hard");
   });
 });

@@ -15,6 +15,8 @@ internal interface LocationDataSource {
 
   fun hasCoarsePermission(context: Context): Boolean
 
+  fun hasBackgroundPermission(context: Context): Boolean
+
   suspend fun fetchLocation(
     desiredProviders: List<String>,
     maxAgeMs: Long?,
@@ -34,6 +36,10 @@ private class DefaultLocationDataSource(
     ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) ==
       PackageManager.PERMISSION_GRANTED
 
+  override fun hasBackgroundPermission(context: Context): Boolean =
+    ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_BACKGROUND_LOCATION) ==
+      PackageManager.PERMISSION_GRANTED
+
   override suspend fun fetchLocation(
     desiredProviders: List<String>,
     maxAgeMs: Long?,
@@ -47,6 +53,15 @@ private class DefaultLocationDataSource(
       isPrecise = isPrecise,
     )
 }
+
+/**
+ * 2026-11-29 (round 5): off screen, location.get answers when the owner set location to "Allow all the
+ * time". It used to refuse whenever the app was not on screen, which is most of the day.
+ */
+internal fun locationGetAllowed(
+  onScreen: Boolean,
+  backgroundGranted: Boolean,
+): Boolean = onScreen || backgroundGranted
 
 class LocationHandler private constructor(
   private val appContext: Context,
@@ -91,10 +106,10 @@ class LocationHandler private constructor(
   }
 
   suspend fun handleLocationGet(paramsJson: String?): GatewaySession.InvokeResult {
-    if (!isForeground()) {
+    if (!locationGetAllowed(isForeground(), dataSource.hasBackgroundPermission(appContext))) {
       return GatewaySession.InvokeResult.error(
         code = "LOCATION_BACKGROUND_UNAVAILABLE",
-        message = "LOCATION_BACKGROUND_UNAVAILABLE: location requires OpenClaw to stay open",
+        message = "LOCATION_BACKGROUND_UNAVAILABLE: off screen, location needs the permission set to Allow all the time",
       )
     }
     if (!dataSource.hasFinePermission(appContext) && !dataSource.hasCoarsePermission(appContext)) {

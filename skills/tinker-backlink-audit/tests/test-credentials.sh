@@ -88,6 +88,18 @@ out=$(STUB_MODE=present run --logout); rc=$?
 if [[ ! -e "$STORE" ]]; then ok "--logout clears the (stubbed) keychain entry"; else no "--logout clears keychain" "$out"; fi
 echo "$out" | grep -q "cleared" && ok "--logout reports the keychain entry as cleared" || no "--logout report" "$out"
 
+echo "== the same round-trip through the macOS path (process.platform replaced, stub \`security\`) =="
+MAC="$H/pretend-mac.mjs"
+echo 'Object.defineProperty(process, "platform", { value: "darwin" });' > "$MAC"
+mac(){ HOME="$H" STUB_MODE=present "$NODE" --import "$MAC" --import "$NONET" "$S" "$@" 2>&1; }
+: > "$CALLS"
+out=$(printf %s 'mac-only-key' | mac --login); rc=$?
+if [[ $rc -eq 0 ]] && [[ "$(cat "$STORE" 2>/dev/null)" == "mac-only-key" ]]; then ok "macOS: --login stores the key"; else no "macOS --login" "rc=$rc out=$out"; fi
+if grep -qx 'security -i' "$CALLS" && ! grep -q 'mac-only-key' "$CALLS"; then ok "macOS: the key goes in on stdin of \`security -i\`, never as an argument"; else no "macOS key on argv" "$(cat "$CALLS")"; fi
+if grep -q 'security find-generic-password' "$CALLS"; then ok "macOS: the entry is read back (security -i exits 0 even when it failed)"; else no "macOS read-back" "$(cat "$CALLS")"; fi
+out=$(mac --logout)
+if [[ ! -e "$STORE" ]]; then ok "macOS: --logout clears the entry"; else no "macOS --logout" "$out"; fi
+
 echo "== a legacy plaintext file is NOT accepted as a credential =="
 mkdir -p "$(dirname "$CRED")"
 printf '{"api_key":"legacy-plaintext-key"}' > "$CRED"
@@ -114,13 +126,8 @@ if [[ ! -e "$CRED" ]]; then ok "using the env var writes no credential file"; el
 echo "== source-level guarantees =="
 if ! grep -qE 'writeFileSync\([^)]*CRED_FILE' "$S"; then ok "no code path writes CRED_FILE any more"; else no "CRED_FILE is still written" "$(grep -n 'writeFileSync.*CRED_FILE' "$S")"; fi
 if grep -q 'unlinkSync(CRED_FILE)' "$S"; then ok "CRED_FILE is still DELETED by --logout (cleanup preserved)"; else no "--logout no longer deletes CRED_FILE" "missing"; fi
-# macOS branch: the secret must reach `security` on stdin, never as an argv element.
-if grep -q '"add-generic-password", "-U", "-s", KC_SERVICE, "-a", KC_ACCOUNT, "-w", key' "$S"; then
-  no "macOS keychain write keeps the key off argv" "still passes key as an argv element"
-else ok "macOS keychain write no longer passes the key as an argv element"; fi
-if grep -q 'execFileSync("security", \["-i"\]' "$S"; then ok "macOS uses \`security -i\` (command on stdin)"; else no "macOS uses security -i" "not found"; fi
-if grep -q 'input: `add-generic-password' "$S"; then ok "the add-generic-password command is fed via stdin"; else no "stdin input" "not found"; fi
-if grep -q 'if (kcGet() !== key) return false' "$S"; then ok "macOS write is verified by read-back (security -i exits 0 on failure)"; else no "read-back verification" "not found"; fi
+others=$(grep -lE 'child_process|execFile|spawn' "$SRC"/scripts/*.mjs | grep -v '/programs.mjs$')
+if [[ -z "$others" ]]; then ok "only scripts/programs.mjs starts other programs"; else no "a second file starts programs" "$others"; fi
 
 if [[ "$(wc -l < "$FETCHES" 2>/dev/null || echo 0)" -le 1 ]]; then ok "no other test made a request"; else no "unexpected requests" "$(cat "$FETCHES")"; fi
 

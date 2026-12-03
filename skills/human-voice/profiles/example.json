@@ -1,5 +1,5 @@
 {
-  "_about": "A voice profile: one writer's measured habits and their own corrections, used by voicecheck.py --voice when a text goes out IN THAT PERSON'S NAME. This file is a neutral template with made-up values. Copy it OUTSIDE the skill folder (it is personal data), measure the real numbers with the 'voice' brief in references/research/briefs.md, and point HUMAN_VOICE_PROFILE at your copy. Every key is optional: a habit you leave out is not checked.",
+  "_about": "A voice profile: one writer's measured habits and their own corrections, used by voicecheck.py --voice when a text goes out IN THAT PERSON'S NAME. This file is a neutral template with made-up values. Copy it OUTSIDE the skill folder (it is personal data), measure the real numbers with profiles/voice-brief.md, and point HUMAN_VOICE_PROFILE at your copy. Every key is optional: a habit you leave out is not checked.",
   "name": "the example writer",
   "notes": "example.md",
   "habits": {

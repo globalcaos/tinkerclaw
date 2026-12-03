@@ -55,6 +55,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 
 // 2026-10-20: a terminal on the host, to reach Claude Code and repair the gateway when it hangs. The page and its shell live in the phone door (scripts/phone-door/term.mjs), not in the
 // gateway or the Tinker page server, so this screen still works when those are stuck.
@@ -80,6 +83,28 @@ internal fun TerminalScreen(
       webView.stopLoading()
       webView.destroy()
     }
+  }
+
+  // 2026-11-29: pause with the activity, as the Tinker screen does. The page closes its socket when it
+  // is hidden (scripts/phone-door/term.mjs), so the shell stops streaming to a phone in a pocket.
+  val lifecycleOwner = LocalLifecycleOwner.current
+  DisposableEffect(lifecycleOwner, webView) {
+    val observer =
+      LifecycleEventObserver { _, event ->
+        when (event) {
+          Lifecycle.Event.ON_START -> {
+            webView.resumeTimers()
+            webView.onResume()
+          }
+          Lifecycle.Event.ON_STOP -> {
+            webView.onPause()
+            webView.pauseTimers()
+          }
+          else -> Unit
+        }
+      }
+    lifecycleOwner.lifecycle.addObserver(observer)
+    onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
   }
 
   LaunchedEffect(reloadKey) {

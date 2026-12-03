@@ -33,9 +33,10 @@
 import type Database from "better-sqlite3";
 import type { ControlPanelResolvedConfig, SeedMetricConfig } from "../paths.js";
 import { getDb } from "../store/db.js";
+import { recordPollFailure, recordPollSuccess, syncStaleAlert } from "../store/health.js";
 import { addMetric, recordObservation } from "../store/observations.js";
 import { configurePollerCredentials, PollerNotConfiguredError } from "./credentials.js";
-import { ga4Sessions } from "./ga4.js";
+import { fetchGa4DailySessions, ga4Sessions, type Ga4Day } from "./ga4.js";
 import {
   githubActivityDaily,
   fetchActivityTimeline,
@@ -118,6 +119,7 @@ function seedKpisIfMissing(cfg: ControlPanelResolvedConfig, log: Logger): void {
       continue;
     }
     const template = spec.template ?? DEFAULT_SEED_TEMPLATE;
+    const retiredAt = parseRetiredAt(spec, log);
     const existing = db
       .prepare(`SELECT template FROM metric_definition WHERE id = ?`)
       .get(spec.id) as { template: string } | undefined;
@@ -130,6 +132,12 @@ function seedKpisIfMissing(cfg: ControlPanelResolvedConfig, log: Logger): void {
         template,
         retention_days: 365,
       });
+      if (retiredAt !== undefined) {
+        db.prepare(`UPDATE metric_definition SET retired_at = ? WHERE id = ?`).run(
+          retiredAt,
+          spec.id,
+        );
+      }
       log.info(
         `[pulse-panel] seeded KPI ${spec.id} (source=${spec.source}, cadence=${spec.cadenceSeconds ?? DEFAULT_SEED_CADENCE_SECONDS}s)`,
       );
@@ -146,7 +154,29 @@ function seedKpisIfMissing(cfg: ControlPanelResolvedConfig, log: Logger): void {
       );
       log.info(`[pulse-panel] reconciled template ${spec.id}: ${existing.template} → ${template}`);
     }
+    // A retiredAt in config ends the metric. Absent leaves the stored value
+    // alone, so an end set through pulsepanel.metrics.retire survives a reboot.
+    if (retiredAt !== undefined) {
+      db.prepare(
+        `UPDATE metric_definition SET retired_at = ? WHERE id = ? AND retired_at IS NOT ?`,
+      ).run(retiredAt, spec.id, retiredAt);
+    }
   }
+}
+
+function parseRetiredAt(spec: SeedMetricConfig, log: Logger): number | undefined {
+  if (spec.retiredAt === undefined) {
+    return undefined;
+  }
+  const ts = Date.parse(spec.retiredAt);
+  if (Number.isNaN(ts)) {
+    (log.warn ?? log.info).call(
+      log,
+      `[pulse-panel] ignoring retiredAt "${spec.retiredAt}" on ${spec.id}: not a date`,
+    );
+    return undefined;
+  }
+  return ts;
 }
 
 type PollableMetric = {
@@ -162,7 +192,8 @@ function listPollable(db: Database.Database): PollableMetric[] {
          FROM metric_definition
         WHERE class = 'SNAPSHOT'
           AND cadence_seconds IS NOT NULL
-          AND cadence_seconds > 0`,
+          AND cadence_seconds > 0
+          AND retired_at IS NULL`,
     )
     .all() as PollableMetric[];
 }
@@ -213,20 +244,25 @@ async function pollOne(
 ): Promise<boolean> {
   const { key, args } = splitSource(metric.source);
   const poller = POLLER_REGISTRY.get(key);
+  const db = getDb(cfg);
   if (!poller) {
-    (log.warn ?? log.info).call(
-      log,
-      `[pulse-panel] no poller registered for source key "${key}" (metric ${metric.id})`,
-    );
+    const msg = `no poller registered for source key "${key}"`;
+    recordPollFailure(db, metric.id, msg, Date.now());
+    (log.warn ?? log.info).call(log, `[pulse-panel] ${msg} (metric ${metric.id})`);
     return false;
   }
   try {
     const value = await poller(args);
-    recordObservation(cfg, { metric_id: metric.id, value });
+    const ts = Date.now();
+    recordObservation(cfg, { metric_id: metric.id, value, ts });
+    recordPollSuccess(db, metric.id, ts);
     log.info(`[pulse-panel] polled ${metric.id} → ${value}`);
     return true;
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
+    // Every failure is recorded, including the two "quiet" kinds below: those
+    // are exactly the ones that left graphs stopped for weeks without a word.
+    recordPollFailure(db, metric.id, msg, Date.now());
     if (err instanceof MissingLocalStateKeyError) {
       // Optional metric not present in the localstate file this cycle — quiet
       // skip (debug, never per-cycle error/warn spam). Series with data are
@@ -258,15 +294,27 @@ export async function pollMetricNow(
 ): Promise<{ value: number; ts: number }> {
   const db = getDb(cfg);
   const metric = db
-    .prepare(`SELECT id, source, cadence_seconds FROM metric_definition WHERE id = ?`)
-    .get(metricId) as PollableMetric | undefined;
+    .prepare(`SELECT id, source, cadence_seconds, retired_at FROM metric_definition WHERE id = ?`)
+    .get(metricId) as (PollableMetric & { retired_at: number | null }) | undefined;
   if (!metric) throw new Error(`no metric with id ${metricId}`);
+  if (metric.retired_at != null) {
+    throw new Error(
+      `metric ${metricId} was ended on ${new Date(metric.retired_at).toISOString().slice(0, 10)}`,
+    );
+  }
   const { key, args } = splitSource(metric.source);
   const poller = POLLER_REGISTRY.get(key);
   if (!poller) throw new Error(`no poller registered for source key "${key}"`);
-  const value = await poller(args);
+  let value: number;
+  try {
+    value = await poller(args);
+  } catch (err) {
+    recordPollFailure(db, metricId, err instanceof Error ? err.message : String(err), Date.now());
+    throw err;
+  }
   const ts = Date.now();
   recordObservation(cfg, { metric_id: metricId, value, ts });
+  recordPollSuccess(db, metricId, ts);
   log.info(`[pulse-panel] on-demand poll ${metricId} → ${value}`);
   return { value, ts };
 }
@@ -290,7 +338,9 @@ async function backfillStargazerTimelines(
 ): Promise<void> {
   const db = getDb(cfg);
   const defs = db
-    .prepare(`SELECT id, source FROM metric_definition WHERE source LIKE 'github.stargazers:%'`)
+    .prepare(
+      `SELECT id, source FROM metric_definition WHERE source LIKE 'github.stargazers:%' AND retired_at IS NULL`,
+    )
     .all() as Array<{ id: string; source: string }>;
   for (const def of defs) {
     const { args } = splitSource(def.source);
@@ -324,7 +374,9 @@ async function backfillActivityTimelines(
 ): Promise<void> {
   const db = getDb(cfg);
   const defs = db
-    .prepare(`SELECT id, source FROM metric_definition WHERE source LIKE 'github.activity:%'`)
+    .prepare(
+      `SELECT id, source FROM metric_definition WHERE source LIKE 'github.activity:%' AND retired_at IS NULL`,
+    )
     .all() as Array<{ id: string; source: string }>;
   const byRepo = new Map<string, Array<{ id: string; metric: ActivityMetric }>>();
   for (const def of defs) {
@@ -364,7 +416,66 @@ async function backfillActivityTimelines(
   }
 }
 
-async function tick(
+/**
+ * FORK 2026-11-21 — refill the days a GA4 website graph has no point for (the
+ * poller only ever asks for "today", so a stretch without a credential, 19 Sep
+ * to 21 Nov 2026, stayed empty). One runReport per property for the last 90
+ * days; every past UTC day with NO observation at all gets that day's full
+ * total at 22:00 UTC, labelled `{ backfill: "ga4-daily" }`. A day that already
+ * has a point (the poller's intraday "sessions so far") is left alone, so this
+ * is idempotent across boots. Exported for tests (`fetchDaily` is the seam).
+ */
+export async function backfillGa4Timelines(
+  cfg: ControlPanelResolvedConfig,
+  log: Logger,
+  fetchDaily: (args: string) => Promise<Ga4Day[]> = fetchGa4DailySessions,
+): Promise<void> {
+  const DAY = 86_400_000;
+  const db = getDb(cfg);
+  const defs = db
+    .prepare(
+      `SELECT id, source FROM metric_definition WHERE source LIKE 'ga4.sessions:%' AND retired_at IS NULL`,
+    )
+    .all() as Array<{ id: string; source: string }>;
+  const hasPoint = db.prepare(
+    `SELECT 1 FROM observation WHERE metric_id = ? AND ts >= ? AND ts < ? LIMIT 1`,
+  );
+  const todayStart = Math.floor(Date.now() / DAY) * DAY;
+  for (const def of defs) {
+    const { args } = splitSource(def.source);
+    try {
+      const days = await fetchDaily(args);
+      let filled = 0;
+      for (const d of days) {
+        const dayStart = Date.parse(`${d.date}T00:00:00Z`);
+        if (!Number.isFinite(dayStart) || dayStart >= todayStart) {
+          continue;
+        }
+        if (hasPoint.get(def.id, dayStart, dayStart + DAY)) {
+          continue;
+        }
+        recordObservation(cfg, {
+          metric_id: def.id,
+          value: d.sessions,
+          ts: dayStart + 22 * 3_600_000,
+          labels: { backfill: "ga4-daily" },
+        });
+        filled++;
+      }
+      log.info(`[pulse-panel] ga4 backfill ${def.id}: ${filled} empty days filled`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (err instanceof PollerNotConfiguredError) {
+        log.debug?.(`[pulse-panel] skip ga4 backfill ${def.id} (not configured): ${msg}`);
+        continue;
+      }
+      (log.warn ?? log.info).call(log, `[pulse-panel] ga4 backfill failed for ${def.id}: ${msg}`);
+    }
+  }
+}
+
+/** One poll pass, then the stale-alert sync. Exported for tests. */
+export async function tick(
   cfg: ControlPanelResolvedConfig,
   log: Logger,
   opts: { forceMissingOnly: boolean },
@@ -386,6 +497,19 @@ async function tick(
       failures.set(m.id, { at: Date.now(), count: (failure?.count ?? 0) + 1 });
     }
   }
+  // FORK 2026-11-21: a graph that stopped gets one task on the owner's list
+  // (and through it a Zen Mail card); it resolves itself when data returns.
+  const alert = syncStaleAlert(cfg);
+  if (alert.task !== "unchanged" && alert.task !== "no-task-table" && alert.task !== "disabled") {
+    log.info(
+      `[pulse-panel] stale-metric task ${alert.task}: ${alert.stale.length} stale (${alert.newlyStale.length} new)`,
+    );
+  }
+}
+
+/** Test seam: forget the in-memory backoff between specs. */
+export function resetPollerStateForTests(): void {
+  failures.clear();
 }
 
 export function startPollerSubsystem(
@@ -413,6 +537,8 @@ export function startPollerSubsystem(
   void backfillStargazerTimelines(cfg, log);
   // FORK 2026-09-10 — rebuild the architect's daily commit/line curve on each boot.
   void backfillActivityTimelines(cfg, log);
+  // FORK 2026-11-21 — refill GA4 website days the poller missed.
+  void backfillGa4Timelines(cfg, log);
   const handle = setInterval(() => {
     void tick(cfg, log, { forceMissingOnly: false }).catch((err) => {
       const msg = err instanceof Error ? err.message : String(err);

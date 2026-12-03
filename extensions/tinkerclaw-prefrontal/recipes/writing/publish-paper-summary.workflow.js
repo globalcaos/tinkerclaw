@@ -57,7 +57,8 @@ MAIN image = the most representative figure in \`${BASE}/${folder}/images/*.png\
 
 == STEP 3 — host the PDF via SFTP (REST PDF upload is WAF-blocked; <YYYY>/<MM> = today's year and month) ==
 If the session's safety hook answers "Held: send … show: user-request", stop and report it (2026-10-29: two identical holds on this scp although the publish was requested; a hold has no release path yet). Never reroute the upload around it.
-  scp -i ~/.ssh/sprintpaper -P 2222 -o StrictHostKeyChecking=accept-new "<pdf>" "msgqrrte@108.167.183.48:/home4/msgqrrte/public_html/website_b3f2b1a0/wp-content/uploads/<YYYY>/<MM>/<pdf-basename>"
+  scp -i ~/.ssh/web_ed25519 -o StrictHostKeyChecking=accept-new "<pdf>" "root@203.0.113.20:/home/webadmin/thetinkerzone.203-0-113-20.sslip.io/public/wp-content/uploads/<YYYY>/<MM>/<pdf-basename>"
+  then on Oyster: chown webadmin:webadmin that file (WP-CLI runs as webadmin). HostGator rollback: scp -i ~/.ssh/web_ed25519_old -P 2222 "<pdf>" "webuser@203.0.113.10:/home4/webuser/public_html/website_0a1b2c3d/wp-content/uploads/<YYYY>/<MM>/<pdf-basename>"
 Then verify: curl -sI "https://thetinkerzone.com/wp-content/uploads/<YYYY>/<MM>/<pdf-basename>" → expect HTTP 200, application/pdf. That URL is the pdfUrl.
 
 == STEP 4 — upload images via REST (PNG works) ==

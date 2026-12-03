@@ -40,6 +40,10 @@ export type OAuthManagerAdapter = {
     credential: OAuthCredential;
   }) => OAuthCredential | null;
   isRefreshTokenReusedError: (error: unknown) => boolean;
+  // FORK 2026-11-28: for a CLI-owned login (Codex), put the refreshed key back
+  // into the CLI's own file. True means the CLI file now holds it, so the
+  // gateway keeps no copy of its own.
+  writeBackCredential?: (params: { profileId: string; credential: OAuthCredential }) => boolean;
 };
 
 export type ResolvedOAuthAccess = {
@@ -431,9 +435,16 @@ export function createOAuthManager(adapter: OAuthManagerAdapter) {
           if (!refreshedCredentials) {
             return null;
           }
+          // Write back first: the save below then sees the CLI file holding this
+          // key and drops the gateway's own copy instead of persisting it.
+          const wroteBack =
+            adapter.writeBackCredential?.({
+              profileId: params.profileId,
+              credential: refreshedCredentials,
+            }) ?? false;
           store.profiles[params.profileId] = refreshedCredentials;
           saveAuthProfileStore(store, params.agentDir);
-          if (params.agentDir) {
+          if (params.agentDir && !wroteBack) {
             const mainPath = resolveAuthStorePath(undefined);
             if (mainPath !== authPath) {
               await mirrorRefreshedCredentialIntoMainStore({

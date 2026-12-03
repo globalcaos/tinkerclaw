@@ -646,6 +646,50 @@ export function readCodexCliCredentials(options?: {
   };
 }
 
+/**
+ * FORK 2026-11-28: write a refreshed Codex login back into Codex's own
+ * auth.json, so Codex and the gateway share ONE copy of the key and the next
+ * `codex` run finds the key the gateway renewed. Keeps every other field.
+ */
+export function writeCodexCliCredentials(
+  credential: Pick<OAuthCredentials, "access" | "refresh"> & {
+    idToken?: string;
+    accountId?: string;
+  },
+  options?: { codexHome?: string },
+): boolean {
+  const authPath = path.join(resolveCodexHomePath(options?.codexHome), CODEX_CLI_AUTH_FILENAME);
+  try {
+    const raw = loadJsonFile(authPath);
+    if (!raw || typeof raw !== "object") {
+      log.warn("codex cli auth file missing; refusing to create it", { authPath });
+      return false;
+    }
+    const data = raw as Record<string, unknown>;
+    const tokens = (data.tokens && typeof data.tokens === "object" ? data.tokens : {}) as Record<
+      string,
+      unknown
+    >;
+    data.tokens = {
+      ...tokens,
+      access_token: credential.access,
+      refresh_token: credential.refresh,
+      ...(credential.idToken ? { id_token: credential.idToken } : {}),
+      ...(credential.accountId ? { account_id: credential.accountId } : {}),
+    };
+    data.last_refresh = new Date().toISOString();
+    saveJsonFile(authPath, data);
+    codexCliCache = null;
+    log.info("wrote refreshed credentials to codex cli file", { authPath });
+    return true;
+  } catch (error) {
+    log.warn("failed to write credentials to codex cli file", {
+      error: formatErrorMessage(error),
+    });
+    return false;
+  }
+}
+
 export function readCodexCliCredentialsCached(options?: {
   codexHome?: string;
   ttlMs?: number;

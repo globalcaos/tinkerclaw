@@ -194,6 +194,33 @@ openclaw health
 
 </Steps>
 
+## A clone with work of its own: `scripts/self-update.sh`
+
+An agent that runs from a git checkout writes into it: lessons, recipes, small fixes, some committed
+and some not. `openclaw update` skips a checkout with uncommitted changes. TinkerClaw clones update with
+`scripts/self-update.sh` instead, which keeps that work:
+
+```bash
+bash scripts/self-update.sh                 # update, build beside the live tree, swap when idle
+bash scripts/self-update.sh --prepare-only  # only show what the update would keep, or where it clashes
+```
+
+- Before it changes anything, it copies the clone's own commits and uncommitted files to
+  `~/.openclaw/self-update/learned/<time>/` (a git bundle, the commits as patches, a README). No update
+  writes there.
+- The new tree is the published branch with the clone's own commits replayed on top, then its
+  uncommitted files, still uncommitted.
+- If the clone's work clashes with the published code, it stops with exit code 7. The running tree and
+  the gateway stay as they were, and `CONFLICT.txt` in that copy names the files.
+- If the agent changes the tree while the update builds, there is no swap (exit code 8). Run it again.
+- Files git ignores are only carried if you list them in `~/.openclaw/self-update.extras`. The previous
+  tree is kept, never deleted.
+
+Content that should never meet a merge can live outside the checkout from the start: a recipe in
+`~/.openclaw/recipes/<slug>/recipe.md` wins over the shipped copy of the same recipe.
+
+`bash scripts/test-self-update-keeps-learning.sh` proves all of this on a throwaway repository.
+
 ## Rollback
 
 ### Pin a version (npm)

@@ -54,6 +54,11 @@ export interface DecideDeps {
     Partial<Pick<AmygdalaConfig, "enforceFamilies" | "selfModification">>;
   /** Whether the hard-rule floor is active in this process (design doc C19). */
   floorActive: () => boolean;
+  /**
+   * Whether hooks/hard-rules.mjs (AEGIS) enforces the same rules. Then a hard-rule hold here is recorded but not
+   * enforced: AEGIS denies with an Allow code the owner can press, and a deny from here, with none, hid it (2026-11-23).
+   */
+  aegisHookOn?: () => boolean;
   /** Jev budget per seam in ms (C5 budget minus 400 ms for the loopback). */
   budgetMs?: Partial<Record<Seam, number>>;
   now?: () => number;
@@ -210,7 +215,11 @@ export async function decide(deps: DecideDeps, input: DecideInput): Promise<Deci
     const r = rules(situation.tool.value, argsText(situation), { enforcedOnly: true });
     if (r.decision === "hard_block" && r.rule) {
       state.turnHeld = true;
-      const enforced = deps.floorActive();
+      // FORK 2026-11-24: the AEGIS hook runs only inside Claude Code, so it covers a call that came from a Claude Code
+      // hook and no other. The gateway's own runner (native.ts: the crons' `exec`, `read`) has no floor but this one.
+      // From 00:15 that day its two hard-rule holds were recorded and not enforced, and both steps ran.
+      const aegisCovers = (deps.aegisHookOn?.() ?? false) && input.payload.fromClaudeHook === true;
+      const enforced = deps.floorActive() && !aegisCovers;
       const decision: Decision = {
         situationId: situation.id,
         response: { kind: "hold", ruleOrQuestion: r.rule, releasable: "user-only" },
@@ -631,6 +640,7 @@ function finish(deps: DecideDeps, f: Finish): DecideResult {
     book: deps.book,
     interventionId,
     toolUseId: f.toolUseId,
+    ...(f.hard ? { hard: f.hard } : {}),
   };
   if (deps.emit) {
     // The judge did not answer (real steps stay local by default, or it is down): say so once per step, so the chat can
