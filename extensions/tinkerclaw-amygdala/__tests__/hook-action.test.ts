@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { toHookAction } from "../src/hook-action.js";
+import { RULE_WORDS } from "../src/rules.js";
 import type { Decision, Response } from "../src/types.js";
 
 const d = (response: Response, enforced = true): Decision => ({
@@ -70,6 +71,23 @@ describe("toHookAction", () => {
     expect((w as { onKeep: string }).onKeep).toMatch(/kept this step held/);
     expect((w as { onTimeout: string }).onTimeout).toMatch(/did not answer/);
     expect(toHookAction("pre-tool", { decision: d(ask), interventionId: "iv2" }).kind).toBe("wait");
+  });
+  it("a hard-rule deny carries the rule's own chat line, so the agent learns the allowed way (2026-11-21)", () => {
+    const reasonOf = (rule: string): string =>
+      (
+        toHookAction("pre-tool", {
+          decision: d(hold),
+          hard: { rule, explanation: `Rule-based block [${rule}]: x` },
+        }) as { reason: string }
+      ).reason;
+    for (const rule of ["SECRET_STORE_PRINTED", "SECRET_READ_BY_PROGRAM"]) {
+      expect(reasonOf(rule), rule).toBe(
+        `Blocked by hard rule ${rule}: Rule-based block [${rule}]: x. ${RULE_WORDS[rule].says}`,
+      );
+      expect(reasonOf(rule), rule).toContain("openclaw config get <path>");
+    }
+    // A rule with no chat line keeps the bare template.
+    expect(reasonOf("FS_X")).toBe("Blocked by hard rule FS_X: Rule-based block [FS_X]: x.");
   });
   it("a hold with no intervention id denies rather than waiting on nothing", () => {
     expect(toHookAction("pre-tool", { decision: d(hold) }).kind).toBe("deny");

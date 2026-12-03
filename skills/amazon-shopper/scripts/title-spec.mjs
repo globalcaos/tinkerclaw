@@ -19,18 +19,56 @@ function num(raw) {
   return Number.isFinite(n) ? n : null;
 }
 
-// Active-ingredient detection. Order matters: more-specific first.
-function detectActiveIngredient(t) {
-  if (/bisulfato|bisulfate|nahso4|hidrogenosulfato|sodium hydrogen sul(f|ph)ate/i.test(t)) {
-    return { active_ingredient: "sodium bisulfate", default_conc: 100 };
+// Active ingredients this parser knows. Order matters: more-specific first.
+const INGREDIENTS = [
+  [
+    "sodium bisulfate",
+    "bisulfato|bisulfate|nahso4|hidrogenosulfato|sodium hydrogen sul(?:f|ph)ate",
+  ],
+  ["hydrochloric acid", "clorh[ií]drico|hydrochlor|muri[aá]tic|salfum|hcl\\b"],
+  ["sulfuric acid", "sulf[uú]rico|sulfuric|h2so4"],
+].map(([name, words]) => ({
+  name,
+  named: new RegExp(words, "i"),
+  // "ácido sulfúrico al 15 %" or "15% sulfuric acid", on one line. A range such as 5-15% does not match.
+  strength: new RegExp(
+    "(?:" +
+      words +
+      ")[^%\\d\\n]{0,30}" +
+      NUM +
+      "\\s*%|(?<![\\d.,-])" +
+      NUM +
+      "\\s*%[^%\\d\\n]{0,20}(?:" +
+      words +
+      ")",
+    "i",
+  ),
+}));
+
+// A percentage that is about the price or is advertising, and not about the contents.
+const NOT_STRENGTH =
+  /^\s*(?:de\s+)?(?:descuento|dto|off\b|discount|m[aá]s\b|more\b|extra\b|gratis|free\b|menos\b|less\b|natural|efic|efec|effect)/i;
+
+/** A strength is a number above 0 and up to 100. Anything else is "not stated". */
+export function validStrength(n) {
+  return typeof n === "number" && n > 0 && n <= 100 ? n : null;
+}
+
+function strengthInTitle(t) {
+  for (const m of t.matchAll(new RegExp(`(?<![\\d.,-])${NUM}\\s*%`, "g"))) {
+    if (!NOT_STRENGTH.test(t.slice(m.index + m[0].length))) return validStrength(num(m[1]));
   }
-  if (/clorh[ií]drico|hydrochlor|hydrochloride|muri[aá]tic|salfum|hcl\b/i.test(t)) {
-    return { active_ingredient: "hydrochloric acid", default_conc: 22 };
+  return null;
+}
+
+/** An ingredient with its percentage, as a product page states it → { active_ingredient, concentration_pct }. */
+export function strengthFromText(text) {
+  for (const { name, strength } of INGREDIENTS) {
+    const m = String(text || "").match(strength);
+    const pct = m && validStrength(num(m[1] ?? m[2]));
+    if (pct) return { active_ingredient: name, concentration_pct: pct };
   }
-  if (/sulf[uú]rico|sulfuric|h2so4/i.test(t)) {
-    return { active_ingredient: "sulfuric acid", default_conc: 15 };
-  }
-  return { active_ingredient: null, default_conc: null };
+  return null;
 }
 
 function detectForm(t) {
@@ -65,7 +103,7 @@ export function parseSpecFromTitle(title) {
     };
   }
 
-  const { active_ingredient, default_conc } = detectActiveIngredient(t);
+  const active_ingredient = INGREDIENTS.find((i) => i.named.test(t))?.name ?? null;
   const form = detectForm(t);
 
   // Package size — capture BOTH kg and L when present ("20 L (25 kg)").
@@ -75,9 +113,8 @@ export function parseSpecFromTitle(title) {
   const package_size_kg = kgMatch ? num(kgMatch[1]) : gMatch ? num(gMatch[1]) / 1000 : null;
   const package_size_l = lMatch ? num(lMatch[1]) : null;
 
-  // Concentration — explicit "15%" wins; else fall back to the ingredient default.
-  const pctMatch = t.match(new RegExp(`${NUM}\\s*%`));
-  const concentration_pct = pctMatch ? num(pctMatch[1]) : default_conc;
+  // Only a percentage that is written there. No number is assumed for an ingredient, a brand or a form.
+  const concentration_pct = strengthInTitle(t);
 
   // Confidence: we want at least a size AND (a form or an active ingredient).
   let confidence = 0;
@@ -85,7 +122,7 @@ export function parseSpecFromTitle(title) {
   if (form) confidence += 0.25;
   if (active_ingredient) confidence += 0.25;
   // Explicit concentration is a strong signal.
-  if (pctMatch) confidence = Math.min(1, confidence + 0.15);
+  if (concentration_pct) confidence = Math.min(1, confidence + 0.15);
 
   return {
     form,

@@ -1,0 +1,404 @@
+{
+  "_note": "Secret Keeper catalogue v1 (turn 07). Installed root-owned at /etc/keeper/catalogue.json; the daemon reads it, nothing in zone J can write it. Paths: '*' is one segment, a final '**' any rest. Allowed calls = what our code calls (grep of the call sites, 2026-11-28) and nothing that creates, rotates or adds a credential (plan 4.3 rule 4). Tier B services exist so their keys are named, but v1 refuses every use of them (no Door yet). Each Tier A service has a 'probe': one cheap GET that needs the key, used by `keeperd.py probe` (turn 08) with a keyless control call.",
+  "services": {
+    "brave": {
+      "host": "api.search.brave.com",
+      "header": "X-Subscription-Token",
+      "template": "{key}",
+      "methods": ["GET"],
+      "paths": ["/res/v1/web/search", "/res/v1/llm/context"],
+      "tier": "A",
+      "rate_per_min": 60,
+      "daily_max": {
+        "calls": 500,
+        "_why": "Turn 10. One query per web_search tool call; a busy research day is a few hundred at most (INFER from the two call sites). Brave bills per query: 500 stops a loop at a known cost."
+      },
+      "d2_rules": ["d2-brave"],
+      "env": "BRAVE_API_KEY",
+      "_why": "Paths unchanged. Both are documented GET search endpoints (web search; LLM context), both called by extensions/brave/src/brave-web-search-provider.runtime.ts. A search key cannot call Brave's Admin API (/admin/v1/*), the only Brave surface that lists keys, and that one is read-only. Every call is a billed search; the price per query could not be read on 2026-11-28.",
+      "probe": {
+        "path": "/res/v1/web/search?q=keeper&count=1",
+        "headers": {
+          "Accept": "application/json"
+        },
+        "dead_statuses": [422],
+        "dead_body": "SUBSCRIPTION_TOKEN_INVALID",
+        "_why": "Turn 10. Brave answers a dead key with 422 and SUBSCRIPTION_TOKEN_INVALID in the body (seen live 2026-11-28), and also answers 422 to a request it cannot validate with a good key (third-party reports name a missing Accept header, so the probe sends one): the status alone is not a verdict. The header and format are from api-dashboard.search.brave.com/documentation/guides/authentication (read 2026-11-28). One probe spends one search query."
+      },
+      "routes": [
+        [
+          "GET",
+          "/res/v1/web/search",
+          ["q", "count", "country", "search_lang", "ui_lang", "freshness"]
+        ],
+        ["GET", "/res/v1/llm/context", ["q", "country", "search_lang", "freshness"]]
+      ],
+      "_query_why": "Turn 13: what extensions/brave/src/brave-web-search-provider.runtime.ts sends (llm/context: lines 116-124; web/search: 167-188). Left out, documented by Brave but not sent by our code: offset, safesearch, spellcheck, result_filter, goggles, goggles_id, extra_snippets, summary, units, text_decorations, enable_rich_callback, include_fetch_metadata, operators (web search) and count, enable_local, maximum_number_of_* and the other LLM-context knobs."
+    },
+    "openrouter": {
+      "host": "openrouter.ai",
+      "header": "Authorization",
+      "template": "Bearer {key}",
+      "methods": ["GET", "POST"],
+      "paths": [
+        "/api/v1/chat/completions",
+        "/api/v1/audio/speech",
+        "/api/v1/models",
+        "/api/v1/credits",
+        "/api/v1/key"
+      ],
+      "tier": "A",
+      "rate_per_min": 120,
+      "daily_max": {
+        "calls": 3000,
+        "_why": "Turn 10. One call per agent step. Chats run on the Claude subscription, so OpenRouter carries side models and reroutes; a long day of background jobs stays under this (INFER, no per-day count exists yet). At 120/min a hijacker reaches it in 25 minutes and stops there."
+      },
+      "d2_rules": ["d2-openrouter"],
+      "env": "CFG_MODELS_PROVIDERS_OPENROUTER_APIKEY",
+      "_why": "Kept: chat/completions (provider, perplexity search, image provider), models (model-scan), credits (model-rank-refresh model_visible.py; documented as 'Management key required' yet answered 200 with the bound key at go-live: check the key type once with GET /api/v1/key, whose answer carries is_management_key and no secret). ADDED audio/speech: extensions/openrouter/speech-provider.ts calls ${baseUrl}/audio/speech via src/tts/openai-compatible-speech-provider.ts:363. ADDED key: the probe. REMOVED /api/v1/completions (not in today's reference, no caller), /api/v1/models/*/endpoints (the documented path has two model segments, so this pattern never matched; the one caller fetches it without a key), /api/v1/generation (no caller). Must stay out: /api/v1/keys (create/list/delete keys), the OAuth code-for-key exchange, /api/v1/byok, /api/v1/generation/content.",
+      "probe": {
+        "path": "/api/v1/key",
+        "_why": "'Get information on the API key associated with the current authentication session', responses 200 and 401: free, needs the key, no secret in the body. /api/v1/credits is documented for management keys only, so it is the wrong probe."
+      },
+      "routes": [
+        ["POST", "/api/v1/chat/completions", []],
+        ["POST", "/api/v1/audio/speech", []],
+        ["GET", "/api/v1/models", []],
+        ["GET", "/api/v1/credits", []],
+        ["GET", "/api/v1/key", []]
+      ],
+      "_query_why": "Turn 13: no consumer sends a query to openrouter.ai on these routes (gateway provider, speech-provider.ts, model scans)."
+    },
+    "openai": {
+      "host": "api.openai.com",
+      "header": "Authorization",
+      "template": "Bearer {key}",
+      "methods": ["GET", "POST"],
+      "paths": [
+        "/v1/chat/completions",
+        "/v1/responses",
+        "/v1/responses/*",
+        "/v1/embeddings",
+        "/v1/models",
+        "/v1/models/*",
+        "/v1/audio/transcriptions",
+        "/v1/audio/speech",
+        "/v1/images/generations",
+        "/v1/images/edits"
+      ],
+      "tier": "A",
+      "rate_per_min": 120,
+      "daily_max": {
+        "calls": 1000,
+        "_why": "Turn 10. The key is dead (probe 401, turn 08). If it comes back: voice notes, images and memory embeddings; 1000 covers a busy day of those (INFER)."
+      },
+      "d2_rules": ["d2-openai", "d2-openai-legacy"],
+      "env": "OPENAI_API_KEY",
+      "_why": "Paths unchanged; every one is documented and none mints or changes the account. routes close two things today's per-service method list lets through: GET /v1/chat/completions lists STORED chat completions, and POST /v1/responses/* reaches /v1/responses/compact (a paid model call) and /v1/responses/input_tokens; nothing calls either. DELETE /v1/models/{model} (deletes a fine-tuned model) stays out through the method list. Still excluded on purpose: /v1/realtime/client_secrets, /v1/realtime/sessions, /v1/realtime/transcription_sessions, /v1/realtime/translations/client_secrets (all create ephemeral tokens) and /v1/organization/* (admin). Called but NOT added, master decision: /v1/realtime/calls (realtime-voice-provider.ts), /v1/videos + /v1/videos/* + /v1/videos/*/content (video-generation-provider.ts; the costliest calls), /v1/files + /v1/batches + /v1/batches/* + /v1/files/*/content (embedding-batch.ts; GET /v1/files/*/content returns any project file).",
+      "probe": {
+        "path": "/v1/models"
+      },
+      "routes": [
+        ["POST", "/v1/chat/completions", []],
+        ["POST", "/v1/responses", []],
+        ["GET", "/v1/responses/*", []],
+        ["POST", "/v1/embeddings", []],
+        ["GET", "/v1/models", []],
+        ["GET", "/v1/models/*", []],
+        ["POST", "/v1/audio/transcriptions", []],
+        ["POST", "/v1/audio/speech", []],
+        ["POST", "/v1/images/generations", []],
+        ["POST", "/v1/images/edits", []]
+      ],
+      "_query_why": "Turn 13: our code sends no query to api.openai.com on these routes; the SDK's query names (api-version, deployment) are Azure-only; the realtime and video paths that do use one (intent, model, variant) are not routed."
+    },
+    "anthropic": {
+      "host": "api.anthropic.com",
+      "header": "x-api-key",
+      "template": "{key}",
+      "methods": ["GET", "POST"],
+      "paths": ["/v1/messages", "/v1/messages/count_tokens", "/v1/models", "/v1/models/*"],
+      "tier": "A",
+      "rate_per_min": 120,
+      "daily_max": {
+        "calls": 300,
+        "_why": "Turn 10. No gateway provider uses this key (chats run on the subscription): room for a script, not for a day of model calls."
+      },
+      "d2_rules": ["d2-anthropic"],
+      "env": "ANTHROPIC_API_KEY",
+      "_why": "Paths unchanged: Create a Message (paid), Count tokens ('free to use'), List models, Get a model. /v1/messages/batches is not matched. Since the 2026-10-21 API version the SDKs send the key as 'Authorization: Bearer'; the keeper drops the client's Authorization and sets x-api-key (keeperd.py:445-446), which the migration page still shows with the new version, so new SDKs keep working. Watch the key TYPE: a personal key not scoped to a workspace is accepted by the Admin API with its owner's role, so if this key is one and the architect is an admin, it is an admin key behind a Tier A label. Ask the architect for a workspace-scoped key.",
+      "probe": {
+        "path": "/v1/models",
+        "headers": {
+          "anthropic-version": "2023-06-01"
+        }
+      },
+      "routes": [
+        ["POST", "/v1/messages", ["beta"]],
+        ["POST", "/v1/messages/count_tokens", ["beta"]],
+        ["GET", "/v1/models", ["beta"]],
+        ["GET", "/v1/models/*", ["beta"]]
+      ],
+      "_query_why": "Turn 13: the Anthropic SDK adds ?beta=true on beta calls (node_modules/@anthropic-ai/sdk, 79 sites); nothing else in our code sends a query to api.anthropic.com (scan of the consumer inventory and extensions/anthropic)."
+    },
+    "apify": {
+      "host": "api.apify.com",
+      "header": "Authorization",
+      "template": "Bearer {key}",
+      "methods": ["GET", "POST"],
+      "paths": [
+        "/v2/acts/junglee~amazon-crawler/run-sync-get-dataset-items",
+        "/v2/actors/junglee~amazon-crawler/run-sync-get-dataset-items",
+        "/v2/actor-runs"
+      ],
+      "tier": "A",
+      "rate_per_min": 6,
+      "daily_max": {
+        "calls": 100,
+        "_why": "Turn 10. Every run-sync call starts a paid actor run; amazon-shopper makes a handful per search session (skills/amazon-shopper/scripts/apify.mjs). 100 runs is several days of shopping."
+      },
+      "d2_rules": ["d2-apify"],
+      "env": "AMAZON_SHOPPER_APIFY_TOKEN",
+      "_why": "NARROWED the run path from any Actor ('*') to the one Actor skills/amazon-shopper/scripts/apify.mjs runs (SEARCH_ACTOR = DETAIL_ACTOR = junglee/amazon-crawler, sent as junglee~amazon-crawler), on the deprecated /v2/acts/ prefix it uses today and on the documented /v2/actors/ prefix. Every run receives an Apify token, and a Full-permission Actor's token grants 'complete access to the user's Apify account'; with '*' the agent could run anyone's code with that token. routes: POST only, because GET on the same path also runs the Actor. query: the run path takes forcePermissionLevel (can raise a run to FULL_PERMISSIONS), webhooks (notify any URL), build, maxTotalChargeUsd and a token parameter; apify.mjs sends none, the probe needs 'limit'. REMOVED /v2/actor-runs/* (no caller; it needs no token anyway, the run id authenticates) and /v2/datasets/*/items (no caller; POST stores items). Rate 30 -> 6: one shopping search is a run or two, each up to 300 s of paid compute. Never add /v2/users/me: it returns the proxy password.",
+      "probe": {
+        "path": "/v2/actor-runs?limit=1"
+      },
+      "routes": [
+        ["POST", "/v2/acts/junglee~amazon-crawler/run-sync-get-dataset-items", []],
+        ["POST", "/v2/actors/junglee~amazon-crawler/run-sync-get-dataset-items", []],
+        ["GET", "/v2/actor-runs", ["limit"]]
+      ],
+      "_query_why": "Turn 12 (lane C finding 1): the run routes take NO query parameter (forcePermissionLevel would raise the Actor's token to full account access; webhooks adds notification targets); the run list takes limit only."
+    },
+    "manus": {
+      "host": "api.manus.ai",
+      "header": "API_KEY",
+      "template": "{key}",
+      "methods": ["GET"],
+      "paths": ["/v1/tasks", "/v1/tasks/*"],
+      "tier": "A",
+      "rate_per_min": 30,
+      "daily_max": {
+        "calls": 500,
+        "_why": "Turn 10. extensions/manus/manus-watch.py polls GET /v1/tasks once a minute for at most an hour per task (--interval 60, --timeout 3600): 60 calls per watched task, so 8 tasks a day."
+      },
+      "d2_rules": [],
+      "env": "MANUS_API_KEY",
+      "_why": "Unchanged. Get Tasks and Get Task are documented read-only calls; extensions/manus/manus-watch.py:70 polls /v1/tasks/<id>. POST /v1/tasks (spends credits), PUT and DELETE /v1/tasks/{id} stay out through GET-only. Manus says 'API v1 is deprecated and will be removed in the future'; v2 uses the x-manus-api-key header and paths like /v2/task.detail, so this entry changes when manus-watch.py moves. The bound key is dead (401 at go-live). No D2 rule: root import only.",
+      "probe": {
+        "path": "/v1/tasks?limit=1"
+      },
+      "routes": [
+        ["GET", "/v1/tasks", ["limit"]],
+        ["GET", "/v1/tasks/*", []]
+      ],
+      "_query_why": "Turn 13: extensions/manus/manus-watch.py sends no query; limit is the probe's own (?limit=1)."
+    },
+    "deepinfra": {
+      "host": "api.deepinfra.com",
+      "header": "Authorization",
+      "template": "Bearer {key}",
+      "methods": ["GET", "POST"],
+      "paths": [
+        "/v1/openai/chat/completions",
+        "/v1/openai/embeddings",
+        "/v1/openai/audio/transcriptions",
+        "/v1/openai/models",
+        "/models/list",
+        "/v1/me/rate_limit"
+      ],
+      "tier": "A",
+      "rate_per_min": 120,
+      "daily_max": {
+        "calls": 3000,
+        "_why": "Turn 10. LLM steps rerouted from OpenRouter plus one transcription per voice note (gateway audio, stt.py, transcribe.py); same reasoning as openrouter (INFER)."
+      },
+      "d2_rules": [],
+      "env": "DEEPINFRA_API_KEY",
+      "_why": "Kept: chat/completions (provider; the quickstart's OpenAI-compatible base is /v1/openai), embeddings (extensions/deepinfra/embedding-provider.ts), audio/transcriptions (workspace stt.py, transcribe.py), the model list and /models/list (price list for reroute-openrouter-to-deepinfra.py; both answer without a key). REMOVED /v1/openai/completions (no caller). ADDED /v1/me/rate_limit for the probe. Called but NOT added, master decision: /v1/inference/* (native models: media-models.ts, video-generation-provider.ts; video is costly). Key power: keys made before scopes existed are unrestricted and can create scoped JWTs, rent GPU containers and run sandboxes; none of those paths is here, but ask the architect to scope this key to inference, models:read, account:read. No D2 rule: root import only.",
+      "probe": {
+        "path": "/v1/me/rate_limit",
+        "route_path": "/v1/openai/models",
+        "wrong_scope_body": "does not have the",
+        "_why": "Turn 10. /v1/openai/models answers without a key, so it proves nothing. GET /v1/me/rate_limit is free, read-only and needs a key with the account:read scope, which every new DeepInfra key starts with (docs.deepinfra.com/api-reference/account/account-rate-limit and /account/authentication, read 2026-11-28). A key without that scope gets 403 naming the scope: unknown, not dead. The keeper sends this GET itself; it is not a proxy path. route_path is the GET switch-consumer.py makes through the proxy to prove the route."
+      },
+      "routes": [
+        ["POST", "/v1/openai/chat/completions", []],
+        ["POST", "/v1/openai/embeddings", []],
+        ["POST", "/v1/openai/audio/transcriptions", []],
+        ["GET", "/v1/openai/models", []],
+        ["GET", "/models/list", []],
+        ["GET", "/v1/me/rate_limit", []]
+      ],
+      "_query_why": "Turn 13: no consumer sends a query (gateway provider, stt.py, transcribe.py, reroute-openrouter-to-deepinfra.py, extensions/deepinfra)."
+    },
+    "gemini": {
+      "host": "generativelanguage.googleapis.com",
+      "header": "x-goog-api-key",
+      "template": "{key}",
+      "methods": ["GET", "POST"],
+      "paths": ["/v1beta/models", "/v1beta/models/*"],
+      "tier": "A",
+      "rate_per_min": 120,
+      "daily_max": {
+        "calls": 3000,
+        "_why": "Turn 10. Not switched to the keeper yet (runbook step 23). Memory embeddings come in batches of many calls; review this number when it is switched."
+      },
+      "d2_rules": ["d2-google-api-key"],
+      "env": "GEMINI_API_KEY",
+      "_why": "NARROWED '/v1beta/models/**' to '/v1beta/models/*'. Every documented call lives one segment under models/ ('{model}:{verb}' is one segment), so nothing documented is lost; what goes is any deeper path, such as long-running operations under a model. Today '/v1beta/models/*' still allows every verb, including ':predictLongRunning' (video, about 0.07 to 0.21 USD per second of video) and ':batchGenerateContent'; the routes list keeps only the four verbs the consumers use and needs the '*:verb' matcher to bite. Excluded on purpose: /v1beta/auth_tokens (creates ephemeral Live tokens), /v1beta/credentials (stores credentials for tools), /v1beta/webhooks (incl. rotateSigningSecret), /v1beta/triggers (cron agents), /v1beta/agents, /v1beta/environments, /v1beta/files, /v1beta/cachedContents, /v1beta/batches. Called but NOT added, master decision: the video call and its operation polling (extensions/google/video-generation-provider.ts), batch embeddings (/upload/v1beta/files, ':asyncBatchEmbedContent', /v1beta/batches/*; extensions/google/embedding-batch.ts). 8 call sites still send the key in ?key= and must move to the header first; the Live API WebSockets are not proxied.",
+      "probe": {
+        "path": "/v1beta/models?pageSize=1"
+      },
+      "routes": [
+        ["GET", "/v1beta/models", ["pageSize", "pageToken"]],
+        ["GET", "/v1beta/models/*", []],
+        ["POST", "/v1beta/models/*:generateContent", []],
+        ["POST", "/v1beta/models/*:streamGenerateContent", ["alt"]],
+        ["POST", "/v1beta/models/*:embedContent", []],
+        ["POST", "/v1beta/models/*:batchEmbedContents", []]
+      ],
+      "_query_why": "Turn 12: query names our own consumers send (CODE: transport-stream ?alt=sse; model lists pageSize/pageToken); every other Gemini route takes none. Video (:predictLongRunning, operations, files) is NOT routed: the architect has not asked for Gemini video, and a paid start that can never be fetched is the worst state."
+    },
+    "openai-admin": {
+      "host": "api.openai.com",
+      "header": "Authorization",
+      "template": "Bearer {key}",
+      "methods": ["GET"],
+      "paths": ["/v1/organization/usage/*", "/v1/organization/costs"],
+      "tier": "B",
+      "rate_per_min": 10,
+      "daily_max": {
+        "calls": 50,
+        "_why": "Turn 10. Tier B, refused in v1. Usage and cost reads once the Door allows them: a few a day."
+      },
+      "d2_rules": ["d2-openai"],
+      "env": "OPENAI_ADMIN_API_KEY",
+      "_why": "Read-only usage and cost reports. NARROWED 'usage/**' to 'usage/*': the eleven documented usage reports (audio_speeches, audio_transcriptions, code_interpreter_sessions, completions, decisions, embeddings, file_search_calls, images, moderations, vector_stores, web_search_calls) are each one segment deep, so the reach is the same today and a new endpoint under usage/ does not join by default. GET only. No consumer calls these yet (not in the inventory); kept for the Door drill.",
+      "routes": [
+        [
+          "GET",
+          "/v1/organization/usage/*",
+          [
+            "api_key_ids",
+            "batch",
+            "bucket_width",
+            "context_levels",
+            "end_time",
+            "group_by",
+            "limit",
+            "models",
+            "page",
+            "project_ids",
+            "sizes",
+            "sources",
+            "start_time",
+            "user_ids",
+            "vector_store_ids"
+          ]
+        ],
+        [
+          "GET",
+          "/v1/organization/costs",
+          [
+            "start_time",
+            "api_key_ids",
+            "bucket_width",
+            "end_time",
+            "group_by",
+            "limit",
+            "line_items",
+            "page",
+            "project_ids"
+          ]
+        ]
+      ],
+      "door_summary": "An OpenAI admin key can: create and delete admin keys and create API keys for project service accounts; set up workload identity federation; list, update and delete project API keys; invite, re-role and remove users; create and change roles and groups; create, change and archive projects and their model, tool, tier and rate-limit settings; set or delete spend limits and alerts; change data retention, external storage, KMS keys and mTLS certificates; read audit logs, usage and costs. It cannot call model endpoints. The catalogue lets it read usage and costs only.",
+      "_query_why": "Turn 13: no consumer calls these yet; the names are the vendor's documented query parameters (lane C download: admin-org-full.md, Costs and the 11 Usage endpoints, union for usage/*). An array parameter sent as repeated names is still refused by the repeat rule."
+    },
+    "anthropic-admin": {
+      "host": "api.anthropic.com",
+      "header": "x-api-key",
+      "template": "{key}",
+      "methods": ["GET"],
+      "paths": ["/v1/organizations/usage_report/*", "/v1/organizations/cost_report"],
+      "tier": "B",
+      "rate_per_min": 10,
+      "daily_max": {
+        "calls": 50,
+        "_why": "Turn 10. Tier B, refused in v1. Usage and cost reads once the Door allows them: a few a day."
+      },
+      "d2_rules": ["d2-anthropic"],
+      "env": "ANTHROPIC_ADMIN_API_KEY",
+      "_why": "Read-only. NARROWED 'usage_report/**' to 'usage_report/*': the two documented reports (/messages and /claude_code) are one segment deep. Both the usage and the cost report are marked '[Legacy]' on Anthropic's pages; newer reads live under /v1/organizations/analytics/. GET only. No consumer calls these yet; kept for the Door drill.",
+      "routes": [
+        [
+          "GET",
+          "/v1/organizations/usage_report/*",
+          [
+            "account_ids",
+            "api_key_ids",
+            "bucket_width",
+            "context_window",
+            "ending_at",
+            "group_by",
+            "inference_geos",
+            "limit",
+            "models",
+            "page",
+            "service_account_ids",
+            "service_tiers",
+            "speeds",
+            "starting_at",
+            "workspace_ids"
+          ]
+        ],
+        [
+          "GET",
+          "/v1/organizations/cost_report",
+          ["starting_at", "bucket_width", "ending_at", "group_by", "limit", "page"]
+        ]
+      ],
+      "door_summary": "An Anthropic admin key can: list members, change their role and remove them; create and delete invites; create, change and archive workspaces and their members and rate limits; list, rename, disable or archive API keys (it cannot create one); set spend limits and approve or deny limit increases; create webhooks and regenerate their signing secrets; send telemetry to an outside destination; manage external storage, KMS keys and compliance settings; read usage, cost and analytics reports and the compliance activity feed. Service accounts and federation need an OAuth token, not this key. The catalogue lets it read the usage and cost reports only.",
+      "_query_why": "Turn 13: no consumer calls these yet; the names are the vendor's documented query parameters (lane C download: beta_organization_cost_report.md, beta_organization_usage_report.md, messages + claude_code). An array parameter sent as repeated names is still refused by the repeat rule."
+    },
+    "amazon-device": {
+      "host": "www.amazon.es",
+      "inject": "form",
+      "form_field": "source_token",
+      "form": {
+        "app_name": ["Audible"],
+        "app_version": null,
+        "requested_token_type": ["auth_cookies"],
+        "source_token_type": ["refresh_token"],
+        "domain": [".amazon.es"]
+      },
+      "methods": ["POST"],
+      "paths": ["/ap/exchangetoken/cookies"],
+      "tier": "A",
+      "rate_per_min": 2,
+      "daily_max": {
+        "calls": 24,
+        "_why": "2026-11-29. One call per expired amazon.es session (skill amazon-account runs its refresher on SESSION_EXPIRED / NO_SESSION and retries once). A few a day at most (INFER)."
+      },
+      "d2_rules": ["d2-amazon-refresh-token"],
+      "env": "AMAZON_DEVICE_REFRESH_TOKEN",
+      "_why": "2026-11-29. The app-device refresh token of the Amazon login (audible register.py; until now in ~/.config/jarvis/amazon-es.device.json, 0600). The ONE call refresh.py makes (audible auth.refresh_website_cookies, audible 0.13.1): POST https://www.amazon.es/ap/exchangetoken/cookies, form body, the token in field source_token; the answer holds the amazon.es website cookies, which the client writes into the skill's session file. Each pinned field fixes WHAT the token is exchanged for: cookies for .amazon.es only. NOT here: POST https://api.amazon.es/auth/token (an access token, 60 minutes): no consumer calls it (plan 4.3 rule 3); it would be a second service on host api.amazon.es with requested_token_type [access_token]. NOT here: /auth/register and /auth/deregister (a new device, a removed device). OPEN, plan 4.3 rule 4: this endpoint mints a credential that the client keeps (the cookies), so by that rule it is Tier B; it stands as Tier A by the order of 2026-11-29 (the token lives in the vault and the refresh stays automatic). The way to close it: a service that injects the cookies too, so the skill never holds them.",
+      "routes": [["POST", "/ap/exchangetoken/cookies", []]],
+      "_query_why": "2026-11-29: refresh.py sends no query."
+    }
+  },
+  "ssh_keys": {
+    "_note": "Turn 09: the ssh verb. hosts = aliases from ~/.ssh/config (first name of each Host line); import_ssh.py resolves them and copies their host keys. A key loads only for hosts listed here AND resolved at import; Tier B never loads (refused until the Door). Tiers are PROPOSALS for the master and the architect.",
+    "id_ed25519_lab": {
+      "tier": "A",
+      "hosts": ["lab"],
+      "_why": "Example: a key that scripts use every day. hosts are aliases from your own ~/.ssh/config."
+    },
+    "web_ed25519": {
+      "tier": "B",
+      "hosts": ["web"],
+      "_why": "Example: root on a public web server. Tier B: the key stays in ~/.ssh until the Door grants it."
+    }
+  }
+}

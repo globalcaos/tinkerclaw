@@ -50,8 +50,14 @@ while read -r local_ref local_sha remote_ref remote_sha; do
     continue  # deletion
   fi
   if [[ -z "${remote_sha:-}" ]] || [[ "$remote_sha" == "0000000000000000000000000000000000000000" ]]; then
-    # new branch — scan all commits not already on any other remote ref
-    ranges+=("$local_sha")
+    # new branch — scan the commits beyond the public line it grew from. FORK 2026-11-24: this
+    # pushed "$local_sha" alone, i.e. the whole history; on a clone that ran out of memory
+    # (xrealloc) the first time it pushed a new branch.
+    base=""
+    for b in origin/develop origin/main; do
+      base=$(git merge-base "$b" "$local_sha" 2>/dev/null) && break
+    done
+    ranges+=("${base:+${base}..}${local_sha}")
     continue
   fi
   ranges+=("${remote_sha}..${local_sha}")
@@ -99,33 +105,36 @@ fi
 hit_count=0
 hit_buffer=""
 
-scan_range() {
-  local range="$1"
-  local label="$2"
-  local mode="${3:-log}"  # "log" = per-commit additions; "diff" = cumulative net state
-  local diff_output
+# FORK 2026-11-29 — the patch text of a range goes to stdout and is piped into grep; it is never held
+# in a shell variable. A push of a NEW branch has no remote base, so its range can be the whole history:
+# the old `diff_output=$(git log -p …)` grew to 4.8 GB on the Pi and the kernel killed it, together
+# with the chat turn that ran the push. `tr -d '\000'` keeps what grep sees identical to before (a
+# shell variable drops NUL bytes). The roster layer reads the range a second time: more CPU, flat memory.
+emit_range() {
+  local mode="$1" range="$2"
   if [[ "$mode" == "diff" ]]; then
     # Cumulative net diff: what changes if we merge `range`-end into `range`-base?
     # Add-then-remove cancels out. This is the correct semantics for "advancing
     # main"-style checks — we only care about the new public state, not the
     # transient history of PII inside develop.
-    local base_ref="${range%%..*}"
-    local tip_ref="${range##*..}"
-    diff_output=$(git -C "$ROOT_DIR" diff "$base_ref" "$tip_ref" -- "${exclude_paths[@]}" 2>/dev/null) || true
+    git -C "$ROOT_DIR" diff "${range%%..*}" "${range##*..}" -- "${exclude_paths[@]}" 2>/dev/null || true
   else
-    diff_output=$(git -C "$ROOT_DIR" log -p --no-merges "${range}" -- "${exclude_paths[@]}" 2>/dev/null) || true
+    git -C "$ROOT_DIR" log -p --no-merges "${range}" -- "${exclude_paths[@]}" 2>/dev/null || true
   fi
-  if [[ -z "$diff_output" ]]; then
-    return 0
-  fi
+}
+
+scan_range() {
+  local range="$1"
+  local label="$2"
+  local mode="${3:-log}"  # "log" = per-commit additions; "diff" = cumulative net state
   # Match only added lines (+) and skip the file headers (+++ b/… or +++ /dev/null).
   # FORK 2026-10-27: the old shape `^\+[^+].*` spent the line's first character on `[^+]`, so a
   # token at column 0 of an added line ("+<FirstName> said …") was never matched. Found during a publish.
   local matches
-  matches=$(echo "$diff_output" | grep -P "^\+(?!\+\+ (?:b/|/dev/null)).*?(${PII_RE})" || true)
+  matches=$(emit_range "$mode" "$range" | tr -d '\000' | grep -P "^\+(?!\+\+ (?:b/|/dev/null)).*?(${PII_RE})" || true)
   if [[ -n "$PII_ROSTER" ]]; then
     local roster_matches
-    roster_matches=$(echo "$diff_output" | grep -P "^\+(?!\+\+ (?:b/|/dev/null))" | grep -F -f <(grep -v '^[[:space:]]*$' "$PII_ROSTER") || true)
+    roster_matches=$(emit_range "$mode" "$range" | tr -d '\000' | grep -P "^\+(?!\+\+ (?:b/|/dev/null))" | grep -F -f <(grep -v '^[[:space:]]*$' "$PII_ROSTER") || true)
     if [[ -n "$roster_matches" ]]; then
       matches="${matches:+$matches$'\n'}$roster_matches"
     fi

@@ -1,0 +1,56 @@
+{
+  "name": "@globalcaos/tinker-diag",
+  "version": "0.1.0",
+  "description": "Your gateway froze for two seconds. Find out what held it, from inside the process: stalls, a CPU profile by plugin, and where the memory grows.",
+  "keywords": [
+    "diagnostics",
+    "event-loop",
+    "openclaw",
+    "openclaw-plugin",
+    "profiling"
+  ],
+  "homepage": "https://github.com/globalcaos/tinkerclaw",
+  "bugs": {
+    "url": "https://github.com/globalcaos/tinkerclaw/issues"
+  },
+  "license": "Apache-2.0",
+  "author": {
+    "name": "globalcaos",
+    "url": "https://thetinkerzone.com"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/globalcaos/tinkerclaw.git",
+    "directory": "extensions/tinkerclaw-diag"
+  },
+  "files": [
+    "index.ts",
+    "api.ts",
+    "dist/",
+    "src/",
+    "openclaw.plugin.json",
+    "README.md"
+  ],
+  "type": "module",
+  "devDependencies": {
+    "@openclaw/plugin-sdk": "workspace:*"
+  },
+  "openclaw": {
+    "extensions": [
+      "./index.ts"
+    ],
+    "install": {
+      "minHostVersion": ">=2026.4.10"
+    },
+    "compat": {
+      "pluginApi": ">=2026.4.25"
+    },
+    "build": {
+      "openclawVersion": "2026.4.25"
+    },
+    "release": {
+      "publishToClawHub": true,
+      "publishToNpm": false
+    }
+  }
+}

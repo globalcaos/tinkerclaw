@@ -21,6 +21,8 @@ verify:
     cmd: cd "$(git rev-parse --show-toplevel)" && node scripts/bible/pii-optics-clean.mjs
   - name: the leak-grep pattern is DEFINED in exactly one place (counts definitions, never the literal)
     cmd: cd "$(git rev-parse --show-toplevel)" && node scripts/bible/pii-pattern-single-home.mjs
+  - name: git-hooks/pre-commit runs the optics scan when a commit stages an optic (2026-12-02), and its test pins the refusal and the no-optic case
+    cmd: cd "$(git rev-parse --show-toplevel)" && grep -q 'scripts/bible/pii-optics-clean.mjs' git-hooks/pre-commit && grep -q 'refuses a commit that stages a design-bible optic when the privacy scan fails' test/git-hooks-pre-commit.test.ts && grep -q 'does not run the privacy scan when no design-bible optic is staged' test/git-hooks-pre-commit.test.ts
 ---
 
 # PII boundary — public tinkerclaw vs private jarvis-brain
@@ -50,6 +52,8 @@ These are explicitly allowed on the public fork:
 ## The leak-grep regex — one executable home
 
 Run the gate BEFORE every `git push tinkerclaw`. If anything matches in a public-bound file, sanitize first.
+
+**At the commit too, for the optics (2026-12-02).** `git-hooks/pre-commit` runs `scripts/bible/pii-optics-clean.mjs` on any commit that stages an optic, and refuses the commit when an optic matches. Before that the scan ran only inside the full invariants suite, which a small machine cannot finish in one tool call, and the suite's named-optic form skips it: refused text sat in two optics for a day (fixed in `40d5e0deec2`).
 
 ```
 PATTERN: (architect-first-name-with-negative-lookahead-for-surname) OR (family-first-names) OR (Catalan-surname-token) OR (home-city-string) OR (host-path-prefix) OR (workplace-string) OR (customer-name-token) OR (gitlab-token-prefix) OR (work-email-local-part)

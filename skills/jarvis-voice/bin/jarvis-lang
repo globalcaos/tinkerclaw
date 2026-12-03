@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+"""jarvis-lang — which language is this text in? Asks Jev, falls back to English.
+
+Usage:  jarvis-lang [--voices en,es,ca] "text"
+Prints one language code on stdout and always exits 0. The code is one of
+--voices, or "en" when Jev cannot be asked, fails, runs out of credit, times
+out, is unsure, or names a language we have no voice for.
+
+Jev is TypeSafe's "System One" decision model (api.typesafe.ai). One call sends
+the first ~400 characters of the text and asks a single multiple-choice question.
+It reads TYPESAFE_API_KEY from the environment and from nowhere else. bin/jarvis
+runs this only when you set JARVIS_LANG_DETECT=1.
+
+Each call appends one line to a ledger (no text in it: language, confidence,
+outcome, latency, tokens) so a silent fallback is visible afterwards:
+  ~/.openclaw/data/jarvis-voice/lang.jsonl   (JARVIS_LANG_LEDGER, "" = off)
+
+Knobs: JEV_MODEL, JARVIS_JEV_TIMEOUT (seconds, default 2.5), JARVIS_LANG_MIN_CONF
+(default 0.6). JEV_BASE_URL is for the tests: https://api.typesafe.ai or a
+loopback http address, nothing else, so the key cannot be sent anywhere new.
+"""
+
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+FALLBACK = "en"
+MAX_CHARS = 400
+
+# The question offers more languages than we have voices for. A text in
+# Galician or Romanian should land on its own option, not be squeezed into
+# the nearest voice; anything without a voice then falls back to English.
+LANGUAGES = {
+    "en": "English",
+    "es": "Spanish (Castilian)",
+    "ca": "Catalan (including Valencian)",
+    "fr": "French",
+    "de": "German",
+    "it": "Italian",
+    "pt": "Portuguese (European or Brazilian)",
+    "gl": "Galician",
+    "eu": "Basque",
+    "oc": "Occitan or Aranese",
+    "ro": "Romanian",
+    "nl": "Dutch",
+    "pl": "Polish",
+    "ru": "Russian",
+    "uk": "Ukrainian",
+    "sv": "Swedish",
+    "tr": "Turkish",
+    "ar": "Arabic",
+    "zh": "Chinese",
+    "ja": "Japanese",
+    "ko": "Korean",
+    "hi": "Hindi",
+    "other": "Some other language, or no natural language at all",
+}
+
+INSTRUCTIONS = (
+    "state.text is a sentence an assistant is about to say out loud. Which "
+    "language is it written in? Judge by the grammar and the ordinary words. "
+    "Names, product names, code and English technical terms inside another "
+    "language do not make it English. Catalan and Spanish are different "
+    "languages: words like 'però', 'amb', 'això', 'perquè', 'ja està' are Catalan."
+)
+
+DEFAULT_BASE = "https://api.typesafe.ai"
+
+
+def base_url():
+    base = os.environ.get("JEV_BASE_URL", DEFAULT_BASE).rstrip("/")
+    u = urllib.parse.urlsplit(base)
+    if base != DEFAULT_BASE and not (
+        u.scheme == "http" and u.hostname in ("127.0.0.1", "localhost", "::1") and not u.username
+    ):
+        raise ValueError("JEV_BASE_URL must be https://api.typesafe.ai or loopback http")
+    return base
+
+
+def clip(text):
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) <= MAX_CHARS:
+        return text
+    cut = text[:MAX_CHARS]
+    space = cut.rfind(" ")
+    return cut[:space] if space > MAX_CHARS // 2 else cut
+
+
+def ask_jev(text, key):
+    base = base_url()
+    timeout = float(os.environ.get("JARVIS_JEV_TIMEOUT", "2.5"))
+    body = {
+        "model": os.environ.get("JEV_MODEL", "jev-latest"),
+        "state": {"text": text},
+        "questions": {
+            "language": {
+                "type": "choice",
+                "instructions": INSTRUCTIONS,
+                "criteria": LANGUAGES,
+            }
+        },
+    }
+    req = urllib.request.Request(
+        base + "/v1/systemone",
+        data=json.dumps(body).encode(),
+        method="POST",
+        headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read())
+
+
+def write_ledger(row):
+    path = os.environ.get(
+        "JARVIS_LANG_LEDGER",
+        os.path.expanduser("~/.openclaw/data/jarvis-voice/lang.jsonl"),
+    )
+    if not path:
+        return
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(row, separators=(",", ":")) + "\n")
+    except OSError:
+        pass
+
+
+def detect(text, voices):
+    """Return (language, ledger row). Never raises."""
+    row = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "chars": len(text)}
+    key = os.environ.get("TYPESAFE_API_KEY", "").strip()
+    if not key:
+        row["outcome"] = "no-key"
+        return FALLBACK, row
+    sent = clip(text)
+    if not sent:
+        row["outcome"] = "empty"
+        return FALLBACK, row
+    t0 = time.monotonic()
+    try:
+        out = ask_jev(sent, key)
+    except urllib.error.HTTPError as err:
+        # 401/403 = key refused, 402/429 = out of credit or rate-limited.
+        row["outcome"] = "http-%d" % err.code
+        return FALLBACK, row
+    except Exception as err:  # timeout, DNS, TLS, bad JSON
+        row["outcome"] = "error-" + type(err).__name__
+        return FALLBACK, row
+    finally:
+        row["ms"] = int((time.monotonic() - t0) * 1000)
+
+    answer = (out.get("answers") or {}).get("language") or {}
+    picked = answer.get("choice")
+    probs = answer.get("probabilities") or {}
+    conf = answer.get("confidence")
+    p = probs.get(picked) if isinstance(probs, dict) else None
+    row.update(
+        model=out.get("model"),
+        picked=picked,
+        p=round(p, 3) if isinstance(p, (int, float)) else None,
+        conf=round(conf, 3) if isinstance(conf, (int, float)) else None,
+        tokensIn=(out.get("usage") or {}).get("input_tokens"),
+    )
+    min_conf = float(os.environ.get("JARVIS_LANG_MIN_CONF", "0.6"))
+    # Jev reports a pick plus a separate calibrated confidence; take the
+    # weaker of the two so a confident-looking pick with a flat distribution
+    # still falls back.
+    sure = min(x for x in (p, conf, 1.0) if isinstance(x, (int, float)))
+    if picked not in LANGUAGES:
+        row["outcome"] = "bad-answer"
+        return FALLBACK, row
+    if sure < min_conf:
+        row["outcome"] = "unsure"
+        return FALLBACK, row
+    if picked not in voices:
+        row["outcome"] = "no-voice"
+        return FALLBACK, row
+    row["outcome"] = "ok"
+    return picked, row
+
+
+def main(argv):
+    voices = {FALLBACK}
+    args = argv[1:]
+    if len(args) >= 2 and args[0] == "--voices":
+        voices |= {v.strip() for v in args[1].split(",") if v.strip()}
+        args = args[2:]
+    elif args and args[0].startswith("--voices="):
+        voices |= {v.strip() for v in args[0].split("=", 1)[1].split(",") if v.strip()}
+        args = args[1:]
+    text = " ".join(args)
+    lang, row = detect(text, voices)
+    row["lang"] = lang
+    write_ledger(row)
+    if os.environ.get("JARVIS_DEBUG"):
+        print(json.dumps(row), file=sys.stderr)
+    print(lang)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

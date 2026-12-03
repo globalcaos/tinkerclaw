@@ -32,6 +32,12 @@ test("end-to-end: start → answer → rank with mocked fetch + LLM", (t) => {
           options: ["powder", "liquid"],
           why_load_bearing: "different active ingredients → different €/kg math",
         },
+        {
+          id: "direction",
+          text: "Raise or lower the pH?",
+          options: ["raise", "lower"],
+          why_load_bearing: "the opposite product does the opposite",
+        },
       ],
     },
     extract_spec: {
@@ -48,15 +54,16 @@ test("end-to-end: start → answer → rank with mocked fetch + LLM", (t) => {
   writeFileSync(mockFile, JSON.stringify(mock));
 
   const searchHtml = readFileSync(FIXTURE_SEARCH, "utf8");
-  const homeHtml = "<html><head><title>Amazon.es</title></head>" + "x".repeat(6000) + "</html>";
   const detailHtml =
-    "<html><head><title>Amazon.es : x</title></head>" + "y".repeat(6000) + "</html>";
+    "<html><head><title>Amazon.es : x</title></head>" +
+    '<div id="availability"><span>En stock</span></div>' +
+    "y".repeat(6000) +
+    "</html>";
   // Fixture map is DATA (url-substring -> body), parsed by the CLI. The old
   // AMAZON_SHOPPER_FETCH_MODULE hook import()ed a module path from the
   // environment, which was arbitrary code execution in the production CLI.
   const fixtures = {
     "/s?k=": searchHtml,
-    "https://www.amazon.es/": homeHtml,
     "/dp/": detailHtml,
   };
   const fixturePath = join(dir, "fixtures.json");
@@ -79,8 +86,9 @@ test("end-to-end: start → answer → rank with mocked fetch + LLM", (t) => {
 
   const r2 = runCli(["answer", taskId, qId, "powder"], env);
   assert.equal(r2.code, 0, `answer failed: ${r2.stderr}`);
-  const ansOut = JSON.parse(r2.stdout);
-  assert.equal(ansOut.state, "ready_to_rank");
+  assert.equal(JSON.parse(r2.stdout).next_question.id, "direction");
+  const r2b = runCli(["answer", taskId, "direction", "raise"], env);
+  assert.equal(JSON.parse(r2b.stdout).state, "ready_to_rank");
 
   const r3 = runCli(["rank", taskId], env);
   assert.equal(r3.code, 0, `rank failed: ${r3.stderr}`);
@@ -88,6 +96,44 @@ test("end-to-end: start → answer → rank with mocked fetch + LLM", (t) => {
   assert.ok(Array.isArray(rankOut.top_3));
   assert.ok(rankOut.top_3.length >= 1, "should have ≥1 ranked product");
 
+  assert.ok(rankOut.top_3.every((p) => p.availability === "available"));
+  assert.deepEqual(
+    rankOut.preferences,
+    { direction: "raise" },
+    "an answer that filters nothing is handed back",
+  );
+
+  // Confirm a spec by hand, rank again: the confirmed number stays.
+  const asin = rankOut.top_3[0].asin;
+  const set = runCli(["set-spec", taskId, asin, "--concentration", "77", "--source", "label"], env);
+  assert.equal(set.code, 0, `set-spec failed: ${set.stderr}`);
+  const again = runCli(["rank", taskId], env);
+  assert.equal(again.code, 0, `second rank failed: ${again.stderr}`);
+  const product = JSON.parse(runCli(["inspect", taskId, "--product", asin], env).stdout).product;
+  assert.equal(product.concentration_pct, 77);
+  assert.equal(product.in_stock, 1);
+
   const r4 = runCli(["close", taskId], env);
   assert.equal(r4.code, 0, `close failed: ${r4.stderr}`);
+});
+
+test("product pages that cannot be read: no recommendation, only an unverified shortlist", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "ashop-e2e-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const fixtures = join(dir, "fixtures.json");
+  writeFileSync(fixtures, JSON.stringify({ "/s?k=": readFileSync(FIXTURE_SEARCH, "utf8") }));
+  const env = {
+    AMAZON_SHOPPER_LLM_CMD: "none",
+    AMAZON_SHOPPER_TEST_FIXTURES: fixtures,
+    AMAZON_SHOPPER_TMPDIR: dir,
+    AMAZON_SHOPPER_APIFY_TOKEN: "",
+    KEEPER_SERVICES: "",
+  };
+  const start = JSON.parse(runCli(["start", "ph minus piscina"], env).stdout);
+  assert.equal(start.state, "ready_to_rank", "with no LLM there is nothing to ask");
+  const out = JSON.parse(runCli(["rank", start.task_id], env).stdout);
+  assert.deepEqual(out.top_3, []);
+  assert.equal(out.reason, "no product with verified stock");
+  assert.ok(out.availability_unknown.length >= 1);
+  assert.ok(out.availability_unknown.every((p) => p.availability === "unknown"));
 });

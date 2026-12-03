@@ -1,18 +1,14 @@
 package ai.openclaw.app.gateway
 
+import android.os.SystemClock
 import android.util.Log
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -137,7 +133,6 @@ class GatewaySession(
 
   private val json = Json { ignoreUnknownKeys = true }
   private val writeLock = Mutex()
-  private val pending = ConcurrentHashMap<String, CompletableDeferred<RpcResponse>>()
 
   @Volatile private var canvasHostUrl: String? = null
 
@@ -152,16 +147,43 @@ class GatewaySession(
     val tls: GatewayTlsParams?,
   )
 
-  private var desired: DesiredConnection? = null
-  private var job: Job? = null
+  // 2026-11-29 (battery S1): the loop, the target and the current connection change only under one lock, in
+  // GatewayLinkLoop. A paused loop (auth failure) still sleeps until connect, reconnect or disconnect (battery A10).
+  private val link =
+    GatewayLinkLoop<DesiredConnection, Connection>(
+      scope = scope,
+      dispatcher = Dispatchers.IO,
+      create = { target ->
+        Connection(target.endpoint, target.token, target.bootstrapToken, target.password, target.options, target.tls)
+      },
+      run = { conn ->
+        conn.connect()
+        conn.awaitClose()
+      },
+      abort = { conn -> conn.abort() },
+      ended = {
+        canvasHostUrl = null
+        mainSessionKey = null
+      },
+      status = { message -> onDisconnected(message) },
+      offline = { onDisconnected("Offline") },
+      pauseAfter = { err -> err is GatewayConnectFailure && shouldPauseReconnectAfterAuthFailure(err.gatewayError) },
+      backoffMs = { attempt -> minOf(8_000L, (350.0 * Math.pow(1.7, attempt.toDouble())).toLong()) },
+    )
 
-  @Volatile private var currentConnection: Connection? = null
+  private val currentConnection: Connection?
+    get() = link.current()
 
   @Volatile private var pendingDeviceTokenRetry = false
 
   @Volatile private var deviceTokenRetryBudgetUsed = false
 
-  @Volatile private var reconnectPausedForAuthFailure = false
+  /**
+   * 2026-11-29 (battery A6): SystemClock.elapsedRealtime() of the last frame the gateway sent, 0 before the first.
+   * A push can then tell a live link, which it must not tear down, from one that only looks connected.
+   */
+  @Volatile var lastFrameAtElapsedMs: Long = 0L
+    private set
 
   fun connect(
     endpoint: GatewayEndpoint,
@@ -170,34 +192,23 @@ class GatewaySession(
     password: String?,
     options: GatewayConnectOptions,
     tls: GatewayTlsParams? = null,
+    // 2026-11-29 (battery S1): true = a link that is already up is dropped and dialled again at once, in this one
+    // call (it replaces connect() followed by reconnect()). An abort asked for this way is not a failure: no backoff.
+    fresh: Boolean = false,
   ) {
-    desired = DesiredConnection(endpoint, token, bootstrapToken, password, options, tls)
     pendingDeviceTokenRetry = false
     deviceTokenRetryBudgetUsed = false
-    reconnectPausedForAuthFailure = false
-    if (job == null) {
-      job = scope.launch(Dispatchers.IO) { runLoop() }
-    }
+    link.connect(DesiredConnection(endpoint, token, bootstrapToken, password, options, tls), fresh = fresh)
   }
 
   fun disconnect() {
-    desired = null
     pendingDeviceTokenRetry = false
     deviceTokenRetryBudgetUsed = false
-    reconnectPausedForAuthFailure = false
-    currentConnection?.closeQuietly()
-    scope.launch(Dispatchers.IO) {
-      job?.cancelAndJoin()
-      job = null
-      canvasHostUrl = null
-      mainSessionKey = null
-      onDisconnected("Offline")
-    }
+    link.disconnect()
   }
 
   fun reconnect() {
-    reconnectPausedForAuthFailure = false
-    currentConnection?.closeQuietly()
+    link.reconnect()
   }
 
   fun currentCanvasHostUrl(): String? = canvasHostUrl
@@ -349,8 +360,15 @@ class GatewaySession(
     private val closedDeferred = CompletableDeferred<Unit>()
     private val isClosed = AtomicBoolean(false)
     private val connectNonceDeferred = CompletableDeferred<String>()
+
+    // 2026-11-29 (battery S1): per connection, so the end of an old connection never fails a newer one's requests.
+    private val pending = ConcurrentHashMap<String, CompletableDeferred<RpcResponse>>()
     private val client: OkHttpClient = buildClient()
     private var socket: WebSocket? = null
+
+    // Battery 2026-11-29: every socket this connection created, kept for abort(). closeQuietly() clears
+    // `socket`, so it cannot be the handle that ends a socket for good. Volatile: abort() runs on other threads.
+    @Volatile private var opened: WebSocket? = null
     private val loggerTag = "OpenClawGateway"
 
     val remoteAddress: String = formatGatewayAuthority(endpoint.host, endpoint.port)
@@ -371,7 +389,23 @@ class GatewaySession(
               }
             }
           }.build()
-      socket = client.newWebSocket(request, Listener())
+      // 2026-11-29 (battery S1, I7): the socket is made under the session's lock and only while this connection is
+      // current, so an abort cannot miss it. A connection closed before this point never dials.
+      val ws =
+        link.openIfCurrent(this) {
+          if (isClosed.get()) {
+            null
+          } else {
+            client.newWebSocket(request, Listener()).also {
+              socket = it
+              opened = it
+            }
+          }
+        } ?: throw IllegalStateException("connection closed")
+      if (isClosed.get()) {
+        ws.cancel()
+        throw IllegalStateException("connection closed")
+      }
       try {
         connectDeferred.await()
       } catch (err: Throwable) {
@@ -420,6 +454,24 @@ class GatewaySession(
       }
     }
 
+    /**
+     * 2026-11-29 (battery): the socket ends now, whatever state it is in. closeQuietly() only ASKS for a
+     * close, and only once. Three paths left a socket open that nothing owned: a close that landed before the
+     * socket existed, a cancel while connecting, and a close the other side had not answered when the phone
+     * went back to sleep. Such a socket stays signed in to the gateway and receives every event.
+     */
+    fun abort() {
+      isClosed.set(true)
+      opened?.cancel()
+      opened = null
+      socket = null
+      // 2026-11-29 (battery S1): the requests waiting on it fail now (onFailure skips failPending() once isClosed is
+      // set, so they waited for their own timeouts), and so does a connect() still waiting for its sign-in.
+      failPending()
+      connectDeferred.completeExceptionally(IllegalStateException("connection closed"))
+      closedDeferred.complete(Unit)
+    }
+
     private fun buildClient(): OkHttpClient {
       val builder =
         OkHttpClient
@@ -458,6 +510,7 @@ class GatewaySession(
         webSocket: WebSocket,
         text: String,
       ) {
+        lastFrameAtElapsedMs = SystemClock.elapsedRealtime()
         scope.launch { handleMessage(text) }
       }
 
@@ -474,6 +527,18 @@ class GatewaySession(
           closedDeferred.complete(Unit)
           onDisconnected("Gateway error: ${t.message ?: t::class.java.simpleName}")
         }
+      }
+
+      // 2026-11-29: a close the SERVER starts (a gateway restart sends 1012 "service restart") reaches onClosed only
+      // after this side answers it; OkHttp stops reading and waits. Nothing answered, so the session kept a dead
+      // socket until a ping went unanswered, 30 to 60 s later: no redial and no "link lost" meanwhile. Seen on
+      // the phone at 13:16:53: the gateway restarted, the browser redialled within a second, the app never did.
+      override fun onClosing(
+        webSocket: WebSocket,
+        code: Int,
+        reason: String,
+      ) {
+        webSocket.close(1000, null)
       }
 
       override fun onClosed(
@@ -600,7 +665,6 @@ class GatewaySession(
       val obj = json.parseToJsonElement(payloadJson).asObjectOrNull() ?: throw IllegalStateException("connect failed")
       pendingDeviceTokenRetry = false
       deviceTokenRetryBudgetUsed = false
-      reconnectPausedForAuthFailure = false
       val serverName = obj["server"].asObjectOrNull()?.get("host").asStringOrNull()
       val authObj = obj["auth"].asObjectOrNull()
       val deviceToken = authObj?.get("deviceToken").asStringOrNull()
@@ -633,14 +697,20 @@ class GatewaySession(
           }
       }
       val rawCanvas = obj["canvasHostUrl"].asStringOrNull()
-      canvasHostUrl = normalizeCanvasHostUrl(rawCanvas, endpoint, isTlsConnection = tls != null)
       val sessionDefaults =
         obj["snapshot"]
           .asObjectOrNull()
           ?.get("sessionDefaults")
           .asObjectOrNull()
-      mainSessionKey = sessionDefaults?.get("mainSessionKey").asStringOrNull()
-      onConnected(serverName, remoteAddress, mainSessionKey)
+      // 2026-11-29 (battery S1): only the current connection publishes and reports a sign-in. One that was aborted
+      // while the gateway answered stays silent and ends.
+      val signedIn =
+        link.reportIfCurrent(this@Connection) {
+          canvasHostUrl = normalizeCanvasHostUrl(rawCanvas, endpoint, isTlsConnection = tls != null)
+          mainSessionKey = sessionDefaults?.get("mainSessionKey").asStringOrNull()
+          onConnected(serverName, remoteAddress, mainSessionKey)
+        }
+      if (!signedIn) throw IllegalStateException("connection closed")
     }
 
     private fun buildConnectParams(
@@ -874,63 +944,6 @@ class GatewaySession(
       pending.clear()
     }
   }
-
-  private suspend fun runLoop() {
-    var attempt = 0
-    while (scope.isActive) {
-      val target = desired
-      if (target == null) {
-        currentConnection?.closeQuietly()
-        currentConnection = null
-        delay(250)
-        continue
-      }
-      if (reconnectPausedForAuthFailure) {
-        delay(250)
-        continue
-      }
-
-      try {
-        onDisconnected(if (attempt == 0) "Connecting…" else "Reconnecting…")
-        connectOnce(target)
-        attempt = 0
-      } catch (err: Throwable) {
-        attempt += 1
-        onDisconnected("Gateway error: ${err.message ?: err::class.java.simpleName}")
-        if (
-          err is GatewayConnectFailure &&
-          shouldPauseReconnectAfterAuthFailure(err.gatewayError)
-        ) {
-          reconnectPausedForAuthFailure = true
-          continue
-        }
-        val sleepMs = minOf(8_000L, (350.0 * Math.pow(1.7, attempt.toDouble())).toLong())
-        delay(sleepMs)
-      }
-    }
-  }
-
-  private suspend fun connectOnce(target: DesiredConnection) =
-    withContext(Dispatchers.IO) {
-      val conn =
-        Connection(
-          target.endpoint,
-          target.token,
-          target.bootstrapToken,
-          target.password,
-          target.options,
-          target.tls,
-        )
-      currentConnection = conn
-      try {
-        conn.connect()
-        conn.awaitClose()
-      } finally {
-        currentConnection = null
-        canvasHostUrl = null
-        mainSessionKey = null
-      }
-    }
 
   private fun normalizeCanvasHostUrl(
     raw: String?,

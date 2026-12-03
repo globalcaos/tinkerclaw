@@ -16,6 +16,7 @@ import {
 import { type AgentEventPayload, getAgentRunContext } from "../infra/agent-events.js";
 import { detectErrorKind, type ErrorKind } from "../infra/errors.js";
 import { resolveHeartbeatVisibility } from "../infra/heartbeat-visibility.js";
+import { markMainThreadCallback } from "../infra/main-thread-scope.js";
 import { setSafeTimeout } from "../utils/timer-delay.js";
 import {
   normalizeLiveAssistantEventText,
@@ -1135,7 +1136,7 @@ export function createAgentEventHandler({
     }
   };
 
-  return (evt: AgentEventPayload) => {
+  const handleAgentEvent = (evt: AgentEventPayload) => {
     const lifecyclePhase =
       evt.stream === "lifecycle" && typeof evt.data?.phase === "string" ? evt.data.phase : null;
     if (evt.stream !== "lifecycle" || lifecyclePhase !== "error") {
@@ -1369,4 +1370,6 @@ export function createAgentEventHandler({
       }
     }
   };
+  // FORK 2026-11-28: timed for the stall watchdog like an RPC (main-thread-scope.ts).
+  return markMainThreadCallback("event", "chat agent event", handleAgentEvent);
 }

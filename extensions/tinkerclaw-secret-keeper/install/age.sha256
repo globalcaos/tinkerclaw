@@ -1,0 +1,3 @@
+# age binaries the installer accepts (turn 14). One sha256 per line, then the name. Pinned from the v1.3.2 arm64 copy the
+# keeper has run since turn 07 (/opt/keeper/bin/age == ~/.local/bin/age on 2026-11-28). A new age version = a reviewed commit here.
+41b072352f4561018949623c674d16ef704019b9108a9bbdbd21292efebfc94f  age v1.3.2 linux-arm64

@@ -77,13 +77,17 @@ export function readAcpSessionEntry(params: {
   let store: Record<string, SessionEntry>;
   let storeReadFailed = false;
   try {
-    store = loadSessionStore(storePath);
+    // FORK 2026-11-29 (perf/preflight): borrow the cached store, copy out only the entry below. Every
+    // prompt reaches this through tryDispatchAcpReply, and the default load deep-cloned the whole store
+    // (13 MB on the Pi) to read one entry. Same lookup, same private copy of the entry.
+    store = loadSessionStore(storePath, { clone: false });
   } catch {
     storeReadFailed = true;
     store = {};
   }
   const storeSessionKey = resolveStoreSessionKey(store, sessionKey);
-  const entry = store[storeSessionKey];
+  const borrowed = store[storeSessionKey];
+  const entry = borrowed === undefined ? undefined : structuredClone(borrowed);
   return {
     cfg,
     storePath,

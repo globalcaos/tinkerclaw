@@ -5,6 +5,7 @@ import type { ChannelId } from "../../channels/plugins/channel-id.types.js";
 import { normalizeOptionalString } from "../../shared/string-coerce.js";
 import type { DeliveryContext } from "../../utils/delivery-context.types.js";
 import type { TtsAutoMode } from "../types.tts.js";
+import { assignSessionEntryFields, copySessionEntry } from "./store-lazy-fields.js";
 
 export type SessionScope = "per-sender" | "global";
 
@@ -411,7 +412,7 @@ export function normalizeSessionRuntimeModelFields(entry: SessionEntry): Session
 
   if (!normalizedModel) {
     if (entry.model !== undefined || entry.modelProvider !== undefined) {
-      next = { ...next };
+      next = copySessionEntry(next);
       delete next.model;
       delete next.modelProvider;
     }
@@ -420,7 +421,7 @@ export function normalizeSessionRuntimeModelFields(entry: SessionEntry): Session
 
   if (entry.model !== normalizedModel) {
     if (next === entry) {
-      next = { ...next };
+      next = copySessionEntry(next);
     }
     next.model = normalizedModel;
   }
@@ -428,7 +429,7 @@ export function normalizeSessionRuntimeModelFields(entry: SessionEntry): Session
   if (!normalizedProvider) {
     if (entry.modelProvider !== undefined) {
       if (next === entry) {
-        next = { ...next };
+        next = copySessionEntry(next);
       }
       delete next.modelProvider;
     }
@@ -437,7 +438,7 @@ export function normalizeSessionRuntimeModelFields(entry: SessionEntry): Session
 
   if (entry.modelProvider !== normalizedProvider) {
     if (next === entry) {
-      next = { ...next };
+      next = copySessionEntry(next);
     }
     next.modelProvider = normalizedProvider;
   }
@@ -501,15 +502,16 @@ export function mergeSessionEntryWithPolicy(
       sessionStartedAt: patch.sessionStartedAt ?? updatedAt,
     });
   }
-  const next = {
-    ...existing,
-    ...patch,
-    sessionId,
-    updatedAt,
-    sessionStartedAt:
-      patch.sessionStartedAt ??
-      (existing.sessionId === sessionId ? existing.sessionStartedAt : updatedAt),
-  };
+  // FORK 2026-11-29: `{ ...existing, ...patch, ... }` that keeps lazy store fields lazy
+  // (store-lazy-fields.ts); same keys, order and values.
+  const sessionStartedAt =
+    patch.sessionStartedAt ??
+    (existing.sessionId === sessionId ? existing.sessionStartedAt : updatedAt);
+  const next = copySessionEntry(existing);
+  assignSessionEntryFields(next, patch);
+  next.sessionId = sessionId;
+  next.updatedAt = updatedAt;
+  next.sessionStartedAt = sessionStartedAt;
 
   // Guard against stale provider carry-over when callers patch runtime model
   // without also patching runtime provider.

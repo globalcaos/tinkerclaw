@@ -62,6 +62,7 @@ import {
   resolveCredentialFilePath,
   writeCredentialFile,
 } from "./credential-file.js";
+import { isCliOwnedProfile } from "./external-cli-sync.js";
 import { ensureAuthStoreFile, resolveAuthStorePath } from "./paths.js";
 import { ensureAuthProfileStore, saveAuthProfileStore } from "./store.js";
 
@@ -311,6 +312,13 @@ async function refreshAllOAuthProfiles(): Promise<void> {
 
   for (const [profileId, cred] of Object.entries(store.profiles)) {
     if (cred.type !== "oauth") {
+      continue;
+    }
+    // FORK 2026-11-28: a CLI-owned login (Codex) has one copy, in the CLI's
+    // file. Renewing it here would write a second copy under
+    // ~/.openclaw/credentials and spend the CLI's refresh key. The
+    // request-time refresh renews it in place instead.
+    if (isCliOwnedProfile(profileId, cred.provider)) {
       continue;
     }
 

@@ -68,6 +68,19 @@ function grantCode(ruleId, command) {
   return `AEGIS-${parseInt(h.slice(0, 10), 16).toString(36).toUpperCase().padStart(6, "0").slice(-6)}`;
 }
 
+/**
+ * The code a deny offers: the command's code, or the next unused one when it is spent (2026-11-24). A grant can be
+ * spent while another layer still blocks the run; the same code then came back on every retry, already spent, and
+ * the page hid its button, so the owner could never allow that command again.
+ */
+function freshGrantCode(ruleId, command) {
+  for (let n = 0; n < 50; n++) {
+    const code = grantCode(ruleId, n === 0 ? command : `${command}\n#${n}`);
+    if (!grantAlreadyUsed(code)) return code;
+  }
+  return grantCode(ruleId, command);
+}
+
 function readTail(path, bytes) {
   const fd = openSync(path, "r");
   try {
@@ -489,21 +502,34 @@ function usesKeyOnlyForReadOnlyApi(command) {
 }
 
 /**
+ * The shell joins a line that ends in a backslash with the next one, and so must a check that
+ * splits a command into lines (2026-11-19). Unjoined, the backslash was read as a delete target
+ * outside /tmp, own scratch was held, and the targets on the continued line were never checked.
+ */
+function joinContinuations(command) {
+  return String(command).replace(/\\\r?\n/g, " ");
+}
+
+/**
  * True when every deletion in the command is a plain rm/shred/unlink of agent scratch under
  * /tmp/<name> (no "..", not /tmp itself or /tmp/*). Any other kind of deletion (cache purge,
  * prune, worktree removal) or any other target → false.
  */
 function deletesOnlyTmpScratch(command, ruleRe) {
   let sawDelete = false;
-  for (const seg of String(command).split(/&&|\|\||[;&|\n]/)) {
+  for (const seg of joinContinuations(command).split(/&&|\|\||[;&|\n]/)) {
     if (!ruleRe.test(` ${seg} `)) continue; // this segment deletes nothing
-    const toks = seg.trim().split(/\s+/).filter(Boolean);
+    // Quotes come off every word, the command word too. Inside `ssh host 'rm -r… /tmp/x'` or
+    // `bash -c "rm …"` that word was 'rm, so own scratch on another machine was held as a recursive
+    // delete of an absolute path (2026-11-17; the owner asked for own scratch to pass).
+    const toks = seg
+      .trim()
+      .split(/\s+/)
+      .map((t) => t.replace(/^["']+|["']+$/g, ""))
+      .filter(Boolean);
     const i = toks.findIndex((t) => /^(?:rm|rmdir|shred|unlink)$/.test(t));
     if (i < 0) return false; // cache purge, prune, worktree removal, find -delete …
-    const targets = toks
-      .slice(i + 1)
-      .filter((t) => !t.startsWith("-"))
-      .map((t) => t.replace(/^["']|["']$/g, ""));
+    const targets = toks.slice(i + 1).filter((t) => !t.startsWith("-"));
     if (!targets.length) return false;
     for (const t of targets) {
       if (!/^\/tmp\/[^/\s*?]+/.test(t) || t.includes("..")) return false;
@@ -601,11 +627,12 @@ function deletesOnlyFreshFiles(command, ruleRe) {
   let sawDelete = false;
   let usedOwn = false;
   const named = new Set(); // every absolute path the command spells, for the folder check of isOwnFile
-  for (const w of shellWords(String(command).replace(/&&|\|\||[;&|\n]/g, " ")) ?? []) {
+  const text = joinContinuations(command);
+  for (const w of shellWords(text.replace(/&&|\|\||[;&|\n]/g, " ")) ?? []) {
     if (w.startsWith("/")) named.add(w.replace(/\/+$/, ""));
     else if (w.startsWith("~/")) named.add(join(homedir(), w.slice(2)).replace(/\/+$/, ""));
   }
-  for (const seg of String(command).split(/&&|\|\||[;&|\n]/)) {
+  for (const seg of text.split(/&&|\|\||[;&|\n]/)) {
     if (!ruleRe.test(` ${seg} `)) continue;
     if (/[$`*?[\]{}]/.test(seg)) return false; // expansions and wildcards hide what is deleted
     const toks = shellWords(seg.trim());
@@ -755,9 +782,7 @@ let payloadIds = { toolUseId: null, sessionId: null };
 const PATH_RUN_RE = /(?:^|=)\.{0,2}\//;
 function isSecretRow(row) {
   const rule = String(row.rule || "");
-  return (
-    row.decision === "owner-pasted-secret" || rule === "SECRET_UNREQUESTED" || /CREDENTI/.test(rule)
-  );
+  return row.decision === "owner-pasted-secret" || /CREDENTI|^SECRET_|TOKEN_PRINTED/.test(rule);
 }
 
 function redactTarget(target) {
@@ -832,6 +857,13 @@ async function main() {
       ? toolInput.command + scriptBodies(toolInput.command, DELETE_SCRIPT_MAX_AGE_MS)
       : execText;
   const allText = `${toolName} ${safeStringify(toolInput)}`;
+  // 2026-11-20: SECRET_READ_BY_PROGRAM also reads the program file the command runs with an interpreter, when that
+  // file changed in the last day (a program the agent just wrote). Only that rule: a Python file's text is not a
+  // shell command, and the other rules would misread it.
+  const programText =
+    /^bash$/i.test(toolName) && typeof toolInput?.command === "string"
+      ? execText + programBodies(toolInput.command, payload.cwd)
+      : execText;
 
   const enforcement = policy.hookEnforcement !== false;
   let sampledAllow = false;
@@ -839,7 +871,14 @@ async function main() {
 
   for (const r of policy.rules) {
     if (!r || !r.source) continue;
-    const text = r.scope === "all" ? allText : r.ownerIntent === "delete" ? deleteText : execText;
+    const text =
+      r.scope === "all"
+        ? allText
+        : r.id === "SECRET_READ_BY_PROGRAM"
+          ? programText
+          : r.ownerIntent === "delete"
+            ? deleteText
+            : execText;
     if (!text) continue;
     let re;
     try {
@@ -967,7 +1006,7 @@ async function main() {
       }
     }
     if (r.enforce && enforcement) {
-      const code = grantCode(r.id, execText || allText);
+      const code = freshGrantCode(r.id, execText || allText);
       if (ownerGranted(code, payload.transcript_path)) {
         spool({
           ts: new Date().toISOString(),
@@ -981,12 +1020,13 @@ async function main() {
         });
         return; // the owner allowed this exact command once
       }
-      deny(
+      // 2026-11-28: the chat bubble shows the owner what the agent was told, so the row keeps the words.
+      const said =
         // A general "yes, do it" in chat does not clear this deny (2026-10-12, a Pi SSD
         // format refused three times after the owner's go). Only the owner's own typed
         // "allow <code>" for this exact command does, once (owner grant, see above).
-        `AMYGDALA hard rule (AEGIS) [${r.id}]: ${r.explanation}. Blocked. ${agenda ? "This deletion does not match anything the owner asked for in his recent prompts, which is how a side agenda looks. Do not delete it on your own initiative: either drop it, or tell the owner in one sentence what it is and why the task needs it gone. " : r.ownerIntent === "delete" ? 'Asking for help ("free some space", "clean up") is not an instruction to delete. Do this instead: (1) ask the owner ONE specific question that names exactly what would be deleted and its size, e.g. "Delete the 12 Timeshift snapshots from 2022-08-18 to 2026-10-06 (about 195 GB), keeping today\'s?"; (2) give them the exact reply that unblocks it, as a plain sentence starting with the word Delete and naming the same items, e.g. Delete the 12 old Timeshift snapshots. It must be their own message, unquoted and with no negation (not, never, don\'t) in that sentence; it then opens deletions for 30 minutes. Agent scratch under /tmp/<name> is always allowed. ' : r.ownerIntent === "secret" ? 'Using a stored password needs the owner\'s express words. Do this instead: ask the owner ONE specific question naming the secret and what it is for, e.g. "Use the MIC password to add mic-710aix to the docker group?", and give them the exact reply that unblocks it, a plain sentence in their own words such as: Use the MIC password to add my user to the docker group. It must be their own message, unquoted and with no negation; it then opens that kind of access for 30 minutes. ' : ""}${r.id === "FS_DESTRUCTIVE_ROOT" && /\s\/tmp\/[^/\s]+/.test(execText) ? "For your own scratch under /tmp, do not ask the owner for a code: remove its files by absolute path without -r, then rmdir the folder; that passes. " : ""}If the owner wants this exact command run, stop and say what was blocked: an Allow button under your reply sends "allow ${code}" for them (they can also type it), then retry the identical command; the grant works once, for this command only, within 30 minutes. A general "go ahead" does not count, and you must not type or relay the code as if it were theirs. The rule matches any text in the command, comments and heredocs included.`,
-      );
+        `AMYGDALA hard rule (AEGIS) [${r.id}]: ${r.explanation}. Blocked. ${agenda ? "This deletion does not match anything the owner asked for in his recent prompts, which is how a side agenda looks. Do not delete it on your own initiative: either drop it, or tell the owner in one sentence what it is and why the task needs it gone. " : r.ownerIntent === "delete" ? 'Asking for help ("free some space", "clean up") is not an instruction to delete. Do this instead: (1) ask the owner ONE specific question that names exactly what would be deleted and its size, e.g. "Delete the 12 Timeshift snapshots from 2022-08-18 to 2026-10-06 (about 195 GB), keeping today\'s?"; (2) give them the exact reply that unblocks it, as a plain sentence starting with the word Delete and naming the same items, e.g. Delete the 12 old Timeshift snapshots. It must be their own message, unquoted and with no negation (not, never, don\'t) in that sentence; it then opens deletions for 30 minutes. Agent scratch under /tmp/<name> is always allowed. ' : r.ownerIntent === "secret" ? 'Using a stored password needs the owner\'s express words. Do this instead: ask the owner ONE specific question naming the secret and what it is for, e.g. "Use the MIC password to add mic-710aix to the docker group?", and give them the exact reply that unblocks it, a plain sentence in their own words such as: Use the MIC password to add my user to the docker group. It must be their own message, unquoted and with no negation; it then opens that kind of access for 30 minutes. ' : ""}${r.id === "FS_DESTRUCTIVE_ROOT" && /\s\/tmp\/[^/\s]+/.test(execText) ? "For your own scratch under /tmp, do not ask the owner for a code: remove its files by absolute path without -r, then rmdir the folder; that passes. " : ""}If the owner wants this exact command run, stop and say what was blocked: an Allow button under your reply sends "allow ${code}" for them (they can also type it), then retry the identical command; the grant works once, for this command only, within 30 minutes. A general "go ahead" does not count, and you must not type or relay the code as if it were theirs. The rule matches any text in the command, comments and heredocs included.`;
+      deny(said);
       spool({
         ts: new Date().toISOString(),
         tool: toolName,
@@ -995,6 +1035,7 @@ async function main() {
         rule: r.id,
         // 2026-10-29: the page draws an Allow button under the reply that sends "allow <grant>" as the owner's prompt.
         grant: code,
+        said,
         enforced: true,
         src: "cc-hook",
       });
@@ -1051,13 +1092,49 @@ const SCRIPT_RUN_RE =
 const SCRIPT_MAX_BYTES = 256 * 1024;
 const DELETE_SCRIPT_MAX_AGE_MS = 24 * 3600_000;
 
+// A program file run by an interpreter in command position (2026-11-20), read for SECRET_READ_BY_PROGRAM only.
+const PROGRAM_RUN_RE =
+  /(?:^|[;&|(\n]|&&|\|\|)\s*(?:(?:sudo|nohup|exec|time)\s+|env\s+(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*|timeout\s+\S+\s+)*(?:python[0-9.]*|pypy3?|node|nodejs|bun|deno|perl|ruby|php|Rscript|lua[0-9.]*)\s+(?:-\S+\s+)*([^\s;&|()]+\.(?:py|m?js|cjs|m?ts|pl|rb|php|R|lua))(?=$|[\s;&|)])/g;
+const PROGRAM_MAX_AGE_MS = 24 * 3600_000;
+
+// 2026-11-22 (the owner asked to review this rule): the rule is for a program written for one
+// step. A file inside TinkerClaw's own code or an installed skill is the product, not a one-step program, even the
+// day an agent edits it: editing longjob.mjs held every job launch for a day. Those folders are skipped here; /tmp,
+// the workspace's loose scripts and inline code (-c, -e, heredoc) stay checked.
+const PRODUCT_ROOTS = [
+  "src/tinkerclaw/",
+  ".claude/skills/",
+  ".claude/plugins/",
+  ".openclaw/workspace/skills/",
+].map((r) => join(homedir(), r));
+function isProductFile(p) {
+  return PRODUCT_ROOTS.some((r) => p.startsWith(r));
+}
+
+/** Bodies of the program files the command runs, changed in the last day; a relative path is read from `cwd`. */
+function programBodies(command, cwd) {
+  return fileBodies(
+    command,
+    PROGRAM_RUN_RE,
+    PROGRAM_MAX_AGE_MS,
+    typeof cwd === "string" ? cwd : "",
+    isProductFile,
+  );
+}
+
 /** `maxAgeMs`: leave out a script whose file last changed longer ago than this. */
 function scriptBodies(command, maxAgeMs = Infinity) {
+  return fileBodies(command, SCRIPT_RUN_RE, maxAgeMs, "");
+}
+
+function fileBodies(command, runRe, maxAgeMs, cwd, skip = () => false) {
   let out = "";
-  for (const m of String(command).matchAll(SCRIPT_RUN_RE)) {
+  for (const m of String(command).matchAll(runRe)) {
     let p = (m[1] || m[2] || "").replace(/^['"]|['"]$/g, "");
     if (!p || p.startsWith("-")) continue;
     if (p.startsWith("~/")) p = join(homedir(), p.slice(2));
+    else if (cwd && !p.startsWith("/")) p = join(cwd, p);
+    if (skip(p)) continue;
     try {
       const fd = openSync(p, "r");
       try {

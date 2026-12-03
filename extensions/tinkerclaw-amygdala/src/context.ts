@@ -31,6 +31,11 @@ export interface TurnState {
    * conversation in view until two independent sources and the judge settle the reading the agent picked.
    */
   ambiguity: "none" | "open" | "settled";
+  /**
+   * Why the reading is open (2026-11-20, second-opinion.ts `Doubt`): two readings, a phrase that points at a thing the
+   * conversation never had, or a clash with what the owner said earlier. Unset when nothing was flagged.
+   */
+  doubt?: "unanchored" | "misplaced" | "contradiction" | "two-readings";
   /** The reading the agent said it acts on (`- pick:` line), when it has said one. */
   readingPick?: string;
   /** The `- source:` lines that checked out: a file this turn opened, or words found in the conversation. */

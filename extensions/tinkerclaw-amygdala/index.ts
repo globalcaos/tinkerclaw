@@ -310,6 +310,31 @@ export default definePluginEntry({
             typeof p.sinceTs === "number" ? p.sinceTs : undefined,
           ) ?? [],
     }));
+    // FORK 2026-11-28: the judges' word on each guard that asked for an Allow (src/allow-review.ts), and the owner's
+    // 👍/👎 on that guard. The vote is kept with the review; it changes no guard by itself.
+    method("amygdala2.allowReviews", (p) => ({
+      ok: true,
+      reviews:
+        runtime
+          .allowReviews()
+          ?.list(
+            typeof p.sessionKey === "string" ? p.sessionKey : undefined,
+            typeof p.sinceTs === "number" ? p.sinceTs : undefined,
+          ) ?? [],
+    }));
+    method("amygdala2.guardVote", (p) => {
+      const book = runtime.allowReviews();
+      if (!book) throw new Error("allow reviews are not running");
+      if (p.value !== 1 && p.value !== -1 && p.value !== 0)
+        throw new Error("value must be -1, 0 or 1");
+      return {
+        ok: true,
+        review: book.vote(text(p.code, "code"), p.value, {
+          ...(typeof p.sessionKey === "string" ? { sessionKey: p.sessionKey } : {}),
+          ...(typeof p.rule === "string" ? { rule: p.rule } : {}),
+        }),
+      };
+    });
     method("amygdala2.effectRevert", async (p) => {
       const book = runtime.effects();
       if (!book) throw new Error("effects are not running");

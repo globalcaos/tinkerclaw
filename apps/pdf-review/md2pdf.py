@@ -10,8 +10,8 @@ this round, the marked file is kept under state/refused/ before it is replaced, 
 --keep-marks: carry his marks onto the rebuild. Used ONLY when the rebuild is for a text edit the architect
 made himself (the viewer's paragraph popup, or his editor saving the .md), never after Apply comments.
 The last read of the marks and the write hold the PDF's lock (pdflock.py): a save cannot land in between.
-A clean rebuild also clears the server's Apply-comments flag for OUT (state/applying/), so the
-watcher starts rebuilding his own edits again.
+A clean rebuild also ends one Apply round in the server's flag for OUT (state/applying/): it takes the oldest
+pending press off, and the flag goes with the last, so the watcher starts rebuilding his own edits again.
 
 The pdf-review server calls this when a PDF has a sibling SOURCE.md (same name) that is newer than the
 PDF, so the architect can edit the text himself and the open viewer reloads the rebuilt PDF (2026-10-16:
@@ -74,6 +74,21 @@ def has_marks(pdf) -> bool:
 
 def applying_flag(out) -> Path:
     return Path(__file__).resolve().parent / "state" / "applying" / (Path(out).resolve().name + ".flag")
+
+
+def release_flag(out) -> None:
+    """One Apply round rebuilt: its press (the oldest line, server.py add_press) leaves the flag; the flag goes with
+    the last. Presses made meanwhile stay, so the watcher still leaves the PDF to the agent (2026-11-22)."""
+    flag = applying_flag(out)
+    with file_lock(flag):
+        try:
+            rest = [line for line in flag.read_text(encoding="utf-8").splitlines() if line.strip()][1:]
+        except OSError:
+            return
+        if rest:
+            flag.write_text("\n".join(rest) + "\n", encoding="utf-8")
+        else:
+            flag.unlink(missing_ok=True)
 
 
 def _carry_module():
@@ -154,7 +169,7 @@ def build_with_script(sh: Path, out: str, keep_marks: bool) -> int:
                 Path(out).write_bytes(built.read_bytes())
     print(f"[md2pdf] built with {sh.name}", file=sys.stderr)
     if not keep_marks:
-        applying_flag(out).unlink(missing_ok=True)
+        release_flag(out)
     return 0
 
 
@@ -181,7 +196,7 @@ def main(src: str, out: str, keep_marks: bool = False) -> int:
             carry_marks(Path(out), built, out, keep_marks)
             Path(out).write_bytes(built.read_bytes())  # one write over the open file, so the viewer reloads once
     if not keep_marks:
-        applying_flag(out).unlink(missing_ok=True)
+        release_flag(out)
     return 0
 
 
@@ -192,6 +207,10 @@ def register_for_chat(out: str) -> None:
     the viewer URL without opening a window. The server's own rebuilds have no session: no-op."""
     import os
     if not os.environ.get("TC_SESSION_KEY"):
+        return
+    # 2026-11-22: a background Apply worker (a subagent) rebuilt ch03 and became the chapter's owner, so his next
+    # Apply press woke the worker, not his chat. A subagent never takes ownership of a PDF.
+    if ":subagent:" in os.environ["TC_SESSION_KEY"]:
         return
     r = subprocess.run([sys.executable, str(Path(__file__).with_name("open-pdf")), "--link", str(Path(out).resolve())],
                        capture_output=True, text=True, timeout=30)

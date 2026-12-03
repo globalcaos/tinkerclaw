@@ -359,6 +359,24 @@ describe("gateway broadcaster", () => {
     ]);
   });
 
+  // FORK 2026-11-29 (secret keeper turn 21): an event with no scope guard reaches no client at all.
+  // `session.redacted` was added to GATEWAY_EVENTS without one, so no open page would have heard
+  // that a transcript was rewritten; the watcher's own tests pass a stand-in for the broadcaster.
+  it("sends session.redacted to operators that may read a chat, and to nobody else", () => {
+    const { pairingSocket, nodeSocket, readSocket, writeSocket, adminSocket, clients } =
+      makeScopedBroadcastClients();
+
+    const { broadcast } = createGatewayBroadcaster({ clients });
+
+    broadcast("session.redacted", { sessionKey: "agent:main:main" }, { dropIfSlow: true });
+
+    expect(pairingSocket.send).not.toHaveBeenCalled();
+    expect(nodeSocket.send).not.toHaveBeenCalled();
+    expect(readSocket.sent.map((frame) => frame.event)).toEqual(["session.redacted"]);
+    expect(writeSocket.sent.map((frame) => frame.event)).toEqual(["session.redacted"]);
+    expect(adminSocket.sent.map((frame) => frame.event)).toEqual(["session.redacted"]);
+  });
+
   it("allows plugin.* broadcast events for operator.write and operator.admin", () => {
     const { pairingSocket, nodeSocket, readSocket, writeSocket, adminSocket, clients } =
       makeScopedBroadcastClients();
@@ -409,12 +427,11 @@ describe("gateway broadcaster", () => {
       "shutdown",
       "update.available",
     ]);
+    // FORK 2026-11-29 (phone battery, server-broadcast.ts NODE_SKIPPED_OPEN_EVENTS): a node no longer
+    // receives the status frames it never reads (heartbeat, presence, health).
     expect(nodeSocket.sent.map((frame) => frame.event)).toEqual([
       "voicewake.changed",
       "voicewake.routing.changed",
-      "heartbeat",
-      "presence",
-      "health",
       "tick",
       "shutdown",
       "update.available",

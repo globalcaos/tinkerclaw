@@ -19,6 +19,9 @@ const READ_ONLY_TOOLS = new Set([
   "web_fetch",
   "memory_search",
   "recall",
+  "wiki_search",
+  "wiki_get",
+  "sessions_history",
   "session_status",
   "sessions_list",
   "cron",
@@ -129,7 +132,7 @@ export function createExplorationGate(config: ExplorationGateConfig): Exploratio
     if (isMutating(toolName) && getTurnReadOnlyCount(ctx?.sessionKey) < config.minReadOnlyTools) {
       return {
         blocked: true,
-        message: `Exploration required: you must use at least ${config.minReadOnlyTools} read-only tool(s) (Read, Grep, Glob) before using ${toolName}. Explore the codebase first to understand the existing code.`,
+        message: `Exploration required: you must use at least ${config.minReadOnlyTools} read-only tool(s) (Read, Grep, Glob) before using ${toolName}. A shell read (grep, cat, sed -n) does not count: call the Read or Grep tool itself, then retry. Explore the codebase first to understand the existing code.`,
       };
     }
 

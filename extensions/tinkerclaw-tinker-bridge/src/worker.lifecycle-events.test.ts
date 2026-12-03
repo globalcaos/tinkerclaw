@@ -1,6 +1,6 @@
 import type { EventEmitter } from "node:events";
 import os from "node:os";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // FORK 2026-09-25 — TINKER_UI_DESIGN_BIBLE/logging.md §4.9 (§9 step 5): every claude child the
 // bridge starts is reported to the worker-resources owner in core through
@@ -76,14 +76,20 @@ vi.mock("./prompt-loader.js", async (importOriginal) => ({
   loadPromptFile: () => "",
 }));
 
+import { setSystemdUnitAnswerForTest } from "./systemd-run.js";
 import { ClaudeCodeWorker } from "./worker.js";
 
 beforeEach(() => {
+  setSystemdUnitAnswerForTest(true); // the systemd start, whatever machine runs the test
   harness.noteWorkerSpawn.mockClear();
   harness.noteWorkerExit.mockClear();
   harness.childPid = 4242;
   harness.spawns.length = 0;
   harness.children.length = 0;
+});
+
+afterEach(() => {
+  setSystemdUnitAnswerForTest(null);
 });
 
 function makeWorker(): ClaudeCodeWorker {

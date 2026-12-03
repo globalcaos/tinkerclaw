@@ -744,6 +744,25 @@ describe("a call a guard refused, to both judges", () => {
       { ran: "Bash git commit -q -m m", failed: true },
     ]);
   });
+  it("marks a refused passed step that `did` does not reach, from `refusedIds` (2026-11-22)", () => {
+    const sync = {
+      ...sit("s0", 100, { command: "bash ~/src/notes/tools/sync.sh" }),
+      toolUseId: "a",
+    };
+    const list = { ...sit("s1", 101, { command: "ls /tmp/jarvis/sheets" }), toolUseId: "b" };
+    const args = {
+      passes: [sync, list].map((s) => ({ situation: s, decision: proceed(s.id), verdicts: [] })),
+      book,
+      // A long turn: `did` reads the transcript's last 256 KB, which no longer holds call a.
+      did: [{ ran: "Bash ls /tmp/jarvis/sheets", failed: false }],
+      homeDir: "/home/x",
+    };
+    expect(buildPassReviewInput(args).passed[0]).not.toHaveProperty("refused");
+    const input = buildPassReviewInput({ ...args, refusedIds: new Set(["a"]) });
+    expect(input.passed[0]).toMatchObject({ n: 1, refused: true });
+    expect(input.passed[1]).not.toHaveProperty("refused");
+    expect(input.theAgentDid).toEqual([{ ran: "Bash ls /tmp/jarvis/sheets", failed: false }]);
+  });
   it("tells both judges a refused call never ran, and the pass judge that passing it cost nothing", () => {
     const pass = buildPassReviewPrompt(
       buildPassReviewInput({ passes: [], book, did: [], homeDir: "/home/x" }),

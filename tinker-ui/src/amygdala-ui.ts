@@ -27,6 +27,8 @@ import {
   type HookAction,
   hookActionFrom,
   hookAsk,
+  renderAmygdalaWake,
+  renderGuardBox,
   renderHookBubble,
   renderJevBubble,
 } from "./amygdala-inline.js";
@@ -36,10 +38,12 @@ import {
   actionsOf,
   type JevAction,
   type JevActionsOptions,
+  judgeName,
   renderAction,
 } from "./amygdala-jev.js";
 import { AmygdalaStore } from "./amygdala-store.js";
 import type {
+  AllowReviewView,
   FeedView,
   InterventionView,
   QuestionRow,
@@ -137,12 +141,15 @@ export interface AmygdalaUi {
   /**
    * HTML to draw after the reply to `userMsg` (the run that ends at `nextUserMsg`, null for the last run): the Jev
    * actions that name no tool call (so no tool row can host them) and the markers. No windows since 2026-10-15.
+   * `replyAsked` (FORK 2026-11-24): false when the run's own text never names the Allow button (`replyNamesAllow`);
+   * the hook's rows then draw grey. Left out, the bar draws as before.
    */
   afterRun(
     userMsg: unknown,
     nextUserMsg: unknown,
     providerSafeguard?: boolean,
     placed?: ReadonlySet<string>,
+    replyAsked?: boolean,
   ): string;
   /** The run's stop-check bubbles, which belong between the answers rather than after them. */
   stopBubbles(userMsg: unknown, nextUserMsg: unknown): StopBubble[];
@@ -153,6 +160,16 @@ export interface AmygdalaUi {
   sendBackTimes(): number[];
   /** An `amygdala.hook` live event or an `amygdala.feed` row: kept (by id, the newest 500) and the chat repainted. */
   onHookAction(raw: unknown): void;
+  /**
+   * FORK 2026-11-28: the text typed in a bubble's guard-change box, kept across repaints by its key. With `value` it
+   * stores it; without, it returns it ("" when none).
+   */
+  guardDraft(key: string, value?: string): string;
+  /**
+   * FORK 2026-11-28: an amygdala message that came in as a prompt (the fact check's wake), drawn as one of the
+   * amygdala's own bubbles, its caret wired like theirs. `key` is the message uid.
+   */
+  wakeHtml(o: { body: string; idx: number; key: string }): string;
   /** Every bubble for one tool call, the hook's first then Jev's; "" when neither acted on it. Hook bubbles need no amygdala2. */
   inlineFor(toolUseId: string, plain?: string): string;
   /** Every bubble known for the tab, in time order: the call timeline's brains. */
@@ -193,6 +210,33 @@ export function rowTime(m: unknown): number | undefined {
     }
   }
   return undefined;
+}
+
+/**
+ * FORK 2026-11-24: does the agent's own text in a run name the Allow button? The hook's message tells it to stop and
+ * say what was blocked when it needs the owner's press, and the button's label is "Allow" in every language of the
+ * chat. Only visible answer text counts: a tool result carries the hook's own message, which names the button too,
+ * and a thought or a TURN TIMING block is not something the owner reads as a request.
+ */
+export function replyNamesAllow(rows: readonly unknown[]): boolean {
+  return rows.some((m) => {
+    if (!m || typeof m !== "object") return false;
+    const r = m as {
+      role?: unknown;
+      content?: unknown;
+      _isReasoning?: unknown;
+      _isPhaseTiming?: unknown;
+    };
+    if (r.role !== "assistant" || r._isReasoning || r._isPhaseTiming) return false;
+    if (typeof r.content === "string") return /\bAllow\b/.test(r.content);
+    if (!Array.isArray(r.content)) return false;
+    return r.content.some((b) => {
+      const block = b as { type?: unknown; text?: unknown } | null;
+      return (
+        block?.type === "text" && typeof block.text === "string" && /\bAllow\b/.test(block.text)
+      );
+    });
+  });
 }
 
 export function createAmygdalaUi(deps: AmygdalaUiDeps): AmygdalaUi {
@@ -484,12 +528,18 @@ export function createAmygdalaUi(deps: AmygdalaUiDeps): AmygdalaUi {
   const sentGrants = new Set<string>();
   /** The agent's sentence for the tool row being drawn: the bar falls back to it, never to the command. */
   let rowPlain: string | undefined;
-  function noteGrant(code: string | null | undefined, sentence?: string, ask?: string): void {
+  function noteGrant(
+    code: string | null | undefined,
+    sentence?: string,
+    ask?: string,
+    hook = false,
+  ): void {
     if (!code || runGrants.has(code)) return;
     runGrants.set(code, {
       code,
       ask: ask ?? "Allow this step?",
       what: sentence ?? rowPlain ?? "A held step",
+      ...(hook ? { hook: true } : {}),
     });
   }
 
@@ -604,6 +654,15 @@ export function createAmygdalaUi(deps: AmygdalaUiDeps): AmygdalaUi {
       },
       openDetails,
       words: actionWords,
+      guardBox: (a, rules) =>
+        renderGuardBox(
+          {
+            key: a.key,
+            name: rules.map((r) => r.name).join(", ") || a.step || "this guard",
+            file: rules.find((r) => r.file)?.file,
+          },
+          guardDrafts.get(a.key),
+        ),
     };
   }
 
@@ -760,9 +819,30 @@ export function createAmygdalaUi(deps: AmygdalaUiDeps): AmygdalaUi {
   const loadedTabs = new Set<string>();
   /** FORK 2026-11-08: effect cards by id, from `amygdala2.effects` per tab and the live `amygdala2.effect` event. */
   const effects = new Map<string, EffectView>();
+  /** FORK 2026-11-28: the judges' review of each Allow button's guard, by code, and the owner's vote on it. */
+  const allowReviews = new Map<string, AllowReviewView>();
+  /** FORK 2026-11-28: what the owner typed in a guard-change box, by the box's key. */
+  const guardDrafts = new Map<string, string>();
+  function reviewOf(code: string): (AllowReviewView & { judge?: string }) | undefined {
+    const r = allowReviews.get(code);
+    return r ? { ...r, judge: judgeName(r.model) } : undefined;
+  }
   function ensureTabLoaded(tab: string): void {
     if (!available() || loadedTabs.has(tab)) return;
     loadedTabs.add(tab);
+    void (async () => {
+      try {
+        const r = await deps.req<{ reviews?: AllowReviewView[] }>("amygdala2.allowReviews", {
+          sessionKey: tab,
+          sinceTs: now() - FEED_WINDOW_MS,
+        });
+        for (const x of r?.reviews ?? []) if (x?.code) allowReviews.set(x.code, x);
+        if (r?.reviews?.length) deps.repaintChat();
+      } catch (err) {
+        // An older gateway has no such method: the Allow rows show no review, nothing else changes.
+        console.error("[amygdala-ui] allow reviews load failed", err);
+      }
+    })();
     void (async () => {
       try {
         const r = await deps.req<{ effects?: EffectView[] }>("amygdala2.effects", {
@@ -870,6 +950,14 @@ export function createAmygdalaUi(deps: AmygdalaUiDeps): AmygdalaUi {
         }
         return;
       }
+      if (name === "amygdala2.allowReview") {
+        const r = payload as AllowReviewView | null;
+        if (r?.code) {
+          allowReviews.set(r.code, r);
+          if (r.sessionKey === deps.tabKey()) deps.repaintChat();
+        }
+        return;
+      }
       if (!name.startsWith("amygdala2.")) return;
       if (store.state.available === null && name === "amygdala2.status") store.setAvailable(true);
       store.applyEvent(name, payload);
@@ -925,7 +1013,7 @@ export function createAmygdalaUi(deps: AmygdalaUiDeps): AmygdalaUi {
       return [...seen];
     },
 
-    afterRun(userMsg, nextUserMsg, providerSafeguard, placed) {
+    afterRun(userMsg, nextUserMsg, providerSafeguard, placed, replyAsked) {
       let html = "";
       if (available()) {
         runExchangeKey = deps.exchangeKeyOf?.(userMsg) ?? null;
@@ -952,7 +1040,32 @@ export function createAmygdalaUi(deps: AmygdalaUiDeps): AmygdalaUi {
               : inRun(e.ts, from, to)),
         )
         .toSorted((a, b) => a.ts - b.ts);
-      return html + renderEffectCards(mine) + renderAllowBar(takeRunGrants(), sentGrants);
+      return (
+        html +
+        renderEffectCards(mine) +
+        renderAllowBar(
+          takeRunGrants(),
+          sentGrants,
+          replyAsked !== false,
+          available() ? reviewOf : undefined,
+        )
+      );
+    },
+
+    wakeHtml(o) {
+      const id = `wake:${o.key}`;
+      return renderAmygdalaWake({
+        ...o,
+        open: openDetails.has(id),
+        draft: guardDrafts.get(id),
+      });
+    },
+
+    guardDraft(key, value) {
+      if (value === undefined) return guardDrafts.get(key) ?? "";
+      if (value) guardDrafts.set(key, value);
+      else guardDrafts.delete(key);
+      return value;
     },
 
     onHookAction(raw) {
@@ -988,10 +1101,15 @@ export function createAmygdalaUi(deps: AmygdalaUiDeps): AmygdalaUi {
         if (a.toolUseId === toolUseId) {
           const rule = a.rule ? ruleById.get(a.rule) : undefined;
           parts.push(
-            renderHookBubble(a, { focused: focusedId === a.id, open: openDetails.has(a.id), rule }),
+            renderHookBubble(a, {
+              focused: focusedId === a.id,
+              open: openDetails.has(a.id),
+              rule,
+              draft: guardDrafts.get(a.id),
+            }),
           );
           if (a.decision === "deny" && a.enforced && a.grant && !grantUsed(a.grant))
-            noteGrant(a.grant, undefined, hookAsk(rule, a.target));
+            noteGrant(a.grant, undefined, hookAsk(rule, a.target), true);
         }
       if (available())
         for (const a of jevActionsFor(toolUseId)) if (actionActed(a)) parts.push(jevBubble(a));
@@ -1125,6 +1243,44 @@ export function createAmygdalaUi(deps: AmygdalaUiDeps): AmygdalaUi {
           else {
             effects.set(id, { ...e, state: "revert-failed", output: "the gateway did not answer" });
             deps.notify?.("Amygdala: the revert did not run");
+          }
+          deps.repaintChat();
+          return true;
+        }
+        case "guard-vote": {
+          // FORK 2026-11-28: the owner's 👍/👎 on the guard behind an Allow button; the gateway keeps it with the review.
+          const code = d("data-code");
+          const value = Number(d("data-value"));
+          if (!code || ![1, -1, 0].includes(value)) return true;
+          const r = await call("amygdala2.guardVote", { code, value, sessionKey: deps.tabKey() });
+          const after = (r as { review?: AllowReviewView } | null)?.review;
+          if (after?.code) allowReviews.set(code, after);
+          deps.repaintChat();
+          return true;
+        }
+        case "guard-change": {
+          // FORK 2026-11-28: the box at the end of an opened bubble sends what to change about that guard as his prompt.
+          const key = d("data-key");
+          const box = el.closest(".amy-guard-ask")?.querySelector("input");
+          const typed = (
+            (box as HTMLInputElement | null)?.value ??
+            guardDrafts.get(key) ??
+            ""
+          ).trim();
+          if (!typed) return true;
+          const file = d("data-file");
+          const words = `Change the amygdala guard "${d("data-name")}"${file ? ` (${file})` : ""}: ${typed}`;
+          if (!deps.sendPrompt) {
+            deps.setComposerText(words);
+            return true;
+          }
+          try {
+            await deps.sendPrompt(words);
+            guardDrafts.delete(key);
+          } catch (err) {
+            console.error("[amygdala-ui] guard change send failed", err);
+            deps.setComposerText(words);
+            deps.notify?.("Amygdala: the request could not be sent; it is in the box, press send");
           }
           deps.repaintChat();
           return true;

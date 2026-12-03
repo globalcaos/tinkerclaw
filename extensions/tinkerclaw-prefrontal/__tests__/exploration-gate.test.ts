@@ -24,12 +24,30 @@ describe("ExplorationGate", () => {
     expect(result.message).toContain("Exploration required");
   });
 
+  it("tells the model that a shell read does not count", () => {
+    const gate = createExplorationGate(BASE_CONFIG);
+    const result = gate.checkTool("exec");
+    expect(result.blocked).toBe(true);
+    expect(result.message).toContain("does not count");
+  });
+
   it("allows Edit after a Read tool call", () => {
     const gate = createExplorationGate(BASE_CONFIG);
     gate.recordToolCall("Read");
     const result = gate.checkTool("Edit");
     expect(result.blocked).toBe(false);
   });
+
+  // 2026-11-29: a turn's first lookup was wiki_search; it did not count, so two execs were refused.
+  it.each(["wiki_search", "wiki_get", "sessions_history"])(
+    "counts %s as exploration before exec",
+    (tool) => {
+      const gate = createExplorationGate(BASE_CONFIG);
+      expect(gate.checkTool(tool).blocked).toBe(false);
+      gate.recordToolCall(tool);
+      expect(gate.checkTool("exec").blocked).toBe(false);
+    },
+  );
 
   it("allows Read without prior exploration", () => {
     const gate = createExplorationGate(BASE_CONFIG);

@@ -9,12 +9,15 @@ TOKEN_PANEL_ALLOW_PROVIDER_ENV=1 — it belongs to other tools too. This is a se
 from the `anthropic` subscription token used by scripts/claude-usage-fetch.py; neither
 credential is ever sent to the other's endpoint.
 
-API Docs: https://platform.claude.com/docs/en/build-with-claude/usage-cost-api
+One request is made per day asked for, to the endpoint documented here:
+https://platform.claude.com/docs/en/build-with-claude/usage-cost-api
+(up to 2.6.3 the path was one that Anthropic does not document, so no usage ever came back)
 """
 
 import os
 import httpx
 from datetime import datetime, timedelta
+from functools import cached_property
 from typing import Optional
 import logging
 
@@ -45,10 +48,14 @@ class AnthropicParser:
     """Parse usage data from Anthropic's API."""
     
     def __init__(self, admin_api_key: Optional[str] = None):
-        stored_key, _ = get_secret("anthropic-admin")
-        self.api_key = admin_api_key or stored_key
+        self._given_key = admin_api_key
         self.base_url = "https://api.anthropic.com/v1"
-        
+
+    @cached_property
+    def api_key(self) -> Optional[str]:
+        """The Admin key, read the first time the usage report is asked for."""
+        return self._given_key or get_secret("anthropic-admin")[0]
+
     def is_configured(self) -> bool:
         """Check if the parser has required credentials."""
         return bool(self.api_key)
@@ -80,6 +87,22 @@ class AnthropicParser:
         
         return input_cost + output_cost + cache_read_cost + cache_write_cost
     
+    @staticmethod
+    def parse_usage_report(report: dict, date_str: str) -> list[dict]:
+        """Turn a usage report (one bucket per day, one result per model) into records."""
+        records = []
+        for bucket in report.get("data", []):
+            for usage in bucket.get("results", []):
+                records.append({
+                    "model": usage.get("model") or "unknown",
+                    "input_tokens": usage.get("uncached_input_tokens", 0),
+                    "output_tokens": usage.get("output_tokens", 0),
+                    "cache_read_tokens": usage.get("cache_read_input_tokens", 0),
+                    "cache_write_tokens": sum((usage.get("cache_creation") or {}).values()),
+                    "date": date_str,
+                })
+        return records
+
     async def fetch_daily_usage(self, date: datetime) -> list[dict]:
         """Fetch usage for a specific day from the Admin API."""
         if not self.api_key:
@@ -87,37 +110,27 @@ class AnthropicParser:
             return []
         
         date_str = date.strftime("%Y-%m-%d")
+        next_day = (date + timedelta(days=1)).strftime("%Y-%m-%d")
         
         async with httpx.AsyncClient() as client:
             try:
                 response = await client.get(
-                    f"{self.base_url}/organizations/usage",
+                    f"{self.base_url}/organizations/usage_report/messages",
                     headers={
                         "x-api-key": self.api_key,
                         "anthropic-version": "2023-06-01",
                     },
                     params={
-                        "start_date": date_str,
-                        "end_date": date_str,
+                        "starting_at": f"{date_str}T00:00:00Z",
+                        "ending_at": f"{next_day}T00:00:00Z",
+                        "bucket_width": "1d",
+                        "group_by[]": "model",
                     },
                     timeout=30,
                 )
                 response.raise_for_status()
-                data = response.json()
-                
-                records = []
-                for usage in data.get("usage", []):
-                    records.append({
-                        "model": usage.get("model", "unknown"),
-                        "input_tokens": usage.get("input_tokens", 0),
-                        "output_tokens": usage.get("output_tokens", 0),
-                        "cache_read_tokens": usage.get("cache_read_tokens", 0),
-                        "cache_write_tokens": usage.get("cache_write_tokens", 0),
-                        "date": date_str,
-                    })
-                
-                return records
-                
+                return self.parse_usage_report(response.json(), date_str)
+
             except httpx.HTTPError as e:
                 logger.error(f"Failed to fetch Anthropic usage: {e}")
                 return []

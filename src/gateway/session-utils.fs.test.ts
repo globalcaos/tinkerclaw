@@ -7,6 +7,7 @@ import {
   archiveSessionTranscripts,
   readFirstUserMessageFromTranscript,
   readLastMessagePreviewFromTranscript,
+  clearTranscriptUsageCacheForTest,
   readLatestSessionUsageFromTranscript,
   readSessionMessages,
   readSessionTitleFieldsFromTranscript,
@@ -953,6 +954,109 @@ describe("readLatestSessionUsageFromTranscript", () => {
   // so a spy left unrestored here would leak call counts into every later test's assertions.
   afterEach(() => {
     vi.restoreAllMocks();
+    clearTranscriptUsageCacheForTest();
+  });
+
+  describe("cache and incremental full scan", () => {
+    const filler = "x".repeat(20_000);
+    const usageLine = (input: number, cost: number) => ({
+      message: {
+        role: "assistant",
+        provider: "openai",
+        model: "gpt-5.4",
+        usage: { input, output: 10, cacheRead: 0, cost: { total: cost } },
+      },
+    });
+    const fillers = (n: number) =>
+      Array.from({ length: n }, () => ({ message: { role: "user", content: filler } }));
+    const appendLines = (file: string, lines: unknown[]) =>
+      fs.appendFileSync(file, "\n" + lines.map((l) => JSON.stringify(l)).join("\n"), "utf-8");
+    const bytesRead = (spy: { mock: { calls: unknown[][] } }) =>
+      spy.mock.calls.reduce((sum, call) => sum + (call[3] as number), 0);
+    const fresh = (sessionId: string) => {
+      clearTranscriptUsageCacheForTest();
+      return readLatestSessionUsageFromTranscript(sessionId, storePath);
+    };
+
+    test("an unchanged transcript is answered from the cache without reading it", () => {
+      const sessionId = "usage-cache-hit";
+      writeTranscript(tmpDir, sessionId, [usageLine(100, 0.001), ...fillers(20)]);
+      const first = readLatestSessionUsageFromTranscript(sessionId, storePath);
+      expect(first).toMatchObject({ inputTokens: 100 });
+      const readSyncSpy = vi.spyOn(fs, "readSync");
+      const readFileSyncSpy = vi.spyOn(fs, "readFileSync");
+      const second = readLatestSessionUsageFromTranscript(sessionId, storePath);
+      expect(second).toEqual(first);
+      expect(readSyncSpy).not.toHaveBeenCalled();
+      expect(readFileSyncSpy).not.toHaveBeenCalled();
+      // A caller changing its copy does not change the cached answer.
+      second!.inputTokens = 1;
+      expect(readLatestSessionUsageFromTranscript(sessionId, storePath)).toEqual(first);
+    });
+
+    test("after an append, the full scan reads only the new bytes and equals a scan from the start", () => {
+      const sessionId = "usage-cache-append";
+      const file = writeTranscript(tmpDir, sessionId, [usageLine(100, 0.001), ...fillers(20)]);
+      readLatestSessionUsageFromTranscript(sessionId, storePath);
+      const before = fs.statSync(file).size;
+      appendLines(file, [usageLine(50, 0.002), ...fillers(20)]);
+      const appended = fs.statSync(file).size - before;
+      const readSyncSpy = vi.spyOn(fs, "readSync");
+      const readFileSyncSpy = vi.spyOn(fs, "readFileSync");
+      const grown = readLatestSessionUsageFromTranscript(sessionId, storePath);
+      expect(readFileSyncSpy).not.toHaveBeenCalled();
+      // The 256 KiB tail, the appended bytes (and the line cut at the old end), two 64-byte guards.
+      expect(bytesRead(readSyncSpy)).toBeLessThan(256 * 1024 + appended + 25_000 + 200);
+      readSyncSpy.mockRestore();
+      expect(grown).toMatchObject({ inputTokens: 150, outputTokens: 20 });
+      expect(grown).toEqual(fresh(sessionId));
+    });
+
+    test("a last line written without its newline is counted once after the file grows", () => {
+      const sessionId = "usage-cache-partial-line";
+      const file = writeTranscript(tmpDir, sessionId, [
+        usageLine(100, 0.001),
+        ...fillers(20),
+        usageLine(7, 0.0005),
+      ]);
+      // Push the last usage line out of the tail on the next read.
+      expect(readLatestSessionUsageFromTranscript(sessionId, storePath)).toMatchObject({
+        inputTokens: 7,
+      });
+      appendLines(file, fillers(20));
+      const grown = readLatestSessionUsageFromTranscript(sessionId, storePath);
+      expect(grown).toMatchObject({ inputTokens: 107 });
+      expect(grown).toEqual(fresh(sessionId));
+    });
+
+    test("a transcript rewritten in place is scanned again from the start", () => {
+      const sessionId = "usage-cache-rewrite";
+      const file = writeTranscript(tmpDir, sessionId, [usageLine(100, 0.001), ...fillers(20)]);
+      expect(readLatestSessionUsageFromTranscript(sessionId, storePath)).toMatchObject({
+        inputTokens: 100,
+      });
+      // Same inode, longer, different lines before the old end.
+      fs.writeFileSync(
+        file,
+        [usageLine(3, 0.0001), ...fillers(25)].map((l) => JSON.stringify(l)).join("\n"),
+        "utf-8",
+      );
+      const rewritten = readLatestSessionUsageFromTranscript(sessionId, storePath);
+      expect(rewritten).toMatchObject({ inputTokens: 3 });
+      expect(rewritten).toEqual(fresh(sessionId));
+    });
+
+    test("a transcript with no usage at all stays null across appends", () => {
+      const sessionId = "usage-cache-none";
+      const file = writeTranscript(tmpDir, sessionId, fillers(15));
+      expect(readLatestSessionUsageFromTranscript(sessionId, storePath)).toBeNull();
+      appendLines(file, fillers(15));
+      expect(readLatestSessionUsageFromTranscript(sessionId, storePath)).toBeNull();
+      appendLines(file, [usageLine(9, 0.0001), ...fillers(15)]);
+      expect(readLatestSessionUsageFromTranscript(sessionId, storePath)).toMatchObject({
+        inputTokens: 9,
+      });
+    });
   });
 
   test("returns the latest assistant usage snapshot and skips delivery mirrors", () => {

@@ -712,3 +712,55 @@ describe("plugin registry facade", () => {
     });
   });
 });
+
+describe("persisted bundled-root check (FORK 2026-11-28)", () => {
+  it("resolves each plugin root once a minute, not on every registry load", async () => {
+    const { clearPluginRegistrySnapshotCache } = await import("./plugin-registry-snapshot.js");
+    clearPluginRegistrySnapshotCache();
+    const stateDir = makeTempDir();
+    const bundledDir = makeTempDir();
+    const pluginRoot = path.join(bundledDir, "demo");
+    fs.mkdirSync(pluginRoot);
+    const candidate = createCandidate(pluginRoot);
+    await writePersistedInstalledPluginIndex(
+      createIndex("demo", {
+        plugins: [
+          {
+            ...createIndex("demo").plugins[0],
+            manifestPath: path.join(pluginRoot, "openclaw.plugin.json"),
+            source: path.join(pluginRoot, "index.ts"),
+            rootDir: pluginRoot,
+            origin: "bundled",
+          },
+        ],
+      }),
+      { stateDir },
+    );
+    const load = () =>
+      loadPluginRegistrySnapshotWithMetadata({
+        stateDir,
+        candidates: [candidate],
+        env: hermeticEnv({ OPENCLAW_BUNDLED_PLUGINS_DIR: bundledDir }),
+      });
+    const spy = vi.spyOn(fs, "realpathSync");
+    const rootCalls = () =>
+      spy.mock.calls.filter(([p]) => p === pluginRoot || p === bundledDir).length;
+    try {
+      const first = load();
+      expect(first.diagnostics).not.toContainEqual(
+        expect.objectContaining({ code: "persisted-registry-stale-source" }),
+      );
+      const afterFirst = rootCalls();
+      expect(afterFirst).toBeGreaterThan(0);
+      const second = load();
+      expect(second.source).toBe(first.source);
+      expect(rootCalls()).toBe(afterFirst);
+      clearPluginRegistrySnapshotCache();
+      load();
+      expect(rootCalls()).toBeGreaterThan(afterFirst);
+    } finally {
+      spy.mockRestore();
+      clearPluginRegistrySnapshotCache();
+    }
+  });
+});

@@ -2,7 +2,7 @@
  * Spend accounting over the verdict table (design doc §3 M5: `spend(day)` is a query over the store).
  */
 
-import type { AmygdalaStore } from "./store.js";
+import type { AmygdalaStore, VerdictSpend } from "./store.js";
 
 export interface Spend {
   usd: number;
@@ -110,6 +110,14 @@ export function spendLast30Days(
   eurPerUsd: number,
   tz?: string,
 ): Spend {
+  return combineSpend(
+    [...spendBefore30DayToday(store, now, tz), store.verdictSpend(dayBounds(now, tz).start, now)],
+    eurPerUsd,
+  );
+}
+
+/** The window's parts before today: the oldest day's live edge, then the cached whole days. */
+function spendBefore30DayToday(store: AmygdalaStore, now: number, tz?: string): VerdictSpend[] {
   const from = now - WINDOW_MS;
   const oldest = dayBounds(from, tz);
   const today = dayBounds(now, tz);
@@ -120,11 +128,10 @@ export function spendLast30Days(
     days.push({ start: at, end });
     at = end;
   }
-  const parts = [
-    store.verdictSpend(from, oldest.end),
-    store.closedDaysSpend(days),
-    store.verdictSpend(today.start, now),
-  ];
+  return [store.verdictSpend(from, oldest.end), store.closedDaysSpend(days)];
+}
+
+function combineSpend(parts: readonly VerdictSpend[], eurPerUsd: number): Spend {
   const usd = parts.reduce((sum, p) => sum + p.usd, 0);
   return {
     usd,
@@ -133,5 +140,27 @@ export function spendLast30Days(
     tokensIn: parts.reduce((sum, p) => sum + p.tokensIn, 0),
     tokensOut: parts.reduce((sum, p) => sum + p.tokensOut, 0),
     skipped: parts.reduce((sum, p) => sum + p.skipped, 0),
+  };
+}
+
+/**
+ * FORK 2026-11-28: `spendLast30Days` for the feed, with the part before today kept for up to `maxAgeMs`. Summing
+ * the whole days again whenever another connection had committed took 1.7 s of the gateway's event loop per feed
+ * on the Pi (6 GB file). Today's part is read live on every call, so a verdict written today shows at once; a write
+ * stamped before today (a replay) and the window's oldest edge show within `maxAgeMs`. A new day starts over.
+ */
+export function createSpendLast30DaysMemo(
+  maxAgeMs: number,
+): (store: AmygdalaStore, now: number, eurPerUsd: number, tz?: string) => Spend {
+  let memo:
+    | { store: AmygdalaStore; at: number; dayStart: number; before: VerdictSpend[] }
+    | undefined;
+  return (store, now, eurPerUsd, tz) => {
+    const dayStart = dayBounds(now, tz).start;
+    const age = memo ? now - memo.at : -1;
+    if (!memo || memo.store !== store || memo.dayStart !== dayStart || age < 0 || age >= maxAgeMs) {
+      memo = { store, at: now, dayStart, before: spendBefore30DayToday(store, now, tz) };
+    }
+    return combineSpend([...memo.before, store.verdictSpend(dayStart, now)], eurPerUsd);
   };
 }

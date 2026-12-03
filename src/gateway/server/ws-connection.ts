@@ -345,6 +345,11 @@ export function attachGatewayWsConnectionHandler(params: AttachGatewayWsConnecti
       context.unsubscribeAllSessionEvents(connId);
       if (client?.connect?.role === "node") {
         const nodeId = context.nodeRegistry.unregister(connId);
+        // FORK 2026-11-29 (phone battery): when did the gateway let go of a node? Without this line a
+        // "gateway still lists the phone after it left" report could not be told from a read race.
+        logWsControl.info(
+          `node disconnected node=${nodeId ?? "?"} code=${code} reason=${logReason || "n/a"} conn=${connId} durationMs=${durationMs}`,
+        );
         if (nodeId) {
           removeRemoteNodeInfo(nodeId);
           context.nodeUnsubscribeAll(nodeId);

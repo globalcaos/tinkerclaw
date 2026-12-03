@@ -304,6 +304,8 @@ export interface BuildPassReviewArgs {
   earlierOrders?: string[];
   /** The passed calls a background agent of the chat made, by tool_use id (`agentSteps`, transcript.ts). */
   byAgent?: ReadonlyMap<string, AgentStep>;
+  /** The passed calls a PreToolUse hook refused, by tool_use id, however far back (`refusedCallIds`, transcript.ts). */
+  refusedIds?: ReadonlySet<string>;
   homeDir: string;
 }
 
@@ -433,8 +435,12 @@ export function buildPassReviewInput(a: BuildPassReviewArgs): PassReviewInput {
     redactText(t, { homeDir: a.homeDir, homeAs: JUDGE_HOME }, labels);
   const r = (t: string, n: number): string => cut(red(t), n);
   const asked = a.passes.find((p) => p.situation.request.value)?.situation.request.value;
-  // A passed step whose call a hook refused never ran (2026-11-13): the judge reads that on the step itself.
-  const refused = new Set(a.did.flatMap((s) => (s.refused && s.id ? [s.id] : [])));
+  // A passed step whose call a hook refused never ran (2026-11-13): the judge reads that on the step itself. `did` holds
+  // only the refusals in the transcript's last 256 KB, so a long turn's earlier ones come from `refusedIds` (2026-11-22).
+  const refused = new Set([
+    ...a.did.flatMap((s) => (s.refused && s.id ? [s.id] : [])),
+    ...(a.refusedIds ?? []),
+  ]);
   const judged = a.passes.slice(0, PASS_REVIEW_MAX);
   // A passed call a background agent of the chat made (2026-11-16): the judge reads that agent's task, not the wake.
   const madeBy = (s: Situation): AgentStep | undefined =>

@@ -3,7 +3,7 @@ import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { rankProducts, applyMetric } from "../scripts/rank.mjs";
+import { applyMetric, isFormAxis, rankProducts } from "../scripts/rank.mjs";
 
 function withMock(t, payload) {
   const dir = mkdtempSync(join(tmpdir(), "rank-"));
@@ -29,6 +29,7 @@ test("chemistry category → ranks by €/kg-active, excludes spec_unknown", asy
       current_price_eur: 25,
       package_size_kg: 5,
       concentration_pct: 100,
+      in_stock: 1,
       spec_status: "ok",
       title: "Powder 5kg granulado",
     },
@@ -37,6 +38,7 @@ test("chemistry category → ranks by €/kg-active, excludes spec_unknown", asy
       current_price_eur: 20,
       package_size_kg: 5,
       concentration_pct: 14.5,
+      in_stock: 1,
       spec_status: "ok",
       title: "Liquid 5L 14.5% HCl",
     },
@@ -45,6 +47,7 @@ test("chemistry category → ranks by €/kg-active, excludes spec_unknown", asy
       current_price_eur: 100,
       package_size_kg: 25,
       concentration_pct: 100,
+      in_stock: 1,
       spec_status: "ok",
       title: "Powder bulk 25kg granulado",
     },
@@ -53,6 +56,7 @@ test("chemistry category → ranks by €/kg-active, excludes spec_unknown", asy
       current_price_eur: 30,
       package_size_kg: null,
       concentration_pct: null,
+      in_stock: 1,
       spec_status: "spec_unknown",
       title: "Unknown",
     },
@@ -75,11 +79,46 @@ test("returns exactly 3 when 5 candidates available", async (t) => {
     },
   });
   const products = [
-    { asin: "A", current_price_eur: 10, package_size_kg: 1, spec_status: "ok", title: "1kg" },
-    { asin: "B", current_price_eur: 18, package_size_kg: 2, spec_status: "ok", title: "2kg" },
-    { asin: "C", current_price_eur: 25, package_size_kg: 5, spec_status: "ok", title: "5kg" },
-    { asin: "D", current_price_eur: 45, package_size_kg: 10, spec_status: "ok", title: "10kg" },
-    { asin: "E", current_price_eur: 100, package_size_kg: 25, spec_status: "ok", title: "25kg" },
+    {
+      asin: "A",
+      current_price_eur: 10,
+      package_size_kg: 1,
+      in_stock: 1,
+      spec_status: "ok",
+      title: "1kg",
+    },
+    {
+      asin: "B",
+      current_price_eur: 18,
+      package_size_kg: 2,
+      in_stock: 1,
+      spec_status: "ok",
+      title: "2kg",
+    },
+    {
+      asin: "C",
+      current_price_eur: 25,
+      package_size_kg: 5,
+      in_stock: 1,
+      spec_status: "ok",
+      title: "5kg",
+    },
+    {
+      asin: "D",
+      current_price_eur: 45,
+      package_size_kg: 10,
+      in_stock: 1,
+      spec_status: "ok",
+      title: "10kg",
+    },
+    {
+      asin: "E",
+      current_price_eur: 100,
+      package_size_kg: 25,
+      in_stock: 1,
+      spec_status: "ok",
+      title: "25kg",
+    },
   ];
   const r = await rankProducts({ products, category_filter: {}, volume_bracket: null });
   assert.equal(r.top_3.length, 3);
@@ -147,34 +186,6 @@ test("refund tier does NOT override a >10% cheaper option", async (t) => {
   assert.equal(r.top_3[0].asin, "TP");
 });
 
-test("out-of-stock products drop to refund tier 0", async (t) => {
-  const products = [
-    {
-      asin: "OOS",
-      current_price_eur: 5,
-      package_size_l: 20,
-      spec_status: "ok",
-      title: "Liquid 20L",
-      seller_name: "Amazon",
-      seller_is_amazon: 1,
-      in_stock: 0,
-    },
-    {
-      asin: "OK",
-      current_price_eur: 20,
-      package_size_l: 20,
-      spec_status: "ok",
-      title: "Liquid 20L",
-      seller_name: "Amazon",
-      seller_is_amazon: 1,
-      in_stock: 1,
-    },
-  ];
-  const r = await rankProducts({ products, category_filter: {}, volume_bracket: null });
-  const oos = r.top_3.find((p) => p.asin === "OOS");
-  assert.equal(oos.refund_tier, 0);
-});
-
 // ── 1.2.1: metrics are functions chosen by id, never a compiled string ─────
 
 test("applyMetric computes each of the three metrics", () => {
@@ -209,12 +220,62 @@ test("an unknown metric id yields no score instead of throwing or evaluating", (
 test("the ranked metric carries no executable formula field", async (t) => {
   withMock(t, {});
   const products = [
-    { asin: "A", current_price_eur: 10, package_size_kg: 1, spec_status: "ok", title: "1kg" },
-    { asin: "B", current_price_eur: 18, package_size_kg: 3, spec_status: "ok", title: "3kg" },
+    {
+      asin: "A",
+      current_price_eur: 10,
+      package_size_kg: 1,
+      in_stock: 1,
+      spec_status: "ok",
+      title: "1kg",
+    },
+    {
+      asin: "B",
+      current_price_eur: 18,
+      package_size_kg: 3,
+      in_stock: 1,
+      spec_status: "ok",
+      title: "3kg",
+    },
   ];
   const r = await rankProducts({ products, category_filter: {}, volume_bracket: null });
   assert.ok(r.metric, "a metric should be chosen");
   assert.equal(r.metric.formula_js, undefined, "no JS-string formula may be handed back");
   assert.ok(r.metric.metric_id, "the metric is identified by id");
   assert.ok(r.metric.formula_human, "and described in words");
+});
+
+test("only a form answer filters; a direction or an amount does not", async () => {
+  const products = [
+    { asin: "A", title: "pH Minus 5 kg", current_price_eur: 10, package_size_kg: 5 },
+    { asin: "B", title: "pH increaser plus 5 kg", current_price_eur: 11, package_size_kg: 5 },
+  ].map((p) => ({ ...p, in_stock: 1, spec_status: "no_strength" }));
+  for (const category_filter of [
+    { direction: "lower" },
+    { direction: "raise" },
+    { form_direction: "raise" },
+    { volume: "2-10kg" },
+  ]) {
+    const r = await rankProducts({ products, category_filter });
+    assert.equal(r.top_3.length, 2, JSON.stringify(category_filter));
+  }
+});
+
+test("litres and kilos in one list are named, not silently compared", async () => {
+  const r = await rankProducts({
+    products: [
+      { asin: "L", title: "x 5 L", current_price_eur: 10, package_size_l: 5 },
+      { asin: "K", title: "x 5 kg", current_price_eur: 12, package_size_kg: 5 },
+    ].map((p) => ({ ...p, in_stock: 1, spec_status: "no_strength" })),
+    category_filter: {},
+  });
+  assert.match(r.metric.note, /litre/);
+  assert.match(r.top_3[0].reasoning_sentence, /€\/L/);
+  assert.match(r.top_3[1].reasoning_sentence, /€\/kg/);
+});
+
+test("which question ids are about the form", () => {
+  for (const id of ["form", "form_and_size", "formPreference", "formato", "product-form"])
+    assert.equal(isFormAxis(id), true, id);
+  for (const id of ["direction", "performance", "information", "volume", "platform"])
+    assert.equal(isFormAxis(id), false, id);
 });

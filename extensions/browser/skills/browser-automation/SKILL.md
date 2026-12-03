@@ -72,6 +72,19 @@ If an action fails with a missing or stale ref:
 3. Retry once with the new ref.
 4. If the UI moved to a blocker state, report the blocker instead of looping.
 
+## Long Forms
+
+For a form with many fields, dynamic guest rows or required survey questions, work in the page instead of field by field:
+
+1. One `evaluate` lists every visible `input`, `select` and `textarea` with its `name`, value and the label text of its container. Repeat it after any change that adds rows (a guest count, a "yes" answer).
+2. `fill` needs snapshot refs in `fields`. `request.selector` without refs fails with "fill requires fields". For fields known by `name`, set values inside one `evaluate` with the native setter, then fire `input`, `change` and `blur`:
+   `Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(el, v)`.
+3. `select` with a bare `select` selector fails when the page has several (hidden copies included). Use `select[name='…']`.
+4. Some forms reveal required questions only after a submit attempt. After each submit, read every "is required" message, answer them, and submit again, in one `evaluate` loop with a cap. Stop when the page shows its confirmation text, and quote that text in the report.
+5. Answers that state the user's opinion or identity, and guesses about who a named person is, go in the report so the user can correct them.
+
+Instance 2026-11-20: a five-person tour registration took 16 browser calls (2 failed) for these reasons. With the steps above it takes about 4.
+
 ## Existing User Browser
 
 Use `profile="user"` only when existing cookies/login matter. This attaches to the user's running Chromium-based browser.

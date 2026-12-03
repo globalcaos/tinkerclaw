@@ -10,6 +10,7 @@ import {
   resumedTurnFields,
 } from "./restart-reattach.js";
 import { createClaudeCodeStreamFn } from "./stream.js";
+import { setSystemdUnitAnswerForTest } from "./systemd-run.js";
 import { getPool, SessionWorkerPool } from "./worker-pool.js";
 import {
   prepareWorkerDir,
@@ -114,6 +115,7 @@ let previousCgroupRoot: string | undefined;
 let pool: SessionWorkerPool;
 
 beforeEach(() => {
+  setSystemdUnitAnswerForTest(true); // the systemd start, whatever machine runs the test
   runtimeDir = fs.mkdtempSync(path.join(os.tmpdir(), "tc-reattach-"));
   previousRuntime = process.env.XDG_RUNTIME_DIR;
   process.env.XDG_RUNTIME_DIR = runtimeDir;
@@ -126,6 +128,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  setSystemdUnitAnswerForTest(null);
   pool.killAll(); // detaches the adopted units (file transport): nothing is killed
   if (previousRuntime === undefined) {
     delete process.env.XDG_RUNTIME_DIR;

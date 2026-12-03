@@ -50,7 +50,10 @@ wp_validate_secret_file() {
 # PATH, LD_PRELOAD or anything else. Variables already present in the environment
 # WIN over the file: what you passed explicitly cannot be overridden by a file
 # someone else may have written.
+# The password is the one key that is not exported here: it is kept apart, so that
+# wp_resolve_password can ask the keychain before it falls back to the file.
 WP_ENV_FILE_USED=""
+WP_FILE_PASSWORD=""
 wp_load_env_file() {
   local skill_dir="$1" env_file="" key value
   if [[ -n "${WP_ENV_FILE:-}" ]]; then
@@ -73,10 +76,11 @@ wp_load_env_file() {
       echo "⚠️  Ignoring $key in $env_file — consent flags are only read from the command's own environment." >&2
       continue
     fi
-    [[ -n "${!key:-}" ]] && continue   # environment wins over file
+    [[ -n "${!key:-}" && "$key" != WP_APP_PASSWORD ]] && continue   # environment wins over file
     value="${value%$'\r'}"
     value="${value%\"}"; value="${value#\"}"
     value="${value%\'}"; value="${value#\'}"
+    if [[ "$key" == WP_APP_PASSWORD ]]; then WP_FILE_PASSWORD="$value"; continue; fi
     export "$key"="$value"
   done < "$env_file"
 }
@@ -191,28 +195,31 @@ wp_keychain_clear() {
 WP_SECRET_SOURCE=""
 wp_resolve_password() {
   : "${WP_USER:?Set WP_USER in your env file}"
+  local pw=""
   if [[ -n "${WP_APP_PASSWORD:-}" ]]; then
-    # Set in the environment, or imported from the env file by wp_load_env_file.
-    if [[ -n "$WP_ENV_FILE_USED" ]] && grep -qE '^[[:space:]]*WP_APP_PASSWORD[[:space:]]*=' "$WP_ENV_FILE_USED" 2>/dev/null; then
-      WP_SECRET_SOURCE="file"
-      echo "⚠️  Your WordPress application password is sitting in a plain file ($WP_ENV_FILE_USED)." >&2
-      echo "   It is mode 0600 and owned by you, but a file is not a keychain. Move it with:" >&2
-      echo "     scripts/wp.sh --login        (stores it in your OS keychain)" >&2
-      echo "   Then delete the WP_APP_PASSWORD line from that file." >&2
+    WP_SECRET_SOURCE="env"
+  else
+    pw="$(wp_keychain_get)"
+    if [[ -n "$pw" ]]; then
+      WP_APP_PASSWORD="$pw"; WP_SECRET_SOURCE="keychain"
+    elif [[ -n "$WP_FILE_PASSWORD" ]]; then
+      WP_APP_PASSWORD="$WP_FILE_PASSWORD"; WP_SECRET_SOURCE="file"
     else
-      WP_SECRET_SOURCE="env"
+      echo "❌ No WordPress application password for ${WP_USER} @ ${WP_HOST}." >&2
+      echo "   Store one in your OS keychain:  scripts/wp.sh --login" >&2
+      echo "   Or set WP_APP_PASSWORD in your env file (0600, owned by you)." >&2
+      exit 1
     fi
-    export WP_APP_PASSWORD
-    return 0
   fi
-  local pw; pw="$(wp_keychain_get)"
-  if [[ -n "$pw" ]]; then
-    WP_APP_PASSWORD="$pw"; export WP_APP_PASSWORD; WP_SECRET_SOURCE="keychain"; return 0
+  export WP_APP_PASSWORD
+  if [[ "$WP_SECRET_SOURCE" == "file" ]]; then
+    echo "⚠️  Your WordPress application password is sitting in a plain file ($WP_ENV_FILE_USED)." >&2
+    echo "   It is mode 0600 and owned by you, but a file is not a keychain. Move it with:" >&2
+    echo "     scripts/wp.sh --login        (stores it in your OS keychain)" >&2
+    echo "   Then delete the WP_APP_PASSWORD line from that file." >&2
+  elif [[ -n "$WP_FILE_PASSWORD" ]]; then
+    echo "⚠️  Using the password from the ${WP_SECRET_SOURCE/env/environment}. Another one is still in $WP_ENV_FILE_USED; delete that line." >&2
   fi
-  echo "❌ No WordPress application password for ${WP_USER} @ ${WP_HOST}." >&2
-  echo "   Store one in your OS keychain:  scripts/wp.sh --login" >&2
-  echo "   Or set WP_APP_PASSWORD in your env file (0600, owned by you)." >&2
-  exit 1
 }
 
 # Load config, validate the destination, then resolve the secret. One call.

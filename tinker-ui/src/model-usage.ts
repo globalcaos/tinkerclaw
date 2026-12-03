@@ -33,7 +33,7 @@ export interface ModelUsageInfo {
   resetIso?: string | null;
   /**
    * FORK 2026-11-14 (the architect): the OTHER Claude subscription, kept in reserve for a switch or a
-   * 5-hour limit. Drawn in the lower half of each bar; the fields above stay the account in use,
+   * 5-hour limit. Drawn as a line of its own under the account in use; the fields above stay that one,
    * so `exhausted` (the picker's cross) still answers "can this row serve now".
    * Absent when the gateway knows of no second account.
    */
@@ -43,6 +43,10 @@ export interface ModelUsageInfo {
     exhausted?: boolean;
     /** The instant the hover's SECOND `reset:` row counts down to. */
     resetIso?: string | null;
+    /** The same for every reserve on the hover, in its order (three subscriptions, 2026-12-02). */
+    resetIsos: (string | null)[];
+    /** One line per reserve, in the hover's order (the architect, 2026-12-02: a line per subscription). */
+    lines: { topPct: number; bottomPct: number }[];
   };
 }
 
@@ -346,8 +350,36 @@ const exhaustionOf = (
   return binding ? { exhausted: true, resetAtMs: binding.resetAtMs } : {};
 };
 
+// 2026-11-18: refresh-chatgpt-usage.mjs stamps `api_key_status: "error"` (and the gateway passes
+// the reason as `error` from this date) when it cannot read the account, and keeps the last good
+// windows. Those windows roll over into "capacity left", so a dead sign-in read as a live row and
+// Terra stayed pickable for eight days after the 10 November expiry. A sign-in failure (no token
+// on disk, a refresh the server refused, a 401/403) cannot serve: `disconnected`, with the fix in
+// the hover. A passing failure (network, 5xx, 429) keeps the last windows. Without a reason (a
+// gateway older than this) any failure counts: the cross is a warning, the click still goes out.
+const CHATGPT_RELOGIN = "openclaw models auth login --provider openai-codex";
+const CHATGPT_SIGNIN_DEAD = /no oauth tokens|oauth refresh HTTP 4\d\d|^HTTP 40[13]\b/i;
+
+function chatGptSignInDead(chatgpt: JsonRecord): ModelUsageInfo | null {
+  if (asString(chatgpt.api_key_status) !== "error") {
+    return null;
+  }
+  const reason = asString(chatgpt.error);
+  if (reason && !CHATGPT_SIGNIN_DEAD.test(reason)) {
+    return null;
+  }
+  const tooltip = reason
+    ? `ChatGPT sign-in expired (${reason}). Sign in again: ${CHATGPT_RELOGIN}`
+    : `ChatGPT usage check is failing; if the sign-in expired: ${CHATGPT_RELOGIN}`;
+  return { topPct: 100, bottomPct: 100, tooltip, disconnected: true };
+}
+
 function getChatGptUsage(chatgptValue: unknown, nowMs: number): ModelUsageInfo | null {
   const chatgpt = asRecord(chatgptValue);
+  const dead = chatgpt ? chatGptSignInDead(chatgpt) : null;
+  if (dead) {
+    return dead;
+  }
   const models = asRecord(chatgpt?.models);
   if (!chatgpt || !models) {
     return null;
@@ -556,24 +588,40 @@ export function getModelUsage(
     // would put the same noise on every row without disambiguating anything.
     const live = claudeAccountUsage(limits, name, nowMs, [matched ? profileKey : null]);
     // FORK 2026-11-14 (the architect, 00:18 and 00:19): the other subscription, kept in reserve for a
-    // switch or a 5-hour limit, rides in the LOWER half of each bar, and the hover names both.
+    // switch or a 5-hour limit, is drawn too, and the hover names both.
     // The gateway sends it only when it knows the account in use; a row bound to some other named
     // profile keeps its own bars. No reserve in the payload (one account, no seat keeper): as before.
-    const reserveRec = asRecord(budgetUsage.claudeReserve);
-    const reserveLimits = asRecord(reserveRec?.limits);
-    if (!reserveRec || !reserveLimits || (matched && !asString(claude?.account))) {
+    // FORK 2026-12-02 (the architect): one line per subscription, the account in use first, then every
+    // reserve in the gateway's order (soonest week reset first). The hover lists them the same way.
+    const reserveRecs = Array.isArray(budgetUsage.claudeReserves)
+      ? budgetUsage.claudeReserves
+      : [budgetUsage.claudeReserve];
+    const reserves = reserveRecs.map(asRecord).flatMap((rec) => {
+      const recLimits = asRecord(rec?.limits);
+      return rec && recLimits
+        ? [
+            {
+              name: asString(rec.label) ?? "other account",
+              usage: claudeAccountUsage(recLimits, name, nowMs, [], asRecord(rec.notes)),
+            },
+          ]
+        : [];
+    });
+    if (reserves.length === 0 || (matched && !asString(claude?.account))) {
       return live;
     }
-    const reserve = claudeAccountUsage(reserveLimits, name, nowMs, [], asRecord(reserveRec.notes));
+    const reserve = reserves[0].usage;
     const liveName = asString(claude?.accountLabel) ?? "this account";
-    const reserveName = asString(reserveRec.label) ?? "other account";
+    const reserveText = reserves.map((r) => `${r.name} · reserve\n${r.usage.tooltip}`).join("\n");
     return {
       ...live,
-      tooltip: `${liveName} · in use\n${live.tooltip}\n${reserveName} · reserve\n${reserve.tooltip}`,
+      tooltip: `${liveName} · in use\n${live.tooltip}\n${reserveText}`,
       reserve: {
         topPct: reserve.topPct,
         bottomPct: reserve.bottomPct,
         resetIso: reserve.resetIso ?? null,
+        resetIsos: reserves.map((r) => r.usage.resetIso ?? null),
+        lines: reserves.map(({ usage: u }) => ({ topPct: u.topPct, bottomPct: u.bottomPct })),
         ...(reserve.exhausted ? { exhausted: true } : {}),
       },
     };

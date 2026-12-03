@@ -64,6 +64,7 @@ const derivedSnapshotCache = new Map<
 
 export function clearPluginRegistrySnapshotCache(): void {
   derivedSnapshotCache.clear();
+  comparablePathCache.clear();
 }
 
 export const DISABLE_PERSISTED_PLUGIN_REGISTRY_ENV = "OPENCLAW_DISABLE_PERSISTED_PLUGIN_REGISTRY";
@@ -101,12 +102,30 @@ function hasMissingPersistedPluginSource(index: InstalledPluginIndex): boolean {
   });
 }
 
+// FORK 2026-11-28: the persisted-root check below ran realpathSync (an lstat per path segment) on the
+// bundled plugins dir and on every bundled plugin's root, on each registry load: 3-5 % of the gateway's
+// busy time on the Pi. Plugin roots do not move while the process runs, so each answer is kept a minute.
+const COMPARABLE_PATH_CACHE_MS = 60_000;
+const COMPARABLE_PATH_CACHE_MAX = 2048;
+const comparablePathCache = new Map<string, { expiresAt: number; value: string }>();
+
 function resolveComparablePath(filePath: string): string {
-  try {
-    return fs.realpathSync(filePath);
-  } catch {
-    return path.resolve(filePath);
+  const now = Date.now();
+  const hit = comparablePathCache.get(filePath);
+  if (hit && hit.expiresAt > now) {
+    return hit.value;
   }
+  let value: string;
+  try {
+    value = fs.realpathSync(filePath);
+  } catch {
+    value = path.resolve(filePath);
+  }
+  if (comparablePathCache.size >= COMPARABLE_PATH_CACHE_MAX) {
+    comparablePathCache.clear();
+  }
+  comparablePathCache.set(filePath, { expiresAt: now + COMPARABLE_PATH_CACHE_MS, value });
+  return value;
 }
 
 function isPathInsideOrEqual(childPath: string, parentPath: string): boolean {

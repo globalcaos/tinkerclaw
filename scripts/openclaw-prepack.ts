@@ -5,7 +5,10 @@ import { existsSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { formatErrorMessage } from "../src/infra/errors.ts";
 import { writePackageDistInventory } from "../src/infra/package-dist-inventory.ts";
-const requiredPreparedPathGroups = [["dist/index.js", "dist/index.mjs"]];
+const requiredPreparedPathGroups = [
+  ["dist/index.js", "dist/index.mjs"],
+  ["tinker-ui/dist/index.html"],
+];
 
 type PreparedFileReader = {
   existsSync: typeof existsSync;
@@ -26,8 +29,6 @@ export function collectPreparedPrepackErrors(files: Iterable<string>): string[] 
     errors.push(`missing required prepared artifact: ${group.join(" or ")}`);
   }
 
-  // FORK 2026-09-10: stock Control UI retired. Tinker is the operator UI, so
-  // dist/control-ui is neither built nor required for packing.
   return errors;
 }
 
@@ -90,7 +91,7 @@ async function writeDistInventory(): Promise<void> {
 async function main(): Promise<void> {
   const pnpmCommand = process.platform === "win32" ? "pnpm.cmd" : "pnpm";
   run(pnpmCommand, ["build"]);
-  run(pnpmCommand, ["ui:build"]);
+  run(pnpmCommand, ["--filter", "tinker-ui", "build"]);
   ensurePreparedArtifacts();
   await writeDistInventory();
   runBuildSmoke();

@@ -61,6 +61,27 @@ export function stripBridgeDeliveredContext(text: string): string {
   return text.replace(BRIDGE_CONTEXT_BLOCK_RE, "");
 }
 
+/**
+ * FORK 2026-11-29 (each pasted prompt showed twice after a redaction) — a redacted secret is the
+ * same secret whichever handle it got.
+ *
+ * The Secret Keeper's scrubber replaces a secret by `[[SECRET:xxxxxxxx]]` in each store on its own,
+ * and a handle is drawn at random per place (extensions/tinkerclaw-secret-keeper scrubber/adopt.py:
+ * eight characters of a-z and 2-7). The local transcript and the claude-cli JSONL therefore hold
+ * different handles for one pasted value. The texts differed, the dedup below kept both, and the
+ * import rendered as a second copy of the prompt. Measured on agent:main:tinker:mx1n1whm, rows
+ * seq 9 and 11 with their imports, 2026-11-29 13:48.
+ *
+ * Only for comparison: nothing is rewritten. LIMIT: while one copy is redacted and the other is not
+ * yet, the two still differ and both are served; that ends when the scrubber reaches the second
+ * store (minutes).
+ */
+const SECRET_HANDLE_RE = /\[\[SECRET:[a-z2-7]{8}\]\]/g;
+
+export function withoutSecretHandleIds(text: string): string {
+  return text.includes("[[SECRET:") ? text.replace(SECRET_HANDLE_RE, "[[SECRET]]") : text;
+}
+
 function extractComparableText(message: unknown): string | undefined {
   return memoised(comparableTextCache, message, () => extractComparableTextUncached(message));
 }
@@ -118,7 +139,7 @@ function extractComparableTextUncached(message: unknown): string | undefined {
       visible = visible.slice(0, htmlInjectionStart);
     }
   }
-  const normalized = visible.replace(/\s+/g, " ").trim();
+  const normalized = withoutSecretHandleIds(visible).replace(/\s+/g, " ").trim();
   return normalized || undefined;
 }
 
@@ -345,6 +366,217 @@ function isEquivalentImportedMessage(existing: unknown, imported: unknown): bool
   return Math.abs(existingTimestamp - importedTimestamp) <= DEDUPE_TIMESTAMP_WINDOW_MS;
 }
 
+/** Sorted ascending: is there a value in [t - w, t + w]? */
+export function hasValueWithin(sorted: readonly number[], t: number, w: number): boolean {
+  let lo = 0;
+  let hi = sorted.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if ((sorted[mid] ?? 0) < t - w) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo < sorted.length && (sorted[lo] ?? 0) <= t + w;
+}
+
+function insertSorted<T extends number | string>(sorted: T[], value: T): void {
+  let lo = 0;
+  let hi = sorted.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (sorted[mid] < value) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  sorted.splice(lo, 0, value);
+}
+
+type TimedGroup = { anyUntimed: boolean; times: number[] };
+
+function addToGroup(groups: Map<string, TimedGroup>, key: string, ts: number | undefined): void {
+  let group = groups.get(key);
+  if (!group) {
+    group = { anyUntimed: false, times: [] };
+    groups.set(key, group);
+  }
+  if (ts === undefined) {
+    group.anyUntimed = true;
+  } else {
+    insertSorted(group.times, ts);
+  }
+}
+
+/** A member within the dedup window of `ts` (an untimed member, or an untimed `ts`, always is). */
+function groupHasWithin(group: TimedGroup | undefined, ts: number | undefined): boolean {
+  if (!group) {
+    return false;
+  }
+  if (ts === undefined || group.anyUntimed) {
+    return group.anyUntimed || group.times.length > 0;
+  }
+  return hasValueWithin(group.times, ts, DEDUPE_TIMESTAMP_WINDOW_MS);
+}
+
+/**
+ * FORK 2026-11-28 — `merged.some((existing) => isEquivalentImportedMessage(existing, imported))`
+ * answered from indexes instead of a scan. The merge asked that for every import against every row
+ * merged so far, quadratic: 5.7 s for 6,256 local rows against a 50 MB claude-cli transcript (on
+ * spark; several times that on the Pi). isEquivalentImportedMessage is an OR over a few exact
+ * conditions, each of which an index answers exactly:
+ *   - an import with an externalId: some row has that externalId;
+ *   - an import whose envelope names a child: some row whose provenance names that child, within
+ *     the timestamp window (or either side untimed);
+ *   - otherwise: some row of the same role and the same comparable text that is long, or within
+ *     the window (or untimed); or, for an assistant import of 50+ characters, some assistant row
+ *     whose text is strictly longer and starts with it (assistant texts bucketed by their first 50
+ *     characters, which such a row must share).
+ * The same extraction functions (memoised) feed both, so the answer is the scan's.
+ */
+class EquivalenceIndex {
+  /**
+   * FORK 2026-11-29: the roles whose comparable text is indexed: those some import has. A text
+   * match needs the same role on both sides, so a row of another role can never match by text and
+   * its text is never extracted. Its text was extracted, memoised and so held for as long as the
+   * row lived: every local tool result's whole output, flattened, about a third of the memo's heap
+   * with 17 open tabs. The scan reference compares roles before texts, so it never extracted them.
+   */
+  constructor(private readonly textRoles: ReadonlySet<string>) {}
+
+  private externalIds = new Set<string>();
+  private byChild = new Map<string, TimedGroup>();
+  /** role → comparable text → its rows' timestamps (no concatenated keys: texts run to 15 KB). */
+  private byRoleText = new Map<string, Map<string, TimedGroup & { long: boolean }>>();
+  /** Assistant texts longer than the floor, by their first LONG_TEXT_DEDUP_MIN_LEN characters. */
+  private assistantByHead = new Map<string, string[]>();
+
+  add(message: unknown): void {
+    const externalId = resolveImportedExternalId(message);
+    if (externalId) {
+      this.externalIds.add(externalId);
+    }
+    const ts = resolveComparableTimestamp(message);
+    const child = resolveProvenanceChildSessionKey(message);
+    if (child !== undefined) {
+      addToGroup(this.byChild, child, ts);
+    }
+    const role = resolveComparableRole(message);
+    if (!role || !this.textRoles.has(role)) {
+      return;
+    }
+    const text = extractComparableText(message);
+    if (!text) {
+      return;
+    }
+    let byText = this.byRoleText.get(role);
+    if (!byText) {
+      byText = new Map();
+      this.byRoleText.set(role, byText);
+    }
+    let group = byText.get(text);
+    if (!group) {
+      group = { anyUntimed: false, times: [], long: text.length >= LONG_TEXT_DEDUP_MIN_LEN };
+      byText.set(text, group);
+    }
+    if (ts === undefined) {
+      group.anyUntimed = true;
+    } else {
+      insertSorted(group.times, ts);
+    }
+    if (role === "assistant" && text.length > LONG_TEXT_DEDUP_MIN_LEN) {
+      const head = text.slice(0, LONG_TEXT_DEDUP_MIN_LEN);
+      const bucket = this.assistantByHead.get(head);
+      if (bucket) {
+        bucket.push(text);
+      } else {
+        this.assistantByHead.set(head, [text]);
+      }
+    }
+  }
+
+  hasEquivalent(imported: unknown): boolean {
+    const importedId = resolveImportedExternalId(imported);
+    if (importedId && this.externalIds.has(importedId)) {
+      return true;
+    }
+    const importedTs = resolveComparableTimestamp(imported);
+    const importedChild = resolveEnvelopeChildSessionKey(imported);
+    if (importedChild !== undefined) {
+      return groupHasWithin(this.byChild.get(importedChild), importedTs);
+    }
+    const role = resolveComparableRole(imported);
+    const text = extractComparableText(imported);
+    if (!role || !text) {
+      return false;
+    }
+    const same = this.byRoleText.get(role)?.get(text);
+    if (same && (same.long || groupHasWithin(same, importedTs))) {
+      return true;
+    }
+    if (role !== "assistant" || text.length < LONG_TEXT_DEDUP_MIN_LEN) {
+      return false;
+    }
+    // Strict prefix of a longer assistant text: such a text starts with this text's first
+    // LONG_TEXT_DEDUP_MIN_LEN characters, so only that bucket can hold one.
+    const bucket = this.assistantByHead.get(text.slice(0, LONG_TEXT_DEDUP_MIN_LEN));
+    if (bucket) {
+      for (const candidate of bucket) {
+        if (candidate.length > text.length && candidate.startsWith(text)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+}
+
+/**
+ * FORK 2026-11-28 — fill the per-message memos the merge reads (comparable text and role) ahead of
+ * a merge, in slices that give the event loop back. Extracting the comparable text of 18k rows of
+ * 12-15 KB each is the merge's cold cost (~230 ms on spark); after this the merge finds it memoised.
+ * Pure: the memos hold what the merge would compute itself.
+ */
+export async function prewarmMergeMemos(
+  messages: readonly unknown[],
+  opts: {
+    sliceRows?: number;
+    pause?: () => Promise<void>;
+    runSlice?: <T>(fn: () => T) => T;
+  } = {},
+): Promise<void> {
+  const slice = Math.max(1, opts.sliceRows ?? 1000);
+  const pause = opts.pause ?? (() => new Promise<void>((resolve) => setImmediate(resolve)));
+  const runSlice = opts.runSlice ?? (<T>(fn: () => T): T => fn());
+  for (let start = 0; start < messages.length; start += slice) {
+    runSlice(() => {
+      const end = Math.min(messages.length, start + slice);
+      for (let i = start; i < end; i++) {
+        const message = messages[i];
+        const role = resolveComparableRole(message);
+        // FORK 2026-11-29: claude-cli imports are user and assistant rows, so only those roles'
+        // texts are ever compared (EquivalenceIndex.textRoles); another role's text would only be
+        // held. A merge that does need one extracts it itself.
+        if (role === "user" || role === "assistant") {
+          extractComparableText(message);
+        }
+        resolveEnvelopeChildSessionKey(message);
+      }
+    });
+    if (start + slice < messages.length) {
+      await pause();
+    }
+  }
+}
+
+/** Test seam: the merge's dedup as it was, one scan per import (the index's reference). */
+export let __mergeDedupByScanForTest = false;
+export function __setMergeDedupByScanForTest(value: boolean): void {
+  __mergeDedupByScanForTest = value;
+}
+
 function compareHistoryMessages(a: HistoryMergeEntry, b: HistoryMergeEntry): number {
   const aTimestamp = a.sortTimestamp;
   const bTimestamp = b.sortTimestamp;
@@ -516,6 +748,7 @@ export function mergeImportedChatHistoryMessages(params: {
       }
     }
 
+    const localAssistantTsSorted = localAssistantTs.toSorted((a, b) => a - b);
     filteredImports = params.importedMessages.filter((imported) => {
       const ts = resolveComparableTimestamp(imported);
       // layer 1: prehistory gate (messages without a timestamp always pass; skipped
@@ -523,9 +756,9 @@ export function mergeImportedChatHistoryMessages(params: {
       if (importOverlapsLocalSpan && ts !== undefined && ts < importFloor) {
         return false;
       }
-      // layer 2: assistant slot coverage
+      // layer 2: assistant slot coverage (FORK 2026-11-28: a binary search, same answer as the scan)
       if (resolveComparableRole(imported) === "assistant" && ts !== undefined) {
-        if (localAssistantTs.some((localTs) => Math.abs(localTs - ts) <= ASSISTANT_SLOT_COVER_MS)) {
+        if (hasValueWithin(localAssistantTsSorted, ts, ASSISTANT_SLOT_COVER_MS)) {
           return false;
         }
       }
@@ -539,12 +772,34 @@ export function mergeImportedChatHistoryMessages(params: {
   }));
   const localCount = merged.length;
   let nextOrder = merged.length;
-  for (const imported of filteredImports) {
-    if (merged.some((existing) => isEquivalentImportedMessage(existing.message, imported))) {
-      continue;
+  if (__mergeDedupByScanForTest) {
+    for (const imported of filteredImports) {
+      if (merged.some((existing) => isEquivalentImportedMessage(existing.message, imported))) {
+        continue;
+      }
+      merged.push({ message: imported, order: nextOrder });
+      nextOrder += 1;
     }
-    merged.push({ message: imported, order: nextOrder });
-    nextOrder += 1;
+  } else {
+    const importRoles = new Set<string>();
+    for (const imported of filteredImports) {
+      const role = resolveComparableRole(imported);
+      if (role) {
+        importRoles.add(role);
+      }
+    }
+    const index = new EquivalenceIndex(importRoles);
+    for (const entry of merged) {
+      index.add(entry.message);
+    }
+    for (const imported of filteredImports) {
+      if (index.hasEquivalent(imported)) {
+        continue;
+      }
+      merged.push({ message: imported, order: nextOrder });
+      index.add(imported);
+      nextOrder += 1;
+    }
   }
   // Resolve the positional fallback PER SOURCE SEGMENT — the local block first, then the
   // appended imports — so an untimestamped import never inherits a local message's clock

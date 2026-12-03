@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { narrationIndices, type RunMsgKind } from "./reply-grouping";
+import { narrationIndices, opensSpokenLine, type RunMsgKind } from "./reply-grouping";
 
 // Shorthands for building a run's message-kind sequence.
 const TXT: RunMsgKind = { isAssistantText: true, hasTool: false };
@@ -150,5 +150,19 @@ describe("narrationIndices — post-answer tool calls never demote the answer", 
     // The trailing tool now classifies nothing, so index 2 stays visible.
     expect(narrationIndices([TXT, TOOL, TXT, TOOL])).toEqual([0]);
     expect(narrationIndices([TXT, TOOL])).toEqual([]);
+  });
+});
+
+describe("the purple spoken line is never narration (2026-11-28)", () => {
+  it("a spoken line followed by the audio tool call stays visible; plain narration still folds", () => {
+    const SPOKEN: RunMsgKind = { isAssistantText: true, hasTool: false, spokenLine: true };
+    // spoken line → audio call → narration → tool → answer
+    expect(narrationIndices([SPOKEN, TOOL, TXT, TOOL, TXT])).toEqual([2]);
+  });
+  it("opensSpokenLine recognises the italic opener and nothing else", () => {
+    expect(opensSpokenLine("**Jarvis:** *No. I found where it hurts.*")).toBe(true);
+    expect(opensSpokenLine("  **Goku:** *Done.*")).toBe(true);
+    expect(opensSpokenLine("**Jarvis:** plain bold, no italics")).toBe(false);
+    expect(opensSpokenLine("I am reading **Jarvis:** *x*")).toBe(false);
   });
 });

@@ -55,10 +55,16 @@ export type ClaudeReserve = {
 
 export const VAULT_DIR = join(homedir(), ".config", "claude-seats");
 
-/** "owner@gmail.com" → "gmail"; "owner@acme.ai" → "acme". */
-export function accountLabel(email: string): string {
-  const domain = email.split("@")[1] ?? "";
-  return domain.split(".")[0] || email;
+/**
+ * "owner@gmail.com" → "gmail"; "owner@acme.ai" → "acme". When another of `accounts` would get the
+ * same label (two Gmail logins, 2026-12-02), the part before the @ names it instead.
+ */
+export function accountLabel(email: string, accounts: readonly string[] = []): string {
+  const byDomain = (e: string) => (e.split("@")[1] ?? "").split(".")[0] || e;
+  const label = byDomain(email);
+  return accounts.some((a) => a !== email && byDomain(a) === label)
+    ? email.split("@")[0] || email
+    : label;
 }
 
 const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -104,33 +110,81 @@ const alive = (w: UsageWin | undefined, now: number): w is UsageWin =>
 
 const isoOfSeconds = (s: number): string => new Date(s * 1000).toISOString();
 
+/** Anthropic's reset time and the keeper's reading of it are the same week when this close. */
+const SAME_RESET_MS = 5 * 60_000;
+
 /**
- * The reserve account's windows, or undefined when there is no second account or nothing is
- * known of it. With more than one other account, the reserve is the one whose week resets first
- * (the keeper's own order). Pure: every input is passed in.
+ * Whose usage report this is, told by when its week ends: the one account whose week, as the
+ * keeper last read it, resets at that moment. Undefined when the report has no week reset, no
+ * reading matches it, or two accounts' weeks end together.
+ *
+ * FORK 2026-11-27: `accountOfToken` names a report only when its token is the one in Claude
+ * Code's login file. The gateway re-reads that file at most every 15 min, so just after a seat
+ * switch the poll still asks with the previous account's token. That report came back unnamed
+ * and was shown as the live account's for 30 min: 24 min after a switch to a fresh week, both
+ * halves of every Claude bar read 97 %, the account in reserve.
  */
-export function buildReserve(input: {
-  live: string | undefined;
-  accounts: readonly string[];
+export function weekOwner(
+  report: { seven_day?: { resets_at?: string | null } | null } | null | undefined,
+  readings: Readonly<Record<string, KeeperReading | undefined>>,
+): string | undefined {
+  const iso = report?.seven_day?.resets_at;
+  const reset = typeof iso === "string" ? Date.parse(iso) : Number.NaN;
+  if (!Number.isFinite(reset)) {
+    return undefined;
+  }
+  const owners = Object.keys(readings).filter((a) => {
+    const r = readings[a]?.resetsAt;
+    return typeof r === "number" && Math.abs(r * 1000 - reset) <= SAME_RESET_MS;
+  });
+  return owners.length === 1 ? owners[0] : undefined;
+}
+
+type KnownInput = {
   readings: Readonly<Record<string, KeeperReading | undefined>>;
   reports: Readonly<Record<string, StoredReport | undefined>>;
   cooling: Readonly<Record<string, CoolingEntry | undefined>>;
   switchLog: string;
   now: number;
-}): ClaudeReserve | undefined {
+};
+
+/**
+ * Every account not in use of which something is known, the one whose week resets first at the
+ * front (the keeper's own order). Each gets its own line under the account in use, and its
+ * block on the hover (2026-12-02, the third subscription). Pure: every input is passed in.
+ */
+export function buildReserves(
+  input: { live: string | undefined; accounts: readonly string[] } & KnownInput,
+): ClaudeReserve[] {
   const { live, now } = input;
   if (!live) {
-    return undefined;
+    return [];
   }
   const others = input.accounts.filter((a) => a !== live);
-  if (others.length === 0) {
-    return undefined;
-  }
   const resetOf = (a: string): number => {
     const r = input.readings[a]?.resetsAt;
     return typeof r === "number" && r * 1000 > now ? r : Number.POSITIVE_INFINITY;
   };
-  const account = [...others].sort((a, b) => resetOf(a) - resetOf(b))[0];
+  const order = (a: string, b: string): number => {
+    const [ra, rb] = [resetOf(a), resetOf(b)];
+    return ra === rb ? 0 : ra - rb;
+  };
+  return [...others].sort(order).flatMap((account) => {
+    const known = knownLimits(account, input);
+    return known ? [{ account, label: accountLabel(account, input.accounts), ...known }] : [];
+  });
+}
+
+/**
+ * What is known of one account without asking Anthropic for it: its last stored report, the
+ * keeper's reading of its week, and the model limits Thalamus filed while it was in use.
+ * Undefined when nothing is known. Pure: every input is passed in.
+ */
+export function knownLimits(
+  account: string,
+  input: KnownInput,
+): Pick<ClaudeReserve, "limits" | "notes"> | undefined {
+  const { now } = input;
   const limits: AccountLimits = {};
   const notes: ClaudeReserve["notes"] = {};
 
@@ -210,7 +264,7 @@ export function buildReserve(input: {
   if (!limits.five_hour && !limits.seven_day && !limits.scoped) {
     return undefined;
   }
-  return { account, label: accountLabel(account), limits, notes };
+  return { limits, notes };
 }
 
 // ── file readers: never throw, a missing or broken file reads as empty ──────────────────────

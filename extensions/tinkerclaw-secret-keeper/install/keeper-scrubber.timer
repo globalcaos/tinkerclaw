@@ -1,0 +1,11 @@
+# Every 60 s after the previous pass ends (a slow pass never overlaps the next; scrubberd also holds a lock).
+[Unit]
+Description=Secret Keeper scrubber every 60 s
+
+[Timer]
+OnBootSec=120
+OnUnitInactiveSec=60
+AccuracySec=5
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,111 @@
+/* Revision comments. Plain CSS only: this DokuWiki build drops the whole sheet on min() or clamp(). */
+mark.revc-mark {
+    background: #fff1a8;
+    color: inherit;
+    border-bottom: 2px solid #f2b705;
+    cursor: pointer;
+    padding: 0;
+}
+mark.revc-sent {
+    background: #dcefff;
+    border-bottom: 2px dashed #1f78c8;
+}
+
+#dokuwiki__content .page img { cursor: pointer; }
+img.revc-img.revc-pending { outline: 3px solid #f2b705; outline-offset: 2px; }
+img.revc-img.revc-sent { outline: 3px dashed #1f78c8; outline-offset: 2px; }
+
+.revc-btn {
+    position: absolute;
+    z-index: 1000;
+    background: #0b4f8a;
+    color: #fff;
+    border: 0;
+    border-radius: 6px;
+    padding: 5px 10px;
+    font-size: 13px;
+    cursor: pointer;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25);
+}
+.revc-btn:hover { background: #1f78c8; }
+
+.revc-pop {
+    position: absolute;
+    z-index: 1001;
+    width: 360px;
+    max-width: 92vw;
+    background: #fff;
+    border: 1px solid #b9cfe4;
+    border-radius: 8px;
+    padding: 10px 12px;
+    box-shadow: 0 6px 22px rgba(0, 0, 0, 0.22);
+    font-size: 13px;
+    color: #1b2b3a;
+}
+.revc-pop textarea {
+    width: 100%;
+    color: #1b2b3a;
+    background: #fff;
+    box-sizing: border-box;
+    font: inherit;
+    margin: 6px 0;
+}
+.revc-quote { color: #555; font-style: italic; margin-bottom: 4px; }
+.revc-note { white-space: pre-wrap; margin: 4px 0; }
+.revc-meta { color: #777; font-size: 12px; }
+.revc-item { border-bottom: 1px solid #e3ecf5; padding-bottom: 6px; margin-bottom: 6px; }
+.revc-actions { text-align: right; }
+.revc-pop button, .revc-bar button {
+    margin-left: 6px;
+    border: 1px solid #0b4f8a;
+    background: #0b4f8a;
+    color: #fff;
+    border-radius: 5px;
+    padding: 4px 10px;
+    cursor: pointer;
+}
+.revc-pop .revc-cancel, .revc-pop .revc-del {
+    background: #fff;
+    color: #0b4f8a;
+}
+
+.revc-bar {
+    position: fixed;
+    right: 18px;
+    bottom: 18px;
+    z-index: 999;
+    background: #fff;
+    border: 1px solid #b9cfe4;
+    border-radius: 10px;
+    padding: 8px 10px;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.18);
+    font-size: 13px;
+    color: #1b2b3a;
+}
+.revc-bar span { margin-right: 10px; }
+.revc-sent { color: #1f78c8; }
+.revc-missing { color: #b04a00; cursor: pointer; text-decoration: underline dotted; }
+.revc-bar button[disabled] { opacity: 0.45; cursor: default; }
+
+.revc-flash {
+    position: fixed;
+    right: 18px;
+    bottom: 70px;
+    z-index: 1002;
+    background: #0b4f8a;
+    color: #fff;
+    border-radius: 8px;
+    padding: 8px 12px;
+    font-size: 13px;
+}
+
+@media print {
+    mark.revc-mark { background: none; border: 0; }
+    .revc-ui { display: none; }
+}
+
+/* Notes the agent is working on pulse until it clears them; the page reloads itself then (script.js). */
+@keyframes revcThink { 0%, 100% { background-color: #dcefff; } 50% { background-color: #8cc4f5; } }
+@keyframes revcThinkImg { 0%, 100% { outline-color: #1f78c8; } 50% { outline-color: rgba(31, 120, 200, 0.15); } }
+mark.revc-sent { animation: revcThink 1.4s ease-in-out infinite; }
+img.revc-img.revc-sent { animation: revcThinkImg 1.4s ease-in-out infinite; }

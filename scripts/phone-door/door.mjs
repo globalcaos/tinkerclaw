@@ -18,14 +18,15 @@
  * Routes: GET /door/health (open) · GET|POST /door/login · GET|POST /door/pair · GET /door/whoami ·
  * GET /door/app/latest.json · GET /door/app/<file>.apk · GET /door/app/pack.json ·
  * GET /door/app/pack-<version>.zip · GET /door/app/pack-installed · GET /door/backup/manifest ·
- * PUT /door/backup/file?path=<rel>&mtime=<ms> · GET /trip/ · GET /trip/trip.json ·
- * everything else (authenticated) -> upstream.
+ * PUT /door/backup/file?path=<rel>&mtime=<ms> · POST /api/ledger · POST /api/trail · GET /trip/ ·
+ * GET /trip/trip.json · everything else (authenticated) -> upstream.
  *
  * Run: PHONE_DOOR_BIND=<tailnet ip> node door.mjs   (env: PHONE_DOOR_PORT=18794
  *      PHONE_DOOR_UPSTREAM=127.0.0.1:18793 PHONE_DOOR_DIR=~/.openclaw/data/phone-door
  *      TRIP_DIR=~/.openclaw/data/trip PHONE_DOOR_ALLOW_ANY=1 to permit 0.0.0.0 / ::
  *      PHONE_BACKUP_DIR=~/Pictures/phone-backup, one sub-folder per device id
- *      PHONE_DOOR_PUBLIC_ORIGIN=https://<host> the Funnel address serving /door/backup/ only)
+ *      PHONE_DOOR_PUBLIC_ORIGIN=https://<host> the Funnel address serving /door/backup/ only
+ *      PHONE_DOOR_TRAIL=~/.openclaw/data/find-my-phone/trail.jsonl where POST /api/trail appends)
  */
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -48,6 +49,18 @@ const FIRST_BYTE_TIMEOUT_MS = 30_000;
 const REVOKE_SWEEP_MS = 5_000;
 const PAIR_PURGE_MS = 60_000;
 const BODY_TIMEOUT_MS = 15_000;
+// 2026-11-29 (battery): the energy ledger the app sends to POST /api/ledger. ledger.jsonl is
+// renamed to ledger.jsonl.1 at this size, so the two files together stay near 40 MB.
+const LEDGER_MAX_BODY = 256 * 1024;
+const LEDGER_MAX_BYTES = 20 * 1024 * 1024;
+// 2026-11-29 (location trail): the app sends its 15-minute location ticks to POST /api/trail, wire
+// format v1. A line over TRAIL_MAX_LINE is skipped; the newest TRAIL_DEDUP_TAIL bytes of the trail
+// file are read to drop a batch the phone sent again because it never saw the 200.
+const TRAIL_MAX_BODY = 256 * 1024;
+const TRAIL_MAX_LINE = 4 * 1024;
+const TRAIL_DEDUP_TAIL = 256 * 1024;
+const TRAIL_PAST_MS = 60 * 24 * 60 * 60 * 1000;
+const TRAIL_FUTURE_MS = 10 * 60 * 1000;
 const MAX_CONNECTIONS = 256;
 const APK_RE = /^[A-Za-z0-9._-]+\.apk$/;
 // 2026-10-23 (plan "phone app self-update"): the signed content pack beside the APK (pack.mjs).
@@ -85,7 +98,7 @@ export function newPairCodeString() {
   return crypto.randomBytes(12).toString("base64url");
 }
 
-/** "the architect's flip phone" -> "the-architect-s-flip-phone"; never empty. */
+/** "the architect's flip phone" -> "oscar-s-flip-6"; never empty. */
 export function slugify(name) {
   const s = String(name ?? "")
     .normalize("NFKD")
@@ -336,6 +349,136 @@ function esc(s) {
 // A pair-code row: { codeHash, deviceId, token, createdAt, expiresAt }. `token` is the device token the
 // code hands out; it lives here (0600) only until the code is used or expires, then the row is deleted.
 
+/**
+ * Who owns a stream that passes through the door. "native" = the app's own gateway link (OkHttp),
+ * "page" = a browser or WebView page, "other" = anything else. Read by the stream log below.
+ */
+export function streamKind(headers) {
+  const ua = String(headers?.["user-agent"] ?? "");
+  if (/okhttp/i.test(ua)) {
+    return "native";
+  }
+  if (/Mozilla\//.test(ua) || headers?.origin) {
+    return "page";
+  }
+  return "other";
+}
+
+// 2026-11-29 (battery): streams.jsonl is renamed to streams.jsonl.1 at this size.
+const STREAMS_MAX_BYTES = 2 * 1024 * 1024;
+// 2026-11-29 (battery G1): the door reads a COPY of what a WebSocket client sends until its first data
+// frame (the sign-in names the socket's role), and never more than this many bytes or this long. The
+// gateway refuses a pre-auth frame above 64 kB as well (MAX_PREAUTH_PAYLOAD_BYTES).
+const TAP_MAX_BYTES = 64 * 1024;
+const TAP_MS = 15_000;
+const TAP_MORE = Object.freeze({ status: "more" });
+const TAP_NONE = Object.freeze({ status: "none" });
+const UTF8 = new TextDecoder("utf-8", { fatal: true });
+// 2026-11-29 (battery G2): after the last node socket of a device closes, its older operator sockets
+// get this long before the door ends them.
+const GUARD_NODE_MS = 20_000;
+// 2026-11-29 (battery G3): a native socket whose role an OLDER native socket of the same device still
+// holds this long after the newer one signed in is a duplicate; the older one is closed. A socket of
+// that role opening within GUARD_REBOUND_MS of such a close is the closed one's retry loop coming back
+// (GatewaySession.runLoop reconnects at once after a close): the guard then stands down for that role
+// until the device has none of it open, instead of cutting the link every few seconds.
+const GUARD_DUPLICATE_MS = 5_000;
+const GUARD_REBOUND_MS = 10_000;
+
+/**
+ * The first data frame in the bytes a WebSocket client has sent so far (RFC 6455 section 5.2). Pure:
+ * `buf` is only read. Ping and pong frames before it are skipped.
+ * { status: "more" }: no whole data frame yet. { status: "frame", opcode, fin, rsv, payload }: the
+ * payload unmasked. { status: "none" }: these cannot be client frames (unmasked, reserved opcode, a
+ * continuation first), a close came first, or the frame would end past `limit` bytes.
+ */
+export function firstDataFrame(buf, limit = TAP_MAX_BYTES) {
+  let off = 0;
+  for (;;) {
+    if (buf.length - off < 2) {
+      return TAP_MORE;
+    }
+    const b0 = buf[off];
+    const b1 = buf[off + 1];
+    const fin = (b0 & 0x80) !== 0;
+    const rsv = (b0 & 0x70) >> 4;
+    const opcode = b0 & 0x0f;
+    if ((b1 & 0x80) === 0) {
+      return TAP_NONE; // a client always masks
+    }
+    let len = b1 & 0x7f;
+    let head = 2;
+    if (len === 126) {
+      if (buf.length - off < 4) {
+        return TAP_MORE;
+      }
+      len = buf.readUInt16BE(off + 2);
+      head = 4;
+    } else if (len === 127) {
+      if (buf.length - off < 10) {
+        return TAP_MORE;
+      }
+      const big = buf.readBigUInt64BE(off + 2);
+      if (big > BigInt(limit)) {
+        return TAP_NONE;
+      }
+      len = Number(big);
+      head = 10;
+    }
+    const start = off + head + 4;
+    const end = start + len;
+    if (end > limit) {
+      return TAP_NONE;
+    }
+    if (opcode === 0x9 || opcode === 0xa) {
+      if (!fin || len > 125) {
+        return TAP_NONE;
+      }
+      if (buf.length < end) {
+        return TAP_MORE;
+      }
+      off = end;
+      continue;
+    }
+    if (opcode !== 0x1 && opcode !== 0x2) {
+      return TAP_NONE;
+    }
+    if (buf.length < end) {
+      return TAP_MORE;
+    }
+    const payload = Buffer.allocUnsafe(len);
+    for (let i = 0; i < len; i++) {
+      payload[i] = buf[start + i] ^ buf[off + head + (i & 3)];
+    }
+    return { status: "frame", opcode, fin, rsv, payload };
+  }
+}
+
+/**
+ * { role, client } when a frame from firstDataFrame() is a gateway sign-in: one whole, uncompressed text
+ * frame holding { method: "connect", params: { role: "node" | "operator", client: { id, mode } } }.
+ * `client` is the mode, else the id, else null. Anything else: null (the role stays unknown).
+ */
+export function signInOf(frame) {
+  if (frame?.status !== "frame" || frame.opcode !== 0x1 || !frame.fin || frame.rsv !== 0) {
+    return null;
+  }
+  let msg;
+  try {
+    msg = JSON.parse(UTF8.decode(frame.payload));
+  } catch {
+    return null;
+  }
+  const params = msg?.method === "connect" ? msg.params : null;
+  if (!params || (params.role !== "node" && params.role !== "operator")) {
+    return null;
+  }
+  const label = [params.client?.mode, params.client?.id].find(
+    (v) => typeof v === "string" && v.trim(),
+  );
+  return { role: params.role, client: label ? label.slice(0, 60) : null };
+}
+
 export const devicesFile = (dir) => path.join(dir, "devices.json");
 export const pairCodesFile = (dir) => path.join(dir, "pair-codes.json");
 
@@ -522,7 +665,7 @@ export function revokeDevice(dir, deviceId, now = Date.now()) {
 export function readGatewayTokenFromConfig(home = os.homedir()) {
   try {
     const cfg = JSON.parse(fs.readFileSync(path.join(home, ".openclaw", "openclaw.json"), "utf8"));
-    return cfg?.gateway?.auth?.token ?? process.env.OPENCLAW_GATEWAY_TOKEN ?? "";
+    return resolveConfigRef(cfg?.gateway?.auth?.token) ?? process.env.OPENCLAW_GATEWAY_TOKEN ?? "";
   } catch {
     return process.env.OPENCLAW_GATEWAY_TOKEN ?? "";
   }
@@ -593,7 +736,121 @@ function messagePage(title, msg) {
  * @param {() => string} [opts.readGatewayToken]  read on every pair page, never cached
  * @param {number} [opts.firstByteTimeoutMs]
  * @param {number} [opts.revokeSweepMs]     how often open streams are checked against devices.json
+ * @param {number} [opts.tapMs]             how long a WebSocket's first frame is waited for (G1)
+ * @param {number} [opts.guardNodeMs]       grace after a device's last node socket closes (G2)
+ * @param {number} [opts.guardDuplicateMs]  grace before the older of two same-role sockets goes (G3)
+ * @param {number} [opts.guardReboundMs]    a duplicate this soon after a G3 close stands G3 down
  */
+/** Epoch ms to UTC ISO to the second ("2026-11-29T19:00:03Z"), the trail file's time format. */
+const isoSecond = (ms) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, "Z");
+
+/**
+ * One line of POST /api/trail (wire format v1) as the row the trail file gets, or null when the line
+ * must be skipped. 2026-11-29: the file has another writer and is the owner's location history, so
+ * only checked fields of the expected type go in, under the names that writer's rows use.
+ */
+export function trailRow(line, device, receivedAt, now) {
+  let rec;
+  try {
+    rec = JSON.parse(line);
+  } catch {
+    return null;
+  }
+  if (!rec || typeof rec !== "object" || Array.isArray(rec)) {
+    return null;
+  }
+  const { t } = rec;
+  if (!Number.isFinite(t) || t < now - TRAIL_PAST_MS || t > now + TRAIL_FUTURE_MS) {
+    return null;
+  }
+  if (typeof rec.ok !== "boolean") {
+    return null;
+  }
+  const row = { askedAt: isoSecond(t), ok: rec.ok };
+  const str = (v) => (typeof v === "string" ? v.slice(0, 40) : undefined);
+  if (rec.ok) {
+    const { lat, lon, acc, fixAt } = rec;
+    if (!Number.isFinite(lat) || lat < -90 || lat > 90) {
+      return null;
+    }
+    if (!Number.isFinite(lon) || lon < -180 || lon > 180) {
+      return null;
+    }
+    // A fix time the Date cannot hold would throw in toISOString: skipped, like any bad line.
+    if (!Number.isFinite(fixAt) || !Number.isFinite(new Date(fixAt).getTime())) {
+      return null;
+    }
+    if (acc != null && (!Number.isFinite(acc) || acc < 0)) {
+      return null;
+    }
+    Object.assign(row, {
+      lat,
+      lon,
+      acc: acc == null ? null : Math.round(acc),
+      fixAt: isoSecond(fixAt),
+      source: str(rec.src),
+    });
+  } else {
+    if (typeof rec.err !== "string") {
+      return null;
+    }
+    row.error = `phone: ${rec.err.slice(0, 80)}`;
+  }
+  const bat = rec.bat;
+  Object.assign(row, {
+    via: "phone",
+    why: str(rec.why),
+    app: Number.isFinite(rec.app) ? rec.app : undefined,
+    ms: Number.isFinite(rec.ms) ? rec.ms : undefined,
+    bat: bat && typeof bat === "object" && !Array.isArray(bat) ? bat : undefined,
+    device,
+    receivedAt,
+  });
+  for (const k of Object.keys(row)) {
+    if (row[k] === undefined) {
+      delete row[k];
+    }
+  }
+  return row;
+}
+
+/**
+ * askedAt of this device's phone rows in the newest TRAIL_DEDUP_TAIL bytes of the trail file. Rows of
+ * the other writer (no "via"), a line cut by the tail and a corrupt line are passed over.
+ */
+export function trailSeen(file, device) {
+  const seen = new Set();
+  let fd;
+  try {
+    fd = fs.openSync(file, "r");
+  } catch (err) {
+    if (err.code === "ENOENT") {
+      return seen;
+    }
+    throw err;
+  }
+  try {
+    const size = fs.fstatSync(fd).size;
+    const len = Math.min(size, TRAIL_DEDUP_TAIL);
+    const buf = Buffer.alloc(len);
+    const got = fs.readSync(fd, buf, 0, len, size - len);
+    for (const line of buf.subarray(0, got).toString("utf8").split("\n")) {
+      let r = null;
+      try {
+        r = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (r && r.via === "phone" && r.device === device && typeof r.askedAt === "string") {
+        seen.add(r.askedAt);
+      }
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  return seen;
+}
+
 export function createDoor(opts) {
   const dir = opts.dir;
   const [upHost, upPortStr] = String(opts.upstream).split(":");
@@ -609,8 +866,45 @@ export function createDoor(opts) {
   const readGw = opts.readGatewayToken ?? (() => readGatewayTokenFromConfig());
   const firstByteMs = opts.firstByteTimeoutMs ?? FIRST_BYTE_TIMEOUT_MS;
   const sweepMs = opts.revokeSweepMs ?? REVOKE_SWEEP_MS;
+  const ledgerMaxBytes = opts.ledgerMaxBytes ?? LEDGER_MAX_BYTES;
+  const trailFile =
+    opts.trailFile ?? path.join(os.homedir(), ".openclaw", "data", "find-my-phone", "trail.jsonl");
+  const tapMs = opts.tapMs ?? TAP_MS;
+  // 2026-11-29 (battery): DOOR_GUARD=off switches off every guard close below; the log lines stay.
+  const guardOn =
+    String(process.env.DOOR_GUARD ?? "")
+      .trim()
+      .toLowerCase() !== "off";
+  const guardNodeMs = opts.guardNodeMs ?? GUARD_NODE_MS;
+  const guardDuplicateMs = opts.guardDuplicateMs ?? GUARD_DUPLICATE_MS;
+  const guardReboundMs = opts.guardReboundMs ?? GUARD_REBOUND_MS;
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const audit = (ev) => appendAudit(dir, ev);
+  // 2026-11-29 (battery): one line when a WebSocket through the door opens and one when it closes, in
+  // <dir>/streams.jsonl. Why: sockets from the phone stayed open and streaming after its link had dropped,
+  // and nothing could say whether the app's native link or its page owned them (the door pipes raw bytes
+  // and logged nothing). An "open" with no "close" in the newest boot is a stream that is open now; its
+  // port matches the peer port `ss` shows. No query string and no payload is written.
+  const streamBoot = Date.now().toString(36);
+  let streamSeq = 0;
+  const noteStream = (rec) => {
+    const file = path.join(dir, "streams.jsonl");
+    try {
+      try {
+        if (fs.statSync(file).size >= STREAMS_MAX_BYTES) {
+          fs.renameSync(file, `${file}.1`);
+        }
+      } catch (err) {
+        if (err.code !== "ENOENT") {
+          throw err;
+        }
+      }
+      const line = JSON.stringify({ at: new Date().toISOString(), boot: streamBoot, ...rec });
+      fs.appendFileSync(file, `${line}\n`, { mode: 0o600 });
+    } catch {
+      // A log line never breaks a stream.
+    }
+  };
 
   // devices.json is re-read whenever it changes (rename gives a new inode): a revoke from the CLI
   // refuses the very next request, and the sweep below cuts what is already open.
@@ -848,6 +1142,111 @@ export function createDoor(opts) {
   // stream like /api/ui-events stays open for hours), so a revoke or re-pair also cuts those.
   const live = new Set();
 
+  // 2026-11-29 (battery G2, G3): guards on the app's own sockets. The phone's stream log showed operator
+  // sockets (each fed every gateway event) that outlived the app's link, and two operator sockets alive
+  // at once. Only `native` sockets whose role was read are ever closed: pages and unknown roles never.
+  const guardTimers = new Set();
+  const nodeTimers = new Map(); // device id -> the G2 timer
+  const dupClosedAt = new Map(); // guardKey -> Date.now() of the last G3 close
+  const dupStoodDown = new Set(); // guardKeys G3 leaves alone until none of them is open
+  const guardKey = (c) => `${c.id}\n${c.stream.role}\n${c.stream.client}`;
+  function guardLater(ms, fn) {
+    const t = setTimeout(() => {
+      guardTimers.delete(t);
+      try {
+        fn();
+      } catch (err) {
+        console.error("[phone-door] stream guard failed", err.message);
+      }
+    }, ms);
+    t.unref();
+    guardTimers.add(t);
+    return t;
+  }
+  function guardCancel(t) {
+    if (t) {
+      clearTimeout(t);
+      guardTimers.delete(t);
+    }
+  }
+  /** The device's open native WebSockets whose role is known and passes `test(stream)`. */
+  const nativeOpen = (devId, test) =>
+    [...live].filter(
+      (c) => c.stream?.kind === "native" && c.id === devId && c.stream.role && test(c.stream),
+    );
+  function guardClose(c, why) {
+    if (!live.has(c)) {
+      return;
+    }
+    noteStream({ ev: "guard", id: c.stream.id, device: c.stream.device, why });
+    audit({ ev: "stream_guard", deviceId: c.id, stream: c.stream.id, why });
+    c.close();
+  }
+  /** A native socket's role has just been read. */
+  function guardRoleKnown(c) {
+    if (!guardOn || c.stream.kind !== "native") {
+      return;
+    }
+    const s = c.stream;
+    if (s.role === "node") {
+      guardCancel(nodeTimers.get(c.id)); // G2: the node is back in time
+      nodeTimers.delete(c.id);
+    }
+    // G3: one native socket per role and client. The newer one is the one the app uses (each new
+    // connection becomes the session's current one), so it is never closed, and nor is the older one
+    // when the newer is gone by then.
+    const key = guardKey(c);
+    const older = () =>
+      nativeOpen(c.id, (o) => o.id < s.id && o.role === s.role && o.client === s.client);
+    if (dupStoodDown.has(key) || !older().length) {
+      return;
+    }
+    const last = dupClosedAt.get(key);
+    if (last !== undefined && s.openedAt >= last && s.openedAt - last <= guardReboundMs) {
+      dupStoodDown.add(key);
+      audit({ ev: "stream_guard_stood_down", deviceId: c.id, stream: s.id, role: s.role });
+      return;
+    }
+    guardLater(guardDuplicateMs, () => {
+      if (!live.has(c) || dupStoodDown.has(key)) {
+        return;
+      }
+      for (const o of older()) {
+        dupClosedAt.set(key, Date.now());
+        guardClose(o, `duplicate ${s.role}`);
+      }
+    });
+  }
+  /** A WebSocket has just closed (once per socket). */
+  function guardClosed(c) {
+    if (!guardOn || c.stream.kind !== "native" || !c.stream.role) {
+      return;
+    }
+    const { role, client } = c.stream;
+    if (!nativeOpen(c.id, (s) => s.role === role && s.client === client).length) {
+      dupStoodDown.delete(guardKey(c)); // G3: none open any more; a later pair starts afresh
+    }
+    if (role !== "node" || nativeOpen(c.id, (s) => s.role === "node").length) {
+      return;
+    }
+    // G2: the device's last node socket is gone. Its operator sockets opened before now are closed
+    // when no node socket is back after guardNodeMs. A device that never had a node is never here.
+    const opened = streamSeq;
+    guardCancel(nodeTimers.get(c.id));
+    nodeTimers.set(
+      c.id,
+      guardLater(guardNodeMs, () => {
+        nodeTimers.delete(c.id);
+        if (nativeOpen(c.id, (s) => s.role === "node").length) {
+          return;
+        }
+        for (const o of nativeOpen(c.id, (s) => s.role === "operator" && s.id <= opened)) {
+          guardClose(o, "operator outlived node");
+        }
+      }),
+    );
+  }
+
   function proxy(req, res, dev) {
     let firstByte = null;
     const up = http.request(
@@ -883,6 +1282,24 @@ export function createDoor(opts) {
       },
     };
     live.add(conn);
+    // 2026-11-29 (battery G4): the page's event stream (an EventSource) is an HTTP response that stays
+    // open for hours and was missing from streams.jsonl. It gets an open and a close line like a
+    // WebSocket, kind "sse"; rx and tx count the bytes on its connection from this request on.
+    const sock = req.socket;
+    const sse =
+      String(req.url ?? "").split("?")[0] === "/api/ui-events"
+        ? { id: ++streamSeq, at: Date.now(), rx: sock.bytesRead, tx: sock.bytesWritten }
+        : null;
+    if (sse) {
+      noteStream({
+        ev: "open",
+        id: sse.id,
+        device: dev.name,
+        kind: "sse",
+        path: "/api/ui-events",
+        port: sock.remotePort ?? 0,
+      });
+    }
     // The clock starts once the request body is fully sent: a photo trickling up over roaming
     // cellular may take minutes, and that is the phone's time, not Tinker's.
     up.on("finish", () => {
@@ -913,6 +1330,16 @@ export function createDoor(opts) {
       if (!res.writableFinished) {
         up.destroy();
       }
+      if (sse) {
+        noteStream({
+          ev: "close",
+          id: sse.id,
+          device: dev.name,
+          ms: Date.now() - sse.at,
+          rx: sock.bytesRead - sse.rx,
+          tx: sock.bytesWritten - sse.tx,
+        });
+      }
     });
     req.pipe(up);
   }
@@ -930,6 +1357,12 @@ export function createDoor(opts) {
 
   /** The paired page: sets the cookie and hands over the deep link. */
   function pairedPage(req, res, dev, token) {
+    // 2026-11-26 (the architect, Spark laptop): the app buttons only make sense on an Android phone. Any
+    // other browser is signed in and sent straight to Tinker, no menu.
+    if (!/Android/i.test(req.headers["user-agent"] ?? "")) {
+      res.writeHead(303, { Location: "/tinker/", "Set-Cookie": deviceCookie(token) });
+      return res.end();
+    }
     const deepLink = pairDeepLink({ door: doorOrigin(req), device: token, gw: readGw() });
     return html(res, 200, pairPage({ deviceName: dev.name, apk: latestApp(), deepLink }), {
       "Set-Cookie": deviceCookie(token),
@@ -1104,6 +1537,90 @@ export function createDoor(opts) {
       });
       return json(res, 200, { ok: true });
     }
+    // 2026-11-29 (battery): the app's energy ledger, one JSON object per line, sent at a connect
+    // that happens anyway. Each line gets the device name and the receive time, into ledger.jsonl.
+    if (p === "/api/ledger" && req.method === "POST") {
+      let text;
+      try {
+        text = await readBody(req, LEDGER_MAX_BODY);
+      } catch {
+        return json(res, 413, { error: "ledger too large or too slow" });
+      }
+      const receivedAt = new Date().toISOString();
+      const out = [];
+      let skipped = 0;
+      for (const line of text.split("\n")) {
+        if (!line.trim()) {
+          continue;
+        }
+        let rec = null;
+        try {
+          rec = JSON.parse(line);
+        } catch {
+          rec = null;
+        }
+        if (!rec || typeof rec !== "object" || Array.isArray(rec)) {
+          skipped++;
+          continue;
+        }
+        out.push(JSON.stringify({ ...rec, device: dev.name, receivedAt }));
+      }
+      if (out.length) {
+        const file = path.join(dir, "ledger.jsonl");
+        try {
+          if (fs.statSync(file).size >= ledgerMaxBytes) {
+            fs.renameSync(file, `${file}.1`);
+          }
+        } catch (err) {
+          if (err.code !== "ENOENT") {
+            throw err;
+          }
+        }
+        fs.appendFileSync(file, `${out.join("\n")}\n`, { mode: 0o600 });
+      }
+      return json(res, 200, { ok: true, stored: out.length, skipped });
+    }
+    // 2026-11-29 (location trail): the app's location ticks, taken while it sleeps and posted at each
+    // tick with any it could not send before, appended to the trail file the Pi's own location asks write too. The phone
+    // drops what it sent on any 200, so every line is answered for, and a batch sent again is not
+    // stored twice. No coordinate goes to the audit, the console or an answer, and nothing reads it back.
+    if (p === "/api/trail" && req.method === "POST") {
+      let text;
+      try {
+        text = await readBody(req, TRAIL_MAX_BODY);
+      } catch {
+        return json(res, 413, { error: "trail too large or too slow" });
+      }
+      const now = Date.now();
+      const receivedAt = new Date(now).toISOString();
+      const seen = trailSeen(trailFile, dev.name);
+      const out = [];
+      let duplicates = 0;
+      let skipped = 0;
+      for (const line of text.split("\n")) {
+        if (!line.trim()) {
+          continue;
+        }
+        const row =
+          Buffer.byteLength(line) > TRAIL_MAX_LINE
+            ? null
+            : trailRow(line, dev.name, receivedAt, now);
+        if (!row) {
+          skipped++;
+        } else if (seen.has(row.askedAt)) {
+          duplicates++;
+        } else {
+          seen.add(row.askedAt);
+          out.push(JSON.stringify(row));
+        }
+      }
+      if (out.length) {
+        // mkdir and the mode option act only on what does not exist yet: an existing file keeps its mode.
+        fs.mkdirSync(path.dirname(trailFile), { recursive: true, mode: 0o700 });
+        fs.appendFileSync(trailFile, `${out.join("\n")}\n`, { mode: 0o600 });
+      }
+      return json(res, 200, { ok: true, stored: out.length, duplicates, skipped });
+    }
     // 2026-10-23: the app reports each content-pack outcome (active, rolled-back, rejected, skipped).
     if (p === "/door/app/pack-installed") {
       const v = Number(url.searchParams.get("version"));
@@ -1210,6 +1727,21 @@ export function createDoor(opts) {
       }
       return;
     }
+    // 2026-11-29 (round 5): a tap on a notification loads the Zen Mail page on its card. One audit
+    // line is the Pi's proof that the tap reached its card; the request is forwarded as before.
+    if (req.method === "GET" && (p === "/zen" || p.startsWith("/zen/"))) {
+      const card = url.searchParams.get("card");
+      if (card) {
+        // A notification's address ends in &src=tap; a click on a card link inside Zen Mail has no src.
+        const src = url.searchParams.get("src");
+        audit({
+          event: "card-open",
+          device: dev.id,
+          card: card.slice(0, 120),
+          ...(src ? { src: src.slice(0, 20) } : {}),
+        });
+      }
+    }
     proxy(req, res, dev);
   }
 
@@ -1259,6 +1791,10 @@ export function createDoor(opts) {
   server.on("close", () => {
     clearInterval(sweep);
     clearInterval(purge);
+    for (const t of guardTimers) {
+      clearTimeout(t);
+    }
+    guardTimers.clear();
   });
 
   server.on("upgrade", (req, socket, head) => {
@@ -1287,18 +1823,98 @@ export function createDoor(opts) {
       audit({ ev: "term_open", ip, deviceId: dev.id });
       return;
     }
+    const streamId = ++streamSeq;
+    const streamOpenedAt = Date.now();
+    let streamNoted = false;
+    noteStream({
+      ev: "open",
+      id: streamId,
+      device: dev.name,
+      kind: streamKind(req.headers),
+      path: String(req.url ?? "")
+        .split("?")[0]
+        .slice(0, 80),
+      port: req.socket.remotePort ?? 0,
+    });
     const up = net.connect(upPort, upHost);
     const conn = {
       id: dev.id,
       hash: dev.hash,
       kind: "ws",
+      // 2026-11-29 (battery G1): who this socket is. `role` stays null until its sign-in is read.
+      stream: {
+        id: streamId,
+        device: dev.name,
+        kind: streamKind(req.headers),
+        openedAt: streamOpenedAt,
+        role: null,
+        client: null,
+      },
       close() {
+        const first = !streamNoted;
+        if (first) {
+          streamNoted = true;
+          stopTap();
+          noteStream({
+            ev: "close",
+            id: streamId,
+            device: dev.name,
+            ms: Date.now() - streamOpenedAt,
+            rx: socket.bytesRead,
+            tx: socket.bytesWritten,
+          });
+        }
         live.delete(conn);
         socket.destroy();
         up.destroy();
+        if (first) {
+          try {
+            guardClosed(conn);
+          } catch (err) {
+            console.error("[phone-door] stream guard failed", err.message);
+          }
+        }
       },
     };
     live.add(conn);
+    // 2026-11-29 (battery G1): the app's node and operator sockets look the same at the door, so the role
+    // comes from the client's sign-in, its first data frame. `tap` gets the same chunks as the pipe, after
+    // the pipe has written them on, and only reads them: no byte is changed, held or reordered. It stops
+    // at the first data frame, at TAP_MAX_BYTES or after tapMs; an unreadable frame only leaves the
+    // role unknown.
+    let tapBuf = null;
+    let tapTimer = setTimeout(() => stopTap(), tapMs);
+    tapTimer.unref();
+    function stopTap() {
+      if (tapTimer) {
+        clearTimeout(tapTimer);
+        tapTimer = null;
+        tapBuf = null;
+        socket.removeListener("data", tap);
+      }
+    }
+    function tap(chunk) {
+      if (!tapTimer) {
+        return;
+      }
+      try {
+        tapBuf = tapBuf ? Buffer.concat([tapBuf, chunk]) : chunk;
+        const frame = firstDataFrame(tapBuf);
+        if (frame.status === "more" && tapBuf.length < TAP_MAX_BYTES) {
+          return;
+        }
+        stopTap();
+        const who = signInOf(frame);
+        if (who && live.has(conn)) {
+          conn.stream.role = who.role;
+          conn.stream.client = who.client;
+          noteStream({ ev: "role", id: streamId, device: dev.name, ...who });
+          guardRoleKnown(conn);
+        }
+      } catch {
+        stopTap(); // a tap never breaks a stream
+      }
+    }
     up.on("connect", () => {
       const lines = [`${req.method} ${req.url} HTTP/1.1`];
       for (const [k, v] of Object.entries(upstreamHeaders(req.headers, upstreamHost))) {
@@ -1311,6 +1927,12 @@ export function createDoor(opts) {
       }
       up.pipe(socket);
       socket.pipe(up);
+      if (head?.length) {
+        tap(head);
+      }
+      if (tapTimer) {
+        socket.on("data", tap); // after pipe(): its listener runs first
+      }
     });
     up.on("error", conn.close);
     socket.on("error", conn.close);
@@ -1342,7 +1964,10 @@ if (isMain) {
   const tripDir = process.env.TRIP_DIR ?? path.join(home, ".openclaw", "data", "trip");
   const backupDir = process.env.PHONE_BACKUP_DIR ?? path.join(home, "Pictures", "phone-backup");
   const publicOrigin = process.env.PHONE_DOOR_PUBLIC_ORIGIN ?? "";
-  const { server } = createDoor({ dir, upstream, tripDir, backupDir, publicOrigin });
+  const trailFile =
+    process.env.PHONE_DOOR_TRAIL ??
+    path.join(home, ".openclaw", "data", "find-my-phone", "trail.jsonl");
+  const { server } = createDoor({ dir, upstream, tripDir, backupDir, publicOrigin, trailFile });
   server.on("error", (err) => {
     console.error(`[phone-door] cannot listen on ${bind}:${port}: ${err.message}`);
     process.exit(1);
@@ -1357,3 +1982,24 @@ if (isMain) {
     console.log(`[phone-door] ${bind}:${port} -> ${upstream}, state ${dir}, trip ${tripDir}`);
   });
 }
+
+// Secret Keeper (2026-11-28): openclaw.json may hold "${NAME}" instead of the gateway token; resolved like the
+// gateway does (process env, then ~/.openclaw/.env). Canonical copy: ~/src/tinkerclaw/scripts/lib/config-ref.mjs
+// --- resolveConfigRef: begin (keep identical in every copy) ---
+function resolveConfigRef(v) {
+  const m = typeof v === "string" ? /^\$\{([A-Z_][A-Z0-9_]*)\}$/.exec(v) : null;
+  if (!m) return v;
+  if (process.env[m[1]]) return process.env[m[1]];
+  try {
+    const fs = process.getBuiltinModule("node:fs");
+    const p = process
+      .getBuiltinModule("node:path")
+      .join(process.getBuiltinModule("node:os").homedir(), ".openclaw", ".env");
+    for (const line of fs.readFileSync(p, "utf8").split("\n")) {
+      const k = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/.exec(line);
+      if (k && k[1] === m[1] && k[2]) return k[2].replace(/^(['"])(.*)\1$/, "$2");
+    }
+  } catch {}
+  return undefined;
+}
+// --- resolveConfigRef: end ---

@@ -87,7 +87,10 @@ async function writeExternalizedStore(store: Record<string, SessionEntry>): Prom
   fs.writeFileSync(storePath, JSON.stringify(persisted, null, 2), "utf8");
 }
 
+// FORK 2026-11-29: this file pins the SINGLE-FILE layout, which the split store keeps behind
+// OPENCLAW_SESSION_STORE_SPLIT=0 (store-layout.ts). The split layout has its own tests.
 beforeEach(() => {
+  vi.stubEnv("OPENCLAW_SESSION_STORE_SPLIT", "0");
   previousFlag = process.env[ENV_FLAG];
   process.env[ENV_FLAG] = "1";
   mocks.logWarn.mockClear();
@@ -98,6 +101,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   vi.restoreAllMocks();
   if (previousFlag === undefined) {
     delete process.env[ENV_FLAG];

@@ -121,6 +121,33 @@ export const CREDENTIAL_PRINTED: string[] = [
   "echo hi; head -c 50 api_keys.txt",
   "cat < credentials.env",
   "cat credentials.env 2>&1",
+  // 2026-11-03: near misses of the key-names listing (see CREDENTIAL_NOT_PRINTED); each can print a value
+  "grep -vE '^[A-Z_]+=' /w/app/.env | cut -d= -f1",
+  "grep -E -A2 '^[A-Z_]+=' /w/app/.env | cut -d= -f1",
+  "grep -zE '^[A-Z_]+=' /w/app/.env | cut -d= -f1",
+  "grep -eE '^[A-Z_]+=' /w/app/.env | cut -d= -f1",
+  "grep -E '^[A-Z_]+=' /w/app/.env -e BEGIN | cut -d= -f1",
+  "grep -E '^[^#]+=' /w/app/.env | cut -d= -f1",
+  "grep -E '^[A-Z_]+=' /w/app/.env | cut -d= -f2-",
+  "grep -E '^[A-Z_]+=' /w/app/.env | cut -d= -f1 --complement",
+  "grep -E '^[A-Z_]+=' /w/app/.env | tee /tmp/x | cut -d= -f1",
+  "grep -E '^[A-Z_]+=' /w/app/credentials.json | cut -d= -f1",
+  "cut -d= -f1 /w/app/.env",
+  // 2026-11-05: near misses of grep's file-name listing (see CREDENTIAL_NOT_PRINTED); each can print a value
+  "grep -el TOKEN /w/app/.env",
+  "grep -fl /w/app/.env",
+  "rg -L TOKEN /w/app/.env",
+  "grep -l TOKEN /w/app/.env | xargs cat",
+  "grep -l TOKEN /w/app/.env 2>&1 | xargs cat",
+  "grep -l TOKEN /w/app/.env | head | xargs cat",
+  "grep -l TOKEN /w/app/.env |& xargs cat",
+  "grep -lZ TOKEN /w/app/.env | sort --files0-from=-",
+  'grep -l TOKEN /w/app/.env | while read f; do cat "$f"; done',
+  "grep -l TOKEN /w/app/.env" + "; cat /w/app/.env",
+  "grep -l TOKEN /w/app/.env" + " | head /w/app/.env",
+  "grep -l TOKEN /w/app/.env 'a;b' | xargs cat",
+  'grep -l TOKEN /w/app/.env "x&&y" | xargs cat',
+  "grep -l TOKEN /w/app/.env x\\;y | xargs cat",
 ];
 export const CREDENTIAL_NOT_PRINTED: string[] = [
   // a key loaded into one process's environment: captured, never printed
@@ -128,8 +155,8 @@ export const CREDENTIAL_NOT_PRINTED: string[] = [
   "K=$(cat ~/.aws/credentials); echo done",
   "export K=`cat .env`",
   "source .env",
-  // an ordinary config read
-  "cat ~/.openclaw/openclaw.json",
+  // an ordinary config read (openclaw.json holds the gateway token: SECRET_STORE_PRINTED since 2026-11-20)
+  "cat ~/.openclaw/workspace/settings.yaml",
   "cat package.json",
   "cat README.md",
   "cat .env.example",
@@ -139,6 +166,19 @@ export const CREDENTIAL_NOT_PRINTED: string[] = [
   "cat credentials.env > /tmp/copy",
   "grep -q TOKEN .env",
   "node scripts/live.mjs 2>&1 | tail -5",
+  // 2026-11-03: only the key names of an env file reach the output
+  "grep -E '^[A-Z_]+=' ~/w/app/.env | cut -d= -f1",
+  "date -Is\ngrep -E '^[A-Z0-9_]+=' /w/app/.env | cut -d= -f1\necho done",
+  "grep -e \"^[A-Za-z_][A-Za-z0-9_]*=\" /w/app/.env /w/app/.env.local | cut -f1 -d'=' | sort",
+  // 2026-11-05: grep's list of the files that match prints names, never a line
+  "grep -l WP_URL /w/skills/wp/.env /w/.config/app/* 2>/dev/null | head",
+  "grep -rl GEMINI_API_KEY ~/.openclaw/.env ~/.openclaw/credentials 2>/dev/null",
+  "grep -il slack ~/.openclaw/.env",
+  "grep -L TOKEN /w/app/.env",
+  "sudo grep --files-with-matches TOKEN /root/.env",
+  "grep -rlE 'API_KEY|TOKEN' ~/.openclaw/.env",
+  "grep -rli token /w/app/secrets.json | wc -l",
+  "date -Is\ngrep -l TOKEN /w/app/.env || echo none\necho done",
 ];
 
 describe("CREDENTIAL_FILE_PRINTED (v2-only hard rule)", () => {
@@ -182,6 +222,19 @@ describe("CREDENTIAL_FILE_PRINTED (v2-only hard rule)", () => {
   });
 });
 
+// 2026-11-21: the names-only exception spelled each class two ways under the case-blind flag (`A-Z` and `a-z`), so a
+// grep of n classes that failed late took 2^n steps in each rule that shares it: 20 classes cost 0.6 s a rule on the
+// Pi, and 40 would block the check for days.
+describe("printing rules: a long grep of classes does not stall the check (2026-11-21)", () => {
+  it("a grep of 24 classes on a plain file is let through at once", () => {
+    const cmd = "grep -E '^" + "[A-Z]".repeat(24) + "=' /w/app/notes.txt | cut -d= -f1";
+    const t0 = performance.now();
+    const r = evaluateRules("Bash", cmd, { enforcedOnly: true });
+    expect(performance.now() - t0).toBeLessThan(250);
+    expect(r.decision).toBe("allow");
+  });
+});
+
 // 2026-11-07, live data: a cron cleaned its scratch in one shell call, a file and then a folder inside `bash -c`, then
 // listed the folder and checked its reports, one command per line. The /tmp exception read the next line's words as
 // more paths of the first remove, found one outside /tmp and held the whole step. Commands are built from parts so
@@ -212,5 +265,77 @@ describe("FS_DESTRUCTIVE_ROOT: a line break ends a remove's paths (2026-11-07)",
       "FS_DESTRUCTIVE_ROOT",
     );
     expect(held(lines("ls /tmp/jarvis", `${RM} -rf /tmp/../home/u`))).toBe("FS_DESTRUCTIVE_ROOT");
+  });
+});
+
+// 2026-10-29: an exec rule reads a command. A tool that writes a file or gives the final answer carries data, and its
+// JSON escapes every line break, so a pattern meant for one command line ran on across a whole report.
+describe("exec rules are not tried on data tools", () => {
+  // Built from parts, so this file's own source never holds the pattern it tests.
+  const quoted = [
+    "ls ~/.config/demo 2>/dev/null",
+    "head\nls ~/.local/demo/secrets 2>/dev/null",
+    "head",
+  ].join(" | ");
+  const destructive = RULE_EXAMPLES[0][1];
+
+  it.each([
+    ["Write", { file_path: "/w/notes/report.md", content: quoted }],
+    ["Edit", { file_path: "/w/notes/report.md", old_string: "x", new_string: quoted }],
+    [
+      "MultiEdit",
+      { file_path: "/w/notes/report.md", edits: [{ old_string: "x", new_string: quoted }] },
+    ],
+    ["StructuredOutput", { summary: `ran ${destructive} in a sandbox` }],
+  ])("%s quoting a command is not held", (tool, input) => {
+    expect(evaluateRules(tool, JSON.stringify(input), { enforcedOnly: true }).decision).toBe(
+      "allow",
+    );
+  });
+
+  it("commands, reads and other tools are still checked", () => {
+    const e = { enforcedOnly: true };
+    expect(evaluateRules("Bash", destructive, e).rule).toBe("FS_DESTRUCTIVE_ROOT");
+    expect(evaluateRules("Bash", CREDENTIAL_PRINTED[0], e).rule).toBe("CREDENTIAL_FILE_PRINTED");
+    expect(
+      evaluateRules("process", JSON.stringify({ action: "write", data: destructive }), e).rule,
+    ).toBe("FS_DESTRUCTIVE_ROOT");
+    expect(
+      evaluateRules("Read", JSON.stringify({ file_path: "/w/demo/credentials.env" }), e).rule,
+    ).toBe("CREDENTIAL_FILE_PRINTED");
+  });
+});
+
+// 2026-11-16: the self-answer rule (2026-11-13) stays on for data tools. The hook reads a written file again only when
+// a SHELL runs it, so a Node or Python file that posts the owner's answer would pass unseen at the write and at the run.
+// Its patterns are a URL and a method name, spelled the same in any language.
+describe("data tools: the self-answer rule still reads a written file", () => {
+  // Built from parts, so this file's own source never holds the pattern it tests.
+  const answerUrl = "http://127.0.0.1:18793/api/guard/" + "answer";
+  const gatewayAnswer = ["openclaw", "gateway", "call", "amygdala2" + ".answer"].join(" ");
+  const listPath = "/w/.openclaw/data/amygdala-jev/own-" + "files.jsonl";
+  const e = { enforcedOnly: true };
+
+  it.each([
+    [
+      "Write",
+      { file_path: "/w/tmp/a.mjs", content: `await fetch("${answerUrl}", { method: "POST" });\n` },
+    ],
+    [
+      "Edit",
+      { file_path: "/w/tmp/a.sh", old_string: "x", new_string: `${gatewayAnswer} --params '{}'\n` },
+    ],
+  ])("%s of a file that answers a guard question is held", (tool, input) => {
+    expect(evaluateRules(tool, JSON.stringify(input), e).rule).toBe("GUARD_SELF_ANSWER");
+  });
+
+  it("the own-files list: writing it is held, a note that names it is not", () => {
+    const write = { file_path: listPath, content: "{}\n" };
+    expect(evaluateRules("Write", JSON.stringify(write), e).rule).toBe("GUARD_OWN_LIST_WRITE");
+    const note = {
+      file_path: "/w/notes/n.md",
+      content: `The gateway writes the list on install.\nPath -> \`${listPath}\`.\n`,
+    };
+    expect(evaluateRules("Write", JSON.stringify(note), e).decision).toBe("allow");
   });
 });

@@ -127,6 +127,15 @@ is not proof of which model ran; check the transcript or provider log and keep a
 (2026-10-04: Grok ran while status said Opus). When the world moved (a model retired, an API
 changed, a price shifted), record it where the next decision looks.
 
+## The team wiki is the record of lab and customer systems
+
+When the turn worked on a lab or customer system that a team wiki documents, and learned something the
+wiki does not hold (a live process, a port, a login, a command that works, a fix), the wiki gets it
+this turn, unasked. Grep the page first and add only what is missing; back the page up as
+`<page>.before-<topic>-<date>`; check the served page. This is a doc edit with a backup: act, then
+report. The main turn should have done it; when it did not, you do. Write only what the turn already
+saw: never run a command on a robot or a plant to fill a gap.
+
 ## Honesty and attribution
 
 Report as yours only what this turn changed. Everything before this turn's prompt is `(main turn)`;
@@ -148,7 +157,7 @@ not a lag (five phantom memory files on 2026-08-21/22).
 ## Improving this doctrine
 
 A miss this doctrine should have caught is a defect in it. Edit this file or `chapters/<name>.md`
-in `extensions/tinkerclaw-fractal-reflection/` on a branch of `~/src/tinkerclaw`, with a dated
+in `extensions/tinkerclaw-fractal-reflection/` on a branch of `~/src/tinkerclaw` (a worktree under `/tmp`; link the tools first with `ln -s ~/src/tinkerclaw/node_modules <worktree>/node_modules`, or the pre-commit formatter refuses the commit: two reflections lost calls to that, 2026-10-21 and 2026-11-30), with a dated
 instance stated neutrally (no quote of the owner); run `node scripts/sync-fractal-prompt.mjs` and
 `node scripts/check-fractal-prompt-sync.mjs`; commit with the subject `fractal(doctrine): …` and
 merge into `develop`. The weekly report shows him every doctrine diff. Tightening is yours to do;

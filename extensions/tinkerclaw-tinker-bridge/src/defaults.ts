@@ -256,6 +256,13 @@ export const DEFAULT_MODELS = [
     maxOutputTokens: 64_000,
   },
   {
+    id: "claude-haiku-5-5",
+    name: "Claude Haiku 5.5",
+    reasoning: true,
+    contextWindow: 1_000_000,
+    maxOutputTokens: 128_000,
+  },
+  {
     id: "claude-haiku-4-5",
     name: "Claude Haiku 4.5",
     reasoning: false,
@@ -267,7 +274,7 @@ export const DEFAULT_MODELS = [
 export const MODEL_ALIASES: Record<string, string> = {
   opus: "claude-opus-5-5",
   sonnet: "claude-sonnet-5-5",
-  haiku: "claude-haiku-4-5",
+  haiku: "claude-haiku-5-5",
 };
 
 /** Output-token ceiling for a model id (resolves aliases). Falls back to a

@@ -27,8 +27,14 @@ node scripts/hive-door/setup.mjs --owner-id alice --owner-name Alice --title MyA
 
 Creates the owner (an admin) and their first token (private file, not printed), seeds seat names, and installs `hive-door.service` on Linux. People open the door's address (`http://<machine>:18795/tinker/`), never the gateway's. Keep the gateway on loopback. `DOOR_BIND` serves the door on a LAN address; the default is loopback, for use behind your own proxy or tunnel.
 
+## Tokens per person (admins)
+
+The Graphs section of the 🎯 HUD's Pulse tab opens with a time graph of the model tokens the other people used: one coloured line per person showing their running total of the week, with the same zoom, pan and hover as the other Pulse graphs. The total starts again every Monday at 07:00 on the viewer's own clock (the page sends its time zone, so a server set to UTC does not move the reset), and the chart opens on the last two weeks. The admin looking is left out, and every active person has a line, also with no calls yet. A count is input + output + cache write + cache read, read from the gateway's LLM ledger (`~/.openclaw/forensic/llm-ledger.sqlite`). A call belongs to the person whose seat sent it, else to the owner of its chat (a subagent goes through the chat that spawned it). Chats from before multi-user mode and background work (titles, reflections, crons) belong to nobody and are not shown. The data comes from `GET /tinker/door/api/usage?tz=<zone>`, admins only. Another host of the same owner can fetch the same report with `node scripts/hive-door/usage.mjs report --tz <zone>` (it reads the door's files and writes nothing).
+
+An agent with no door (one person's own) draws the same chart with its owner's own line: his tokens summed from that agent's ledger, on the same axis as everyone, next to the people of the hosts listed in `~/.openclaw/data/usage-peers.json`. `scripts/own-usage.mjs` builds that report and its header shows the file's shape; `--viewer <id>` in a peer's command leaves the owner's row on that host out. It counts what passes through the gateway: a model run started straight from a shell is not in the ledger.
+
 ## Day to day
 
 From the page: the USERS panel (admins). From a terminal: `node scripts/hive-door/door-tokens.mjs list | add <id> <Name> [--admin] | rotate|revoke|delete <id> | admin <id> on|off | seed-seats`.
-Updates: `bash scripts/self-update.sh` pulls the published branch, builds beside the live tree, swaps when idle, and restarts this door onto the new code.
+Updates: `bash scripts/self-update.sh` pulls the published branch, keeps this machine's own commits and edits on top (it stops, changing nothing, if they clash), builds beside the live tree, swaps when idle, and restarts this door onto the new code.
 Tests: `node --test scripts/hive-door/*.test.mjs`.

@@ -1,0 +1,191 @@
+#!/usr/bin/env python3
+"""minion-offload: the `offload` command line, run as a `minion run --sync .` job on the minion network.
+
+    minion-offload [--name N] [--class private|code] [--where auto|pi|HOST] [--tier P1|P2|P3] -- CMD...
+
+Run it from the job's folder, as `offload`. The folder travels (git mode inside a checkout: tracked
+files and new files that are not ignored; elsewhere every file except .git, node_modules, __pycache__
+and .venv), CMD runs there on a minion, and the files CMD created or changed come back into the folder.
+A file that changed here while the job ran is kept, as offload's `rsync --update` kept it.
+
+--where auto (default) lets the hub choose; --where pi runs on this machine's own minion (named by
+MINION_LOCAL_NAME, default "pi"); any other name pins that minion. --class code may also use a code
+machine (the hub's class guard decides). --tier is accepted and ignored.
+Exit code: CMD's own; 124 timeout, 125 lost on every machine, 126 cancelled. When the hub does not
+answer, or this checkout has no apps/minion, CMD runs here at nice 19, as offload did when no other host was free.
+
+What offload did that this does not: see apps/minion/README.md, "Using it from the Pi".
+"""
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+MINION_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "apps", "minion")
+sys.path.insert(0, MINION_DIR)
+
+try:
+    import hubclient  # noqa: E402
+    import minionctl  # noqa: E402
+    from hubclient import HubError  # noqa: E402
+except ModuleNotFoundError as e:
+    if e.name not in ("hubclient", "minionctl"):
+        raise
+    hubclient = minionctl = None    # a checkout without apps/minion: every command runs here
+
+EXCLUDE = [".git", "node_modules", "__pycache__", ".venv"]
+OUT = ".offload-out"
+
+# Runs on the minion (Python 3.6+): note every file, run CMD, put what it created or changed into
+# .offload-out/ (hard links), exit with CMD's code.
+WRAP = r"""
+import os, shutil, subprocess, sys
+SKIP = {".offload-out", ".minion-cache", ".tool"}
+def snap():
+    out = {}
+    for dp, dns, fns in os.walk("."):
+        if dp == ".":
+            dns[:] = [d for d in dns if d not in SKIP]
+        for n in fns + [d for d in dns if os.path.islink(os.path.join(dp, d))]:
+            p = os.path.normpath(os.path.join(dp, n))
+            try:
+                st = os.lstat(p)
+            except OSError:
+                continue
+            out[p] = (st.st_size, st.st_mtime_ns, st.st_mode)
+    return out
+before = snap()
+try:
+    rc = subprocess.call(sys.argv[1:])
+except OSError as e:
+    print("[offload] cannot run %s: %s" % (sys.argv[1], e), flush=True)
+    rc = 127
+after = snap()
+changed = sorted(p for p, v in after.items() if before.get(p) != v)
+for p in changed:
+    dst = os.path.join(".offload-out", p)
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    if os.path.islink(p):
+        os.symlink(os.readlink(p), dst)
+    else:
+        try:
+            os.link(p, dst)
+        except OSError:
+            shutil.copy2(p, dst)
+print("[offload] %d file(s) created or changed" % len(changed), flush=True)
+sys.exit(rc)
+"""
+
+
+def say(msg):
+    print("[minion-offload] " + msg, file=sys.stderr, flush=True)
+
+
+def parse(argv):
+    if "--" not in argv:
+        raise SystemExit("usage: minion-offload [--name N] [--class private|code] [--where auto|pi|HOST] -- CMD...")
+    i = argv.index("--")
+    p = argparse.ArgumentParser(prog="minion-offload")
+    p.add_argument("--name")
+    p.add_argument("--class", dest="cls", choices=("private", "code"), default="private")
+    p.add_argument("--where", default="auto")
+    p.add_argument("--tier", help=argparse.SUPPRESS)
+    a = p.parse_args(argv[:i])
+    cmd = argv[i + 1:]
+    if len(cmd) > 2 and cmd[0] == "env" and cmd[1].startswith("PATH="):
+        cmd = cmd[2:]   # this machine's PATH would hide the minion's own tools
+    if not cmd:
+        raise SystemExit("minion-offload: give the command after --")
+    return a, cmd
+
+
+def in_checkout(folder):
+    r = subprocess.run(["git", "-C", folder, "rev-parse", "--is-inside-work-tree"], stdout=subprocess.PIPE,
+                       stderr=subprocess.DEVNULL)
+    return r.returncode == 0 and r.stdout.strip() == b"true"
+
+
+def spec_for(a, cmd, cwd, out_dir):
+    spec = {"name": a.name or "offload %s" % os.path.basename(cmd[0]),
+            "argv": ["python3", "-c", WRAP] + cmd,
+            "inputs": [{"dir": cwd, "pack": "git" if in_checkout(cwd) else "all",
+                        "exclude": EXCLUDE + [os.path.basename(out_dir)], "dest": "."}],
+            "outputs": [OUT + "/**"], "out_dir": out_dir, "class": a.cls, "cores": 2,
+            "labels": {"owner": "minion-offload", "kind": "run"}}
+    if a.where == "pi":
+        spec["hosts"] = {"pin": os.environ.get("MINION_LOCAL_NAME", "pi"), "local_after_s": 0}
+    elif a.where != "auto":
+        spec["hosts"] = {"pin": a.where}
+    return spec
+
+
+def bring_back(out_dir, cwd, since):
+    """Move the returned files into cwd; a file changed here after `since` is kept. Returns counts."""
+    src_root = os.path.join(out_dir, OUT)
+    moved = kept = 0
+    for dp, dns, fns in os.walk(src_root):
+        for n in fns + [d for d in dns if os.path.islink(os.path.join(dp, d))]:
+            src = os.path.join(dp, n)
+            rel = os.path.relpath(src, src_root)
+            dst = os.path.join(cwd, rel)
+            if os.path.lexists(dst) and not os.path.islink(dst) and os.lstat(dst).st_mtime > since:
+                say("kept %s: it changed here while the job ran" % rel)
+                kept += 1
+                continue
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            if os.path.islink(src) or os.path.islink(dst):
+                if os.path.lexists(dst):
+                    os.unlink(dst)
+            os.replace(src, dst)
+            moved += 1
+    return moved, kept
+
+
+def run_here(cmd, why):
+    say("%s; running here at nice 19" % why)
+    try:
+        return subprocess.call(["nice", "-n", "19"] + cmd)
+    except OSError as e:
+        say("cannot run %s: %s" % (cmd[0], e))
+        return 127
+
+
+def main(argv):
+    a, cmd = parse(argv)
+    cwd = os.getcwd()
+    if os.path.realpath(cwd) in ("/", os.path.realpath(os.path.expanduser("~"))):
+        return run_here(cmd, "refusing to send / or ~ to another machine; cd into the job's folder")
+    if hubclient is None:
+        return run_here(cmd, "this checkout has no apps/minion")
+    try:
+        hubclient.status()
+    except HubError as e:
+        return run_here(cmd, "the hub does not answer (%s)" % e)
+    out_dir = tempfile.mkdtemp(prefix=".minion-offload-", dir=cwd)
+    try:
+        since = time.time()
+        job_id = hubclient.submit(spec_for(a, cmd, cwd, out_dir))
+        say("%s: %s" % (job_id, " ".join(cmd)[:120]))
+        try:
+            job = minionctl.follow(job_id)
+        except KeyboardInterrupt:
+            say("interrupted: cancelling %s" % job_id)
+            try:
+                hubclient.cancel(job_id)
+            except HubError:
+                pass
+            return 130
+        minionctl._end_note(job)
+        moved, kept = bring_back(out_dir, cwd, since)
+        if moved or kept:
+            say("%d file(s) back from %s%s" % (moved, job.get("host"), ", %d kept as they are here" % kept if kept else ""))
+        return minionctl.exit_code_for(job)
+    finally:
+        shutil.rmtree(out_dir, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

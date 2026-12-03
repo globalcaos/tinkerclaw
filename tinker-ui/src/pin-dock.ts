@@ -111,7 +111,12 @@ function injectStyles(): void {
     "#pin-dock .pd-unpin:hover{background:rgba(0,0,0,.6)}" +
     "#pin-dock .pd-grip{height:10px;cursor:ns-resize;display:flex;align-items:center;justify-content:center;touch-action:none}" +
     "#pin-dock .pd-grip::before{content:'';width:48px;height:4px;border-radius:2px;background:#8a6a45;opacity:.7}" +
-    "#pin-dock .pd-grip:hover::before{opacity:1}";
+    "#pin-dock .pd-grip:hover::before{opacity:1}" +
+    // FORK 2026-12-01 (owner, on the phone): a touch screen has no hover, so the pin stays faintly visible on every
+    // answer, and the grip is big enough for a finger.
+    "@media (hover:none){.msg-pin-btn{opacity:.4}" +
+    "#pin-dock .pd-grip{height:26px}" +
+    "#pin-dock .pd-grip::before{width:72px;height:6px;opacity:.85}}";
   document.head.appendChild(st);
 }
 
@@ -141,6 +146,12 @@ function render(key: string): void {
   const grip = dock.querySelector(".pd-grip") as HTMLElement;
   grip.addEventListener("pointerdown", (ev) => {
     ev.preventDefault();
+    // A finger that leaves the grip keeps resizing (the phone otherwise sends the moves elsewhere).
+    try {
+      grip.setPointerCapture(ev.pointerId);
+    } catch {
+      /* an old browser: the window listeners below still follow */
+    }
     const y0 = ev.clientY;
     const h0 = body.getBoundingClientRect().height;
     const max = Math.round(window.innerHeight * 0.85);
@@ -150,6 +161,7 @@ function render(key: string): void {
     const up = () => {
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
+      window.removeEventListener("pointercancel", up);
       const m = readPins();
       if (m[key]) {
         m[key].height = parseInt(body.style.height, 10) || DEFAULT_HEIGHT;
@@ -158,6 +170,7 @@ function render(key: string): void {
     };
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", up);
+    window.addEventListener("pointercancel", up);
   });
 }
 
@@ -178,8 +191,28 @@ export function unpin(key: string): void {
   render(key);
 }
 
+/** Give an answer its pin button (once). */
+function addPinButton(bubble: Element): void {
+  if (bubble.querySelector(":scope > .msg-pin-btn")) {
+    return;
+  }
+  const btn = document.createElement("button");
+  btn.className = "msg-pin-btn";
+  btn.type = "button";
+  btn.title = "Pin this answer to the top of the chat";
+  btn.innerHTML = PIN_SVG;
+  bubble.appendChild(btn);
+}
+
+let chatEl: HTMLElement | null = null;
+/** A touch screen (no hover): every answer carries its pin, not only the one under a mouse. */
+const touchOnly = () => typeof matchMedia === "function" && matchMedia("(hover: none)").matches;
+
 /** Call after every chat repaint: swaps the dock when the active tab changed, else no-op. */
 export function syncPinDock(): void {
+  if (chatEl && touchOnly()) {
+    chatEl.querySelectorAll(".msg.assistant:not(.msg-thinking)").forEach(addPinButton);
+  }
   const key = getKey();
   if (key !== shownKey) {
     render(key);
@@ -192,6 +225,7 @@ export function wirePinDock(messages: HTMLElement, sessionKey: () => string): vo
     return;
   }
   getKey = sessionKey;
+  chatEl = messages;
   injectStyles();
   dock = document.createElement("div");
   dock.id = "pin-dock";
@@ -200,15 +234,10 @@ export function wirePinDock(messages: HTMLElement, sessionKey: () => string): vo
 
   messages.addEventListener("mouseover", (ev) => {
     const bubble = (ev.target as Element | null)?.closest?.(".msg.assistant:not(.msg-thinking)");
-    if (!bubble || !messages.contains(bubble) || bubble.querySelector(":scope > .msg-pin-btn")) {
+    if (!bubble || !messages.contains(bubble)) {
       return;
     }
-    const btn = document.createElement("button");
-    btn.className = "msg-pin-btn";
-    btn.type = "button";
-    btn.title = "Pin this answer to the top of the chat";
-    btn.innerHTML = PIN_SVG;
-    bubble.appendChild(btn);
+    addPinButton(bubble);
   });
   messages.addEventListener("click", (ev) => {
     const btn = (ev.target as Element | null)?.closest?.(".msg-pin-btn");
@@ -233,6 +262,7 @@ export function wirePinDock(messages: HTMLElement, sessionKey: () => string): vo
 /** Test-only: forget the module state. */
 export function __resetPinDockForTest(): void {
   dock = null;
+  chatEl = null;
   shownKey = null;
   getKey = () => "";
 }

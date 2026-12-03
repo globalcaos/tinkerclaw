@@ -9,6 +9,8 @@
 //   • one point per day = that day's LAST reading (gauges; averaging would lie)
 //   • no legend — lines identified via the hover tooltip
 //   • header = icon + permanent name; click to collapse; pointer-drag to reorder (persisted)
+//   • header health marker (2026-11-21): a line that stopped says so ("⚠ no data
+//     since 19 Sep: <poller's reason>"); a line ended on purpose says "ended <date>"
 //   • optional linked X axis: all charts share the longest series' window; zoom/pan one, all follow
 //   • horizontal (secondary) wheel or Ctrl/⌘+wheel zooms the time window (plain
 //     vertical wheel scrolls the page); drag pans;
@@ -24,7 +26,27 @@ export type GSeries = {
   cumulative?: boolean;
   axis?: "left" | "right";
 };
-export type GGroup = { key: string; title: string; series: GSeries[]; accent?: string };
+export type GGroup = {
+  key: string;
+  title: string;
+  series: GSeries[];
+  accent?: string;
+  /** Shown above the others until the user drags the charts into an order of their own. */
+  first?: boolean;
+  /** The first view shows only the last N days; zooming out still reaches the whole series. */
+  spanDays?: number;
+  /** Header marker for lines that stopped or were ended (see healthMarker). */
+  marker?: GMarker;
+};
+
+/** Per-line health as served by pulsepanel.list `health` (store/health.ts in the pulse panel). */
+export type SeriesHealth = {
+  state: "ok" | "stale" | "ended" | "unwatched";
+  newestTs: number | null;
+  retiredAt: number | null;
+  reason: string | null;
+};
+export type GMarker = { kind: "stale" | "ended"; text: string; title: string };
 
 const PALETTE = [
   "#8ECAE6",
@@ -61,6 +83,8 @@ const ICONS: Record<string, string> = {
   inbound: "🔗",
   // tinkerclaw UI favicon (the app's own brand mark) for the Website graph.
   website: `<img src="${ASSET_BASE}favicon.png" width="14" height="14" style="vertical-align:-2px;border-radius:3px"/>`,
+  // FORK 2026-11-18 — model tokens per person (panels/token-users.ts).
+  tokens: "🧮",
   npm: "📦",
   // Real YouTube logomark (red rounded rect + white play triangle), sized to the icon slot.
   youtube:
@@ -246,6 +270,8 @@ function yTicks(min: number, max: number, n = 4): number[] {
   return out;
 }
 function fmtNum(v: number): string {
+  // Token counts reach billions (2026-11-18); without this a day of 5 B read "5000M".
+  if (Math.abs(v) >= 1e9) return (v / 1e9).toFixed(1).replace(/\.0$/, "") + "B";
   if (Math.abs(v) >= 1e6) return (v / 1e6).toFixed(1).replace(/\.0$/, "") + "M";
   if (Math.abs(v) >= 1e3) return (v / 1e3).toFixed(1).replace(/\.0$/, "") + "k";
   return Number.isInteger(v) ? String(v) : v.toFixed(1);
@@ -455,9 +481,16 @@ function domainOf(
   return { lo: ticks[0], hi: ticks[ticks.length - 1], ticks };
 }
 
+/** What a chart shows before any zoom: its whole series, or the last `spanDays` of it. */
+function firstView(g: GGroup): { t0: number; t1: number } {
+  const full = fullRange(g);
+  if (!g.spanDays) return full;
+  return { t0: Math.max(full.t0, full.t1 - g.spanDays * DAY), t1: full.t1 };
+}
+
 function viewOf(g: GGroup): { t0: number; t1: number } {
   if (loadLinkX()) return VIEW.get(g.key) ?? longestRange();
-  return VIEW.get(g.key) ?? fullRange(g);
+  return VIEW.get(g.key) ?? firstView(g);
 }
 
 function renderSvg(g: GGroup): string {
@@ -513,12 +546,82 @@ function renderSvg(g: GGroup): string {
   return svg;
 }
 
+const REASON_SHORT = 60;
+
+function dayLabel(ts: number, now: number): string {
+  const d = new Date(ts);
+  const y = d.getFullYear() === new Date(now).getFullYear() ? "" : ` ${d.getFullYear()}`;
+  return `${d.getDate()} ${MON[d.getMonth()]}${y}`;
+}
+
+function shortReason(r: string | null): string {
+  if (!r) {
+    return "";
+  }
+  return `: ${r.length > REASON_SHORT ? `${r.slice(0, REASON_SHORT - 1)}…` : r}`;
+}
+
+/**
+ * FORK 2026-11-21 — the header marker for one graph. A graph whose lines have
+ * all stopped reads "⚠ no data since 19 Sep: <reason>"; when only some have,
+ * "⚠ 4 of 44 lines: no data since …". Lines ended on purpose read "ended
+ * <date>" and never warn. The full per-line list goes in the tooltip. Null when
+ * every line is fine.
+ */
+export function healthMarker(
+  lines: Array<{ label: string; health?: SeriesHealth }>,
+  now = Date.now(),
+): GMarker | null {
+  const stale = lines.filter((l) => l.health?.state === "stale");
+  const ended = lines.filter((l) => l.health?.state === "ended");
+  if (stale.length) {
+    const oldest = stale.reduce<{ label: string; health?: SeriesHealth } | null>((a, l) => {
+      const t = l.health?.newestTs ?? -Infinity;
+      return !a || t < (a.health?.newestTs ?? -Infinity) ? l : a;
+    }, null)!;
+    const since =
+      oldest.health?.newestTs == null
+        ? "no data yet"
+        : `no data since ${dayLabel(oldest.health.newestTs, now)}`;
+    const live = lines.length - ended.length;
+    const count = stale.length === live ? "" : `${stale.length} of ${live} lines: `;
+    const title = stale
+      .map((l) => {
+        const h = l.health!;
+        const when =
+          h.newestTs == null ? "no data yet" : `no data since ${dayLabel(h.newestTs, now)}`;
+        return `${l.label}: ${when}${h.reason ? `: ${h.reason}` : ""}`;
+      })
+      .join("\n");
+    return {
+      kind: "stale",
+      text: `⚠ ${count}${since}${shortReason(oldest.health?.reason ?? null)}`,
+      title,
+    };
+  }
+  if (ended.length) {
+    const last = Math.max(...ended.map((l) => l.health?.retiredAt ?? 0));
+    const title = ended
+      .map((l) => `${l.label}: ended ${dayLabel(l.health?.retiredAt ?? 0, now)}`)
+      .join("\n");
+    const text =
+      ended.length === lines.length
+        ? `ended ${dayLabel(last, now)}`
+        : `${ended.length} line${ended.length === 1 ? "" : "s"} ended`;
+    return { kind: "ended", text, title };
+  }
+  return null;
+}
+
 function chartHtml(g: GGroup): string {
   const collapsed = loadCollapsed()[g.key] ? " collapsed" : "";
+  const marker = g.marker
+    ? `<span class="pg-health pg-health-${g.marker.kind}" title="${esc(g.marker.title)}">${esc(g.marker.text)}</span>`
+    : "";
   return `
     <div class="pg-chart${collapsed}" data-group="${esc(g.key)}">
       <div class="pg-head" title="Drag to reorder · click to collapse">
-        <span class="pg-grip">⠿</span><span class="pg-icon">${icon(g.key)}</span><span class="pg-name">${esc(g.title)}</span>${g.accent ? `<span class="pg-accent">${esc(g.accent)}</span>` : ""}
+        <span class="pg-grip">⠿</span><span class="pg-icon">${icon(g.key)}</span><span class="pg-name">${esc(g.title)}</span>${g.accent ? `<span class="pg-accent">${esc(g.accent)}</span>` : ""}${marker}
       </div>
       <div class="pg-body">${renderSvg(g)}</div>
     </div>`;
@@ -532,7 +635,7 @@ export function renderPresenceGraphsHtml(groups: GGroup[]): string {
   groups = [...groups].sort((a, b) => {
     const ia = ord.indexOf(a.key),
       ib = ord.indexOf(b.key);
-    return (ia < 0 ? 999 : ia) - (ib < 0 ? 999 : ib);
+    return (ia < 0 ? (a.first ? -1 : 999) : ia) - (ib < 0 ? (b.first ? -1 : 999) : ib);
   });
   return groups.map(chartHtml).join("");
 }
@@ -728,7 +831,8 @@ export function attachPresenceGraphs(container: HTMLElement): void {
     const body = chart.querySelector(".pg-body") as HTMLElement;
     const svgEl = () => body.querySelector("svg") as SVGSVGElement;
     const limit = () => (loadLinkX() ? longestRange() : fullRange(DATA.get(key)!));
-    const win = () => VIEW.get(key) ?? limit();
+    // No zoom yet: start from what the chart shows (its first view), not from the outer limit.
+    const win = () => VIEW.get(key) ?? (loadLinkX() ? limit() : firstView(DATA.get(key)!));
     const plotFrac = (cx: number) => {
       const r = svgEl().getBoundingClientRect();
       return (cx - r.left - (ML / W) * r.width) / ((PW / W) * r.width);

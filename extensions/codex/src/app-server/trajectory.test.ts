@@ -70,6 +70,28 @@ describe("Codex trajectory recorder", () => {
     expect(fs.existsSync(path.join(tmpDir, "session.trajectory-path.json"))).toBe(true);
   });
 
+  it("masks a provider key under a field name no credential rule knows (shared secret-detector pass)", async () => {
+    const tmpDir = makeTempDir();
+    const recorder = createCodexTrajectoryRecorder({
+      cwd: tmpDir,
+      attempt: {
+        sessionFile: path.join(tmpDir, "session.jsonl"),
+        sessionId: "session-2",
+        model: { api: "responses" },
+      } as never,
+      env: {},
+    });
+    recorder?.recordEvent("tool.result", {
+      output: "found sk-ant-api03-FAKEFAKEFAKEFAKEFAKEFAKE in the file",
+      note: ["ghp", "FAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKE"].join("_"),
+    });
+    await recorder?.flush();
+    const content = fs.readFileSync(path.join(tmpDir, "session.trajectory.jsonl"), "utf8");
+    expect(content).not.toContain("FAKEFAKE");
+    expect(content).toContain("<redacted:d2-anthropic>");
+    expect(content).toContain("<redacted:d2-github-token>");
+  });
+
   it("sanitizes session ids when resolving an override directory", async () => {
     const tmpDir = makeTempDir();
     const recorder = createCodexTrajectoryRecorder({

@@ -3,7 +3,7 @@
 // the seen stamp; a chat never seen is not unread; one chat open in two tabs counts once.
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { keyMatches, unreadTabs } from "./phone-badge.mjs";
+import { awayLine, keyMatches, unreadTabs } from "./phone-badge.mjs";
 
 const state = (tabs, seen) => ({ tabs, choices: { "tab:seen": JSON.stringify(seen) } });
 
@@ -107,3 +107,20 @@ const { answersDue, spokenLine } = await import("./phone-badge.mjs");
 
   console.log("turn-end answer: ok");
 }
+
+describe("awayLine (2026-12-01)", () => {
+  const rows = [
+    { id: "1000.wav", session: "agent:main:tinker:a" },
+    { id: "2000.wav", session: "agent:main:tinker:a" },
+    { id: "2500.wav", session: "agent:main:tinker:b" },
+    { id: "3000.wav", session: "agent:main:tinker:a" },
+  ];
+  it("picks the newest line of that chat made during the turn", () => {
+    assert.equal(awayLine(rows, new Set(), "a", 1500)?.id, "3000.wav");
+  });
+  it("skips heard lines, other chats and lines from before the turn", () => {
+    assert.equal(awayLine(rows, new Set(["3000.wav"]), "a", 1500)?.id, "2000.wav");
+    assert.equal(awayLine(rows, new Set(["3000.wav", "2000.wav"]), "a", 1500), null);
+    assert.equal(awayLine(rows, new Set(), "c", 0), null);
+  });
+});

@@ -304,6 +304,7 @@
   "fork-usage-metrics",
   "fork-auth-admin",
   "fork-secret-refs",
+  "fork-secret-redact",
   "fork-gateway-broadcast",
   "fork-browser-relay",
   "fork-overseer-budget",

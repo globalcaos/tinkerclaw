@@ -3,7 +3,7 @@ schema: "kit/1.0"
 slug: "big-software-design-by-phases"
 title: "Big software design by phases — from a prompt, a paper or a short interview to a buildable plan"
 summary: "Design a large piece of software in passes the principal reviews one at a time: intake from a prompt, a paper, a document or a short interview (questions until there is enough to go on); pass 1, the architecture choices; pass 2, a visual UI page where every mock-up has its own feedback box; feedback rounds; then the build and, when something live is replaced, a shadow run and a staged cutover. Use for 'plan how to code X', 'design X', 'first pass / second pass', 'show me the UI ideas', 'replace the current implementation'."
-version: "2.0.0"
+version: "2.1.0"
 owner: "globalcaos"
 license: "MIT"
 category: "coding"
@@ -22,6 +22,8 @@ tags:
     "replace the implementation",
     "from a paper to code",
     "digital amygdala",
+    "security design",
+    "threat model",
   ]
 antiTriggers: ["one-line fix", "typo", "bug", "revise the paper"]
 testedHarnesses: ["Claude Code"]
@@ -97,12 +99,21 @@ rounds.
 When replacing something, measure what runs today, not what the code implies: whether it is enabled, whether it
 enforces, what it logs. The most important fact for the plan is often there.
 
+**Census by search, not from memory.** Every class the plan will list (stores, credentials, consumers, machines) is
+enumerated by a search from named roots (`find`, `grep`, a query), never from a hand-picked list of paths, and the
+search is saved as a script the build can run again. Look for members under other names: a backup with a changed
+extension, a compressed archive, a second copy in a restore folder. Give the scanner a planted fake to find before
+any count is believed: a scanner that crashes prints nothing, and nothing reads as clean. Measure a property through
+the component that will act in production (the library that writes the store, the user the service runs as), not
+through the tool at hand.
+
 ### 1. Pass 1: architecture choices
 
 **Tools:** read, write
 **Done when:** one short document in `plans_dir` holds the shape, a choices table (choice | why | instead of),
 the module map, the build order, the cutover, the lines not to cross, the **ship path**, and the open items split
-into "the principal decides" and "unverified". The principal has read it.
+into "the principal decides" and "unverified". For a design with a security or money boundary, the attack review
+below is folded in. The principal has read it.
 
 **The ship path is a required row, not a footnote.** Everything built here also reaches people who clone the public
 fork. Name, for the finished feature: whether a fresh clone gets it bundled on, bundled dormant or off; every key or
@@ -114,6 +125,13 @@ the planned `jev.apiKey` setting was dropped at review).
 
 Explain choices; do not restate the source. Point to its sections instead. No test plan and no fine detail in
 this pass.
+
+**A design with a security or money boundary gets an attack review before hand-over.** Give the written plan to one
+reviewer on another model with one job, to break it: as the attacker the design names, as a thief of the data, as the
+operator who must keep it running, and as a critic of the principal's time. Fold every finding in, keep the report
+next to the plan, and add a table of the findings and where each one went. Name the root of trust for provisioning: a
+safeguard that the agent builds, installs and reviews does not protect against the agent, so the plan says which steps
+are the principal's or happen outside the agent's machine.
 
 ### 2. Pass 2: the UI, as a page the principal can react to
 
@@ -225,6 +243,8 @@ states), the merge and branch state, and what is still open.
 - Every mock-up carries a feedback box; mock data is labelled as mock data.
 - The design folder is private; the server binds loopback only.
 - Links the principal should open go on their own line, as a URL and as a path.
+- A request for the whole plan at once does not remove a pass: the plan names the UI page and the feedback rounds as
+  units of its build order.
 
 ## Safety Notes
 
@@ -232,6 +252,16 @@ states), the merge and branch state, and what is still open.
 - Enforcement flips, data leaving the machine, and deletions of the old system are the principal's decisions.
 
 ## Failures Overcome
+
+- **2026-11-27, a plan to protect stored credentials:** the first pass was one solo answer with a store list written
+  from a hand-picked set of paths. A search by pattern then found four times as many credential files and about 28 GB
+  of copies under other names (renamed database backups, compressed archives, a third transcript tree). An independent
+  reviewer on another model found twelve defects in the written plan, two of them critical: the vault would have sent
+  a stored secret to any host the agent named, and the agent would have built, installed and reviewed its own
+  safeguard. One measured fact was wrong because it had been read through a different library than the one that writes
+  the data, and the first census script reported zero findings while its scanner was crashing. The plan had also
+  dropped the UI pass because the whole plan was asked for at once. Step 0 now asks for a census by search with a
+  planted fake, pass 1 for an attack review and a named root of trust, and the constraints keep every pass.
 
 - **2026-10-06, Broca retrieval v2 and every Jev feature:** designed, built, merged and deployed with no answer to
   how they reach a clone. Both Jev plugins ship `enabledByDefault: false`, nothing announces that a Jev token exists,

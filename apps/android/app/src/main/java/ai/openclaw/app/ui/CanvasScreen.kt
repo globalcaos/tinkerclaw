@@ -15,10 +15,15 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.webkit.JavaScriptReplyProxy
 import androidx.webkit.WebMessageCompat
 import androidx.webkit.WebSettingsCompat
@@ -50,6 +55,30 @@ fun CanvasScreen(
       webView.destroy()
       webViewRef[0] = null
     }
+  }
+
+  // 2026-11-29: timers are process-wide, so only the activity's start and stop may pause or resume
+  // them, as on the Tinker screen. A recomposition off screen must not wake every WebView.
+  val lifecycleOwner = LocalLifecycleOwner.current
+  val currentVisible by rememberUpdatedState(visible)
+  DisposableEffect(lifecycleOwner) {
+    val observer =
+      LifecycleEventObserver { _, event ->
+        val webView = webViewRef[0] ?: return@LifecycleEventObserver
+        when (event) {
+          Lifecycle.Event.ON_START -> {
+            webView.resumeTimers()
+            if (currentVisible) webView.onResume()
+          }
+          Lifecycle.Event.ON_STOP -> {
+            webView.onPause()
+            webView.pauseTimers()
+          }
+          else -> Unit
+        }
+      }
+    lifecycleOwner.lifecycle.addObserver(observer)
+    onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
   }
 
   AndroidView(
@@ -173,12 +202,10 @@ fun CanvasScreen(
     },
     update = { webView ->
       webView.visibility = if (visible) View.VISIBLE else View.INVISIBLE
-      if (visible) {
-        webView.resumeTimers()
+      if (visible && lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
         webView.onResume()
       } else {
         webView.onPause()
-        webView.pauseTimers()
       }
     },
   )

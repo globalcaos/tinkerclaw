@@ -1,5 +1,6 @@
 import { normalizeChatType } from "../../channels/chat-type.js";
 import { resolveConversationLabel } from "../../channels/conversation-label.js";
+import { filterInboundContext } from "../../secret-keeper/api.js";
 import { normalizeOptionalString } from "../../shared/string-coerce.js";
 import type { FinalizedMsgContext, MsgContext } from "../templating.js";
 import { normalizeInboundTextNewlines, sanitizeInboundSystemTags } from "./inbound-text.js";
@@ -40,6 +41,10 @@ export function finalizeInboundContext<T extends Record<string, unknown>>(
   opts: FinalizeInboundContextOptions = {},
 ): T & FinalizedMsgContext {
   const normalized = ctx as T & MsgContext;
+
+  // Secret Keeper ingest filter (plan 4.6, unit 2.5). DORMANT: it changes nothing unless TINKERCLAW_KEEPER_INGEST=1
+  // and /etc/keeper/recipients.txt exists. Every channel hands its inbound context through here before dispatch.
+  filterInboundContext(normalized as Record<string, unknown>);
 
   normalized.Body = sanitizeInboundSystemTags(
     normalizeInboundTextNewlines(typeof normalized.Body === "string" ? normalized.Body : ""),

@@ -94,7 +94,8 @@ function readSessionMapFile(mapPath: string): SessionMap {
 
 function loadSessionMap(homeDir: string | undefined): SessionMap {
   const map = readSessionMapFile(defaultSessionMapPath(homeDir));
-  if (Object.keys(map).length > 0) {
+  // FORK 2026-11-28: "has any key" without listing all ~25k of them on every call.
+  for (const _key in map) {
     return map;
   }
   // FORK 2026-06-20 (cc-bridge → tinker-bridge rename): read the legacy
@@ -102,6 +103,37 @@ function loadSessionMap(homeDir: string | undefined): SessionMap {
   // migration writes the new path. Resolution is by openclawSessionId, so the rekey is irrelevant.
   const home = homeDir?.trim() || process.env.HOME || os.homedir();
   return readSessionMapFile(path.join(home, ".openclaw", "cc-bridge", "session-map.json"));
+}
+
+/**
+ * FORK 2026-11-28 — the map's entries grouped by `openclawSessionId`, in the map's own order.
+ * The live map holds ~25k bindings (4.5 MB) and both readers below ran a full `Object.values` scan
+ * on every chat.history call (2 to 3 scans per call: the import, the [duprep-history] provenance
+ * line, the reset archive). Built once per parsed map: the parsed map is cached by stat above, so
+ * a new object, and with it a new index, appears only when the file changed. Each reader then
+ * folds over its own group exactly as it folded over the whole map, so the answers are unchanged.
+ */
+const SESSION_MAP_GROUPS = new WeakMap<SessionMap, Map<string, SessionMapEntry[]>>();
+
+function groupedByOpenclawSessionId(map: SessionMap): Map<string, SessionMapEntry[]> {
+  let groups = SESSION_MAP_GROUPS.get(map);
+  if (groups) {
+    return groups;
+  }
+  groups = new Map();
+  for (const entry of Object.values(map)) {
+    if (typeof entry?.openclawSessionId !== "string") {
+      continue;
+    }
+    const group = groups.get(entry.openclawSessionId);
+    if (group) {
+      group.push(entry);
+    } else {
+      groups.set(entry.openclawSessionId, [entry]);
+    }
+  }
+  SESSION_MAP_GROUPS.set(map, groups);
+  return groups;
 }
 
 /**
@@ -119,10 +151,8 @@ export function listTinkerBridgeCliSessionIdsForOpenclawSession(params: {
     return [];
   }
   const firstSeen = new Map<string, number>();
-  for (const entry of Object.values(loadSessionMap(params.homeDir))) {
-    if (typeof entry?.openclawSessionId !== "string" || entry.openclawSessionId !== target) {
-      continue;
-    }
+  for (const entry of groupedByOpenclawSessionId(loadSessionMap(params.homeDir)).get(target) ??
+    []) {
     const id = typeof entry.sessionId === "string" ? entry.sessionId.trim() : "";
     if (!id) {
       continue;
@@ -137,6 +167,46 @@ export function listTinkerBridgeCliSessionIdsForOpenclawSession(params: {
   return [...firstSeen.entries()].toSorted((a, b) => a[1] - b[1]).map(([id]) => id);
 }
 
+/**
+ * FORK 2026-11-29 (secret keeper turn 21) — the reverse question: every OpenClaw session id a
+ * claude-cli session was ever bound to. transcript-rewrite-watch.ts asks it for a rewritten
+ * `~/.claude/projects/<dir>/<id>.jsonl`. On the reference install no session-store entry carries a
+ * claude-cli binding (0 of 528, measured), so this map is the only record of which chat shows that
+ * file. Built once per parsed map, as the groups above.
+ */
+const SESSION_MAP_BY_CLI_ID = new WeakMap<SessionMap, Map<string, string[]>>();
+
+export function listOpenclawSessionIdsForTinkerBridgeCliSession(params: {
+  cliSessionId: string | undefined;
+  homeDir?: string;
+}): string[] {
+  const target = params.cliSessionId?.trim();
+  if (!target) {
+    return [];
+  }
+  const map = loadSessionMap(params.homeDir);
+  let byCliId = SESSION_MAP_BY_CLI_ID.get(map);
+  if (!byCliId) {
+    byCliId = new Map();
+    for (const entry of Object.values(map)) {
+      const cliId = typeof entry?.sessionId === "string" ? entry.sessionId.trim() : "";
+      const openclawId =
+        typeof entry?.openclawSessionId === "string" ? entry.openclawSessionId.trim() : "";
+      if (!cliId || !openclawId) {
+        continue;
+      }
+      const ids = byCliId.get(cliId);
+      if (!ids) {
+        byCliId.set(cliId, [openclawId]);
+      } else if (!ids.includes(openclawId)) {
+        ids.push(openclawId);
+      }
+    }
+    SESSION_MAP_BY_CLI_ID.set(map, byCliId);
+  }
+  return byCliId.get(target) ?? [];
+}
+
 export function resolveTinkerBridgeCliSessionIdForOpenclawSession(params: {
   openclawSessionId: string | undefined;
   homeDir?: string;
@@ -145,13 +215,10 @@ export function resolveTinkerBridgeCliSessionIdForOpenclawSession(params: {
   if (!target) {
     return undefined;
   }
-  const map = loadSessionMap(params.homeDir);
+  const group = groupedByOpenclawSessionId(loadSessionMap(params.homeDir)).get(target) ?? [];
   let bestSessionId: string | undefined;
   let bestUpdatedAt = -1;
-  for (const entry of Object.values(map)) {
-    if (typeof entry?.openclawSessionId !== "string" || entry.openclawSessionId !== target) {
-      continue;
-    }
+  for (const entry of group) {
     if (typeof entry.sessionId !== "string" || !entry.sessionId.trim()) {
       continue;
     }

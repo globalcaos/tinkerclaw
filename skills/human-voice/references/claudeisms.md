@@ -13,7 +13,7 @@ below.
 ## One deployment's numbers (measured 2026-09-25 with `scripts/selfaudit.py --days 7`)
 
 The agent's replies over the last 7 days (12,938 replies, 2.0 M words, reflection blocks excluded)
-against the owner's own English WhatsApp messages (17,229 words, agent-drafted lines removed):
+against one person's own English chat messages (17,229 words, agent-drafted lines removed):
 
 | pattern                                                       | agent, per million words    | owner, per million words                                                                  |
 | ------------------------------------------------------------- | --------------------------- | ----------------------------------------------------------------------------------------- |

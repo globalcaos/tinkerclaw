@@ -70,6 +70,7 @@ vi.mock("./prompt-loader.js", async (importOriginal) => ({
   loadPromptFile: () => "",
 }));
 
+import { setSystemdUnitAnswerForTest } from "./systemd-run.js";
 import { THALAMUS_ENV_ALLOWLIST, THALAMUS_WORKER_SLOT } from "./thalamus-worker-seam.js";
 import {
   ClaudeCodeWorker,
@@ -95,11 +96,13 @@ const RESULT = {
 };
 
 beforeEach(() => {
+  setSystemdUnitAnswerForTest(true); // the systemd start, whatever machine runs the test
   harness.spawns.length = 0;
   harness.children.length = 0;
 });
 
 afterEach(() => {
+  setSystemdUnitAnswerForTest(null);
   vi.useRealTimers();
 });
 

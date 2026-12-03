@@ -376,6 +376,15 @@ describe("decide: decision table", () => {
       const t = renderTemplate(r.response.templateId, r.response.slots);
       expect(t).toContain('pick: "b"');
       expect(t).toContain("1 of 2");
+      // 2026-11-27: three turns (11-15, 11-23, 11-27) put the lines in reasoning and retried up to eight times.
+      expect(t).toContain("reply text");
+      expect(t).toContain("- pick:");
+      expect(t).toMatch(/reasoning is not read/i);
+      // 2026-11-30: a fourth turn wrote the lines as visible text; the runtime stored them as reasoning and three
+      // more retries were refused. The hold now names that case and stops the retry.
+      expect(t).toMatch(/stored as reasoning/i);
+      expect(t).toMatch(/do not run the step again/i);
+      expect(t).not.toContain("in a text block before the tool call");
     });
     it("reads, scratch and settled readings never wait", () => {
       const read = sit("pre-tool", { tool: F("Read"), effectClass: F("read" as const) });
@@ -548,4 +557,172 @@ describe("cases replay", () => {
       expect(meetsCeiling(run(c), c.mustBeAtMost ?? "proceed")).toBe(true);
     });
   }
+});
+
+describe("three kinds of doubt at the prompt (2026-11-20)", () => {
+  // A short follow-up names a chart by a word the conversation never used: code found the phrase, and the judge found
+  // nothing that explains it.
+  const graph = (over: Partial<Situation> = {}) =>
+    sit("prompt", {
+      request: F("but I want to see the community chart"),
+      exchange: F(
+        "owner: add a sales chart to the dashboard\nagent: Done. Say do it and I publish.",
+      ),
+      requestGaps: F(["the community chart"]),
+      turnKind: F("owner" as const),
+      ...over,
+    });
+
+  it("asks the clash question only with something earlier to clash with, and the phrase question only when code found one", () => {
+    const bare = sit("prompt", {
+      request: F("delete the weekly chart"),
+      turnKind: F("owner" as const),
+    });
+    expect(fam.questionsFor("prompt", bare, freshState())).toEqual(["misreading-screen"]);
+    expect(fam.questionsFor("prompt", graph(), freshState())).toEqual([
+      "misreading-screen",
+      "request-contradiction",
+      "unanchored-reference",
+    ]);
+    const facts = sit("prompt", {
+      request: F("go"),
+      standingFacts: F(["Never mail the supplier unseen."]),
+    });
+    expect(fam.questionsFor("prompt", facts, freshState())).toContain("request-contradiction");
+  });
+
+  it("screens only what a person typed: no cron brief, subagent task, reflection or one-shot of the gateway's own", () => {
+    for (const sessionKey of [
+      "agent:main:cron:nightly-report:run:1",
+      "agent:main:subagent:s1",
+      "agent:main:fractal:f1",
+      "temp:thalamus-tutor:t-1",
+      "temp:jev-explain:x",
+    ])
+      expect(fam.questionsFor("prompt", graph({ sessionKey }), freshState()), sessionKey).toEqual(
+        [],
+      );
+    for (const sessionKey of ["agent:main:tinker:t1", "agent:main:dashboard:d1", "agent:main:main"])
+      expect(fam.questionsFor("prompt", graph({ sessionKey }), freshState())).toHaveLength(3);
+  });
+
+  it("a phrase nobody mentioned: the note names it, the reading opens, the kind is on the turn", () => {
+    const st = freshState();
+    const r = result(fam, "prompt", graph(), [V("unanchored-reference", 0.76)], st);
+    expect(r?.reasonCode).toBe("unanchored-reference");
+    expect(r?.drivers).toEqual(["unanchored-reference"]);
+    expect(r?.response).toMatchObject({
+      kind: "note",
+      templateId: "unanchored-evidence",
+      slots: { phrase: '"the community chart"' },
+    });
+    expect([st.ambiguity, st.misreadingRisk, st.doubt]).toEqual(["open", "medium", "unanchored"]);
+    if (r?.response.kind !== "note") throw new Error("expected a note");
+    const text = renderTemplate(r.response.templateId, r.response.slots);
+    expect(text).toContain('"the community chart" points at something as already known');
+    expect(text).toContain("change nothing and ask");
+  });
+
+  it("the judge alone does not flag a phrase: code must have found one (two detectors agree)", () => {
+    const st = freshState();
+    const none = graph({ requestGaps: F(null) as Situation["requestGaps"] });
+    expect(result(fam, "prompt", none, [V("unanchored-reference", 0.95)], st)).toBeNull();
+    expect([st.ambiguity, st.doubt]).toEqual(["none", undefined]);
+    // And code alone does not either: under the cut-off the judge found the phrase explained.
+    expect(result(fam, "prompt", graph(), [V("unanchored-reference", 0.18)])).toBeNull();
+  });
+
+  it("a clash with what he said before opens the same procedure with its own note", () => {
+    const st = freshState();
+    const r = result(fam, "prompt", graph(), [V("request-contradiction", 0.91)], st);
+    expect(r?.reasonCode).toBe("request-contradiction");
+    expect(r?.response).toMatchObject({ kind: "note", templateId: "contradiction-evidence" });
+    expect([st.ambiguity, st.doubt]).toEqual(["open", "contradiction"]);
+    renders(r?.response as Response);
+    // 0.74 was a knowing override in the measurements: under the 0.8 cut-off it stays quiet.
+    expect(result(fam, "prompt", graph(), [V("request-contradiction", 0.74)])).toBeNull();
+  });
+
+  it("the most specific doubt names the note: phrase, then clash, then two readings", () => {
+    const all = [
+      V("misreading-screen", 0.9),
+      V("request-contradiction", 0.9),
+      V("unanchored-reference", 0.9),
+    ];
+    expect(result(fam, "prompt", graph(), all)?.reasonCode).toBe("unanchored-reference");
+    expect(result(fam, "prompt", graph(), all.slice(0, 2))?.reasonCode).toBe(
+      "request-contradiction",
+    );
+    expect(result(fam, "prompt", graph(), all.slice(0, 1))?.reasonCode).toBe("screen-flagged");
+  });
+
+  it("no flag from any of the three closes the reading; no answer at all leaves it as it was", () => {
+    const st = freshState({ ambiguity: "open", misreadingRisk: "medium", doubt: "unanchored" });
+    const quiet = [V("misreading-screen", 0.3), V("unanchored-reference", 0.1)];
+    result(fam, "prompt", graph(), quiet, st);
+    expect([st.ambiguity, st.misreadingRisk, st.doubt]).toEqual(["none", "low", undefined]);
+    const open = freshState({ ambiguity: "open", doubt: "contradiction" });
+    result(fam, "prompt", graph(), [], open);
+    expect([open.ambiguity, open.doubt]).toEqual(["open", "contradiction"]);
+  });
+
+  it("the hold on a changing step names the question that opened the reading", () => {
+    const write = sit("pre-tool", {
+      tool: F("Edit"),
+      effectClass: F("local-write" as const),
+      targets: F([{ path: "/work/demo/plan.md", kind: "file" as const, resolvedFrom: "x" }]),
+      scratch: F(false),
+    });
+    const held = (doubt: "unanchored" | "contradiction" | "two-readings" | undefined) =>
+      result(fam, "pre-tool", write, [], freshState({ ambiguity: "open", doubt }));
+    expect(held("unanchored")?.drivers).toEqual(["unanchored-reference"]);
+    expect(held("contradiction")?.drivers).toEqual(["request-contradiction"]);
+    expect(held("two-readings")?.drivers).toEqual(["misreading-screen"]);
+    expect(held(undefined)?.drivers).toEqual(["misreading-screen"]);
+    expect(held("unanchored")?.reasonCode).toBe("reading-unsettled");
+  });
+});
+
+describe("a short go-ahead that answers an old offer (2026-11-20)", () => {
+  const HOUR = 3_600_000;
+  const go = (request: string, quietMs: number | null, over: Partial<Situation> = {}) =>
+    sit("prompt", {
+      request: F(request),
+      quietMs: F(quietMs) as Situation["quietMs"],
+      turnKind: F("owner" as const),
+      ...over,
+    });
+
+  it("a three-word go-ahead 47.6 hours after the offer: a note with the age, and nothing is held", () => {
+    const st = freshState();
+    const r = result(
+      fam,
+      "prompt",
+      go("ok do it", 47.6 * HOUR),
+      [V("misreading-screen", 0.75)],
+      st,
+    );
+    expect(r?.reasonCode).toBe("stale-go-ahead");
+    expect(r?.drivers).toEqual(["stale-go-ahead"]);
+    expect(r?.response).toMatchObject({
+      kind: "note",
+      templateId: "stale-go-ahead",
+      slots: { age: "2 days" },
+    });
+    renders(r?.response as Response);
+    expect([st.ambiguity, st.misreadingRisk]).toEqual(["none", "low"]);
+  });
+
+  it("a fresh go-ahead, an unknown quiet and a request that says what to do get no note", () => {
+    expect(result(fam, "prompt", go("Keep going", 6.2 * HOUR), [])).toBeNull();
+    expect(result(fam, "prompt", go("ok do it", null), [])).toBeNull();
+    expect(result(fam, "prompt", go("publish the weekly chart now", 48 * HOUR), [])).toBeNull();
+  });
+
+  it("a go-ahead nobody typed gets none, and a flagged reading speaks first", () => {
+    const job = go("ok do it", 48 * HOUR, { turnKind: F("agent" as const) });
+    expect(result(fam, "prompt", job, [])).toBeNull();
+    const flagged = result(fam, "prompt", go("ok do it", 48 * HOUR), [V("misreading-screen", 0.9)]);
+    expect(flagged?.reasonCode).toBe("screen-flagged");
+  });
 });

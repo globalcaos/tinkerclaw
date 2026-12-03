@@ -4,8 +4,14 @@ import ai.openclaw.app.BuildConfig
 import ai.openclaw.app.MainViewModel
 import ai.openclaw.app.jarvis.JarvisDoor
 import ai.openclaw.app.jarvis.JarvisLocalDoor
+import ai.openclaw.app.jarvis.BackStep
+import ai.openclaw.app.jarvis.DoorPageStep
 import ai.openclaw.app.jarvis.JarvisNativeBridge
+import ai.openclaw.app.jarvis.JarvisOpen
 import ai.openclaw.app.jarvis.JarvisScreen
+import ai.openclaw.app.jarvis.PendingDoorPage
+import ai.openclaw.app.jarvis.backStep
+import ai.openclaw.app.jarvis.doorPageStep
 import ai.openclaw.app.jarvis.isSameJarvisOrigin
 import ai.openclaw.app.jarvis.jarvisDocumentStartScript
 import ai.openclaw.app.jarvis.normalizeJarvisDoorOrigin
@@ -20,6 +26,7 @@ import android.content.pm.PackageManager
 import android.graphics.Rect
 import android.net.Uri
 import android.os.Environment
+import android.os.SystemClock
 import android.util.Log
 import android.view.View
 import android.view.ViewGroup
@@ -90,6 +97,8 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
@@ -269,6 +278,8 @@ private fun TinkerWebHost(
           androidx.lifecycle.Lifecycle.Event.ON_START -> {
             webView.resumeTimers()
             webView.onResume()
+            // 2026-11-29: the offline retry rests while the activity is stopped, so try at once.
+            if (doorState.value is DoorState.Offline) retryKey += 1
           }
           androidx.lifecycle.Lifecycle.Event.ON_STOP -> {
             webView.onPause()
@@ -316,7 +327,14 @@ private fun TinkerWebHost(
     installNativeBridge(webView, holder, origin)
     doorState.value = DoorState.Online(origin)
     val newPairing = holder.loadedPairGeneration != pairGeneration
-    if (retryKey > 0 || newPairing || !isSameJarvisOrigin(webView.url, origin)) {
+    // 2026-11-29: a tapped notification's page loads instead of Tinker, not after it: on a cold start the
+    // owner wants the card at once, and the chat page is heavy.
+    // One that waited more than 10 minutes for the door is dropped, and Tinker loads as usual.
+    val tapped = takeDoorPage()
+    if (tapped != null) {
+      holder.loadedPairGeneration = pairGeneration
+      loadDoorPage(webView, holder, origin, tapped)
+    } else if (retryKey > 0 || newPairing || !isSameJarvisOrigin(webView.url, origin)) {
       holder.loadedPairGeneration = pairGeneration
       // Set before loading: page scripts can call JarvisNative before onPageStarted arrives.
       holder.currentUrl = "$origin$TINKER_PATH"
@@ -352,10 +370,24 @@ private fun TinkerWebHost(
     retryKey += 1
   }
 
-  LaunchedEffect(state) {
+  // 2026-11-29: a tap that arrives while the page is up loads at once; otherwise it stays pending and the
+  // door effect above loads it when the door answers.
+  val doorPageOffers by JarvisOpen.pending.offers.collectAsState()
+  LaunchedEffect(doorPageOffers) {
+    val online = doorState.value is DoorState.Online && holder.origin != null
+    when (doorPageStep(pending = !JarvisOpen.pending.isEmpty(), online = online, reader = holder.reader)) {
+      DoorPageStep.Load -> {
+        val origin = holder.origin ?: return@LaunchedEffect
+        takeDoorPage()?.let { loadDoorPage(webView, holder, origin, it) }
+      }
+      DoorPageStep.LeaveReader -> leaveReader()
+      DoorPageStep.Wait -> Unit
+    }
+  }
+
+  LaunchedEffect(state, lifecycleOwner) {
     if (state is DoorState.Offline) {
-      delay(OFFLINE_RETRY_MS)
-      retryKey += 1
+      retryWhileStarted(lifecycleOwner.lifecycle, OFFLINE_RETRY_MS) { retryKey += 1 }
     }
   }
 
@@ -367,13 +399,25 @@ private fun TinkerWebHost(
         override fun handleOnBackPressed() {
           webView.evaluateJavascript(BACK_SCRIPT) { result ->
             if (result == "true") return@evaluateJavascript
-            if (holder.reader) {
-              holder.leaveReader?.invoke()
-              return@evaluateJavascript
-            }
-            if (webView.canGoBack()) {
-              webView.goBack()
-              return@evaluateJavascript
+            when (backStep(holder.reader, webView.canGoBack(), webView.url, holder.origin, TINKER_PATH)) {
+              BackStep.LeaveReader -> {
+                holder.leaveReader?.invoke()
+                return@evaluateJavascript
+              }
+              BackStep.GoBack -> {
+                webView.goBack()
+                return@evaluateJavascript
+              }
+              // 2026-11-29 (round 5 B1): a card opened by a cold tap, alone in the history: the chat, whose
+              // first load drops the history (as after the reader), so Back there leaves the app.
+              BackStep.ShowChat -> {
+                val origin = holder.origin ?: return@evaluateJavascript
+                holder.clearHistoryPending = true
+                holder.currentUrl = "$origin$TINKER_PATH"
+                webView.loadUrl("$origin$TINKER_PATH")
+                return@evaluateJavascript
+              }
+              BackStep.Leave -> Unit
             }
             // Nothing left to go back to: leave the app the way Android 12+ leaves a root launcher
             // activity, to the background with this page still loaded, not finished.
@@ -480,6 +524,21 @@ private fun OfflineCard(
         ) { Text("Open Trip (offline copy)") }
       }
     }
+  }
+}
+
+/**
+ * Calls [retry] after [delayMs] with the activity started. The wait is dropped when the activity stops
+ * and begins again at the next start, so nothing probes the door or reloads the page off screen.
+ */
+internal suspend fun retryWhileStarted(
+  lifecycle: Lifecycle,
+  delayMs: Long,
+  retry: () -> Unit,
+) {
+  lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+    delay(delayMs)
+    retry()
   }
 }
 
@@ -606,7 +665,8 @@ private fun createTinkerWebView(
       ) {
         holder.currentUrl = url
         // First Tinker page after leaving the offline reader: back must not walk into the reader.
-        if (holder.clearHistoryPending && !holder.reader && isTinkerPage(url, holder.origin)) {
+        // 2026-11-29: or the page of a tap that closed the reader (round 5 T4).
+        if (holder.clearHistoryPending && !holder.reader && isPageAfterReader(url, holder.origin)) {
           holder.clearHistoryPending = false
           view.clearHistory()
         }
@@ -691,6 +751,31 @@ private fun createTinkerWebView(
   return webView
 }
 
+/** The page a tap asked for, if one waits; a stale one is dropped (logged by length, not text). */
+private fun takeDoorPage(): String? =
+  when (val taken = JarvisOpen.pending.take(SystemClock.elapsedRealtime())) {
+    is PendingDoorPage.Taken.Page -> taken.path
+    is PendingDoorPage.Taken.Stale -> {
+      Log.i(JarvisOpen.LOG_TAG, "tapped page dropped: waited more than 10 min for the door (${taken.length} chars)")
+      null
+    }
+    null -> null
+  }
+
+/** A door page a tap asked for, on the origin the Tinker page uses (the relay, or the door). */
+private fun loadDoorPage(
+  webView: WebView,
+  holder: TinkerWebHolder,
+  origin: String,
+  path: String,
+) {
+  val url = "$origin$path"
+  Log.i(JarvisOpen.LOG_TAG, "tapped page loaded in Tinker (${path.length} chars)")
+  // Set before loading: page scripts can call JarvisNative before onPageStarted arrives.
+  holder.currentUrl = url
+  webView.loadUrl(url)
+}
+
 private fun installDocumentStartScript(
   webView: WebView,
   holder: TinkerWebHolder,
@@ -730,10 +815,11 @@ private fun installNativeBridge(
   holder.bridgeOrigin = origin
 }
 
-private fun isTinkerPage(
+/** A door page other than the offline reader itself: Tinker, or the page a tap asked for. */
+private fun isPageAfterReader(
   url: String?,
   origin: String?,
-): Boolean = url != null && isSameJarvisOrigin(url, origin) && Uri.parse(url).path?.startsWith(TINKER_PATH) == true
+): Boolean = url != null && isSameJarvisOrigin(url, origin) && Uri.parse(url).path?.startsWith(OFFLINE_READER_PATH) != true
 
 /** 48 dp strips on both edges, 200 dp tall, vertically centred. */
 internal fun applyEdgeSwipeExclusion(view: View) {

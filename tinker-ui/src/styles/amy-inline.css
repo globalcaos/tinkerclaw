@@ -55,3 +55,21 @@
 /* A hold card inside a bubble is one line: the hand, the question, Allow and No. */
 .amy-inline .amy-ja-extra .amy-q{margin-top:4px}
 
+/* FORK 2026-11-28: every amygdala message opens to what it told the model, and ends with a box to ask for a change. */
+.amy-inline .amy-told{margin-top:4px}
+.amy-inline .amy-told .amy-mt{color:var(--muted);margin-right:6px}
+.amy-inline .amy-told-text{margin-top:2px;padding:4px 8px;border-left:2px solid rgba(255,105,180,.45);background:rgba(255,105,180,.05);
+  border-radius:0 6px 6px 0;white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;line-height:1.45;color:var(--text);max-height:260px;overflow:auto}
+.amy-guard-ask{display:flex;gap:6px;align-items:center;margin-top:6px}
+.amy-guard-input{flex:1 1 auto;min-width:0;font:inherit;font-size:12.5px;padding:4px 8px;border-radius:6px;border:1px solid rgba(255,105,180,.55);
+  background:var(--surface,transparent);color:var(--text)}
+.amy-guard-input:focus{outline:none;border-color:var(--amy-pink);box-shadow:0 0 0 2px rgba(255,105,180,.2)}
+.amy-guard-ask .amy-btn{flex:none;border-color:var(--amy-pink)}
+/* The judges' review of an Allow button's guard, and the owner's thumbs on it. */
+.amy-allow-review{display:flex;flex-wrap:wrap;gap:5px;align-items:center;padding:0 0 4px 23px;font-size:11.5px;color:var(--muted)}
+.amy-allow-review .amy-mt{margin-right:2px}
+.amy-ar-wait{font-style:italic}
+.amy-ar-reason{flex-basis:100%;color:var(--text);font-size:12px;line-height:1.35}
+.amy-guard-vote{flex:none;background:transparent;border:1px solid var(--border);border-radius:6px;padding:1px 5px;font-size:13px;cursor:pointer;opacity:.6}
+.amy-guard-vote:hover{opacity:1;border-color:var(--amy-pink)}
+.amy-guard-vote.amy-voted{opacity:1;border-color:var(--amy-pink);background:rgba(255,105,180,.18)}

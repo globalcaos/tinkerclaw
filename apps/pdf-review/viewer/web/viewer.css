@@ -8204,3 +8204,8 @@ dialog :link{
     display:none;
   }
 }
+
+/* 🎤 voice note in the comment box (tools.js) */
+.commentManager .pdfMicRow { display: flex; justify-content: flex-end; margin-top: 6px; }
+.commentManager .pdfMic { min-width: 44px; min-height: 36px; }
+.commentManager .pdfMic.recording { background: #c62828; color: #fff; }

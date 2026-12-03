@@ -334,10 +334,12 @@ fun jarvisDocumentStartScript(
             synth: function (id, text, rate, lang) { send("synth", [str(id), str(text), str(rate), str(lang)]); },
             // 2026-10-23 (layer 1 verbs, JarvisVerbs.kt): the same six actions the Pi and pack scripts
             // use. Each returns its request id; the answer is a "jarvis-native" event {ev:"verb", id, ok}.
-            buzz: function (pattern) { return verb("buzz", { pattern: pattern }); },
+            buzz: function (pattern) { return verb("buzz", pattern && typeof pattern === "object" && !Array.isArray(pattern) ? pattern : { pattern: pattern }); },
+            vibrate: function (timings, amplitudes) { return verb("buzz", { timings: timings, amplitudes: amplitudes == null ? null : amplitudes }); },
             say: function (text, voice) { return verb("say", { text: str(text), voice: voice || {} }); },
             play: function (url) { return verb("play", { url: str(url) }); },
-            notify: function (title, body, tap) { return verb("notify", { title: str(title), body: str(body), tap: str(tap) }); },
+            notify: function (title, body, tap) { return title && typeof title === "object" ? verb("notify", title) : verb("notify", { title: str(title), body: str(body), tap: str(tap) }); },
+            config: function (set, unset) { return verb("config", { set: set || null, unset: unset || [] }); },
             open: function (target) { return verb("open", { target: str(target) }); },
             keepAwake: function (minutes) { return verb("keepAwake", { minutes: Number(minutes) || 0 }); },
             badge: function (count, titles) { return verb("badge", { count: Number(count) || 0, titles: titles || [] }); },
@@ -375,11 +377,31 @@ fun jarvisDocumentStartScript(
 }
 
 /** Local notifications from the app itself, on the channel system.notify already uses. */
+/**
+ * 2026-11-29: what tells one notification's tap intent from another's. Request codes alone did not: an
+ * action's code (base + 1..3) is the next id's base (ids 1 and 2 from the Pi, or two posts within 3 ms),
+ * two tags can share a hashCode, and a tag's hash can equal a time-based id. Intent.filterEquals ignores
+ * extras, so the newer notification's target replaced the older one's and the older one opened the wrong
+ * card. The identifier is part of filterEquals: it is unique for each (tag or id, slot) on the shade, and a
+ * notification that replaces another with the same tag or id takes over its intents, as it should.
+ * Slot 0 is the tap on the notification, 1 to 3 its action buttons.
+ */
+internal fun notifyTapIdentity(
+  tag: String?,
+  id: Int,
+  slot: Int,
+): String = if (tag != null) "jarvis.notify:tag:$tag#$slot" else "jarvis.notify:id:$id#$slot"
+
 object JarvisNotifications {
   // 2026-10-28: ".v2" = the same channel with badges off, so only the unread-chats notification
   // (JarvisBadge.kt) counts on the app icon. Android fixes a channel's badge setting at creation.
   private const val CHANNEL_ID = "openclaw.system.notify.v2.active"
   private const val CHANNEL_NAME = "OpenClaw Active"
+
+  // 2026-11-25: priority "timeSensitive" posts on the channel system.notify uses for it (SystemHandler.kt), so an
+  // urgent Zen Mail alert that now carries a tap still pops up on screen like the plain one did.
+  private const val URGENT_CHANNEL_ID = "openclaw.system.notify.v2.timesensitive"
+  private const val URGENT_CHANNEL_NAME = "OpenClaw Time Sensitive"
   private val BADGING_CHANNELS = listOf("active", "passive", "timesensitive").map { "openclaw.system.notify.$it" }
 
   /** Delete the old channels that put a number on the icon for every alert; their notifications go with them. */
@@ -399,6 +421,13 @@ object JarvisNotifications {
     return NotificationManagerCompat.from(context).areNotificationsEnabled()
   }
 
+  // 2026-11-25: "silent" = no sound and no pop-up, for status lines and ongoing notices.
+  private const val SILENT_CHANNEL_ID = "openclaw.system.notify.v2.silent"
+  private const val SILENT_CHANNEL_NAME = "OpenClaw Quiet"
+
+  // A notification posted with a tag always uses this id: the tag alone tells two of them apart.
+  private const val TAGGED_ID = 0x4A4E
+
   fun post(
     context: Context,
     title: String,
@@ -406,43 +435,96 @@ object JarvisNotifications {
     id: Int = (System.currentTimeMillis() and 0x7FFFFFFF).toInt(),
     intentAction: String? = null,
     tap: JarvisOpenTarget? = null,
+    priority: String? = null,
   ) {
+    val urgent = priority?.trim().equals("timeSensitive", ignoreCase = true)
+    show(context, NotifySpec(title = title, body = body, tap = tap, importance = if (urgent) "high" else "default", id = id), intentAction)
+  }
+
+  private fun ensureChannel(
+    manager: NotificationManager,
+    importance: String,
+  ): String {
+    val (id, name, level) =
+      when (importance) {
+        "high" -> Triple(URGENT_CHANNEL_ID, URGENT_CHANNEL_NAME, NotificationManager.IMPORTANCE_HIGH)
+        "silent" -> Triple(SILENT_CHANNEL_ID, SILENT_CHANNEL_NAME, NotificationManager.IMPORTANCE_LOW)
+        else -> Triple(CHANNEL_ID, CHANNEL_NAME, NotificationManager.IMPORTANCE_DEFAULT)
+      }
+    if (manager.getNotificationChannel(id) == null) {
+      manager.createNotificationChannel(NotificationChannel(id, name, level).apply { setShowBadge(false) })
+    }
+    return id
+  }
+
+  /**
+   * Posts (or, with spec.cancel, removes) one notification; answers {posted, id, tag?}. A vibrate
+   * pattern is played by the caller (JarvisVerbs), because Android fixes a channel's own vibration.
+   */
+  fun show(
+    context: Context,
+    spec: NotifySpec,
+    intentAction: String? = null,
+  ): JsonObject {
     val appContext = context.applicationContext
-    if (!canPost(appContext)) return
-    val manager = appContext.getSystemService(NotificationManager::class.java)
-    if (manager.getNotificationChannel(CHANNEL_ID) == null) {
-      manager.createNotificationChannel(
-        NotificationChannel(CHANNEL_ID, CHANNEL_NAME, NotificationManager.IMPORTANCE_DEFAULT).apply { setShowBadge(false) },
+    val nm = NotificationManagerCompat.from(appContext)
+    val id = if (spec.tag != null) TAGGED_ID else spec.id ?: (System.currentTimeMillis() and 0x7FFFFFFF).toInt()
+    val answer = { posted: Boolean ->
+      JsonObject(
+        listOfNotNull(
+          "posted" to JsonPrimitive(posted),
+          "id" to JsonPrimitive(id),
+          spec.tag?.let { "tag" to JsonPrimitive(it) },
+        ).toMap(),
       )
     }
+    if (spec.cancel) {
+      nm.cancel(spec.tag, id)
+      return JsonObject(answer(false) + ("cancelled" to JsonPrimitive(true)))
+    }
+    if (!canPost(appContext)) return answer(false)
+    val manager = appContext.getSystemService(NotificationManager::class.java)
+    val channelId = ensureChannel(manager, spec.importance)
     retireBadgingChannels(manager)
+    // Request codes must differ per notification and per action, or Android hands back one shared intent.
+    val base = (spec.tag?.hashCode() ?: id) and 0x0FFFFFFF
     // 2026-10-23: notify {tap} opens that screen or URL (JarvisOpen) instead of just the app.
     val open =
-      tap?.let { JarvisOpen.intent(appContext, it) }
-        ?: Intent(appContext, MainActivity::class.java)
-          .setAction(intentAction ?: Intent.ACTION_MAIN)
-          .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-    val pending =
-      PendingIntent.getActivity(
-        appContext,
-        id,
-        open,
-        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-      )
-    val notification =
+      (
+        spec.tap?.let { JarvisOpen.intent(appContext, it) }
+          ?: Intent(appContext, MainActivity::class.java)
+            .setAction(intentAction ?: Intent.ACTION_MAIN)
+            .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+      ).setIdentifier(notifyTapIdentity(spec.tag, id, 0))
+    val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+    val builder =
       NotificationCompat
-        .Builder(appContext, CHANNEL_ID)
+        .Builder(appContext, channelId)
         .setSmallIcon(android.R.drawable.ic_dialog_info)
-        .setContentTitle(title)
-        .setContentText(body)
-        .setStyle(NotificationCompat.BigTextStyle().bigText(body))
-        .setContentIntent(pending)
-        .setAutoCancel(true)
-        .build()
-    try {
-      NotificationManagerCompat.from(appContext).notify(id, notification)
+        .setContentTitle(spec.title)
+        .setContentText(spec.body)
+        .setPriority(
+          when (spec.importance) {
+            "high" -> NotificationCompat.PRIORITY_HIGH
+            "silent" -> NotificationCompat.PRIORITY_LOW
+            else -> NotificationCompat.PRIORITY_DEFAULT
+          },
+        ).setStyle(NotificationCompat.BigTextStyle().bigText(spec.body))
+        .setContentIntent(PendingIntent.getActivity(appContext, base, open, flags))
+        .setAutoCancel(!spec.ongoing)
+        .setOngoing(spec.ongoing)
+    if (!spec.sound) builder.setSilent(true)
+    spec.actions.forEachIndexed { i, (label, target) ->
+      val action = JarvisOpen.intent(appContext, target).setIdentifier(notifyTapIdentity(spec.tag, id, i + 1))
+      val pi = PendingIntent.getActivity(appContext, base + i + 1, action, flags)
+      builder.addAction(0, label, pi)
+    }
+    return try {
+      nm.notify(spec.tag, id, builder.build())
+      answer(true)
     } catch (_: SecurityException) {
       // Permission revoked between the check and the post.
+      answer(false)
     }
   }
 }

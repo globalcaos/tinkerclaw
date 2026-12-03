@@ -2,8 +2,9 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { shouldSwitchToLiveModel } from "./live-model-switch.js";
 
 // FORK 2026-10-29: pins the clone-free read in shouldSwitchToLiveModel (failures.md M21).
-// It runs after every run attempt and reads one entry's flag, so it asks for a private
-// skipCache parse with clone:false and must never write to what that parse returns.
+// It runs after every run attempt and reads one entry's flag, so it asks for clone:false and
+// must never write to what that read returns. FORK 2026-11-28: through the stat-validated object
+// cache (no skipCache), so it no longer re-parses the whole store from disk after every attempt.
 
 const STORE_PATH = "/tmp/openclaw-live-switch-noclone/sessions.json";
 
@@ -80,10 +81,7 @@ describe("shouldSwitchToLiveModel session read (failures.md M21)", () => {
 
     expect(result).toBeUndefined();
     expect(state.loadSessionStore).toHaveBeenCalledTimes(1);
-    expect(state.loadSessionStore).toHaveBeenCalledWith(STORE_PATH, {
-      skipCache: true,
-      clone: false,
-    });
+    expect(state.loadSessionStore).toHaveBeenCalledWith(STORE_PATH, { clone: false });
     expect(state.updateSessionStore).not.toHaveBeenCalled();
   });
 });

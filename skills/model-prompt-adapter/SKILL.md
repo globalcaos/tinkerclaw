@@ -1,6 +1,6 @@
 ---
 name: model-prompt-adapter
-version: 1.1.1
+version: 1.1.2
 description: "Claude follows your rules. GPT ignores half of them. Gemini invents new ones. Model Prompt Adapter patches the gaps — per-model addenda that fix scope creep, prompt leaking, and fabricated completions across your fallback chain."
 metadata:
   openclaw:
@@ -101,7 +101,7 @@ If a custom tool command fails: skip it entirely, do not fall back to alternativ
 Do NOT claim the command succeeded if it returned an error.
 ```
 
-**Why:** GPT-5.4 may fabricate tool completion or try alternative tools you explicitly
+**Why:** GPT-5.4 may fabricate tool completion or reach for alternative tools you explicitly
 prohibited. Explicit "do not claim success" prevents this.
 
 <anti_patterns>
@@ -119,12 +119,16 @@ After applying, monitor for:
 1. **Fewer privacy leaks** in fallback responses (phone numbers, JIDs in visible text)
 2. **Fewer unsolicited actions** when GPT handles group chats
 3. **More honest tool reporting** (no "voice played" when exec failed)
-4. **No degradation** in primary model behavior (check for unnecessary hedging)
+4. **No degradation** in primary model behavior (watch for unnecessary hedging)
 
 ## References
 
 - `references/gpt-5.4-failure-modes.md` — Documented GPT-5.4 issues with sources
 - `references/cross-model-prompting.md` — OpenAI vs Anthropic prompt engineering differences
+
+## Changelog
+
+- 1.1.2 — The page now has the rewritten text that 1.1.1 was meant to carry: the addenda say what to do instead of listing prohibitions, and the links point at clawhub.ai. No change to the method.
 
 ## Pairs Well With
 

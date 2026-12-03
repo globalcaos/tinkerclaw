@@ -1,17 +1,39 @@
 ---
 name: ask-session
-description: Before you rebuild something, ask the session that already built it. This skill keeps a searchable catalogue of every past Claude Code session (what the owner asked, which files it edited, how it ended) and can wake one of them to answer a question from its own memory, in about 15 seconds. Use it whenever you are about to write a script, a fix or a design that may already exist, when you catch yourself asking "what did we decide about X", "why is it done this way", "how did we do X last time", "who worked on X", "where did that file come from", or when a search through code and notes keeps coming back thin, and whenever the prompt's note says the harness is already asking a past chat (run the `answer <wake-id>` command it gives). The session that did the work still holds the reasoning that never reached a commit message.
+version: 1.0.0
+description: "Before you rebuild something, ask the session that already built it. This skill keeps a searchable local catalogue of every past Claude Code session (what the owner asked, which files it edited, how it ended) and can wake one of them, read-only, to answer a question from its own memory, often in under a minute. Use it whenever you are about to write a script, a fix or a design that may already exist, when you catch yourself asking 'what did we decide about X', 'why is it done this way', 'how did we do X last time', 'who worked on X', 'where did that file come from', or when a search through code and notes keeps coming back thin, and whenever the prompt's note says the harness is already asking a past chat (run the `answer <wake-id>` command it gives). The session that did the work still holds the reasoning that never reached a commit message."
 metadata:
   openclaw:
-    emoji: 🗣️
+    emoji: "🗣️"
+    os: ["linux", "darwin"]
     requires:
       bins: [python3, claude, git]
-    why: Agents keep rebuilding work that a past session already did, because they don't know what they don't know. On 2026-10-19 a test wake of a dormant session (claude -p --resume) answered three questions about its own work correctly in 13.9 s, for 274k cold cache-write tokens. Searching for the same facts by hand would have taken many tool calls and some guessing.
+      capabilities: ["network", "file_read", "file_write"]
+    permissions:
+      file_read: "Every Claude Code transcript in ~/.claude/projects, the live-session registry in ~/.claude/sessions, the process list, git log of the repositories a session edited, and the optional memory index ~/.openclaw/agent-memory/MEMORY.md."
+      file_write: "A catalogue, an ask log and wake results in $OPENCLAW_STATE_DIR/ask-session (default ~/.openclaw/ask-session), opened to your user only. An ask also adds one exchange to the transcript of the session you wake. scripts/install-timer.sh, only when you run it, writes two systemd user units."
+      network: "The script makes no request of its own. `ask` and `catalog --summarize` start your own `claude` command, which sends that session's context, or that card, to Anthropic under your login and counts against your plan. Everything else runs offline."
 ---
 
-# ask-session
+# Ask Session
 
-Canonical path: `~/src/tinkerclaw/skills/ask-session/`.
+> One of dozens of skills and plugins in **[TinkerClaw](https://github.com/globalcaos/tinkerclaw)** — a self-improving OpenClaw fork that's been running 24/7 for months.
+
+You already solved this in October.
+
+The fix is in the code. The two ideas that failed first, the reason that timeout is 600 and not 60, the thing you were warned about: all of it was said in a chat you closed, and your agent is about to work it out again from zero.
+
+That chat can still answer. Ask Session keeps a small index of every Claude Code session on your machine. When your agent is about to build something that smells familiar, it looks there first, finds the conversation that did the work, and puts one question to it. The old session wakes up, reads what has changed while it slept, answers from its own memory, and goes back to sleep. One test wake answered three questions about its own work in 14 seconds.
+
+A woken session can read files and nothing else, so an old plan to "now deploy it" stays a plan. And what it says is treated as what a colleague remembers: every file it names is checked against your disk before the answer is handed over.
+
+**Part of [TinkerClaw](https://github.com/globalcaos/tinkerclaw)** — real-time token tracking, self-improving crons, persistent cognitive memory. This is one piece of that stack; the repo has dozens more.
+
+👉 **https://github.com/globalcaos/tinkerclaw**
+
+_Clone it. Fork it. Break it. Make it yours._
+
+## How it works
 
 Every Claude Code session leaves a transcript in `~/.claude/projects/<dir>/<id>.jsonl`. Those
 transcripts hold the reasoning behind the work: the options that were tried and dropped, the
@@ -24,10 +46,10 @@ a commit message or a memory file. This skill does two things with it:
 
 ## Finding the session when titles all look alike
 
-Every worker of one long Tinker chat gets that chat's first prompt as its title, so `find` can list
-five sessions with the same title and no way to tell them apart. Search the owner's own words in the
-transcripts instead, and rank by how often the topic appears (2026-10-22: the battery-table session
-was found this way in one call after `find` returned five identical titles):
+When one long chat is served by several sessions (TinkerClaw does this, and so does a chat you keep
+resuming after a compaction), they can share a title, and `find` lists five of them with no way to
+tell them apart. Search the owner's own words in the transcripts instead, and rank by how often the
+topic appears:
 
 ```bash
 grep -l "drains my battery" ~/.claude/projects/*/*.jsonl | xargs -r ls -t | head -5 |
@@ -41,7 +63,7 @@ Skip your own session id, then `show` the top hit before you `ask` it.
 - You are about to build a tool, script, recipe or fix, and it smells like something that may
   already exist. Run `find` first. It is free and takes a second.
 - You need the _why_ behind a decision: "why did we pick SQLite", "why is this timeout 600 s",
-  "what did the architect decide about X".
+  "what did the owner decide about X".
 - You need the _how_ of a past job: "how did we get past the login wall last time", "which
   command rebuilt the index".
 - You need _who_: which session worked on a file or a topic, and when.
@@ -56,9 +78,9 @@ either.
 
 ## Council: several past chats debate one question
 
-When several past chats worked on the same decision (a purchase, a design) and the question is "find alternatives now", wake them as a council. Use two rounds in about 3 calls; the 2026-11-10 laptop council took 8 Bash calls working this out.
+When several past chats worked on the same decision (a purchase, a design) and the question is "find alternatives now", wake them as a council, in two rounds and about 3 calls. Each wake is a cold resume and costs what the cost rule below says, so check `cost` for every chat first.
 
-1. `find` with the owner's words, and take the NEWEST worker of each distinct chat. The workers of one Tinker chat share a title, so pick one per title.
+1. `find` with the owner's words, and take the NEWEST session of each distinct chat. Sessions of one chat share a title, so pick one per title.
 2. Round 1: write the brief to `/tmp/jarvis/<task>/brief.txt`. The brief holds the facts, the floor, what is already ruled out and the question, with "under 200 words". Ask every chat in parallel:
    `for id in A B C; do (python3 -I $S ask $id "$(cat brief.txt)" --timeout 150 > r1-$id.txt 2>&1) & done; wait` (Bash timeout 200000).
 3. Round 2: for each chat, quote the other chats' text between `says:` and `[testimony` from their r1 files. Ask it to challenge, agree and give one ranked pick. Run this in the background, and do the live web checks beside it: a wake has no web, so its prices are stale.
@@ -67,7 +89,7 @@ When several past chats worked on the same decision (a purchase, a design) and t
 ## Commands
 
 ```bash
-S=~/src/tinkerclaw/skills/ask-session/scripts/sessions.py
+S={baseDir}/scripts/sessions.py
 
 # Build or refresh the catalogue. Incremental: unchanged files (same size and mtime) are skipped.
 python3 -I $S catalog                      # all of ~/.claude/projects/*/*.jsonl
@@ -81,9 +103,9 @@ python3 -I $S find "gantt tab machines panel"
 python3 -I $S find "zen mail sync" --kind main --limit 10 --json
 python3 -I $S find "safety checker" --kind any   # include headless 'other' runs too
 
-# Finding the right one fast (2026-10-21: five finds and two greps to reach the Pi Chromium session):
+# Finding the right one fast:
 #  1. Work from the last day or two? Run `catalog --since 2` first; the nightly scan may not have it yet.
-#  2. Search with the OWNER's words (what he typed: "install chrome in the pi"), not technical terms
+#  2. Search with the OWNER's words (what they typed: "install chrome on the pi"), not technical terms
 #     ("load-extension relay"): titles and owner prompts weigh most, so jargon ranks old chats first.
 #  3. Before waking, `show <id>` and read its owner prompts; skip sessions dormant under an hour (a live tab).
 
@@ -107,21 +129,25 @@ python3 -I $S answer 20261025-140212-8b4c7d70
 cold wake cost (1.25 x its context, in tokens). The date and days dormant count from the session's
 last real work; a wake does not reset them.
 
-Kinds: `main` (a chat with the owner, stamped `[Day YYYY-MM-DD HH:MM GMT+2]` prompts),
-`fractal` (a 🌿 Fractal reflection), `longjob` (a ⏳ Longjob wake), `subagent` (it starts with
-`[Subagent Context]`), `wake` (a file that a wake created), and `other` (headless runs such as
-classifiers and audits). `find` leaves out `other` unless you pass `--kind any` or `--kind other`;
-there are thousands of them and they are noise for most questions. Search `--kind main` first:
+Kinds: `main` (a chat with the owner: prompts typed in a Claude Code terminal or editor, or prompts
+that TinkerClaw stamped `[Day YYYY-MM-DD HH:MM GMT+2]`), `fractal` (a 🌿 Fractal reflection), `longjob` (a ⏳ Longjob wake), `subagent` (it starts with
+`[Subagent Context]`), `wake` (a file that a wake created), and `other` (headless `claude -p` and SDK
+runs such as classifiers and audits). `fractal`, `longjob` and `subagent` exist only where
+TinkerClaw runs. `find` leaves out `other` unless you pass `--kind any` or `--kind other`;
+there can be thousands of them and they are noise for most questions. Search `--kind main` first:
 that is where decisions get made.
 
-The catalogue keeps itself fresh. When the TinkerClaw gateway runs, Thalamus runs `catalog`
-once a night between 02:00 and 06:00, and builds the catalogue a few minutes after the first
-start when there is none (`anticipate.refreshCatalog`, on by default; it never wakes a session
-and never calls a model). Without the gateway, `bash scripts/install-timer.sh` installs a
-systemd user timer that runs `catalog` every night at 03:40 (`--uninstall` removes it). Both
-can run; each `catalog` run touches `catalog.stamp` next to the catalogue.
+Keep the catalogue fresh. Run `catalog` before a search, or on Linux let
+`bash {baseDir}/scripts/install-timer.sh` install a systemd user timer that runs it every night at
+03:40 (`--uninstall` removes it). Where the TinkerClaw gateway runs, its Thalamus plugin does it by
+itself once a night between 02:00 and 06:00 (`anticipate.refreshCatalog`, on by default; it never
+wakes a session and never calls a model). Both can run; each `catalog` run touches `catalog.stamp`
+next to the catalogue.
 
-## When the harness asks for you
+## In TinkerClaw: when the harness asks for you
+
+This part needs the fork's gateway. With plain Claude Code or stock OpenClaw, skip it: nothing here
+wakes a session by itself.
 
 With Thalamus's `anticipate.wake` set to `on`, the gateway does the `find` and the `ask` itself.
 When an owner prompt in a Tinker tab or the main chat matches a past chat strongly (a stricter
@@ -145,15 +171,18 @@ working directory, with a hard timeout (110 s by default).
 with Edit, Write, MultiEdit, NotebookEdit, Bash and Agent also denied) and no MCP servers
 (`--strict-mcp-config`). Old sessions often end on "next I will…"; a woken one cannot act on that,
 whatever the owner's default permission mode is. `--summarize` runs haiku with no tools at all.
+It can read any file your user can read, as the original session could. Your own Claude Code hooks
+still run in it, as they do in any `claude -p` run.
 
 The woken process starts with a clean environment: the caller's `TC_*`, `CLAUDE_CODE_SESSION_ID`,
 `CLAUDE_CODE_MESSAGING_*`, `CLAUDE_PID`, `CLAUDECODE` and similar are removed, so its hooks do not
 mistake it for the caller's tab, and `ASK_SESSION_WAKE=1` is set, so it cannot wake another session
 in turn.
 
-**It wakes the session in place. It never uses `--fork-session`.** The owner decided this on
-2026-10-19: the woken session's transcript grows by one exchange, so the session remembers that it
-was asked and what it said, and the record stays in one place.
+**It wakes the session in place. It never uses `--fork-session`.** This is on purpose: the woken
+session's transcript grows by one exchange, so the session remembers that it was asked and what it
+said, and the record stays in one place. If you want a transcript left exactly as it is, do not ask
+that session.
 
 If the session has been dormant for more than 60 minutes, the question goes in with a short
 **wake-up note** first (under about 1,500 tokens, skip it with `--no-preamble`):
@@ -161,8 +190,8 @@ If the session has been dormant for more than 60 minutes, the question goes in w
 - the current date and time, and how long the session slept;
 - for each git repo it edited files in, `git log` since its last activity on those files
   (10 lines per repo at most);
-- new entries in the memory index `~/.openclaw/agent-memory/MEMORY.md` dated on or after its last
-  day (10 titles at most);
+- new entries in the memory index `~/.openclaw/agent-memory/MEMORY.md`, when you have one, dated on
+  or after its last day (10 titles at most; `ASK_SESSION_MEMORY_INDEX` points it at another file);
 - a line telling it that its knowledge is from that date, to check whether any of this changes its
   answer, to answer, and to say plainly what changed.
 
@@ -183,10 +212,11 @@ realistic.
 
 ### When it refuses
 
-- A running process holds the session: some process on the machine has `--resume <id>`,
-  `-r <id>` or `--session-id <id>` on its command line (an open Tinker tab keeps a worker like that
-  alive however long it sits idle). Its in-memory history would never see the wake, and the
-  transcript would branch. `--force` never overrides this.
+- A running process holds the session: Claude Code's own registry (`~/.claude/sessions`) says a live
+  terminal has it open, or some process on the machine has `--resume <id>`, `-r <id>` or
+  `--session-id <id>` on its command line. Its in-memory history would never see the wake, and the
+  transcript would branch. `--force` never overrides this. On macOS only the registry is read; there
+  is no `/proc` to search.
 - Another ask on the same session is running (a per-session lock in
   `$OPENCLAW_STATE_DIR/ask-session/locks/`).
 - The session file was written in the last 10 minutes: it may still be live. `--force` overrides
@@ -195,10 +225,10 @@ realistic.
 - The session is not one of the owner's own kinds (`main`, `fractal`, `longjob`). `--force`
   overrides it, and the wake-up note then leaves out the memory index titles.
 - It is your own session (`CLAUDE_CODE_SESSION_ID` matches). Claude Code's in-process subagents
-  share their parent's id, so they cannot wake the tab that spawned them.
+  share their parent's id, so they cannot wake the session that spawned them.
 - The caller is itself a woken session (`ASK_SESSION_WAKE` is set): wakes do not chain.
 - With `--wake-id`, a refusal is also written to the wake's result file, so `answer` reports it.
-- The caller is a narrower reader: `TC_SESSION_KEY` contains `:subagent` or `tinker-sp-`, or
+- In TinkerClaw, the caller is a narrower reader: `TC_SESSION_KEY` contains `:subagent` or `tinker-sp-`, or
   `OPENCLAW_SUBAGENT` is set. `find` and `show` refuse there too. The reason is printed.
 - The session's working directory no longer exists, so `claude` could not resume it.
 
@@ -207,7 +237,7 @@ realistic.
 A cold wake writes the session's whole context to the prompt cache once, at 1.25 x the input
 price: about `1.25 x C_session`. Each tool call you make yourself re-reads your own context from the
 cache, at the model's cache-read price: 0.05 x input on Opus 5.5 and Sonnet 5.5, 0.1 x on older
-models. So on current models the wake pays in tokens when it saves you more than
+models (Anthropic's price list, checked 2026-10-19). So on current models the wake pays in tokens when it saves you more than
 
     k* = 25 x C_session / C_asker    tool calls   (12.5 x on 0.1x-read models).
 
@@ -240,24 +270,29 @@ names. When you pass the answer on, say where it came from ("session 8b4c7d70, 2
 
 ## Privacy
 
-Every card is `owner-private`. It holds the owner's own words from his chats. Don't paste cards,
+Every card is `owner-private`. It holds the owner's own words from their chats. Don't paste cards,
 owner prompts or wake answers into a group chat, a public post, an issue, a commit message or a
 message to someone else. Quote only the part the task needs, and only back to the owner or into
-his own work. Gateway-spawned subagents and side panels cannot wake sessions or read cards, by
+their own work. Gateway-spawned subagents and side panels cannot wake sessions or read cards, by
 design. Claude Code's own in-process Agent and Workflow children are NOT detected (their
 environment looks like the parent tab's), so they can run `find`, `show` and `ask`; an agent that
-spawns them decides whether they get this skill. The catalogue lives in `$OPENCLAW_STATE_DIR/ask-session/catalog.sqlite` (default `~/.openclaw`) and
-never leaves the machine. The only model call is the optional `--summarize`, which runs through
-the local `claude` login. A summary is redone once the session file has grown by half, and a failed
+spawns them decides whether they get this skill. The catalogue lives in `$OPENCLAW_STATE_DIR/ask-session/catalog.sqlite` (default `~/.openclaw`), in a
+folder only your user can open. The script sends it nowhere. Two commands start a model through your
+local `claude` login: `ask`, which replays the woken session, and the optional `catalog --summarize`,
+which sends one card at a time. Delete the folder to delete the index; your transcripts stay. A summary is redone once the session file has grown by half, and a failed
 one is retried after three days or when the file changes.
 
 ## Tests
 
 ```bash
-python3 -m pytest -q ~/src/tinkerclaw/skills/ask-session/tests
+python3 -m pytest -q {baseDir}/tests
 ```
 
 The tests build fixture sessions in temporary folders and use a fake `claude` on `PATH`. The
 conftest fails any test that touches the real `~/.openclaw` or `~/.claude`, and puts a stub
 `claude` first on `PATH` that fails the test if it is ever called, so a test without its own fake
 cannot reach the real one.
+
+## Changelog
+
+- 1.0.0 — First release. Finds and wakes plain Claude Code sessions as well as TinkerClaw chats, refuses a session that a live terminal still has open, and keeps its index in a folder only you can read.

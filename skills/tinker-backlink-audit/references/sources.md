@@ -2,10 +2,10 @@
 
 Pick the source by what the target is and what auth is available.
 
-## 1. `github` — repo referrers (works now, no extra auth)
+## 1. `github` — repo referrers (uses the GitHub login your `gh` already has)
 
 - Target: `owner/repo` (e.g. `your-user/your-repo`).
-- Uses `gh api repos/<owner>/<repo>/traffic/popular/referrers`. `gh` must be authenticated, and your token needs push access to the repo — GitHub only shows traffic to people who can write to it.
+- Uses `gh api repos/<owner>/<repo>/traffic/popular/referrers`. `gh` must be logged in, and that login needs push access to the repo: GitHub only shows traffic to people who can write to it. `gh` signs the request; the script never sees the token. The source runs only when you pass `--source github`.
 - **Caveat**: returns traffic REFERRERS (top ~10 sites that sent visitors), NOT a raw backlink list. Counts are views, not links. No SEO tool can isolate a path on github.com, so this is the only repo-scoped signal.
 - Best for: a GitHub repo you own.
 
@@ -18,7 +18,7 @@ Pick the source by what the target is and what auth is available.
 ## 3. `backlinks` — backlinks.sh (Common Crawl web graph)
 
 - Target: a bare domain (`example.com`).
-- Endpoint: `GET https://api.backlinks.sh/v1/backlinks?target=<domain>`, header `x-api-key: <key>`. That URL is a constant in the script — it is the only host this skill ever contacts on its own.
+- Endpoint: `GET https://api.backlinks.sh/v1/backlinks?target=<domain>`, header `x-api-key: <key>`. That URL is a constant in the script — it is the only host the script calls itself; the `github` source goes through `gh` to `api.github.com`.
 - Auth: a backlinks.sh API key. Sign up at https://backlinks.sh — **3 free calls**, then pay-as-you-go (~$0.01/call, no subscription). This is the only paid thing in the skill, and only the `backlinks` source spends it.
 - **Where the key lives**: the `BACKLINKS_SH_API_KEY` env var, or your OS keychain (`secret-tool` on Linux, `security` on macOS; service `backlinks-sh`, account `api-key`). Nowhere else — there is no plaintext-file fallback. If no keychain is available, `--login` refuses and writes nothing. A `~/.config/backlinks-sh/credentials.json` left by an older version is detected only to explain why it stopped working; it is never used to authenticate.
   - Store it: `printf %s "$KEY" | node scripts/backlink-audit.mjs --login` (stdin, never argv).

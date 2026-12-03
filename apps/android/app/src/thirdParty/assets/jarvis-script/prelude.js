@@ -14,8 +14,14 @@ var jarvis = Object.freeze({
     if (typeof fn !== "function") throw new Error("jarvis.on(" + event + "): handler is not a function");
     __jarvisHandlers[String(event)] = fn;
   },
+  // buzz(pattern) as before, or buzz({timings, amplitudes} | {pattern, amplitudes}) (verbs 2).
   buzz: function (pattern) {
-    __jarvisQueue("buzz", { pattern: pattern });
+    if (pattern && typeof pattern === "object" && !Array.isArray(pattern)) __jarvisQueue("buzz", pattern);
+    else __jarvisQueue("buzz", { pattern: pattern });
+  },
+  // Any waveform: timings = [delay, on, off, on ...] ms, amplitudes = one 0-255 per step (verbs 2).
+  vibrate: function (timings, amplitudes) {
+    __jarvisQueue("buzz", { timings: timings, amplitudes: amplitudes == null ? null : amplitudes });
   },
   say: function (text, voice) {
     __jarvisQueue("say", { text: String(text == null ? "" : text), voice: voice || {} });
@@ -23,8 +29,18 @@ var jarvis = Object.freeze({
   play: function (url) {
     __jarvisQueue("play", { url: String(url) });
   },
+  // notify(title, body, tap) as before, or notify({title, body, tap, importance, ongoing, tag, id,
+  // actions: [{label, tap}], vibrate, amplitudes, sound, cancel}) (verbs 2).
   notify: function (title, body, tap) {
-    __jarvisQueue("notify", { title: String(title || ""), body: String(body || ""), tap: tap || "" });
+    if (title && typeof title === "object") __jarvisQueue("notify", title);
+    else __jarvisQueue("notify", { title: String(title || ""), body: String(body || ""), tap: tap || "" });
+  },
+  badge: function (count, titles) {
+    __jarvisQueue("badge", { count: Number(count) || 0, titles: titles || [] });
+  },
+  // Local key-values over the pack's config.json; null removes a key. Read them back as ctx.config.
+  setConfig: function (values, unset) {
+    __jarvisQueue("config", { set: values || {}, unset: unset || [] });
   },
   open: function (target) {
     __jarvisQueue("open", { target: String(target) });

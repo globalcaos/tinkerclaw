@@ -716,3 +716,43 @@ describe("firecrawl tools", () => {
     ).toThrow("Firecrawl scrape returned no content.");
   });
 });
+
+describe("firecrawl plugin entry", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  async function registerEntry(config: OpenClawConfig) {
+    const { createTestPluginApi } = await import("openclaw/plugin-sdk/plugin-test-api");
+    const { default: plugin } = await import("../index.js");
+    const registrations: Array<{ tool: unknown; name?: string }> = [];
+    plugin.register(
+      createTestPluginApi({
+        config,
+        registerTool(tool, opts) {
+          registrations.push({ tool, name: opts?.name });
+        },
+      }),
+    );
+    const offered = registrations.flatMap(({ tool }) => {
+      const resolved = typeof tool === "function" ? tool({ config }) : tool;
+      return resolved ? [(resolved as { name: string }).name] : [];
+    });
+    return { names: registrations.map((entry) => entry.name), offered };
+  }
+
+  it("offers firecrawl_search and firecrawl_scrape only when a Firecrawl key resolves", async () => {
+    vi.stubEnv("FIRECRAWL_API_KEY", "");
+    const keyless = await registerEntry({});
+    expect(keyless.names).toEqual(["firecrawl_search", "firecrawl_scrape"]);
+    expect(keyless.offered).toEqual([]);
+
+    const configured = await registerEntry({
+      plugins: { entries: { firecrawl: { config: { webSearch: { apiKey: "fc-config-key" } } } } },
+    } as OpenClawConfig);
+    expect(configured.offered).toEqual(["firecrawl_search", "firecrawl_scrape"]);
+
+    vi.stubEnv("FIRECRAWL_API_KEY", "fc-env-key");
+    expect((await registerEntry({})).offered).toEqual(["firecrawl_search", "firecrawl_scrape"]);
+  });
+});

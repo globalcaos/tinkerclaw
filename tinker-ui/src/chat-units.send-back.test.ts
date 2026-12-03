@@ -9,13 +9,12 @@ import { buildChatUnits, THINKING_UNIT_KEY, type ChatUnitDeps } from "./chat-uni
 type Row = Record<string, unknown>;
 
 const fence = (body: string): string => "```html-render\n<div>" + body + "</div>\n```";
-/** The finished reply: a spoken line, the answer, its html card. */
+/** The finished reply: plain opener (a purple spoken line never folds since 2026-11-28), the answer, its html card. */
 const REPLY =
-  "**Jarvis:** *All three pass.*\n\nConfig, port and log are fine.\n\n" +
-  fence("Done: the three checks pass");
+  "All three pass.\n\nConfig, port and log are fine.\n\n" + fence("Done: the three checks pass");
 /** What follows the send-back: a short result, and the card again, a little longer. */
 const RESULT =
-  "**Jarvis:** *Checked, it holds.*\n\nThe port answered 200 just now.\n\n" +
+  "Checked, it holds.\n\nThe port answered 200 just now.\n\n" +
   fence("Done: the three checks pass. Re-checked after the stop check: the port answered 200");
 /** The line Claude Code writes for a Stop hook that blocks (templates.ts `send-back-unchecked`). */
 const FEEDBACK =

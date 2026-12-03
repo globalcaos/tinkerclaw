@@ -6,16 +6,10 @@
 // where a single query found none and one. This runs the variants, parses each
 // results page once, and dedupes by ASIN.
 //
-// WHAT IT NO LONGER DOES (removed in 1.2.1): it used to shell out to a Python
-// fetcher that replayed your stored amazon.es login cookies, with --session and
-// --next-day flags that made delivery promises address-specific. That whole
-// credential path is gone from this package, so this reads amazon.es exactly the
-// way an anonymous visitor does — no account, no cookies, no subprocess. Price,
-// stock, title and images do not need a login; a personalised delivery promise
-// does, and is therefore simply not something this skill reports any more.
-//
-// Requests are paced by scripts/fetch.mjs at a fixed interval, so a sweep is
-// deliberately sequential and polite rather than parallel and loud.
+// It reads amazon.es the way any visitor without an account does. Requests are paced by scripts/fetch.mjs
+// at a fixed interval, so a sweep is slow on purpose. Search pages do not state the stock: open a product
+// before recommending it, or use sdcard-stock.mjs for memory cards. The delivery text in a row is what the
+// search page shows to a visitor with no account. It is not a promise for an address.
 //
 // Usage:
 //   node fast-search.mjs --query "micro sd" [--sweep "1tb,512gb,256gb,128gb"]

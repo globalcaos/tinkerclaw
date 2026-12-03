@@ -3,7 +3,9 @@ import {
   type ProviderRequestTransportOverrides,
 } from "openclaw/plugin-sdk/provider-http";
 import { parseGeminiAuth } from "./gemini-auth.js";
+import { isKeeperGeminiBaseUrl } from "./keeper-base.js";
 export { parseGeminiAuth };
+export { isKeeperGeminiBaseUrl, keeperGeminiOrigin, keeperGeminiRoot } from "./keeper-base.js";
 export { applyGoogleGeminiModelDefault, GOOGLE_GEMINI_DEFAULT_MODEL } from "./onboard.js";
 import {
   DEFAULT_GOOGLE_API_BASE_URL,
@@ -50,6 +52,11 @@ function resolveTrustedGoogleGenerativeAiBaseUrl(baseUrl?: string): string {
   const normalized =
     normalizeGoogleGenerativeAiBaseUrl(baseUrl ?? DEFAULT_GOOGLE_API_BASE_URL) ??
     DEFAULT_GOOGLE_API_BASE_URL;
+  // Secret Keeper: the one extra origin, the keeper's loopback proxy (keeper-base.ts). Both the configured value and its
+  // normalized form must have that exact shape (normalization strips user info and the query, so check the raw too).
+  if (isKeeperGeminiBaseUrl(baseUrl) && isKeeperGeminiBaseUrl(normalized)) {
+    return normalized;
+  }
   let url: URL;
   try {
     url = new URL(normalized);

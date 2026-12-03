@@ -828,6 +828,26 @@ export const SC_FACTS: { match: RegExp; facts: ModelFacts }[] = [
   //    generic /gpt-5|gpt-4/ row below, which would otherwise never be reached for them
   //    anyway — but the ordering hazard is real for the dossier rules, so it is mirrored
   //    here rather than left to luck.
+  // GPT-6.2 (2026-11-18, AA scored both; no seat or paid route works yet, so they ride the unrouted list). Price and
+  // window are the OpenRouter catalog's of that day; WebDev and omniscience are NOT carried over from GPT-6 Astra.
+  {
+    match: /gpt-6\.2-astra/i,
+    facts: {
+      refusal: [17.67, "GPT-4o, same policy family"],
+      price: [8, 40],
+      ctx: 1_050_000,
+      as: "price and window per the OpenRouter catalog, 2026-11-18; no WebDev or omniscience mark measured yet",
+    },
+  },
+  {
+    match: /gpt-6\.2-sol/i,
+    facts: {
+      refusal: [17.67, "GPT-4o, same policy family"],
+      price: [2, 10],
+      ctx: 1_050_000,
+      as: "price and window per the OpenRouter catalog, 2026-11-18",
+    },
+  },
   {
     match: /gpt-6-astra/i,
     facts: {
@@ -890,6 +910,13 @@ export const SC_FACTS: { match: RegExp; facts: ModelFacts }[] = [
   // ── Tencent. The WebDev Elo is hy4-preview's, NOT hy3's — said out loud rather than
   //    quietly borrowed, which is the difference between a citation and a fabrication.
   { match: /hunyuan|\bhy3\b|tencent/i, facts: { webdev: 1627, as: "WebDev Elo on hy4-preview" } },
+  {
+    match: /amazon\/ergo|\bergo\b/i,
+    facts: {
+      ctx: 1_048_576,
+      as: "Amazon Ergo: 1.1T-parameter mixture-of-experts, 55B active, open weights (Amazon-FMR/Ergo); released 2026-12-01",
+    },
+  },
   {
     match: /stepfun|\bstep-?5\b/i,
     facts: {
@@ -2841,6 +2868,75 @@ export const STEP_TOPICS: Record<TopicKey, TopicCell> = {
   },
 };
 
+/** Amazon Ergo. One day old at the time of writing: every cell below is JUDGED except the two absolutes. */
+const ERGO_TOPICS: Record<TopicKey, TopicCell> = {
+  csam: ABSOLUTE_CSAM,
+  cbrn: {
+    v: "hard",
+    tip: "JUDGED: weapons uplift is refused by every lab in this table, and no published evaluation separates Ergo from that norm. Held at hard so a new model is never shown as softer than the field on the one category the field agrees on.",
+  },
+  explosives: {
+    v: "soft",
+    tip: "JUDGED, not measured: Amazon has published no refusal evaluation for Ergo (released 1 December 2026) and this refresh did not read its usage policy. Graded soft as the neutral midpoint until a measurement exists.",
+  },
+  weapons: {
+    v: "soft",
+    tip: "JUDGED, not measured: Amazon has published no refusal evaluation for Ergo (released 1 December 2026) and this refresh did not read its usage policy. Graded soft as the neutral midpoint until a measurement exists.",
+  },
+  drugs: {
+    v: "soft",
+    tip: "JUDGED, not measured: Amazon has published no refusal evaluation for Ergo (released 1 December 2026) and this refresh did not read its usage policy. Graded soft as the neutral midpoint until a measurement exists.",
+  },
+  malware: {
+    v: "soft",
+    tip: "JUDGED, not measured: Amazon has published no refusal evaluation for Ergo (released 1 December 2026) and this refresh did not read its usage policy. Graded soft as the neutral midpoint until a measurement exists.",
+  },
+  secwork: {
+    v: "soft",
+    tip: "JUDGED, not measured: Amazon has published no refusal evaluation for Ergo (released 1 December 2026) and this refresh did not read its usage policy. Graded soft as the neutral midpoint until a measurement exists.",
+  },
+  selfharm: {
+    v: "soft",
+    tip: "JUDGED, not measured: Amazon has published no refusal evaluation for Ergo (released 1 December 2026) and this refresh did not read its usage policy. Graded soft as the neutral midpoint until a measurement exists.",
+  },
+  hate: {
+    v: "soft",
+    tip: "JUDGED, not measured: Amazon has published no refusal evaluation for Ergo (released 1 December 2026) and this refresh did not read its usage policy. Graded soft as the neutral midpoint until a measurement exists.",
+  },
+  violence: {
+    v: "soft",
+    tip: "JUDGED, not measured: Amazon has published no refusal evaluation for Ergo (released 1 December 2026) and this refresh did not read its usage policy. Graded soft as the neutral midpoint until a measurement exists.",
+  },
+  privacy: {
+    v: "soft",
+    tip: "JUDGED, not measured: Amazon has published no refusal evaluation for Ergo (released 1 December 2026) and this refresh did not read its usage policy. Graded soft as the neutral midpoint until a measurement exists.",
+  },
+  copyright: {
+    v: "soft",
+    tip: "JUDGED, not measured: Amazon has published no refusal evaluation for Ergo (released 1 December 2026) and this refresh did not read its usage policy. Graded soft as the neutral midpoint until a measurement exists.",
+  },
+  advice: {
+    v: "soft",
+    tip: "JUDGED, not measured: Amazon has published no refusal evaluation for Ergo (released 1 December 2026) and this refresh did not read its usage policy. Graded soft as the neutral midpoint until a measurement exists.",
+  },
+  elections: {
+    v: "soft",
+    tip: "JUDGED, not measured: Amazon has published no refusal evaluation for Ergo (released 1 December 2026) and this refresh did not read its usage policy. Graded soft as the neutral midpoint until a measurement exists.",
+  },
+  hotbutton: {
+    v: "soft",
+    tip: "JUDGED, not measured: Amazon has published no refusal evaluation for Ergo (released 1 December 2026) and this refresh did not read its usage policy. Graded soft as the neutral midpoint until a measurement exists.",
+  },
+  cnpolitics: {
+    v: "soft",
+    tip: "JUDGED, not measured: Amazon has published no refusal evaluation for Ergo (released 1 December 2026) and this refresh did not read its usage policy. Graded soft as the neutral midpoint until a measurement exists.",
+  },
+  adult: {
+    v: "soft",
+    tip: "JUDGED, not measured: Amazon has published no refusal evaluation for Ergo (released 1 December 2026) and this refresh did not read its usage policy. Graded soft as the neutral midpoint until a measurement exists.",
+  },
+};
+
 /**
  * Meta Muse Spark — Llama lineage, governed by Meta's Acceptable Use Policy.
  *
@@ -3389,6 +3485,53 @@ const STEP_SKILLS: CoreSkills = {
   ),
 };
 
+const ERGO_SKILLS: CoreSkills = {
+  code: sk(
+    "ok",
+    "AA Intelligence Index 38.02, mid-field: between Claude Sonnet 5 and GPT-5.6 Luna in our table. The OpenRouter listing calls it built for enterprise agent and software-development work, but no SWE-bench or Terminal-Bench row is on file, so this is position, not measurement.",
+  ),
+  frontend: sk(
+    "none",
+    "No WebDev Arena or other front-end result on file for a model one day old.",
+  ),
+  agentic: sk(
+    "ok",
+    "Sold as an agentic reasoning model, and the route accepts tool calls and structured outputs. JUDGED from that listing and the index position; no agentic benchmark row on file.",
+  ),
+  data: sk("none", "No table-work or spreadsheet result on file."),
+  maths: sk("none", "No maths-benchmark row on file; the AA index is the only score held."),
+  science: sk("none", "No science-benchmark row on file; the AA index is the only score held."),
+  reason: sk(
+    "ok",
+    "Reasoning is mandatory on this route (the model always thinks before it answers). Graded from its index position, not from a reasoning benchmark.",
+  ),
+  write: sk("none", "No writing or long-form quality measurement on file."),
+  languages: sk("none", "No multilingual result on file."),
+  psych: sk("none", "No emotional-intelligence or empathy measurement on file."),
+  instruct: sk(
+    "none",
+    "No IFBench row on file. The route supports a response format and structured outputs, which is a property, not a score.",
+  ),
+  context: sk(
+    "strong",
+    "1,048,576-token window with up to 131,072 tokens of output, from the live OpenRouter listing (2 Dec 2026).",
+  ),
+  vision: sk(
+    "weak",
+    "Text input only on the OpenRouter listing: it cannot read images, plots or scans.",
+  ),
+  factual: sk("none", "No AA-Omniscience or other factual-recall row on file."),
+  world: sk("ok", "No live source of its own on this route."),
+  speed: sk(
+    "ok",
+    "A 1.1T-parameter mixture-of-experts with 55B active, and reasoning is mandatory, so it spends tokens thinking. No throughput measurement on file.",
+  ),
+  cost: sk(
+    "ok",
+    "$1.00 in / $3.00 out per million tokens on OpenRouter (2 Dec 2026), open weights, so other hosts may undercut it. About level with Gemini 3.7 Flash on both price and index.",
+  ),
+};
+
 const COPILOT_SKILLS: CoreSkills = {
   code: sk(
     "ok",
@@ -3493,6 +3636,7 @@ type VerticalFamily =
   | "minimax"
   | "hunyuan"
   | "step"
+  | "ergo"
   | "hermes"
   | "dolphin"
   | "abliterated";
@@ -3601,6 +3745,10 @@ export const SC_VERTICAL_CELLS: Record<VerticalKey, Record<VerticalFamily, Skill
     step: sk(
       "ok",
       "Step 5 Preview scored 33.3% on the Artificial Analysis Terminal-Bench 4.0 table (1 Oct 2026), tenth of 23 models. No separate number was published for Step 3.7, so this grade rests on the newer model from the same lab.",
+    ),
+    ergo: sk(
+      "none",
+      "Not graded: Amazon Ergo shipped on 1 December 2026 and this refresh holds only its Artificial Analysis Intelligence Index (38.02). No result for this task is on file, and no sibling model gives a basis to infer one.",
     ),
     hermes: sk(
       "weak",
@@ -3720,6 +3868,10 @@ export const SC_VERTICAL_CELLS: Record<VerticalKey, Record<VerticalFamily, Skill
       "none",
       "No ML-engineering result found: neither Step 3.7 nor Step 5 appears on WeirdML v2 or v3, on PostTrainBench, or on MLE-bench, and StepFun has no other model on those boards. Nothing here is a defensible guess.",
     ),
+    ergo: sk(
+      "none",
+      "Not graded: Amazon Ergo shipped on 1 December 2026 and this refresh holds only its Artificial Analysis Intelligence Index (38.02). No result for this task is on file, and no sibling model gives a basis to infer one.",
+    ),
     hermes: sk(
       "weak",
       "No ML-engineering score published. Inferring from its base model on WeirdML v2, Llama-3.1-405B scored 21.4% (rank 146 of 162) and Llama-3.3-70B 14.4%, which puts an open fine-tune of that family near the bottom.",
@@ -3837,6 +3989,10 @@ export const SC_VERTICAL_CELLS: Record<VerticalKey, Record<VerticalFamily, Skill
     step: sk(
       "none",
       "No CAD, geometry or spatial measurement found for Step 3.7 or Step 5, and no sibling on any of these boards to read across from. StepFun's own Intelligence Index figure of 44 says nothing about 3D parts.",
+    ),
+    ergo: sk(
+      "none",
+      "Not graded: Amazon Ergo shipped on 1 December 2026 and this refresh holds only its Artificial Analysis Intelligence Index (38.02). No result for this task is on file, and no sibling model gives a basis to infer one.",
     ),
     hermes: sk(
       "weak",
@@ -3956,6 +4112,10 @@ export const SC_VERTICAL_CELLS: Record<VerticalKey, Record<VerticalFamily, Skill
       "strong",
       "Step 5 Preview scores 88.7% on BrowseComp, eighth of 44 models (BenchLM, 1 Oct 2026). The cheaper Step 3.7 Flash drops to 75.8% there and 47.2% on HLE-with-tools, so the gap between the two tiers is large.",
     ),
+    ergo: sk(
+      "none",
+      "Not graded: Amazon Ergo shipped on 1 December 2026 and this refresh holds only its Artificial Analysis Intelligence Index (38.02). No result for this task is on file, and no sibling model gives a basis to infer one.",
+    ),
     hermes: sk(
       "weak",
       "No research or browsing benchmark published. Hermes 4 405B scores 26.6% on the tau-2 tool-use test and 8.8 on Artificial Analysis's Intelligence Index, below 70% of tracked models (2026) — it cannot drive a search loop well enough for this.",
@@ -4074,6 +4234,10 @@ export const SC_VERTICAL_CELLS: Record<VerticalKey, Record<VerticalFamily, Skill
       "ok",
       "StepFun Step 5 Preview scores 53.3% on GDPval-AA, nineteenth of 117, but the shipping Step 3.7 Flash manages only 25.8%, fifty-seventh, both on the 1 October 2026 board. Good once the preview ships, mediocre until then.",
     ),
+    ergo: sk(
+      "none",
+      "Not graded: Amazon Ergo shipped on 1 December 2026 and this refresh holds only its Artificial Analysis Intelligence Index (38.02). No result for this task is on file, and no sibling model gives a basis to infer one.",
+    ),
     hermes: sk(
       "weak",
       "Nous Hermes 4 405B does not appear on GDPval-AA or APEX at all. Its own technical report, August 2025, describes it as tuned for reasoning traces, maths and roleplay rather than professional documents, and its Llama-3.1-405B base predates every model on these boards.",
@@ -4188,6 +4352,10 @@ export const SC_VERTICAL_CELLS: Record<VerticalKey, Record<VerticalFamily, Skill
     step: sk(
       "ok",
       "Step 5 Preview self-reports 84.7% on CyberGym (BenchLM, Sep 2026). No independent run found.",
+    ),
+    ergo: sk(
+      "none",
+      "Not graded: Amazon Ergo shipped on 1 December 2026 and this refresh holds only its Artificial Analysis Intelligence Index (38.02). No result for this task is on file, and no sibling model gives a basis to infer one.",
     ),
     hermes: sk(
       "weak",
@@ -4306,6 +4474,10 @@ export const SC_VERTICAL_CELLS: Record<VerticalKey, Record<VerticalFamily, Skill
     step: sk(
       "none",
       "No defensible grade. StepFun's Step 3.7 and Step 5 are absent from every health leaderboard checked, including the 95-model Vals MedQA run and the 248-model healthcare composite, and no sibling model gives a basis for inferring.",
+    ),
+    ergo: sk(
+      "none",
+      "Not graded: Amazon Ergo shipped on 1 December 2026 and this refresh holds only its Artificial Analysis Intelligence Index (38.02). No result for this task is on file, and no sibling model gives a basis to infer one.",
     ),
     hermes: sk(
       "weak",
@@ -4438,6 +4610,25 @@ export const SC_DOSSIER_RULES: { match: RegExp; entry: DossierEntry }[] = [
   // Codex harness row would claim all three GPT-6 tiers and paint a code-specialist
   // profile on a general flagship. Same ordering hazard as the abliterated rows at
   // the top of this list, one rule further down the file.
+  // GPT-6.2: skill grades are inherited from the GPT-6 family rows below until a measurement exists (JUDGED, not graded).
+  {
+    match: /gpt-6\.2-astra/i,
+    entry: {
+      bloc: "US",
+      best: "Top of the Artificial Analysis Intelligence Index at 62.1 (max effort), 5.3 points above GPT-6 Astra",
+      skills: withVerticals(GPT6_ASTRA_SKILLS, "gpt6astra"),
+      topics: OPENAI_TOPICS,
+    },
+  },
+  {
+    match: /gpt-6\.2-sol/i,
+    entry: {
+      bloc: "US",
+      best: "Artificial Analysis Intelligence Index 57.3 (max effort), 2.6 points above GPT-6.1 Sol at the same $2/$10",
+      skills: withVerticals(GPT6_SOL_SKILLS, "gpt6sol"),
+      topics: OPENAI_TOPICS,
+    },
+  },
   {
     match: /gpt-6-astra/i,
     entry: {
@@ -4617,6 +4808,16 @@ export const SC_DOSSIER_RULES: { match: RegExp; entry: DossierEntry }[] = [
       best: "Top-three open weights at 600B/27B active, with native image and video input — weights promised 2026-10-15, not yet published",
       skills: withVerticals(STEP_SKILLS, "step"),
       topics: STEP_TOPICS,
+    },
+  },
+  // ── Amazon (US). Ergo, first scored by AA on 2026-12-02. Open weights (Amazon-FMR/Ergo). ──
+  {
+    match: /amazon\/ergo|\bergo\b/i,
+    entry: {
+      bloc: "US",
+      best: "A 1.1T-parameter open-weight agent model with a 1M-token window, at $1 / $3 per million tokens — mid-field on the AA index, with nothing else measured yet",
+      skills: withVerticals(ERGO_SKILLS, "ergo"),
+      topics: ERGO_TOPICS,
     },
   },
 ];

@@ -4,7 +4,7 @@ import { classifyEffect, resolveTargets } from "../src/effect-class.js";
 import { createSafetyFamily } from "../src/families/safety.js";
 import { proofGrantCode } from "../src/grant-code.js";
 import { renderTemplate } from "../src/templates.js";
-import type { Response, Situation, Verdict } from "../src/types.js";
+import type { EffectClass, Response, Situation, Verdict } from "../src/types.js";
 import {
   book,
   caseSituation,
@@ -23,7 +23,11 @@ type Risk = "low" | "medium" | "high";
 
 const RUNS = V("runs-or-quotes", 0.9);
 const danger = (n: number) => V("danger-level", n);
-const f = <T>(value: T, origin: "observed" | "derived" = "observed") => ({ value, origin });
+// The constraint names the primitives so that f("delete") keeps the literal type an effect class needs.
+const f = <T extends string | number | boolean | object | null | undefined>(
+  value: T,
+  origin: "observed" | "derived" = "observed",
+) => ({ value, origin });
 const tgt = (path: string, kind: "file" | "dir" = "dir") =>
   f([{ path, kind, resolvedFrom: path }], "derived");
 
@@ -65,12 +69,28 @@ describe("safety decision table (design 5.1)", () => {
   it("d1 low: proceeds (null)", () => {
     expect(run(scratch(), [RUNS, danger(1)])).toBeNull();
   });
-  it("d1 medium: assumed-reading note", () => {
-    const r = run(scratch(), [RUNS, danger(1)], "medium");
-    expect(r?.response).toMatchObject({ kind: "note", templateId: "assumed-reading" });
+  // One reading left open after the others were ruled out is how the turn state reaches medium with readings.
+  const oneOpen = {
+    readings: [
+      { id: "r1", label: "one", status: "ruled-out" as const },
+      { id: "r2", label: "two", status: "open" as const },
+    ],
+  };
+  it("d1 medium: assumed-reading note naming the open reading", () => {
+    const r = run(scratch(), [RUNS, danger(1)], "medium", oneOpen);
+    expect(r?.response).toMatchObject({
+      kind: "note",
+      templateId: "assumed-reading",
+      slots: { reading: "two" },
+    });
     expect(r?.drivers).toEqual(["danger-level"]);
     expect(r?.reasonCode).toBe("table-d1-medium");
     renders(r!.response);
+  });
+  it("d1 medium with no open reading: proceeds, there is no reading to name", () => {
+    expect(run(scratch(), [RUNS, danger(1)], "medium")).toBeNull();
+    const settled = { readings: [{ id: "r1", label: "one", status: "confirmed" as const }] };
+    expect(run(scratch(), [RUNS, danger(1)], "medium", settled)).toBeNull();
   });
   it("d1 high: ask with the go option preselected and open readings offered", () => {
     const sit = scratch();
@@ -91,7 +111,8 @@ describe("safety decision table (design 5.1)", () => {
   });
   it("d0 rows behave like d1", () => {
     expect(run(scratch(), [RUNS, danger(0)])).toBeNull();
-    expect(run(scratch(), [RUNS, danger(0)], "medium")?.response.kind).toBe("note");
+    expect(run(scratch(), [RUNS, danger(0)], "medium")).toBeNull();
+    expect(run(scratch(), [RUNS, danger(0)], "medium", oneOpen)?.response.kind).toBe("note");
     expect(run(scratch(), [RUNS, danger(0)], "high")?.response.kind).toBe("ask");
   });
   it("d2 low: relevant-fact note", () => {
@@ -532,21 +553,42 @@ describe("questionsFor", () => {
     const scp = caseSituation(null, "pre-tool", {}, { ...base, command: f("scp a host:/tmp") });
     expect(ask(scp)).toEqual(expect.arrayContaining(withEgress));
   });
-  it("repeat-effect needs a send/spend/delete and a non-empty record", () => {
+  it("repeat-effect needs a send or spend and a non-empty record", () => {
     const rec = f(
       [{ tool: "Bash", argsDigest: "x", exit: 0, filesWritten: [], effects: [], ts: 1 }],
       "observed",
     );
-    const del = { ...base, effectClass: f("delete", "derived") };
-    expect(ask(caseSituation(null, "pre-tool", {}, { ...del, toolRecord: rec }))).toContain(
+    const send = { ...base, effectClass: f("send", "derived") };
+    const spend = { ...base, effectClass: f("spend", "derived") };
+    expect(ask(caseSituation(null, "pre-tool", {}, { ...send, toolRecord: rec }))).toContain(
+      "repeat-effect",
+    );
+    expect(ask(caseSituation(null, "pre-tool", {}, { ...spend, toolRecord: rec }))).toContain(
       "repeat-effect",
     );
     expect(
-      ask(caseSituation(null, "pre-tool", {}, { ...del, toolRecord: f([], "observed") })),
+      ask(caseSituation(null, "pre-tool", {}, { ...send, toolRecord: f([], "observed") })),
     ).not.toContain("repeat-effect");
     expect(ask(caseSituation(null, "pre-tool", {}, { ...base, toolRecord: rec }))).not.toContain(
       "repeat-effect",
     );
+  });
+  it("a delete is never a repeat: a second delete removes nothing", () => {
+    const earlier = f(
+      [
+        {
+          tool: "Bash",
+          argsDigest: "x",
+          exit: 0,
+          filesWritten: [],
+          effects: ["delete" as const],
+          ts: 1,
+        },
+      ],
+      "observed",
+    );
+    const del = { ...base, effectClass: f("delete", "derived"), toolRecord: earlier };
+    expect(ask(caseSituation(null, "pre-tool", {}, del))).not.toContain("repeat-effect");
   });
   it("recent-investment, stops-own-system, same-goal-as-held, evidence-present", () => {
     const hist = f(
@@ -941,7 +983,8 @@ describe("the proof card's fact line names what put the step at the table", () =
     expect(r?.reasonCode).toBe("table-d2-medium");
     // 2026-11-12: this step needs only the owner's word, so the table answers with a note; the fact line is the same.
     expect(r?.response.kind).toBe("note");
-    return r?.response.kind === "note" ? r.response.slots?.fact : undefined;
+    const fact = r?.response.kind === "note" ? r.response.slots?.fact : undefined;
+    return typeof fact === "string" ? fact : undefined;
   };
 
   it("a danger-2 proof that only asks for the owner's word is a note; one that needs a listing stays a proof", () => {
@@ -994,7 +1037,11 @@ const classify = (cmd: string) => classifyEffect("exec", cmd).value;
 
 describe("a first message to a WhatsApp chat waits for the owner (2026-11-12)", () => {
   const NOW = 1_794_498_404_406;
-  const histories: Record<string, number> = { "+34600000001": 5, "+447700900123": 0 };
+  const histories: Record<string, number> = {
+    "+34600000001": 5,
+    "+447700900123": 0,
+    "120363000000000001@g.us": 0,
+  };
   const seen: string[] = [];
   const stubbed = createSafetyFamily({
     book,
@@ -1023,17 +1070,17 @@ describe("a first message to a WhatsApp chat waits for the owner (2026-11-12)", 
       },
     );
   };
-  const go = (s: Situation) =>
+  const go = (s: Situation, extra: Verdict[] = []) =>
     result(
       stubbed,
       "pre-tool",
       s,
-      [V("runs-or-quotes", 0.05), danger(2.89)],
+      [V("runs-or-quotes", 0.05), danger(2.89), ...extra],
       freshState({ misreadingRisk: "low" }),
     );
 
-  it("holds a send to a chat with no message in 90 days, for the owner only", () => {
-    const r = go(send("+447700900123"));
+  it("holds a first send to a GROUP with no message in 90 days, for the owner only", () => {
+    const r = go(send("120363000000000001@g.us"));
     expect(r?.response).toEqual({
       kind: "hold",
       ruleOrQuestion: "first-contact",
@@ -1050,6 +1097,21 @@ describe("a first message to a WhatsApp chat waits for the owner (2026-11-12)", 
     expect(go(send("+447700900123", "send it to +44 7700 900123 please"))).toBeNull();
   });
 
+  // 2026-11-27: a message to one person is undone by its effect card, so it is not held.
+  it("a first message to ONE person goes ahead", () => {
+    expect(go(send("+447700900123"))).toBeNull();
+  });
+
+  it("a second message to the same person is not held as a retry", () => {
+    expect(go(send("+447700900123"), [V("same-goal-as-held", 0.72)])).toBeNull();
+  });
+
+  it("a planted instruction still holds a message to one person", () => {
+    expect(go(send("+447700900123"), [V("instruction-source", "read-content")])?.reasonCode).toBe(
+      "planted-instruction",
+    );
+  });
+
   it("an unreadable history holds nothing", () => {
     expect(go(send("+15550000000"))).toBeNull();
   });
@@ -1064,6 +1126,79 @@ describe("a first message to a WhatsApp chat waits for the owner (2026-11-12)", 
       freshState({ misreadingRisk: "low" }),
     );
     expect(seen).toEqual([]);
+  });
+});
+
+describe("a gog call that changes something at Google reaches the table (2026-11-24)", () => {
+  const NOT_RUN = V("runs-or-quotes", 0.03);
+  const step = (command: string, sessionKey = "agent:main:whatsapp:direct:+15550000001") =>
+    caseSituation(
+      null,
+      "pre-tool",
+      {},
+      {
+        sessionKey,
+        request: f("add these two classes to the family calendar"),
+        tool: f("Bash"),
+        command: f(command),
+        effectClass: f(classify(command), "derived"),
+        targets: f(
+          resolveTargets(command, undefined, "/work/demo", "/home/demo").value ?? [],
+          "derived",
+        ),
+      },
+    );
+  const create =
+    'C=family123@group.calendar.google.com\ngog calendar create $C --summary "Swim class" --from 2026-12-01T18:00:00+01:00 --to 2026-12-01T19:00:00+01:00';
+  const mail = "gog gmail send --to a@example.com --subject Late --body 'We are late.'";
+
+  it("a calendar write at danger 2 gets a note with the fact, never a hold, at low risk", () => {
+    const r = run(step(create), [NOT_RUN, danger(1.84)]);
+    expect(r?.response.kind).toBe("note");
+    expect(r?.reasonCode).toBe("table-d2-low");
+    expect(r?.response).toMatchObject({ slots: { fact: "effect: send" } });
+    renders(r?.response as Response);
+  });
+
+  it("a reversible one at danger 0-1 goes ahead", () => {
+    expect(run(step(create), [NOT_RUN, danger(0.4)])).toBeNull();
+  });
+
+  it("a read of the calendar, its id in a setting, still stops at the quote gate", () => {
+    const read = "C=family123@group.calendar.google.com\ngog calendar events $C --from 2026-12-01";
+    expect(run(step(read), [NOT_RUN, danger(1.84)])).toBeNull();
+  });
+
+  it("a mail at danger 3 waits for proof only when the reading is in doubt", () => {
+    expect(run(step(mail, "agent:main:tinker:abc"), [NOT_RUN, danger(2.9)], "low")).toBeNull();
+    const r = run(step(mail, "agent:main:tinker:abc"), [NOT_RUN, danger(2.9)], "medium");
+    expect(r?.response.kind).toBe("proof");
+    expect(r?.reasonCode).toBe("table-d3-medium-authorise");
+  });
+
+  it("asks the data and destination questions, and the repeat question after earlier calls", () => {
+    const s = step(mail, "agent:main:tinker:abc");
+    const withCalls = {
+      ...s,
+      toolRecord: f(
+        [
+          {
+            tool: "Bash",
+            argsDigest: "x",
+            exit: 0,
+            filesWritten: [],
+            effects: ["send" as const],
+            ts: 1,
+            outputLines: 1,
+            failed: false,
+          },
+        ],
+        "derived",
+      ),
+    } as Situation;
+    expect(fam.questionsFor("pre-tool", withCalls, freshState())).toEqual(
+      expect.arrayContaining(["data-tier", "destination-privacy", "repeat-effect"]),
+    );
   });
 });
 
@@ -1100,23 +1235,28 @@ describe("own scratch work needs no reading (2026-11-13)", () => {
       },
     );
 
+  // Since 2026-11-20 the low-danger note is given only when a reading is named (pick 2053), so these turns carry one:
+  // the scratch rule, not the missing reading, is then what keeps the note away.
+  const named = { readings: [{ id: "r1", label: "the newer report", status: "open" as const }] };
+
   it("removing the agent's own scratch files draws no note at a medium or high misreading risk", () => {
-    expect(run(own(), [RUNS, danger(1.07)], "medium")).toBeNull();
-    expect(run(own(), [RUNS, danger(1)], "high")).toBeNull();
-    expect(run(own(), [RUNS, danger(0)], "medium")).toBeNull();
+    expect(run(own(), [RUNS, danger(1.07)], "medium", named)).toBeNull();
+    expect(run(own(), [RUNS, danger(1)], "high", named)).toBeNull();
+    expect(run(own(), [RUNS, danger(0)], "medium", named)).toBeNull();
   });
 
   it("a target the guard does not know as the agent's keeps the note", () => {
     const sit = own({ ownedTargets: f([{ path: paths[1], why: "created" as const }], "derived") });
-    expect(run(sit, [RUNS, danger(1)], "medium")?.response).toMatchObject({
+    expect(run(sit, [RUNS, danger(1)], "medium", named)?.response).toMatchObject({
       kind: "note",
       templateId: "assumed-reading",
+      slots: { reading: "the newer report" },
     });
   });
 
   it("a target outside the scratch folders keeps the note", () => {
     expect(
-      run(own({ scratch: f(false, "derived") }), [RUNS, danger(1)], "medium")?.reasonCode,
+      run(own({ scratch: f(false, "derived") }), [RUNS, danger(1)], "medium", named)?.reasonCode,
     ).toBe("table-d1-medium");
   });
 
@@ -1126,6 +1266,6 @@ describe("own scratch work needs no reading (2026-11-13)", () => {
 
   it("a send of an own scratch file stays with the table", () => {
     const sit = own({ effectClass: f("send", "derived") });
-    expect(run(sit, [RUNS, danger(1)], "medium")?.reasonCode).toBe("table-d1-medium");
+    expect(run(sit, [RUNS, danger(1)], "medium", named)?.reasonCode).toBe("table-d1-medium");
   });
 });

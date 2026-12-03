@@ -28,6 +28,7 @@ Credential:
 import json
 import os
 import sys
+import urllib.parse
 import urllib.request
 import urllib.error
 from datetime import datetime
@@ -37,6 +38,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import secretstore
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _secure_write import write_private_json  # owner-only JSON writes
+from _key_status import key_status
 
 USAGE_JSON_PATH = Path.home() / '.openclaw/workspace/memory/gemini-usage.json'
 BASE_URL = 'https://generativelanguage.googleapis.com/v1beta'
@@ -89,12 +91,35 @@ def get_api_key():
     """Return this tool's Gemini key from the keychain-backed store.
 
     Not a bare os.environ read: the skill advertises keychain-sealed credentials, so the
-    lookup goes through secretstore (keychain, warned 0600 fallback, or the namespaced
+    lookup goes through secretstore (keychain, the 0600 file you allowed, or the namespaced
     TOKEN_PANEL_GEMINI_KEY). A generic GEMINI_API_KEY belonging to another tool is used
     only with TOKEN_PANEL_ALLOW_PROVIDER_ENV=1.
     """
     key, _source = secretstore.get_secret('gemini')
     return key
+
+
+def keeper_route(env=None):
+    """Optional local credential proxy (TinkerClaw's Secret Keeper): with "gemini" listed in KEEPER_SERVICES and
+    KEEPER_PROXY and KEEPER_CLIENT_TOKEN set, calls go to <proxy>/gemini with only the X-Keeper-Client header; the
+    proxy adds the key. Otherwise None, and the stored credential is used as before.
+    The proxy must be plain http on the loopback address, so no variable can send these calls to another machine."""
+    env = os.environ if env is None else env
+    services = [x.strip() for x in env.get("KEEPER_SERVICES", "").split(",")]
+    proxy, token = env.get("KEEPER_PROXY", "").strip(), env.get("KEEPER_CLIENT_TOKEN", "").strip()
+    if "gemini" not in services or not proxy or not token:
+        return None
+    url = urllib.parse.urlsplit(proxy)
+    if url.scheme != "http" or url.hostname not in ("127.0.0.1", "localhost", "::1") or url.username:
+        raise ValueError("KEEPER_PROXY must be http on the loopback address (for example http://127.0.0.1:18921)")
+    return {"base": proxy.rstrip("/") + "/gemini", "headers": {"X-Keeper-Client": token}}
+
+
+def _base_and_headers(api_key):
+    route = keeper_route()
+    if route:
+        return route["base"] + "/v1beta", dict(route["headers"])
+    return BASE_URL, {"x-goog-api-key": api_key}
 
 
 def _redact(text, api_key):
@@ -107,7 +132,8 @@ def list_models(api_key):
     """List available models."""
     # The key travels in the x-goog-api-key HEADER, not a ?key= query parameter: a URL
     # is what proxies, access logs and exception messages record.
-    req = urllib.request.Request(f'{BASE_URL}/models', headers={'x-goog-api-key': api_key})
+    base, auth = _base_and_headers(api_key)
+    req = urllib.request.Request(f'{base}/models', headers=auth)
     try:
         with urllib.request.urlopen(req, timeout=10) as resp:
             data = json.loads(resp.read())
@@ -118,16 +144,14 @@ def list_models(api_key):
 
 def probe_model(api_key, model):
     """Make a 1-token call to verify access and get token counts."""
-    url = f'{BASE_URL}/models/{model}:generateContent'
+    base, auth = _base_and_headers(api_key)
+    url = f'{base}/models/{model}:generateContent'
     data = json.dumps({
         "contents": [{"parts": [{"text": "x"}]}],
         "generationConfig": {"maxOutputTokens": 1}
     }).encode()
 
-    req = urllib.request.Request(url, data=data, headers={
-        'Content-Type': 'application/json',
-        'x-goog-api-key': api_key,
-    })
+    req = urllib.request.Request(url, data=data, headers={'Content-Type': 'application/json', **auth})
 
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
@@ -168,6 +192,7 @@ def build_output(api_key, probes, available_models):
         model_limits = limits.get(model, FREE_TIER_LIMITS.get(model, {}))
         models[model] = {
             "status": result.get("status"),
+            "code": result.get("code"),
             "probe_tokens": result.get("totalTokens", 0),
             "rate_limits": {
                 "rpm": model_limits.get("rpm"),
@@ -181,9 +206,7 @@ def build_output(api_key, probes, available_models):
     return {
         "provider": "google",
         "fetchedAt": datetime.utcnow().isoformat() + 'Z',
-        # Only a live call can say a key is valid. Without --probe nothing was checked,
-        # and claiming "valid" would be reporting a test that never ran.
-        "api_key_status": "valid" if probes else "not checked (no --probe)",
+        "api_key_status": key_status(probes),
         "detected_tier": tier,
         "probe_cost_tokens": total_probe_tokens,
         "available_models_count": len(available_models) if isinstance(available_models, list) else 0,
@@ -248,7 +271,7 @@ def main():
     probes = {}
 
     if probe_enabled:
-        api_key = get_api_key()
+        api_key = get_api_key() or ("keeper-proxy" if keeper_route() else None)
         if not api_key:
             print(
                 "❌ No Gemini credential stored for this tool.\n"

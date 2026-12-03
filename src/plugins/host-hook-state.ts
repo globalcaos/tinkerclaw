@@ -180,13 +180,23 @@ function loadPluginHostHookSessionEntry(params: { cfg: OpenClawConfig; sessionKe
     storePath: resolveStorePath(cfg.session?.store, { agentId }),
   };
   let selectedStorePath = fallback.storePath;
-  let selectedMatch = findFreshestStoreMatch(loadSessionStore(fallback.storePath), ...scanTargets);
+  // FORK 2026-11-29 (perf/preflight): the stores are borrowed (clone: false) and only the selected entry is
+  // copied out at the end. Every embedded run reaches this before its prompt hooks
+  // (drainPluginNextTurnInjections), and the default load deep-cloned each whole store (13 MB on the Pi)
+  // to read one entry. Same matches, same private copy of the entry.
+  let selectedMatch = findFreshestStoreMatch(
+    loadSessionStore(fallback.storePath, { clone: false }),
+    ...scanTargets,
+  );
   for (let index = 1; index < candidates.length; index += 1) {
     const candidate = candidates[index];
     if (!candidate) {
       continue;
     }
-    const match = findFreshestStoreMatch(loadSessionStore(candidate.storePath), ...scanTargets);
+    const match = findFreshestStoreMatch(
+      loadSessionStore(candidate.storePath, { clone: false }),
+      ...scanTargets,
+    );
     if (
       match &&
       (!selectedMatch || (match.entry.updatedAt ?? 0) >= (selectedMatch.entry.updatedAt ?? 0))
@@ -197,7 +207,7 @@ function loadPluginHostHookSessionEntry(params: { cfg: OpenClawConfig; sessionKe
   }
   return {
     storePath: selectedStorePath,
-    entry: selectedMatch?.entry,
+    entry: selectedMatch ? structuredClone(selectedMatch.entry) : undefined,
     canonicalKey,
     storeKey: selectedMatch?.key ?? canonicalKey,
   };
@@ -588,3 +598,6 @@ export function projectPluginSessionExtensionsSync(params: {
   }
   return projections;
 }
+
+/** Test-only: the session lookup every drain and enqueue runs, for its borrowed-read parity test. */
+export const __testing = { loadPluginHostHookSessionEntry };

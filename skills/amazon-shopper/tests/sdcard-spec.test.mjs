@@ -45,6 +45,14 @@ test("a card with no class marks is Unrated, not assumed Basic", () => {
   assert.equal(spec.name, "Unrated");
 });
 
+test("a read speed alone never earns a sustained-write verdict", () => {
+  const spec = parseSdCard("NoName 256GB microSD, up to 190MB/s");
+  assert.equal(spec.name, "Unrated");
+  assert.equal(spec.tier, 0);
+  assert.match(spec.why, /190 MB\/s is a read speed/);
+  assert.equal(parseSdCard("NoName 256GB microSD V30, up to 190MB/s").name, "Good");
+});
+
 test("A2 outranks a big sequential-read number for the OS-disk case", () => {
   const a2 = parseSdCard("Lexar 512GB microSDXC A2 U3 V30 Class 10, up to 160MB/s");
   const a1 = parseSdCard("SanDisk Ultra 512GB microSDXC A1 U1 Class 10, up to 200MB/s");

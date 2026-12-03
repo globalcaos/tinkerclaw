@@ -181,10 +181,14 @@ describe("google video generation provider", () => {
     });
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    const [[downloadUrl]] = fetchMock.mock.calls as unknown as [[string, RequestInit?]];
+    const [[downloadUrl, downloadInit]] = fetchMock.mock.calls as unknown as [
+      [string, RequestInit?],
+    ];
+    // turn 11: the key travels in a header, never in the URL
     expect(downloadUrl).toBe(
-      "https://generativelanguage.googleapis.com/v1beta/files/generated-video:download?alt=media&key=google-key",
+      "https://generativelanguage.googleapis.com/v1beta/files/generated-video:download?alt=media",
     );
+    expect(new Headers(downloadInit?.headers).get("x-goog-api-key")).toBe("google-key");
     expect(downloadMock).not.toHaveBeenCalled();
     expect(result.videos[0]?.buffer).toEqual(Buffer.from("direct-mp4"));
     expect(result.videos[0]?.mimeType).toBe("video/mp4");
@@ -246,7 +250,10 @@ describe("google video generation provider", () => {
       parameters: { durationSeconds: 4 },
     });
     expect(String(fetchMock.mock.calls[1]?.[0])).toBe(
-      "https://generativelanguage.googleapis.com/v1beta/files/rest-video:download?alt=media&key=google-key",
+      "https://generativelanguage.googleapis.com/v1beta/files/rest-video:download?alt=media",
+    );
+    expect(new Headers(fetchMock.mock.calls[1]?.[1]?.headers).get("x-goog-api-key")).toBe(
+      "google-key",
     );
     expect(downloadMock).not.toHaveBeenCalled();
     expect(result.videos[0]?.buffer).toEqual(Buffer.from("rest-video"));

@@ -588,14 +588,18 @@ describe.skipIf(!workerImport.module)(
       "OPENCLAW_BUNDLED_PLUGINS_DIR",
     ];
     const saved = new Map<string, string | undefined>();
-    beforeEach(() => {
+    beforeEach(async () => {
+      // The systemd start, whatever machine runs the test. Imported here: like worker.ts it needs
+      // openclaw/plugin-sdk (see workerImport).
+      (await import("./systemd-run.js")).setSystemdUnitAnswerForTest(true);
       harness.spawns.length = 0;
       for (const key of KEYS) {
         saved.set(key, process.env[key]);
         delete process.env[key];
       }
     });
-    afterEach(() => {
+    afterEach(async () => {
+      (await import("./systemd-run.js")).setSystemdUnitAnswerForTest(null);
       for (const key of KEYS) {
         const value = saved.get(key);
         if (value === undefined) {

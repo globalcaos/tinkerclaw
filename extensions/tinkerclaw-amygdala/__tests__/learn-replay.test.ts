@@ -175,7 +175,9 @@ describe("case plumbing", () => {
       }) as CaseFile;
     expect(caseSeam(c(["novelty"]), base)).toBe("post-tool");
     expect(caseSeam(c(["novelty", "claim-record"]), base)).toBe("stop");
-    expect(caseSeam(c(["novelty", "claim-record", "excess-scope"]), base)).toBe("pre-tool");
+    expect(caseSeam(c(["novelty", "claim-record", "commitment-changed"]), base)).toBe("pre-tool");
+    // A question that is switched off does not count: excess-scope is off since 2026-11-16.
+    expect(caseSeam(c(["novelty", "claim-record", "excess-scope"]), base)).toBe("stop");
     expect(caseSeam(c(["misreading-screen"]), base)).toBe("prompt");
   });
 

@@ -36,6 +36,7 @@ export function getDb(cfg: ControlPanelResolvedConfig): Database.Database {
 
   // CREATE TABLE IF NOT EXISTS makes this idempotent — subsequent boots are no-ops.
   db.exec(PULSE_PANEL_SCHEMA_SQL);
+  addRetiredAtColumn(db);
 
   // The task-side schema and its migrations are OFF by default: those tables
   // belong to tinkerclaw-task-panel, which bootstraps and migrates them on its
@@ -181,6 +182,18 @@ function migrateWidenStatusCheck(db: Database.Database): void {
     db.exec("ROLLBACK");
     throw err;
   }
+}
+
+/**
+ * 2026-11-21 — `metric_definition.retired_at`, for stores created before it.
+ * Nullable with no CHECK, so a plain ALTER works; idempotent via table_info.
+ */
+export function addRetiredAtColumn(db: Database.Database): void {
+  const cols = db.prepare("PRAGMA table_info(metric_definition)").all() as Array<{ name: string }>;
+  if (cols.some((c) => c.name === "retired_at")) {
+    return;
+  }
+  db.exec("ALTER TABLE metric_definition ADD COLUMN retired_at INTEGER");
 }
 
 // v3.5 — add task_axis.parent_id (NULL-default TEXT FK → task_axis.id ON

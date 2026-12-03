@@ -188,6 +188,46 @@ describe("rewind to an older turn, named by its prompt", () => {
     expect(map.pointed).toEqual([]);
   });
 
+  it("a released tab still rewinds to a prompt of a session only the rewind registry remembers (2026-11-28)", () => {
+    const { d, path, registry } = setup();
+    // An earlier rewind of this tab replaced `S` with a fork; the bridge map has since forgotten both.
+    registry.add({
+      sessionKey: "k",
+      turnId: "t0",
+      originalSessionId: S,
+      forkSessionId: "old-fork",
+      forkPath: join(d, "old-fork.jsonl"),
+      prompt: "",
+      ts: 1,
+      undone: false,
+    });
+    const before = sha(path);
+    const map = new FakeMap(null, "cc-bridge", true, `${REWOUND_ALL_PREFIX}abc`);
+    const r = rewindTurn({
+      sessionMap: map,
+      registry,
+      sessionKey: "k",
+      turnId: "",
+      fromPrompt: "the refused request",
+      now: 5,
+    });
+    expect(r.ok).toBe(true);
+    expect(r.restoredPrompt).toBe("the refused request");
+    expect(map.pointed.length).toBe(1);
+    expect(sha(path)).toBe(before);
+    // The very first prompt of the chat: everything goes, the tab is released again.
+    const first = rewindTurn({
+      sessionMap: new FakeMap(null, "cc-bridge", true, `${REWOUND_ALL_PREFIX}def`),
+      registry,
+      sessionKey: "k",
+      turnId: "",
+      fromPrompt: "first question",
+      now: 6,
+    });
+    expect(first.ok).toBe(true);
+    expect(first.whole).toBe(true);
+  });
+
   it("the time of the prompt row travels to the cut: the older of two identical prompts goes, with the newer", () => {
     const { d, path, registry } = setup();
     const T0 = Date.parse("2026-11-13T14:00:00.000Z");

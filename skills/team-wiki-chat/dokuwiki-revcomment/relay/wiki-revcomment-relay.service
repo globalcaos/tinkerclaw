@@ -1,0 +1,14 @@
+[Unit]
+Description=Wiki revision comments: hand each Apply press to the agent's shared chat
+After=network.target
+
+[Service]
+# Set REVC_WIKI to the wiki's root and REVC_SESSION to the chat (see SKILL.md).
+Environment=REVC_WIKI=/var/www/dokuwiki
+Environment=REVC_SESSION=agent:main:main
+ExecStart=/usr/bin/python3 /var/www/dokuwiki/lib/plugins/revcomment/relay/relay.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

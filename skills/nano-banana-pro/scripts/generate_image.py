@@ -29,6 +29,18 @@ def get_api_key(provided_key: str | None) -> str | None:
     return os.environ.get("GEMINI_API_KEY")
 
 
+def keeper_route(env=None):
+    """Secret Keeper `http` verb (optional, turn 11): with "gemini" listed in KEEPER_SERVICES and KEEPER_PROXY and
+    KEEPER_CLIENT_TOKEN set, calls go to <proxy>/gemini with only the X-Keeper-Client header; the keeper adds the key.
+    Otherwise None, and the script uses its own key as before."""
+    env = os.environ if env is None else env
+    services = [x.strip() for x in env.get("KEEPER_SERVICES", "").split(",")]
+    proxy, token = env.get("KEEPER_PROXY", "").strip(), env.get("KEEPER_CLIENT_TOKEN", "").strip()
+    if "gemini" not in services or not proxy or not token:
+        return None
+    return {"base": proxy.rstrip("/") + "/gemini", "headers": {"X-Keeper-Client": token}}
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Generate images using Nano Banana Pro (Gemini 3 Pro Image)"
@@ -65,7 +77,8 @@ def main():
 
     # Get API key
     api_key = get_api_key(args.api_key)
-    if not api_key:
+    route = None if args.api_key else keeper_route()
+    if not api_key and route is None:
         print("Error: No API key provided.", file=sys.stderr)
         print("Please either:", file=sys.stderr)
         print("  1. Provide --api-key argument", file=sys.stderr)
@@ -78,7 +91,12 @@ def main():
     from PIL import Image as PILImage
 
     # Initialise client
-    client = genai.Client(api_key=api_key)
+    if route:
+        # the keeper overwrites x-goog-api-key with the real key; this script never holds it
+        client = genai.Client(api_key="keeper-proxy",
+                              http_options=types.HttpOptions(base_url=route["base"], headers=route["headers"]))
+    else:
+        client = genai.Client(api_key=api_key)
 
     # Set up output path
     output_path = Path(args.filename)

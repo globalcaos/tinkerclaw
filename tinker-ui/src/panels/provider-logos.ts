@@ -80,6 +80,7 @@ const ROUTED_VENDOR_ALIASES: Record<string, string> = {
   minimax: "minimax",
   xiaomi: "xiaomimimo",
   upstage: "upstage",
+  amazon: "amazon",
   meituan: "longcat",
   // FORK 2026-10-02 — the four labs the CN price matrix still drew with the glyph.
   bytedance: "bytedance",
@@ -134,6 +135,11 @@ PROVIDER_LOGO_SVG["xiaomimimo"] =
 // no -color variant shipped; violet, chosen to clear the blues and greens above it
 PROVIDER_LOGO_SVG["upstage"] =
   `<svg width="14" height="14" fill="#A88BFF" fill-rule="evenodd" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path d="M19.763 0l-.373 1.297h2.594L22.354 0h-2.591z"></path><path d="M16.192 2.27l-.376 1.298h5.52l.37-1.298h-5.514z"></path><path d="M12.897 4.54l-.377 1.298h8.167l.37-1.297h-8.16z"></path><path d="M2.85 6.81l-.377 1.298h17.565l.37-1.297H2.85z"></path><path d="M3.884 9.081l-.376 1.297H19.39l.37-1.297H3.883z"></path><path d="M4.088 24l.376-1.297H1.866L1.5 24h2.588z"></path><path d="M7.662 21.73l.376-1.298H2.515L2.15 21.73h5.513z"></path><path d="M10.957 19.46l.377-1.298h-8.17l-.367 1.297h8.16z"></path><path d="M21.005 17.19l.376-1.298H3.812l-.366 1.297h17.559z"></path><path d="M19.967 14.919l.376-1.297H4.461l-.366 1.297h15.872z"></path><path d="M18.787 12.649l.376-1.298H4.26l-.366 1.298h14.893z"></path></svg>`;
+// FORK 2026-12-02 (Amazon Ergo): lobehub 1.94.0 ships no Ergo or plain "amazon" mark, only AWS and Nova. Nova is Amazon's
+// model-family mark, so it stands for Amazon's models the way hunyuan stands for tencent; it is NOT Ergo-specific artwork.
+// No -color variant; Amazon orange, picked for legibility on the dark paper (a rendering choice, not a brand claim).
+PROVIDER_LOGO_SVG["amazon"] =
+  `<svg width="14" height="14" fill="#FF9900" viewBox="0 0 33 32" xmlns="http://www.w3.org/2000/svg"><path d="m17.865 23.28 1.533 1.543c.07.07.092.175.055.267l-2.398 6.118A1.24 1.24 0 0 1 15.9 32c-.51 0-.969-.315-1.155-.793l-3.451-8.804-5.582 5.617a.246.246 0 0 1-.35 0l-1.407-1.415a.25.25 0 0 1 0-.352l6.89-6.932a1.3 1.3 0 0 1 .834-.398 1.25 1.25 0 0 1 1.232.79l2.992 7.63 1.557-3.977a.248.248 0 0 1 .408-.085zm8.224-19.3-5.583 5.617-3.45-8.805a1.24 1.24 0 0 0-1.43-.762c-.414.092-.744.407-.899.805l-2.38 6.072a.25.25 0 0 0 .055.267l1.533 1.543c.127.127.34.082.407-.085L15.9 4.655l2.991 7.629a1.24 1.24 0 0 0 2.035.425l6.922-6.965a.25.25 0 0 0 0-.352L26.44 3.977a.246.246 0 0 0-.35 0zM8.578 17.566l-3.953-1.567 7.582-3.01c.49-.195.815-.685.785-1.24a1.3 1.3 0 0 0-.395-.84l-6.886-6.93a.246.246 0 0 0-.35 0L3.954 5.395a.25.25 0 0 0 0 .353l5.583 5.617-8.75 3.472a1.25 1.25 0 0 0 0 2.325l6.079 2.412a.24.24 0 0 0 .266-.055l1.533-1.542a.25.25 0 0 0-.085-.41zm22.434-2.73-6.08-2.412a.24.24 0 0 0-.265.055l-1.533 1.542a.25.25 0 0 0 .084.41L27.172 16l-7.583 3.01a1.255 1.255 0 0 0-.785 1.24c.018.317.172.614.395.84l6.89 6.931a.246.246 0 0 0 .35 0l1.406-1.415a.25.25 0 0 0 0-.352l-5.582-5.617 8.75-3.472a1.25 1.25 0 0 0 0-2.325z"></path></svg>`;
 
 // FORK 2026-10-02: give every model in the Chinese provider ranking a proper logo.
 // Four labs in the CN price matrix still wore the neutral glyph. All four ship an official

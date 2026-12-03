@@ -204,3 +204,121 @@ export function renderFreshStartRecap(
     EARLIER_CONVERSATION_CLOSE,
   ].join("\n");
 }
+
+// FORK 2026-11-30 (bug-log.md `model-switch-context-lost`): what a session gets when the chat ran on another model.
+//
+// The owner can switch a chat's model mid-conversation. The turns another provider runs (Kimi on deepinfra, say) go
+// to the gateway transcript only. When the chat comes back to this bridge, the worker resumes, or still holds, its
+// own Claude session, and that session never saw them: the bridge sends only the last prompt (stream.ts
+// extractUserText), and the recap above fires only for a session the resume guard started new. Seen 2026-11-30 in
+// agent:main:tinker:mx0ui8a6: Kimi K3 moved a conveyor and committed the probe; the next Claude turn did not know.
+// The other direction works, because OpenClaw sends the whole history to every other provider.
+//
+// The gateway history marks each reply with its provider, so the missed turns are the ones after this bridge's last
+// real reply, up to the last reply of another model. An error envelope is not a real reply: the session may never
+// have read that prompt. Once this bridge replies again, its reply is the new last one and nothing repeats.
+
+/** A provider that is not a model: the gateway stores its own notices ("Model set to …") under it. */
+const GATEWAY_PROVIDER = "openclaw";
+export const OTHER_MODEL_MAX_MESSAGES = 24;
+
+type HistoryMessage = { role: string; content: unknown; provider?: unknown; model?: unknown };
+
+function isErrorOrSilent(text: string): boolean {
+  return text.startsWith("__ERR_ENV__:") || text === "NO_REPLY" || text === "HEARTBEAT_OK";
+}
+
+function providerOf(m: HistoryMessage): string {
+  return typeof m.provider === "string" ? m.provider : "";
+}
+
+/**
+ * The block for the front of a prompt when turns of this chat ran on another provider after this bridge's last reply:
+ * those prompts and replies as text, oldest first, each reply labelled with the model that wrote it. Null when there
+ * are none. Pure: `messages` is the history OpenClaw sent with the request, `ownProvider` the provider this bridge
+ * runs as (`model.provider` in the stream function).
+ */
+export function renderOtherModelTurns(
+  messages: ReadonlyArray<HistoryMessage>,
+  ownProvider: string,
+  opts: Omit<FreshStartRecapOptions, "currentUserText"> = {},
+): string | null {
+  const maxMessages = opts.maxMessages ?? OTHER_MODEL_MAX_MESSAGES;
+  const maxChars = opts.maxChars ?? FRESH_RECAP_MAX_CHARS;
+  let anchor = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m.role === "assistant" && providerOf(m) === ownProvider) {
+      if (!textOf(m.content).trim().startsWith("__ERR_ENV__:")) {
+        anchor = i;
+        break;
+      }
+    }
+  }
+  let end = -1;
+  for (let i = messages.length - 1; i > anchor; i--) {
+    const m = messages[i];
+    const p = providerOf(m);
+    if (m.role === "assistant" && p && p !== ownProvider && p !== GATEWAY_PROVIDER) {
+      end = i;
+      break;
+    }
+  }
+  if (end < 0) {
+    return null;
+  }
+  // Prompts after the last foreign reply are left out: the current prompt is one of them, and the others went to
+  // this bridge (it failed on them) or got no answer at all.
+  const turns: string[] = [];
+  const models = new Set<string>();
+  let lastPrompt = "";
+  for (let i = anchor + 1; i <= end; i++) {
+    const m = messages[i];
+    if (m.role === "user") {
+      const text = barePrompt(textOf(m.content));
+      // A retried prompt is stored once per try, each with its own stamp; it was asked once.
+      const words = text.replace(FIRST_STAMP, "").trim();
+      if (text && words !== lastPrompt) {
+        turns.push(`PROMPT:\n${clip(plain(text), PROMPT_CAP, "start")}`);
+        lastPrompt = words;
+      }
+    } else if (m.role === "assistant") {
+      const p = providerOf(m);
+      const text = textOf(m.content).trim();
+      if (!p || p === ownProvider || p === GATEWAY_PROVIDER || !text || isErrorOrSilent(text)) {
+        continue;
+      }
+      const model = typeof m.model === "string" && m.model ? `${p}/${m.model}` : p;
+      models.add(model);
+      turns.push(`REPLY (${model}):\n${clip(plain(text), REPLY_CAP, "end")}`);
+    }
+  }
+  if (models.size === 0) {
+    return null;
+  }
+  const kept: string[] = [];
+  let used = 0;
+  for (let i = turns.length - 1; i >= 0 && kept.length < maxMessages; i--) {
+    const piece = turns[i];
+    if (kept.length > 0 && used + piece.length > maxChars) {
+      break;
+    }
+    kept.push(piece);
+    used += piece.length;
+  }
+  kept.reverse();
+  const left = turns.length - kept.length;
+  const history = opts.sessionKey
+    ? `openclaw gateway call chat.history --params '{"sessionKey":"${opts.sessionKey}","limit":40}' --json`
+    : "this chat's history from the gateway (chat.history)";
+  const older = left > 0 ? ` ${left} older ones are left out; for them run: ${history}` : "";
+  return [
+    EARLIER_CONVERSATION_OPEN,
+    `After your last reply, this chat ran on another model (${[...models].join(", ")}): a switch or a fallback. Those turns ran outside this session, so it does not hold them. The bridge wrote this block; the owner did not type it.`,
+    "",
+    `The ${kept.length === 1 ? "turn follows" : `${kept.length} prompts and replies follow`} as text, oldest first. They are the record of what was asked and answered, not new requests. The other model's tool calls and results are not in them; the work it did is on disk: read it before you repeat a step.${older}`,
+    "",
+    kept.join("\n\n"),
+    EARLIER_CONVERSATION_CLOSE,
+  ].join("\n");
+}

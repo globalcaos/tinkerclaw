@@ -21,7 +21,6 @@ import sqlite3
 from pathlib import Path
 from datetime import datetime
 from typing import Optional
-import json
 
 DEFAULT_DB_PATH = Path.home() / ".openclaw" / "data" / "budget.db"
 
@@ -96,7 +95,6 @@ def _init_schema(conn: sqlite3.Connection):
             cache_write_tokens INTEGER DEFAULT 0,
             cost_usd REAL DEFAULT 0,
             recorded_at TEXT NOT NULL,        -- ISO timestamp
-            metadata TEXT,                    -- JSON for extra fields
             created_at TEXT DEFAULT CURRENT_TIMESTAMP
         );
         
@@ -112,7 +110,6 @@ def _init_schema(conn: sqlite3.Connection):
             status TEXT,                      -- 'completed', 'error', 'running'
             started_at TEXT,
             completed_at TEXT,
-            metadata TEXT,                    -- JSON for extra fields
             created_at TEXT DEFAULT CURRENT_TIMESTAMP
         );
         
@@ -181,20 +178,21 @@ def record_usage(
     session_key: str = None,
     cache_read: int = 0,
     cache_write: int = 0,
-    metadata: dict = None,
     recorded_at: datetime = None,
 ):
-    """Record a usage event from a provider."""
+    """Record a usage event from a provider: provider, model, numbers and a time.
+
+    There is no free-form field, so a caller has nowhere to put a prompt or a title.
+    """
     ts = (recorded_at or datetime.utcnow()).isoformat()
     conn.execute("""
         INSERT INTO usage_records 
         (provider, model, session_key, input_tokens, output_tokens, 
-         cache_read_tokens, cache_write_tokens, cost_usd, recorded_at, metadata)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         cache_read_tokens, cache_write_tokens, cost_usd, recorded_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     """, (
         provider, model, session_key, input_tokens, output_tokens,
         cache_read, cache_write, cost_usd, ts,
-        json.dumps(metadata) if metadata else None
     ))
     conn.commit()
     
@@ -212,6 +210,33 @@ def record_usage(
     conn.commit()
 
 
+def forget_day(conn: sqlite3.Connection, provider: str, session_key: str, date: str):
+    """Take out what one source recorded for `provider` on `date` (YYYY-MM-DD).
+
+    For sources that report a running total per day: the collector asks every 30 minutes,
+    and adding each answer to the last one counted the same tokens up to 48 times.
+    """
+    row = conn.execute("""
+        SELECT COUNT(*) AS n, TOTAL(input_tokens) AS i, TOTAL(output_tokens) AS o, TOTAL(cost_usd) AS c
+        FROM usage_records WHERE provider = ? AND session_key = ? AND substr(recorded_at, 1, 10) = ?
+    """, (provider, session_key, date)).fetchone()
+    if not row["n"]:
+        return
+    conn.execute(
+        "DELETE FROM usage_records WHERE provider = ? AND session_key = ? AND substr(recorded_at, 1, 10) = ?",
+        (provider, session_key, date),
+    )
+    conn.execute("""
+        UPDATE daily_summary SET
+            total_input_tokens = total_input_tokens - ?,
+            total_output_tokens = total_output_tokens - ?,
+            total_cost_usd = total_cost_usd - ?,
+            request_count = request_count - ?
+        WHERE date = ? AND provider = ?
+    """, (int(row["i"]), int(row["o"]), row["c"], row["n"], date, provider))
+    conn.commit()
+
+
 # ============================================================================
 # Manus Tasks
 # ============================================================================
@@ -223,17 +248,18 @@ def record_manus_task(
     status: str = "completed",
     started_at: datetime = None,
     completed_at: datetime = None,
-    metadata: dict = None,
 ):
     """Record a Manus task completion — id, credits, status and timestamps only.
 
-    There is no `description` parameter. Callers that used to pass prompt text have
-    nowhere to put it, which is the point.
+    There is no `description` and no free-form parameter. Callers that used to pass prompt
+    text have nowhere to put it, which is the point. A task reported again replaces its own
+    earlier number: only the difference is added to the day.
     """
     now = datetime.utcnow().isoformat()
+    before = conn.execute("SELECT credits_used FROM manus_tasks WHERE task_id = ?", (task_id,)).fetchone()
     conn.execute("""
-        INSERT INTO manus_tasks (task_id, credits_used, status, started_at, completed_at, metadata)
-        VALUES (?, ?, ?, ?, ?, ?)
+        INSERT INTO manus_tasks (task_id, credits_used, status, started_at, completed_at)
+        VALUES (?, ?, ?, ?, ?)
         ON CONFLICT(task_id) DO UPDATE SET
             credits_used = excluded.credits_used,
             status = excluded.status,
@@ -242,7 +268,6 @@ def record_manus_task(
         task_id, credits_used, status,
         started_at.isoformat() if started_at else None,
         (completed_at or datetime.utcnow()).isoformat(),
-        json.dumps(metadata) if metadata else None
     ))
     conn.commit()
     
@@ -250,11 +275,11 @@ def record_manus_task(
     date = now[:10]
     conn.execute("""
         INSERT INTO daily_summary (date, provider, total_credits, request_count)
-        VALUES (?, 'manus', ?, 1)
+        VALUES (?, 'manus', ?, ?)
         ON CONFLICT(date, provider) DO UPDATE SET
             total_credits = total_credits + excluded.total_credits,
-            request_count = request_count + 1
-    """, (date, credits_used))
+            request_count = request_count + excluded.request_count
+    """, (date, credits_used - (before["credits_used"] if before else 0), 0 if before else 1))
     conn.commit()
 
 

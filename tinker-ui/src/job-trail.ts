@@ -73,6 +73,11 @@ export type JobTrail = {
   id: string;
   label: string;
   session: string;
+  /**
+   * FORK 2026-11-25 — where the trail reads from when its fetcher needs more than the id: a child trail's
+   * session key (child-trail.ts). "" for a long job's trail.
+   */
+  source: string;
   /** "loading" until the first answer, then the server's word: running, ok, failed, stopped, ended. */
   status: string;
   startedAt: number | null;
@@ -111,12 +116,14 @@ export function newJobTrail(job: {
   id: string;
   label?: string;
   session?: string;
+  source?: string;
   startedAt?: number | null;
 }): JobTrail {
   return {
     id: job.id,
     label: job.label || job.id,
     session: job.session ?? "",
+    source: job.source ?? "",
     status: "loading",
     startedAt: finite(job.startedAt) ? job.startedAt : null,
     endedAt: null,
@@ -425,14 +432,26 @@ export function renderJobTrail(trail: JobTrail, deps: JobTrailDeps): string {
 
 // ---------------------------------------------------------------- the controller
 
-export type JobRef = { id: string; label?: string; session?: string; startedAt?: number | null };
+export type JobRef = {
+  id: string;
+  label?: string;
+  session?: string;
+  /** See JobTrail.source. */
+  source?: string;
+  startedAt?: number | null;
+};
 
 export type JobTrailUiDeps = JobTrailDeps & {
-  /** GET /api/longjob/<id>/trail?c=<cursor>; rejects on a network or server error, 404 included. */
-  fetchTrail: (id: string, cursor: string) => Promise<TrailWire>;
+  /**
+   * GET /api/longjob/<id>/trail?c=<cursor>; rejects on a network or server error, 404 included. A child
+   * trail's fetcher (child-trail.ts) reads the gateway instead and needs the trail itself.
+   */
+  fetchTrail: (id: string, cursor: string, trail: JobTrail) => Promise<TrailWire>;
   repaint: () => void;
   /** Where the open trails are kept across a reload (null: nowhere). */
   storage?: Pick<Storage, "getItem" | "setItem"> | null;
+  /** The storage key (a second controller, the child trails', keeps its own list). */
+  storageKey?: string;
 };
 
 const STORE_KEY = "tinker.jobTrails.open";
@@ -442,18 +461,20 @@ const GONE_RE = /\b404\b|no such job/i;
 
 /** Open trails by job id: toggled from the job's row, polled while live, drawn by chat-units. */
 export function createJobTrailUi(deps: JobTrailUiDeps) {
+  const storeKey = deps.storageKey ?? STORE_KEY;
   const trails = new Map<string, JobTrail>();
   const inFlight = new Set<string>();
 
   function save(): void {
     try {
       deps.storage?.setItem(
-        STORE_KEY,
+        storeKey,
         JSON.stringify(
           [...trails.values()].slice(-STORE_MAX).map((t) => ({
             id: t.id,
             label: t.label,
             session: t.session,
+            source: t.source,
             startedAt: t.startedAt,
           })),
         ),
@@ -464,7 +485,7 @@ export function createJobTrailUi(deps: JobTrailUiDeps) {
   function restore(): void {
     let saved: unknown = null;
     try {
-      saved = JSON.parse(deps.storage?.getItem(STORE_KEY) ?? "null");
+      saved = JSON.parse(deps.storage?.getItem(storeKey) ?? "null");
     } catch {}
     for (const j of Array.isArray(saved) ? saved : []) {
       if (j && typeof j.id === "string" && !trails.has(j.id)) {
@@ -481,7 +502,7 @@ export function createJobTrailUi(deps: JobTrailUiDeps) {
     let backlog = false;
     try {
       const before = trailCursor(t);
-      const wire = await deps.fetchTrail(t.id, before);
+      const wire = await deps.fetchTrail(t.id, before, t);
       if (trails.get(t.id) !== t) {
         return;
       }

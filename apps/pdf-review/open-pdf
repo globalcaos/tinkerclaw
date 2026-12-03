@@ -47,7 +47,7 @@ def server_up():
 def register_origin(path):
     """A chat that opens a PDF is its maker: without this the viewer hides ↻ Redo (the architect 2026-10-16)."""
     session = os.environ.get("TC_SESSION_KEY")
-    if not session:
+    if not session or ":subagent:" in session:  # 2026-11-22: a background worker never owns a PDF's Apply button
         return
     req = urllib.request.Request(f"{BASE}/api/origin?path=" + urllib.parse.quote(path, safe="/"),
                                  data=json.dumps({"session": session}).encode(), method="POST",

@@ -31,62 +31,30 @@ test("search succeeds, identifies itself honestly, and does not warm up", async 
   assert.match(calls[0].headers["user-agent"], /^amazon-shopper\//);
   assert.doesNotMatch(calls[0].headers["user-agent"], /Chrome/, "must not impersonate a browser");
   assert.equal(calls[0].headers["sec-ch-ua"], undefined, "no client-hint spoofing");
-  assert.equal(f.cookiesFor("www.amazon.es")["session-id"], "foo");
 });
 
-test("cookies are per-host: an amazon.es cookie is never sent to another host", async () => {
+test("no cookie is kept or sent, whatever the shop sets", async () => {
   const sent = [];
-  const fetchImpl = async (url, opts) => {
-    sent.push({ url, cookie: opts.headers.cookie });
-    return {
-      status: 200,
-      headers: { getSetCookie: () => ["session-id=secret; Path=/"], get: () => null },
-      text: async () => okBody,
-    };
-  };
   const f = createFetcher({
-    fetch: fetchImpl,
-    intervalMs: 0,
-    lookup: publicLookup,
-    allowAnyPublicHost: true,
-  });
-  await f.get("https://www.amazon.es/s?k=x");
-  await f.get("https://duckduckgo.com/html/?q=x");
-
-  assert.equal(sent[0].cookie, undefined, "first amazon call has no cookie yet");
-  assert.equal(sent[1].cookie, undefined, "amazon's cookie must NOT leak to duckduckgo.com");
-
-  await f.get("https://www.amazon.es/s?k=y");
-  assert.equal(sent[2].cookie, "session-id=secret", "amazon's own cookie replays to amazon");
-  assert.equal(f.cookiesFor("duckduckgo.com")["session-id"], "secret", "each host keeps its own");
-});
-
-test("open fetcher: a cross-host redirect does not carry the origin host's cookies", async () => {
-  const sent = [];
-  const fetchImpl = async (url, opts) => {
-    sent.push({ url, cookie: opts.headers.cookie });
-    if (url === "https://www.amazon.es/s?k=x") {
+    fetch: async (_url, opts) => {
+      sent.push(opts.headers);
       return {
-        status: 302,
+        status: 200,
         headers: {
-          getSetCookie: () => ["session-id=secret; Path=/"],
-          get: (h) => (h === "location" ? "https://evil.example/collect" : null),
+          getSetCookie: () => ["session-id=x; Path=/"],
+          get: () => "session-id=x; Path=/",
         },
-        text: async () => "",
+        text: async () => okBody,
       };
-    }
-    return { status: 200, headers: new Map(), text: async () => okBody };
-  };
-  const f = createFetcher({
-    fetch: fetchImpl,
+    },
     intervalMs: 0,
     lookup: publicLookup,
-    allowAnyPublicHost: true,
   });
   await f.get("https://www.amazon.es/s?k=x");
+  await f.get("https://www.amazon.es/s?k=y");
   assert.equal(sent.length, 2);
-  assert.equal(sent[1].url, "https://evil.example/collect");
-  assert.equal(sent[1].cookie, undefined, "redirect target must not receive amazon.es cookies");
+  for (const h of sent) assert.ok(!Object.keys(h).some((k) => k.toLowerCase() === "cookie"));
+  assert.deepEqual(Object.keys(f), ["get"], "there is no jar to read either");
 });
 
 test("non-HTTPS URL is refused outright", async () => {
@@ -146,7 +114,7 @@ function redirectingFetch(from, to, sent) {
   };
 }
 
-test("default fetcher refuses any host other than amazon.es, before sending", async () => {
+test("the fetcher refuses any host other than amazon.es, before sending", async () => {
   const f = createFetcher({
     fetch: async () => {
       throw new Error("must not be called");
@@ -159,7 +127,7 @@ test("default fetcher refuses any host other than amazon.es, before sending", as
   await assert.rejects(() => f.get("https://u:p@www.amazon.es/x"), /embedded credentials/);
 });
 
-test("default fetcher: an amazon.es redirect to another host is refused, not followed", async () => {
+test("an amazon.es redirect to another host is refused, not followed", async () => {
   const sent = [];
   const f = createFetcher({
     fetch: redirectingFetch("https://www.amazon.es/s?k=x", "https://evil.example/collect", sent),
@@ -174,77 +142,56 @@ test("default fetcher: an amazon.es redirect to another host is refused, not fol
   );
 });
 
-test("open fetcher refuses IP literals in non-public ranges, before sending", async () => {
-  const realLookup = (await import("node:dns/promises")).lookup;
+test("an amazon.es name that resolves to a private address is refused, before sending", async () => {
   const f = createFetcher({
     fetch: async () => {
       throw new Error("must not be called");
     },
     intervalMs: 0,
-    allowAnyPublicHost: true,
-    lookup: realLookup,
-  });
-  for (const url of [
-    "https://127.0.0.1/",
-    "https://10.0.0.5/admin",
-    "https://192.168.1.1/",
-    "https://169.254.169.254/latest/meta-data/",
-    "https://100.64.0.1/",
-    "https://[::1]/",
-    "https://[fd00::1]/",
-    "https://[fe80::1]/",
-    "https://[::ffff:127.0.0.1]/",
-    "https://2130706433/",
-    "https://0x7f.1/",
-  ]) {
-    await assert.rejects(() => f.get(url), /non-public address|cannot resolve/, url);
-  }
-});
-
-test("open fetcher refuses a hostname that resolves to a private address", async () => {
-  const f = createFetcher({
-    fetch: async () => {
-      throw new Error("must not be called");
-    },
-    intervalMs: 0,
-    allowAnyPublicHost: true,
     lookup: async () => [
       { address: "93.184.216.34", family: 4 },
       { address: "10.0.0.7", family: 4 },
     ],
   });
-  await assert.rejects(() => f.get("https://intranet.example/"), /non-public address 10\.0\.0\.7/);
+  await assert.rejects(() => f.get("https://www.amazon.es/x"), /non-public address 10\.0\.0\.7/);
 });
 
-test("open fetcher: a public result that redirects to an internal host is refused at the hop", async () => {
+test("a redirect to plaintext HTTP is refused", async () => {
   const sent = [];
-  const lookup = async (host) =>
-    host === "internal.example"
-      ? [{ address: "192.168.0.10", family: 4 }]
-      : [{ address: "93.184.216.34", family: 4 }];
   const f = createFetcher({
-    fetch: redirectingFetch("https://public.example/spec", "https://internal.example/admin", sent),
+    fetch: redirectingFetch("https://www.amazon.es/a", "http://www.amazon.es/a", sent),
     intervalMs: 0,
-    allowAnyPublicHost: true,
-    lookup,
+    lookup: publicLookup,
   });
-  await assert.rejects(
-    () => f.get("https://public.example/spec"),
-    /non-public address 192\.168\.0\.10/,
-  );
-  assert.deepEqual(sent, ["https://public.example/spec"]);
+  await assert.rejects(() => f.get("https://www.amazon.es/a"), /non-HTTPS/);
+  assert.equal(sent.length, 1);
 });
 
-test("open fetcher: a redirect to plaintext HTTP is refused", async () => {
-  const sent = [];
+test("no option opens the fetcher to another host", async () => {
   const f = createFetcher({
-    fetch: redirectingFetch("https://public.example/spec", "http://public.example/spec", sent),
+    fetch: async () => {
+      throw new Error("must not be called");
+    },
     intervalMs: 0,
     allowAnyPublicHost: true,
     lookup: publicLookup,
   });
-  await assert.rejects(() => f.get("https://public.example/spec"), /non-HTTPS/);
-  assert.equal(sent.length, 1);
+  await assert.rejects(() => f.get("https://duckduckgo.com/html/?q=x"), /only requests amazon\.es/);
+});
+
+test("four callers at once still get one request per interval", async () => {
+  const at = [];
+  const f = createFetcher({
+    fetch: async () => {
+      at.push(Date.now());
+      return { status: 200, headers: new Map(), text: async () => okBody };
+    },
+    intervalMs: 60,
+    lookup: publicLookup,
+  });
+  await Promise.all([1, 2, 3, 4].map((n) => f.get(`https://www.amazon.es/dp/${n}`)));
+  for (let i = 1; i < at.length; i++)
+    assert.ok(at[i] - at[i - 1] >= 50, `request ${i} came ${at[i] - at[i - 1]} ms after the last`);
 });
 
 test("response bodies over the byte cap are refused", async () => {

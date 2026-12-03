@@ -191,3 +191,49 @@ describe("brave web search provider", () => {
     expect(requestUrl.searchParams.get("country")).toBe("ALL");
   });
 });
+
+describe("brave through the Secret Keeper proxy (turn 07)", () => {
+  it("uses the direct path unless both keeper variables are set and the token file names this client", async () => {
+    const { braveKeeperRoute } = await import("./brave-web-search-provider.runtime.js");
+    const os = await import("node:os");
+    const path = await import("node:path");
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "brave-keeper-"));
+    const file = path.join(dir, "client-tokens");
+    fs.writeFileSync(file, "# name token\njarvis FAKE-client-token-1\nother FAKE-client-token-2\n");
+    try {
+      expect(braveKeeperRoute({})).toBeNull();
+      expect(braveKeeperRoute({ KEEPER_PROXY: "http://127.0.0.1:18921" })).toBeNull();
+      expect(
+        braveKeeperRoute({
+          KEEPER_PROXY: "http://127.0.0.1:18921/",
+          KEEPER_CLIENT_TOKEN_FILE: file,
+        }),
+      ).toEqual({
+        base: "http://127.0.0.1:18921/brave",
+        token: "FAKE-client-token-1",
+      });
+      expect(
+        braveKeeperRoute({
+          KEEPER_PROXY: "http://127.0.0.1:18921",
+          KEEPER_CLIENT_TOKEN_FILE: file,
+          KEEPER_CLIENT_NAME: "other",
+        })?.token,
+      ).toBe("FAKE-client-token-2");
+      expect(
+        braveKeeperRoute({
+          KEEPER_PROXY: "http://127.0.0.1:18921",
+          KEEPER_CLIENT_TOKEN_FILE: file,
+          KEEPER_CLIENT_NAME: "nobody",
+        }),
+      ).toBeNull();
+      expect(
+        braveKeeperRoute({
+          KEEPER_PROXY: "http://127.0.0.1:18921",
+          KEEPER_CLIENT_TOKEN_FILE: path.join(dir, "missing"),
+        }),
+      ).toBeNull();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

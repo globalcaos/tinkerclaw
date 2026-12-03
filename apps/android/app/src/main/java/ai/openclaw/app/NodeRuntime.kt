@@ -49,6 +49,7 @@ import ai.openclaw.app.voice.VoiceConversationEntry
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
 import androidx.core.content.ContextCompat
@@ -81,6 +82,93 @@ private const val IDLE_DROP_MS = 3 * 60 * 1000L
  * after each kept the link up a fifth of the day. A command still running is never cut (invokesInFlight).
  */
 private const val PUSH_IDLE_DROP_MS = 45 * 1000L
+
+/** Off screen with no node link this long, the app stops retrying until the next push (battery A2, 2026-11-29). */
+private const val OFFLINE_GIVE_UP_MS = 30 * 1000L
+
+/**
+ * Battery A3 (2026-11-29): how long one hold of the push wake lock lasts. It outlives the idle window by 30 s so
+ * the drop runs on time, and is never above 3 minutes, so a missed release costs at most that.
+ */
+internal fun pushWakeLockTimeoutMs(idleWindowMs: Long): Long = idleWindowMs.coerceIn(0L, 150_000L) + 30_000L
+
+/**
+ * Battery A6 (2026-11-29): a push that finds the node link connected and busy (an invoke running, or a frame in the
+ * last 10 s) keeps it. The gateway pushes again when an invoke times out, and a reconnect then killed the command
+ * that was still running and made the gateway run it twice.
+ */
+internal fun pushWakeKeepsLink(
+  nodeConnected: Boolean,
+  invokesInFlight: Int,
+  lastFrameAtElapsedMs: Long,
+  nowElapsedMs: Long,
+): Boolean {
+  if (!nodeConnected) return false
+  if (invokesInFlight > 0) return true
+  return lastFrameAtElapsedMs > 0L && nowElapsedMs - lastFrameAtElapsedMs in 0L until 10_000L
+}
+
+/**
+ * Battery S4 (2026-11-29): when the link drops after the app left the screen, not woken by a push. The long window
+ * counts from leaving the screen; a command from the Pi keeps the link up for the short (push) window after it, no more.
+ * It was the long window after the last command, so a badge update every 3 minutes kept the link up for hours.
+ * After a push wake the short window from the last activity applies, as before (scheduleIdleDrop).
+ */
+internal fun idleDropDueAtMs(
+  leftScreenAtMs: Long,
+  lastCommandAtMs: Long,
+  idleDropMs: Long,
+  pushIdleDropMs: Long,
+): Long = maxOf(leftScreenAtMs + idleDropMs, lastCommandAtMs + pushIdleDropMs)
+
+/**
+ * Battery S3 (2026-11-29): the operator session carries every gateway event (11 to 80 kB/s on the owner's gateway) and
+ * serves only what the app shows: the native chat, the microphone and talk mode. Node commands, the push token, the
+ * presence beacon and the ledger use the node session. So it is up on screen and down off screen, unless a voice
+ * session kept it when the app left the screen (voiceKeepsOperatorSession); then it stays as before, until the idle drop.
+ */
+internal fun operatorSessionWanted(
+  onScreen: Boolean,
+  keptForVoice: Boolean,
+): Boolean = onScreen || keptForVoice
+
+/**
+ * Battery S3: when the app leaves the screen, a voice session still needs the operator session if talk mode is on, the
+ * manual mic is on or still sending its last words (it drains, queues and waits for the reply), or a reply is being spoken.
+ */
+internal fun voiceKeepsOperatorSession(
+  captureMode: VoiceCaptureMode,
+  micBusy: Boolean,
+  replySpeaking: Boolean,
+): Boolean = captureMode != VoiceCaptureMode.Off || micBusy || replySpeaking
+
+/**
+ * The status line of the Connect screen and the service notification. Battery S3: while the operator session is off on
+ * purpose, the node link is the whole story, so a connected node reads "Connected", not "Connected (operator offline)".
+ */
+internal fun linkStatusText(
+  operatorConnected: Boolean,
+  nodeConnected: Boolean,
+  operatorStatus: String,
+  nodeStatus: String,
+  operatorOffOnPurpose: Boolean,
+): String {
+  val operator = operatorStatus.trim()
+  val node = nodeStatus.trim()
+  return when {
+    operatorConnected && nodeConnected -> "Connected"
+    operatorConnected && !nodeConnected -> "Connected (node offline)"
+    operatorOffOnPurpose -> if (nodeConnected) "Connected" else node
+    !operatorConnected && nodeConnected ->
+      if (operator.isNotEmpty() && operator != "Offline") {
+        "Connected (operator: $operator)"
+      } else {
+        "Connected (operator offline)"
+      }
+    operator.isNotBlank() && operator != "Offline" -> operator
+    else -> node
+  }
+}
 
 class NodeRuntime(
   context: Context,
@@ -294,7 +382,10 @@ class NodeRuntime(
   private val _seamColorArgb = MutableStateFlow(DEFAULT_SEAM_COLOR_ARGB)
   val seamColorArgb: StateFlow<Long> = _seamColorArgb.asStateFlow()
 
-  private val _isForeground = MutableStateFlow(true)
+  // 2026-11-29 (battery A1): starts off screen. A push wake builds the runtime with no activity, and a `true`
+  // here never armed the idle drop, so the link and the service stayed up until the app was opened and closed.
+  // MainViewModel.ensureRuntime sets it to true as soon as the UI builds the runtime.
+  private val _isForeground = MutableStateFlow(false)
   val isForeground: StateFlow<Boolean> = _isForeground.asStateFlow()
 
   private var gatewayDefaultAgentId: String? = null
@@ -306,6 +397,9 @@ class NodeRuntime(
   private var operatorConnected = false
   private var operatorStatusText: String = "Offline"
   private var nodeStatusText: String = "Offline"
+
+  /** Battery S3: a voice session needed the operator session when the app left the screen; cleared by disconnect(). */
+  @Volatile private var operatorKeptForVoice = false
 
   private val operatorSession =
     GatewaySession(
@@ -331,8 +425,11 @@ class NodeRuntime(
       onDisconnected = { message ->
         operatorConnected = false
         operatorStatusText = message
-        _serverName.value = null
-        _remoteAddress.value = null
+        // 2026-11-29 (battery S3): off on purpose, the node link still names the gateway (status line, notification).
+        if (!operatorOffOnPurpose() || !_nodeConnected.value) {
+          _serverName.value = null
+          _remoteAddress.value = null
+        }
         _seamColorArgb.value = DEFAULT_SEAM_COLOR_ARGB
         chat.applyMainSessionKey(resolveMainSessionKey())
         chat.onDisconnected(message)
@@ -350,9 +447,15 @@ class NodeRuntime(
       scope = scope,
       identityStore = identityStore,
       deviceAuthStore = deviceAuthStore,
-      onConnected = { _, _, _ ->
+      onConnected = { name, remote, _ ->
         _nodeConnected.value = true
+        giveUpJob?.cancel()
         nodeStatusText = "Connected"
+        // 2026-11-29 (battery S3): with the operator session off on purpose, the node link names the gateway.
+        if (operatorOffOnPurpose()) {
+          _serverName.value = name
+          _remoteAddress.value = remote
+        }
         didAutoRequestCanvasRehydrate = false
         _canvasA2uiHydrated.value = false
         _canvasRehydratePending.value = false
@@ -362,6 +465,8 @@ class NodeRuntime(
         publishNodePresenceAliveBeacon(NodePresenceAliveBeacon.Trigger.Connect)
         // FORK 2026-10-22: tell the gateway how to wake this app (FCM token, JarvisPush.kt).
         registerPushToken()
+        // 2026-11-29 (battery ledger): note the connect and send the waiting ledger lines, once, through this door.
+        ai.openclaw.app.jarvis.JarvisLedger.connected(appContext, connectedEndpoint?.host, connectedEndpoint?.port)
         if (!_isForeground.value) scheduleIdleDrop()
         val endpoint = connectedEndpoint
         val auth = activeGatewayAuth
@@ -372,21 +477,33 @@ class NodeRuntime(
       onDisconnected = { message ->
         _nodeConnected.value = false
         nodeStatusText = message
+        if (operatorOffOnPurpose()) {
+          _serverName.value = null
+          _remoteAddress.value = null
+        }
         didAutoRequestCanvasRehydrate = false
         _canvasA2uiHydrated.value = false
         _canvasRehydratePending.value = false
         _canvasRehydrateErrorText.value = null
         updateStatus()
         showLocalCanvasOnDisconnect()
+        ai.openclaw.app.jarvis.JarvisLedger.linkDown(connecting = message == "Connecting…" || message == "Reconnecting…")
+        // The link broke off screen and the session keeps retrying (a deliberate disconnect clears the endpoint first).
+        if (!_isForeground.value && connectedEndpoint != null) scheduleOfflineGiveUp(restart = false)
       },
       onEvent = { _, _ -> },
       onInvoke = { req ->
-        noteNodeActivity()
+        // 2026-11-29 (battery S4 review): counted in flight before the idle drop is rescheduled. With a drop already
+        // due (a backup postponed it) the new job checks at once, on another IO thread, and must see this command.
         invokesInFlight.incrementAndGet()
+        val invokeStartMs = SystemClock.elapsedRealtime()
         try {
+          noteNodeActivity()
           invokeDispatcher.handleInvoke(req.command, req.paramsJson)
         } finally {
           invokesInFlight.decrementAndGet()
+          ai.openclaw.app.jarvis.JarvisLedger.invoke(req.command, SystemClock.elapsedRealtime() - invokeStartMs)
+          lastCommandAtMs = System.currentTimeMillis() // battery S4
           noteNodeActivity() // the idle time counts from the end of a command, not from its start
         }
       },
@@ -535,23 +652,15 @@ class NodeRuntime(
     updateHomeCanvasState()
   }
 
+  private fun operatorOffOnPurpose(): Boolean = !operatorSessionWanted(_isForeground.value, operatorKeptForVoice)
+
   private fun updateStatus() {
-    _isConnected.value = operatorConnected
-    val operator = operatorStatusText.trim()
-    val node = nodeStatusText.trim()
+    // 2026-11-29 (battery S3): with the operator session off on purpose (off screen), the node link is the link the app
+    // reports, so the notification still reads connected.
+    val operatorOff = operatorOffOnPurpose()
+    _isConnected.value = operatorConnected || (operatorOff && _nodeConnected.value)
     _statusText.value =
-      when {
-        operatorConnected && _nodeConnected.value -> "Connected"
-        operatorConnected && !_nodeConnected.value -> "Connected (node offline)"
-        !operatorConnected && _nodeConnected.value ->
-          if (operator.isNotEmpty() && operator != "Offline") {
-            "Connected (operator: $operator)"
-          } else {
-            "Connected (operator offline)"
-          }
-        operator.isNotBlank() && operator != "Offline" -> operator
-        else -> node
-      }
+      linkStatusText(operatorConnected, _nodeConnected.value, operatorStatusText, nodeStatusText, operatorOff)
     updateHomeCanvasState()
   }
 
@@ -683,6 +792,9 @@ class NodeRuntime(
 
   private var didAutoConnect = false
 
+  /** Battery B5 (2026-11-29): the manual mic was on when the process died; it comes back when the app is on screen. */
+  private var restoreManualMicOnScreen = false
+
   val chatSessionKey: StateFlow<String> = chat.sessionKey
   val chatSessionId: StateFlow<String?> = chat.sessionId
   val chatMessages: StateFlow<List<ChatMessage>> = chat.messages
@@ -703,9 +815,13 @@ class NodeRuntime(
       prefs.loadGatewayToken()
     }
 
-    if (prefs.voiceMicEnabled.value) {
-      setVoiceCaptureMode(VoiceCaptureMode.ManualMic, persistManualMic = false)
-    }
+    // 2026-11-29 (battery A7): learn the current FCM token now, so a push that never connects can still check
+    // that the gateway holds it before the give-up (A2).
+    ai.openclaw.app.jarvis.JarvisPush.withToken(appContext) {}
+
+    // 2026-11-29 (battery B5): not here. A cold start is usually a push wake off screen, and restoring the mic
+    // there ran the recognizer in the background, restarting every second. setForeground(true) restores it.
+    restoreManualMicOnScreen = prefs.voiceMicEnabled.value
 
     scope.launch(Dispatchers.Default) {
       gateways.collect { list ->
@@ -742,15 +858,41 @@ class NodeRuntime(
     _isForeground.value = value
     if (value) {
       wokenByPush = false
+      releasePushWakeLock()
       idleDropJob?.cancel()
+      giveUpJob?.cancel()
       // After an idle drop the service is gone; on screen Android lets us start it again.
       runCatching { NodeForegroundService.start(appContext) }
       reconnectPreferredGatewayOnForeground()
+      if (restoreManualMicOnScreen) {
+        restoreManualMicOnScreen = false
+        // Read again: an idle drop since the cold start turned the mic off and cleared the flag.
+        if (prefs.voiceMicEnabled.value) setVoiceCaptureMode(VoiceCaptureMode.ManualMic, persistManualMic = false)
+      }
     } else {
+      leftScreenAtMs = System.currentTimeMillis() // battery S4
       noteNodeActivity()
+      if (!_nodeConnected.value) scheduleOfflineGiveUp(restart = true)
+      // 2026-11-29 (battery S3): off screen the operator session goes down at once, unless a voice session still needs
+      // it. Decided before stopManualVoiceSession(), whose last words still go out through it.
+      operatorKeptForVoice = voiceKeepsOperatorSession(_voiceCaptureMode.value, micBusy(), replySpeaking())
       stopManualVoiceSession()
+      if (!operatorKeptForVoice) stopOperatorSession()
       publishNodePresenceAliveBeacon(NodePresenceAliveBeacon.Trigger.Background, throttleRecentSuccess = true)
     }
+    updateStatus()
+  }
+
+  private fun micBusy(): Boolean =
+    micCapture.micCooldown.value || micCapture.isSending.value || micCapture.queuedMessages.value.isNotEmpty()
+
+  private fun replySpeaking(): Boolean = voiceReplySpeakerLazy.isInitialized() && voiceReplySpeaker.isSpeaking.value
+
+  private fun stopOperatorSession() {
+    operatorConnected = false
+    operatorStatusText = "Offline"
+    operatorSession.disconnect()
+    updateStatus()
   }
 
   private fun publishNodePresenceAliveBeacon(
@@ -837,10 +979,19 @@ class NodeRuntime(
   }
 
   private fun reconnectPreferredGatewayOnForeground() {
-    if (_isConnected.value) return
+    // operatorConnected, not _isConnected: off screen _isConnected also stands for the node link (battery S3).
+    if (operatorConnected) return
     if (_pendingGatewayTrust.value != null) return
-    if (connectedEndpoint != null) {
-      refreshGatewayConnection()
+    val endpoint = connectedEndpoint
+    if (endpoint != null) {
+      // 2026-11-29 (battery S3): the operator session was off while the app was off screen. A connected node link stays
+      // and only the operator session starts; refreshGatewayConnection() would drop the node link too.
+      val auth = activeGatewayAuth
+      if (_nodeConnected.value && auth != null) {
+        maybeStartOperatorSessionAfterNodeConnect(endpoint, auth)
+      } else {
+        refreshGatewayConnection()
+      }
       return
     }
     resolvePreferredGatewayEndpoint()?.let(::connect)
@@ -1016,9 +1167,21 @@ class NodeRuntime(
   }
 
   private fun registerPushToken() {
+    val gatewayId = connectedEndpoint?.stableId ?: return
     ai.openclaw.app.jarvis.JarvisPush.withToken(appContext) { token ->
       scope.launch {
-        if (nodeSession.sendNodeEvent("push.fcm.register", """{"token":"$token"}""")) pushTokenSent = true
+        // 2026-11-29 (battery A7): sent only when this gateway has not acknowledged this token, or a day ago; a
+        // failed send is retried at the next connect. "Acknowledged" = the gateway answered. It saves the token
+        // before it replies, and today it replies with an error even then (push.fcm.register in
+        // src/gateway/server-node-events.ts logs through `info`, which its context lacks), so `ok` is not the test.
+        // On screen it is always sent, as before 2026-11-29: if the gateway lost the token (a restore, a new
+        // node id), opening the app heals it at once instead of up to a day later. The saving is off screen.
+        val push = ai.openclaw.app.jarvis.JarvisPush
+        val due = _isForeground.value || push.registerDue(appContext, token, gatewayId, System.currentTimeMillis())
+        if (!due) return@launch
+        if (nodeSession.sendNodeEvent("push.fcm.register", """{"token":"$token"}""")) {
+          push.noteAcknowledged(appContext, token, gatewayId, System.currentTimeMillis())
+        }
       }
     }
   }
@@ -1026,9 +1189,18 @@ class NodeRuntime(
   // FORK 2026-10-22 (battery #3) — once the gateway holds our FCM token it can
   // wake us, so off screen the app drops its socket and foreground service IDLE_DROP_MS after the
   // last command instead of pinging every 30 s all day. A photo backup in progress keeps it up.
-  // Without a registered token nothing changes.
-  @Volatile private var pushTokenSent = false
+  // Without a registered token nothing changes. 2026-11-29 (battery A7): "registered" is now the
+  // acknowledgement JarvisPush keeps on disk, not a flag of this process.
+  private fun gatewayCanWake(): Boolean =
+    ai.openclaw.app.jarvis.JarvisPush.gatewayHasToken(appContext, connectedEndpoint?.stableId)
+
   @Volatile private var lastNodeActivityMs = 0L
+
+  // Battery S4 (2026-11-29): the inputs of idleDropDueAtMs. A runtime built off screen (a push wake) counts as having
+  // left the screen when it was built.
+  @Volatile private var leftScreenAtMs = System.currentTimeMillis()
+
+  @Volatile private var lastCommandAtMs = 0L
   private var idleDropJob: Job? = null
 
   /** A push woke the app while it was off screen: the short idle time applies until it is opened. */
@@ -1038,29 +1210,128 @@ class NodeRuntime(
   private fun noteNodeActivity() {
     lastNodeActivityMs = System.currentTimeMillis()
     if (!_isForeground.value) scheduleIdleDrop()
+    if (wokenByPush && !_isForeground.value) holdPushWakeLock() // a new full hold counted from this activity
+  }
+
+  /** The idle window after a push wake; the wake lock below is sized from it. */
+  private fun pushIdleDropMs(): Long =
+    ai.openclaw.app.jarvis.JarvisConfig.long(appContext, "link.pushIdleDropMs", 10_000L, 3_600_000L)
+
+  // 2026-11-29 (battery A3): delay() runs on the monotonic clock, which stops while the phone sleeps, so with
+  // nothing holding the CPU the 45 s after a push were 45 s of awake time and could stretch to minutes. This
+  // lock is held from the push wake to the drop or the give-up, never on screen, and every hold has a timeout
+  // (pushWakeLockTimeoutMs), so a missed release ends by itself. Not reference counted: one release ends it.
+  private val pushWakeLockLazy: Lazy<PowerManager.WakeLock> =
+    lazy {
+      (appContext.getSystemService(Context.POWER_SERVICE) as PowerManager)
+        .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "jarvis:push-wake")
+        .apply { setReferenceCounted(false) }
+    }
+
+  private fun holdPushWakeLock() {
+    if (_isForeground.value) return
+    runCatching { pushWakeLockLazy.value.acquire(pushWakeLockTimeoutMs(pushIdleDropMs())) }
+      .onFailure { Log.w("JarvisPush", "wake lock: ${it.message}") }
+    // The app may have come on screen between the check and the acquire, after its release ran.
+    if (_isForeground.value) releasePushWakeLock()
+  }
+
+  private fun releasePushWakeLock() {
+    if (!pushWakeLockLazy.isInitialized()) return
+    runCatching { pushWakeLockLazy.value.let { if (it.isHeld) it.release() } }
   }
 
   private fun scheduleIdleDrop() {
     idleDropJob?.cancel()
     idleDropJob =
       scope.launch {
+        var postponed = false
         while (true) {
-          val idle = if (wokenByPush) PUSH_IDLE_DROP_MS else IDLE_DROP_MS
-          delay(idle)
-          if (_isForeground.value || !pushTokenSent) return@launch
-          if (ai.openclaw.app.jarvis.PhotoBackup.isRunning() || invokesInFlight.get() > 0) continue
-          if (System.currentTimeMillis() - lastNodeActivityMs < idle) continue
+          // 2026-11-25: both times come from the pack's config (link.*, JarvisConfig), these constants are the defaults.
+          val idle =
+            if (wokenByPush) {
+              pushIdleDropMs()
+            } else {
+              ai.openclaw.app.jarvis.JarvisConfig.long(appContext, "link.idleDropMs", 30_000L, 3_600_000L)
+            }
+          // 2026-11-29 (battery S4): not woken by a push, the drop is due at idleDropDueAtMs. A running backup or
+          // command still postpones it by a whole window, as before.
+          val wait =
+            if (wokenByPush || postponed) {
+              idle
+            } else {
+              idleDropDueAtMs(leftScreenAtMs, lastCommandAtMs, idle, pushIdleDropMs()) - System.currentTimeMillis()
+            }
+          if (wait > 0) delay(wait)
+          if (_isForeground.value || !gatewayCanWake()) return@launch
+          if (ai.openclaw.app.jarvis.PhotoBackup.isRunning() || invokesInFlight.get() > 0) {
+            postponed = true
+            continue
+          }
+          if (wokenByPush && System.currentTimeMillis() - lastNodeActivityMs < idle) continue
           Log.i("JarvisPush", "idle off screen: dropping the node link until the next wake")
+          ai.openclaw.app.jarvis.JarvisLedger.end(appContext, "idle-drop")
           disconnect()
-          runCatching { NodeForegroundService.stop(appContext) }
+          runCatching { NodeForegroundService.stopAfterDrop(appContext) }
           return@launch
         }
       }
   }
 
-  /** FORK 2026-10-22: a push wake. The old socket may look alive and be dead, so always reconnect. */
+  private var giveUpJob: Job? = null
+
+  // 2026-11-29 (battery A2): off screen, a link that cannot come up retried for ever (backoff capped at 8 s,
+  // GatewaySession.runLoop) with the service running. After OFFLINE_GIVE_UP_MS with no node link, both sessions
+  // and the service stop as at the idle drop, and the next push tries again. On screen nothing changes. A push or
+  // leaving the screen starts a fresh count (restart); the retries of a broken link do not reset it.
+  private fun scheduleOfflineGiveUp(restart: Boolean) {
+    if (_isForeground.value) return
+    if (!restart && giveUpJob?.isActive == true) return
+    giveUpJob?.cancel()
+    giveUpJob =
+      scope.launch {
+        delay(OFFLINE_GIVE_UP_MS)
+        while (true) {
+          if (_isForeground.value || _nodeConnected.value || connectedEndpoint == null || !gatewayCanWake()) return@launch
+          if (ai.openclaw.app.jarvis.PhotoBackup.isRunning() || invokesInFlight.get() > 0) {
+            delay(5_000L)
+            continue
+          }
+          giveUpUnreachableLink()
+          return@launch
+        }
+      }
+  }
+
+  private fun giveUpUnreachableLink() {
+    Log.i("JarvisPush", "off screen and no link for ${OFFLINE_GIVE_UP_MS / 1000} s: stopping until the next wake")
+    ai.openclaw.app.jarvis.JarvisLedger.end(appContext, "gave-up")
+    disconnect()
+    runCatching { NodeForegroundService.stopAfterDrop(appContext) }
+  }
+
+  /**
+   * FORK 2026-10-22: a push wake. The old socket may look alive and be dead, so reconnect, unless it is plainly
+   * alive and busy (battery A6, 2026-11-29): then only note the activity.
+   */
   fun wakeFromPush() {
-    if (!_isForeground.value) wokenByPush = true
+    if (!_isForeground.value) {
+      wokenByPush = true
+      holdPushWakeLock()
+      if (!_nodeConnected.value) scheduleOfflineGiveUp(restart = true)
+    }
+    if (
+      pushWakeKeepsLink(
+        nodeConnected = _nodeConnected.value,
+        invokesInFlight = invokesInFlight.get(),
+        lastFrameAtElapsedMs = nodeSession.lastFrameAtElapsedMs,
+        nowElapsedMs = SystemClock.elapsedRealtime(),
+      )
+    ) {
+      noteNodeActivity()
+      registerPushToken() // a new token (onNewToken lands here) still reaches the gateway; a no-op otherwise
+      return
+    }
     if (connectedEndpoint != null) {
       refreshGatewayConnection()
     } else {
@@ -1091,11 +1362,9 @@ class NodeRuntime(
         auth = auth,
         storedOperatorToken = loadStoredRoleDeviceToken("operator"),
       )
-    if (operatorAuth == null) {
-      operatorConnected = false
-      operatorStatusText = "Offline"
-      operatorSession.disconnect()
-      updateStatus()
+    // 2026-11-29 (battery S3): off screen (a push wake) only the node session connects.
+    if (operatorAuth == null || operatorOffOnPurpose()) {
+      stopOperatorSession()
     } else {
       operatorSession.connect(
         endpoint,
@@ -1104,8 +1373,11 @@ class NodeRuntime(
         operatorAuth.password,
         connectionManager.buildOperatorConnectOptions(),
         tls,
+        fresh = reconnect,
       )
     }
+    // 2026-11-29 (battery S2): one call per session. connect() and then reconnect() could close a connection whose
+    // socket did not exist yet; that socket then signed in and nothing ever ended it.
     nodeSession.connect(
       endpoint,
       auth.token,
@@ -1113,13 +1385,8 @@ class NodeRuntime(
       auth.password,
       connectionManager.buildNodeConnectOptions(),
       tls,
+      fresh = reconnect,
     )
-    if (reconnect && operatorAuth != null) {
-      operatorSession.reconnect()
-    }
-    if (reconnect) {
-      nodeSession.reconnect()
-    }
   }
 
   private fun beginConnect(
@@ -1214,6 +1481,8 @@ class NodeRuntime(
     endpoint: GatewayEndpoint,
     auth: GatewayConnectAuth,
   ) {
+    // 2026-11-29 (battery S3): off screen the node session connects alone.
+    if (operatorOffOnPurpose()) return
     if (operatorConnected || operatorStatusText == "Connecting…") {
       return
     }
@@ -1234,13 +1503,22 @@ class NodeRuntime(
     )
   }
 
+  /** A link is asked for right now (connect ran and no disconnect since). Read by the service's stop after a drop. */
+  fun linkWanted(): Boolean = connectedEndpoint != null
+
   fun disconnect() {
+    // Battery A3: the idle drop, the give-up and the service's stop all end here, and so does the push wake lock.
+    releasePushWakeLock()
     stopActiveVoiceSession()
+    operatorKeptForVoice = false // battery S3: a voice session keeps the operator session until the idle drop at most
     connectedEndpoint = null
     activeGatewayAuth = null
     _pendingGatewayTrust.value = null
     operatorSession.disconnect()
     nodeSession.disconnect()
+    // 2026-11-29 (battery S1 review): a session with nothing to stop no longer reports "Offline", and that report used
+    // to recompute the status line. Recompute it here, so a "Failed: …" written straight to it does not stay.
+    updateStatus()
   }
 
   fun handleCanvasA2UIActionFromWebView(payloadJson: String) {

@@ -3,6 +3,7 @@
  * stay mechanical: print what this says, or long-poll `wait` and print the answer. Nothing is printed unless the
  * decision was enforced, so shadow mode changes nothing the agent sees.
  */
+import { RULE_WORDS } from "./rules.js";
 import { renderTemplate } from "./templates.js";
 import type { Decision, Seam } from "./types.js";
 
@@ -45,13 +46,15 @@ export function toHookAction(seam: Seam, i: HookActionInput): HookAction {
     case "hold":
       if (seam !== "pre-tool") return { kind: "none" };
       if (i.hard) {
-        return {
-          kind: "deny",
-          reason: renderTemplate("hard-rule", {
-            rule: i.hard.rule,
-            explanation: i.hard.explanation,
-          }),
-        };
+        // 2026-11-21: the agent also gets the rule's chat line (rules.ts `RULE_WORDS`), the line that names the way
+        // that is allowed. With the explanation alone, two crons met the config-read rules 11 times that night, 9 of
+        // them the same read in a new shape, and both ran their check on carried data.
+        const says = RULE_WORDS[i.hard.rule]?.says;
+        const reason = renderTemplate("hard-rule", {
+          rule: i.hard.rule,
+          explanation: i.hard.explanation,
+        });
+        return { kind: "deny", reason: says ? `${reason} ${says}` : reason };
       }
       if (i.subagent) return { kind: "deny", reason: subagentHold(r.ruleOrQuestion) };
       return waitAction(i.interventionId, r.ruleOrQuestion);
@@ -86,4 +89,22 @@ function waitAction(interventionId: string | undefined, rule?: string): HookActi
     onKeep: `${renderTemplate("hold-kept")}${onCheck(rule)}`,
     onTimeout,
   };
+}
+
+/**
+ * The words the agent reads for a hook action (2026-11-28: every amygdala bubble opens to what it told the model).
+ * A wait has two endings, so both are named. Undefined when nothing reaches the agent (shadow mode, a proceed).
+ */
+export function hookActionText(a: HookAction): string | undefined {
+  switch (a.kind) {
+    case "context":
+      return a.text;
+    case "deny":
+    case "block":
+      return a.reason;
+    case "wait":
+      return `(The step waits up to ${Math.round(a.timeoutMs / 60_000)} min for the owner.) If he keeps it held: ${a.onKeep} If nobody answers: ${a.onTimeout}`;
+    default:
+      return undefined;
+  }
 }

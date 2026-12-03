@@ -27,9 +27,10 @@ test("returns null when no image url", async () => {
 });
 
 test("reads spec from image when vision confident", async () => {
-  const vision = async ({ call_site, imagePath }) => {
+  const vision = async ({ call_site, image }) => {
     assert.equal(call_site, "image_spec");
-    assert.match(imagePath, /product\.jpg$/);
+    assert.equal(image.contentType, "image/jpeg");
+    assert.deepEqual([...image.buffer], [0xff, 0xd8, 0xff]);
     return {
       package_size_l: 20,
       package_size_kg: 25,

@@ -19,8 +19,43 @@
 | `GET /door/app/latest.json`, `/door/app/<file>.apk`      | device        | from `<dir>/app/`                                                              |
 | `GET /door/app/pack.json`, `/door/app/pack-<v>.zip`      | device        | the signed content pack, from `<dir>/app/` (see below)                         |
 | `GET /door/app/installed`, `/door/app/pack-installed`    | device        | the app reports a build / a pack outcome; one `audit.jsonl` line each          |
+| `POST /api/ledger`                                       | device        | the app's energy ledger, appended to `<dir>/ledger.jsonl` (`.1` at 20 MB)      |
+| `POST /api/trail`                                        | device        | the app's location ticks, appended to the trail file (see below)               |
 | `GET /trip/`, `/trip/trip.json`, `/trip/trip-state.json` | device        | from `TRIP_DIR` (`~/.openclaw/data/trip`)                                      |
 | anything else                                            | device        | proxied to tinker-prod-ui                                                      |
+
+## The location trail: `POST /api/trail` (2026-11-29)
+
+The app takes its location every 10 minutes (config key `trail.periodMs`), screen off included, and posts each tick at once with any
+it could not send before (it keeps up to 5000). The door appends them to `PHONE_DOOR_TRAIL` (default `~/.openclaw/data/find-my-phone/trail.jsonl`,
+the file the Pi's own location asks write too). The folder is created 0700 and the file 0600 when they
+are new; an existing file keeps its mode.
+
+- Body: wire format v1, one JSON object per line, oldest first, at most 256 kB (else 413). A line over
+  4 kB is skipped. A line is stored only if `t` is within the last 60 days or the next 10 minutes, `ok` is
+  a boolean, and a fix has `lat`, `lon` and `fixAt` in range (`acc` may be missing), a miss an `err`.
+  `why`, `src`, `app`, `ms` and `bat` are kept only when of the right type; other keys are dropped.
+- Row: `{askedAt, ok, lat, lon, acc, fixAt, source, via: "phone", why, app, ms, bat, device, receivedAt}`
+  for a fix, `{askedAt, ok: false, error: "phone: <err>", via: "phone", why, app, ms, bat, device,
+receivedAt}` for a miss. `askedAt` and `fixAt` are UTC to the second, `acc` whole metres, `device` the
+  device name.
+- Duplicates: the phone sends a batch again when it missed the 200. A line whose `askedAt` this device
+  already has in a `"via":"phone"` row in the newest 256 kB of the file, or earlier in the same request,
+  is not written. Rows of the other writer (no `via`) and lines that do not parse are passed over.
+- Answer: 200 `{"ok":true,"stored":n,"duplicates":n,"skipped":n}`, also when nothing was stored. The
+  phone drops what it sent on any 200.
+- The trail is the owner's location history: no coordinate goes to `audit.jsonl`, the console or an
+  answer, and the door has no way to read the trail back.
+
+## A tap reaches its card: `card-open` (2026-11-29)
+
+A GET by a paired device of `/zen` or `/zen/...` with a non-empty `card` in the query writes one
+`audit.jsonl` line `{event: "card-open", device: <device id>, card: <first 120 characters>}`. It is the
+Pi's proof that a tap on a notification opened its card. The request is forwarded exactly as before.
+
+A click on a card link inside Zen Mail opens the same address, so the line also carries `src` (first 20
+characters) when the query has one. Zen Mail's alerts end their address in `&src=tap`: count only lines
+with `"src":"tap"` as taps.
 
 ## Run
 
@@ -57,6 +92,22 @@ What changes on the phone without an APK: `voice-fx.json` (the voice numbers the
 - Publish: `bash scripts/phone-door/pack-publish.sh`. It signs the zip (ed25519 over the zip bytes), writes `pack-<version>.zip` and `pack.json` (`{version, file, sha256, size, sig}`) into `<dir>/app/`, sends `jarvis.pack.update` to the phone and waits for the `pack-installed` audit line. Versions only grow (minutes since 2026-01-01, or the last one plus one).
 - The app checks size, sha256 and signature, unpacks into its own `files/pack/<version>`, runs the pack's `start` handler and only then switches; a throw there drops the pack and keeps the previous one. It looks for a new pack at start and on every Firebase wake. `jarvis.pack.status` shows the active, previous and refused versions and whether the phone has the JS engine.
 
+### Pack first, APK only for new native reach (rule since 2026-11-25)
+
+Between 2026-10-23 and 2026-11-25, 19 APKs went out against 3 packs; about half carried tweaks a pack could have carried, because the verbs had their options hardcoded. So:
+
+1. **Classify first.** `bash scripts/phone-door/apk-needed.sh [diff range, default develop...HEAD]` lists the changed files under `apps/android` and says `PACK-OK` (exit 0: only pack files, Pi-side scripts, tests or docs) or `NATIVE` (exit 2) with the native files.
+2. **Pack when possible.** Before writing Kotlin, check whether a verb option, a `config.json` key or a pack script already reaches it.
+3. **Batch native changes.** At most one APK a week, unless the owner asks for one.
+
+Verbs version 2 (`jarvis.pack.status` reports `verbs` and `verbNames`; a pack can read `ctx.verbs`):
+
+- `notify {title, body, tap, importance: default|high|timeSensitive|silent, ongoing, tag | id, actions: [{label, tap}] (max 3), vibrate: [delay, on, off ...], amplitudes, sound: false, cancel: true}`. The same tag or id replaces a notification; `cancel` with a tag or id removes it (an ongoing one cannot be swiped). `vibrate` plays on top of the channel's own vibration, so pair it with `sound: false` for a custom pattern alone. Old calls (`priority: "timeSensitive"`) read as before.
+- `buzz {timings: [delay, on, off ...], amplitudes}`: any waveform (64 steps, 10 s a step, 30 s in all; amplitudes 0-255 or -1). `buzz {pattern}` and `buzz {}` (the owner's pattern) work as before.
+- `config {set: {key: value | null}, unset: [key]}`, node command `jarvis.config`: local key-values over the pack's `config.json`. Pack scripts call `jarvis.setConfig(values)` and read the merged values as `ctx.config`. Prelude helpers: `jarvis.vibrate(timings, amplitudes)`, `jarvis.notify({...})`, `jarvis.buzz({...})`, `jarvis.badge(count, titles)`.
+
+Tunables in `config.json` (defaults = the values that were hardcoded): `buzz.long`/`buzz.short`/`buzz.gap` (ms of the owner's buzz marks), `link.idleDropMs` (off screen and idle, drop the node link; 180000) and `link.pushIdleDropMs` (the same after a push wake; 45000), `reader.leadSilenceMs` (silence before each read-aloud sentence; 0), `notify.importance` (when a call names none), `badge.maxTitles` (6). Each is clamped to a safe range in the app. The unread count rule itself already lives on the Pi (`phone-badge.mjs`).
+
 ## Tests
 
 `node --test scripts/phone-door/door.test.mjs scripts/phone-door/pack.test.mjs scripts/phone-door/phone-badge.test.mjs`
@@ -76,3 +127,39 @@ unread result: the rule of `tinker-ui/src/tab-attention.ts` on the shared page s
 rows, sent as `jarvis.badge {count, titles}` when it changes (the gateway wakes a sleeping app). In the app,
 `JarvisBadge.kt` is the only notification on a badging channel; every other channel has badges off.
 `PHONE_BADGE_DRY=1 node scripts/phone-door/phone-badge.mjs` prints the current count and sends nothing.
+
+## streams.jsonl: who owns each WebSocket (2026-11-29)
+
+The door pipes WebSockets as raw bytes, so a socket that stays open on a sleeping phone had no name.
+It now writes `<door dir>/streams.jsonl` (mode 0600, renamed to `streams.jsonl.1` at 2 MB): one `open`
+line when a WebSocket is accepted and one `close` line when it ends.
+
+- `open`: `at`, `boot` (one value per door start), `id`, `device`, `kind`, `path` (no query string), `port`
+  (the peer port, the same number `ss` shows).
+- `close`: `id`, `device`, `ms`, `rx` and `tx` (bytes from and to the device).
+- `role`: `id`, `device`, `role` (`node` or `operator`) and `client` (the client's mode, else its id), read
+  from the socket's sign-in, the first data frame the client sends. The door reads a copy of those bytes
+  (`firstDataFrame`, `signInOf`) for at most 64 kB or 15 s and never changes or holds them. No line: the
+  role is unknown (no sign-in, a fragmented or compressed frame, anything else).
+- `kind` is `native` for the app's own gateway link (OkHttp), `page` for a browser or WebView page,
+  `other` for the rest (`streamKind` in `door.mjs`), and `sse` for the page's event stream
+  `/api/ui-events`, an HTTP response that stays open. Its `rx` and `tx` count the bytes on its connection
+  from that request on. It is only logged, never closed by a guard.
+
+The door also ends sockets the app forgot (`guard` lines: `id`, `device`, `why`, plus a `stream_guard`
+line in `audit.jsonl`). It only ever closes a `native` socket whose role it read; a page or an unknown role
+is never touched. `DOOR_GUARD=off` in the door's environment switches the closing off; the lines above stay.
+
+- `operator outlived node`: when a device's last `node` socket closes and none is back within 20 s, its
+  `operator` sockets opened before that close are ended. A device that never had a node socket since the
+  door started (a phone being paired) is never touched.
+- `duplicate <role>`: when a native socket signs in and an older native socket of the same device, role
+  and client is still open 5 s later, the older one is ended (never the newer one, and not at all when
+  the newer one is gone by then). If a socket of that role opens again within 10 s of such a close, the
+  closed one's retry loop has come straight back: the door then leaves that role alone until the device
+  has none of it open (`stream_guard_stood_down` in `audit.jsonl`), so two retry loops cannot make it
+  cut the link every few seconds.
+
+An `open` with no `close` in the newest boot is open now. The app's own link to the gateway also runs
+through the door, so a count of connections from the phone names nobody: read the owner here. One call
+that joins this file with `ss` and the energy ledger: `phone-link-check.py` in the agent workspace's scripts.

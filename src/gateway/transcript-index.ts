@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { registerCache } from "../infra/cache-accounting.js";
 import { emitEvent } from "../infra/events/emit.js";
 import { createSubsystemLogger } from "../logging/subsystem.js";
 
@@ -29,7 +30,14 @@ export type IndexedEntry = {
   /** `"parentId" in <parsed line>` — Task 4's legacy tree-transcript probe needs the KEY, not the value. */
   hasParentKey: boolean;
   type: string;
+  /**
+   * The parsed line. FORK 2026-11-29: undefined while the index is demoted (the registry dropped
+   * the parsed rows to stay inside its byte budget); refresh() reads them back before it returns.
+   */
   raw: unknown;
+  /** FORK 2026-11-29: the line's bytes in the file, [start, end) without its newline. */
+  start: number;
+  end: number;
 };
 
 /** root → leaf; seq = index + 1. */
@@ -100,13 +108,24 @@ export class TranscriptIndex {
   private unterminatedTail = false;
   private parentCycleAt: string | null = null;
   private lastRefreshMs = 0;
+  /**
+   * FORK 2026-11-29: false while the parsed rows are dropped (demote()). The structure stays: ids,
+   * parents, byte ranges, the branch, the fidelity counters and the epoch, so a demoted index
+   * answers its next refresh() by re-reading only the rows (same epoch, so cursors stay valid).
+   */
+  private materialized = true;
+  /** Bumped on every change of state; an async materialization installs only if it is unchanged. */
+  private generation = 0;
+  /** Reads of the rows of a demoted index (refresh() or the sliced prewarm). */
+  rematerializations = 0;
 
   constructor(private readonly filePath: string) {}
 
   refresh(): BranchView {
     this.lastRefreshMs = Date.now();
     const st = fs.statSync(this.filePath);
-    if (st.ino === this.ino && st.size === this.size && st.mtimeMs === this.mtimeMs) {
+    const unchanged = st.ino === this.ino && st.size === this.size && st.mtimeMs === this.mtimeMs;
+    if (unchanged && this.materialized) {
       this.stats.noops++;
       return { epoch: this.epoch, entries: this.branch };
     }
@@ -114,9 +133,25 @@ export class TranscriptIndex {
     // it is intentionally not caught here.
     const fd = fs.openSync(this.filePath, "r");
     try {
-      const isGrowthCandidate = st.ino === this.ino && this.offset > 0 && st.size >= this.offset;
+      // FORK 2026-11-29: a demoted index reads its rows back first. A row that no longer parses to
+      // the entry it indexed means the file was rewritten in place: that is a full build.
+      const rowsReadable = this.materialized || this.materializeRows(fd);
+      if (unchanged && rowsReadable) {
+        this.stats.noops++;
+        return { epoch: this.epoch, entries: this.branch };
+      }
+      // FORK 2026-11-29 (secret keeper turn 20): the same size with a new mtime is an IN-PLACE rewrite (the
+      // scrubber replaces a key with a label of the same length), never an append. The tail parse found no new
+      // bytes and kept the old parsed rows, so chat.history went on serving the key from memory.
+      const rewrittenInPlace =
+        st.ino === this.ino && st.size === this.size && st.mtimeMs !== this.mtimeMs;
+      const isGrowthCandidate =
+        st.ino === this.ino && this.offset > 0 && st.size >= this.offset && !rewrittenInPlace;
       const canTailParse =
-        isGrowthCandidate && this.headerProbeMatches(fd) && this.lastLineProbeMatches(fd);
+        rowsReadable &&
+        isGrowthCandidate &&
+        this.headerProbeMatches(fd) &&
+        this.lastLineProbeMatches(fd);
       if (canTailParse) {
         this.stats.tailParses++;
         const prevLeaf = this.leafId;
@@ -140,6 +175,7 @@ export class TranscriptIndex {
               ? "rewrite"
               : "inode";
         this.stats.fullBuilds++;
+        this.materialized = true;
         this.byId.clear();
         this.entryLines = [];
         this.leafId = null;
@@ -169,7 +205,228 @@ export class TranscriptIndex {
     this.ino = st.ino;
     this.size = st.size;
     this.mtimeMs = st.mtimeMs;
+    this.generation++;
     return { epoch: this.epoch, entries: this.branch };
+  }
+
+  /**
+   * FORK 2026-11-29: drop the parsed rows, keep the structure (see `materialized`). Returns false
+   * when there was nothing to drop. The next refresh() reads the rows back from the file.
+   */
+  demote(): boolean {
+    if (!this.materialized || this.size < 0) {
+      return false;
+    }
+    for (const entry of this.entryLines) {
+      entry.raw = undefined;
+    }
+    this.materialized = false;
+    this.generation++;
+    return true;
+  }
+
+  /** False while demoted. */
+  get isMaterialized(): boolean {
+    return this.materialized;
+  }
+
+  /** File bytes whose rows this index holds parsed: indexedBytes, or 0 while demoted. */
+  get materializedBytes(): number {
+    return this.materialized ? this.indexedBytes : 0;
+  }
+
+  /** Indexed lines (the structure kept while demoted). */
+  get entryCount(): number {
+    return this.entryLines.length;
+  }
+
+  /**
+   * Read every indexed row again and check that each still parses to the entry it indexed (an
+   * object with the same id). All or nothing: on any mismatch nothing is installed and the caller
+   * rebuilds. Reads in pieces of about MATERIALIZE_READ_BYTES.
+   */
+  private materializeRows(fd: number): boolean {
+    const raws = this.parseRowRange(fd, 0, this.entryLines.length);
+    if (!raws) {
+      return false;
+    }
+    this.installRows(raws, 0);
+    this.rematerializations++;
+    return true;
+  }
+
+  /** Parsed rows of entryLines[from, to), or null when one no longer matches its entry. */
+  private parseRowRange(fd: number, from: number, to: number): unknown[] | null {
+    const raws: unknown[] = [];
+    let i = from;
+    while (i < to) {
+      const first = this.entryLines[i]!;
+      let j = i;
+      while (j < to && this.entryLines[j]!.end - first.start <= MATERIALIZE_READ_BYTES) {
+        j++;
+      }
+      if (j === i) {
+        j = i + 1; // one line longer than a piece: read it alone
+      }
+      const last = this.entryLines[j - 1]!;
+      const buf = this.readRange(fd, first.start, last.end);
+      for (let k = i; k < j; k++) {
+        const entry = this.entryLines[k]!;
+        const raw = parseIndexedRow(
+          buf.subarray(entry.start - first.start, entry.end - first.start),
+        );
+        if (raw === undefined || (raw as { id?: unknown }).id !== entry.id) {
+          return null;
+        }
+        raws.push(raw);
+      }
+      i = j;
+    }
+    return raws;
+  }
+
+  private installRows(raws: readonly unknown[], from: number): void {
+    for (let k = 0; k < raws.length; k++) {
+      this.entryLines[from + k]!.raw = raws[k];
+    }
+    this.materialized = true;
+    this.generation++;
+  }
+
+  /**
+   * FORK 2026-11-29: what refresh() does for a demoted index (read its rows back), in slices of
+   * about `sliceBytes` with `pause()` between them, so a 50 MB transcript does not hold the event
+   * loop for one long parse. Installs the rows only if nothing touched the index meanwhile (a
+   * refresh, a demotion); otherwise, or if a row no longer matches, it leaves the work to the next
+   * refresh(), which reads them synchronously or rebuilds. Resolves true when it installed them.
+   */
+  async materializeInSlices(
+    sliceBytes: number,
+    pause: () => Promise<void>,
+    runSlice: <T>(fn: () => T) => T = (fn) => fn(),
+  ): Promise<boolean> {
+    if (this.materialized) {
+      return false;
+    }
+    const generation = this.generation;
+    const parsed: unknown[] = [];
+    let from = 0;
+    const want = Math.max(1, sliceBytes);
+    while (from < this.entryLines.length) {
+      let to = from + 1;
+      const start = this.entryLines[from]!.start;
+      while (to < this.entryLines.length && this.entryLines[to]!.end - start <= want) {
+        to++;
+      }
+      const piece = runSlice(() => {
+        const fd = fs.openSync(this.filePath, "r");
+        try {
+          return this.parseRowRange(fd, from, to);
+        } finally {
+          fs.closeSync(fd);
+        }
+      });
+      if (!piece || this.generation !== generation) {
+        return false;
+      }
+      parsed.push(...piece);
+      from = to;
+      if (from < this.entryLines.length) {
+        await pause();
+        if (this.generation !== generation) {
+          return false;
+        }
+      }
+    }
+    runSlice(() => this.installRows(parsed, 0));
+    this.rematerializations++;
+    return true;
+  }
+
+  /**
+   * What `refresh()` would do with the file as `st` describes it: nothing ("noop"), parse the
+   * appended bytes ("tail"), or rebuild from byte 0 (the label refresh() gives that build).
+   */
+  plannedRefresh(st: fs.Stats): "noop" | "tail" | "first" | "rewrite" | "inode" {
+    if (st.ino === this.ino && st.size === this.size && st.mtimeMs === this.mtimeMs) {
+      return "noop";
+    }
+    if (st.ino === this.ino && this.offset > 0 && st.size >= this.offset) {
+      const fd = fs.openSync(this.filePath, "r");
+      try {
+        if (this.headerProbeMatches(fd) && this.lastLineProbeMatches(fd)) {
+          return "tail";
+        }
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+    return this.ino === -1 || this.offset === 0
+      ? "first"
+      : st.ino === this.ino
+        ? "rewrite"
+        : "inode";
+  }
+
+  /**
+   * FORK 2026-11-28 — `refresh()`'s full build, on a NEW instance, in slices of about `sliceBytes`
+   * with `pause()` between them, so a 50 MB transcript does not hold the event loop for one
+   * multi-second parse. Same `ingest`/`processLine` over the same lines in the same order (a slice
+   * that holds no newline is re-read twice as long), so the state equals a one-piece build of the
+   * first `st.size` bytes. Bytes appended meanwhile are left for the next `refresh()`, which sees a
+   * newer size and parses only them.
+   */
+  async buildInSlices(
+    st: fs.Stats,
+    cause: string,
+    sliceBytes: number,
+    pause: () => Promise<void>,
+    runSlice: <T>(fn: () => T) => T = (fn) => fn(),
+  ): Promise<void> {
+    if (this.ino !== -1) {
+      throw new Error("buildInSlices: only on a fresh TranscriptIndex");
+    }
+    const buildStartedMs = Date.now();
+    this.lastRefreshMs = buildStartedMs;
+    this.stats.fullBuilds++;
+    let want = Math.max(1, sliceBytes);
+    for (;;) {
+      const start = this.offset;
+      const end = Math.min(st.size, start + want);
+      runSlice(() => {
+        const fd = fs.openSync(this.filePath, "r");
+        try {
+          this.ingest(this.readRange(fd, start, end), start);
+        } finally {
+          fs.closeSync(fd);
+        }
+      });
+      if (end >= st.size) {
+        break;
+      }
+      if (this.offset === start) {
+        want *= 2;
+        continue;
+      }
+      want = Math.max(1, sliceBytes);
+      await pause();
+    }
+    runSlice(() => {
+      this.rebuildBranch();
+      this.bumpEpoch(st.ino);
+    });
+    this.ino = st.ino;
+    this.size = st.size;
+    this.mtimeMs = st.mtimeMs;
+    this.lastRefreshMs = Date.now();
+    emitEvent("transcript.index.build", {
+      label: cause,
+      durMs: Date.now() - buildStartedMs,
+      n1: st.size,
+      n2: this.entryLines.length,
+      n3: this.unindexedLines,
+      n4: this.duplicateIds,
+    });
   }
 
   /** The file's byte size as of the last successful refresh() (0 before one) — R20's memory proxy. */
@@ -273,6 +530,8 @@ export class TranscriptIndex {
       hasParentKey: "parentId" in obj,
       type: String(obj.type),
       raw,
+      start: lineStart,
+      end: lineStart + lineBuf.length,
     };
     this.byId.set(obj.id, entry);
     this.entryLines.push(entry);
@@ -289,6 +548,22 @@ export class TranscriptIndex {
   private bumpEpoch(ino: number) {
     epochGeneration++;
     this.epoch = `${EPOCH_NONCE}:${ino}:${epochGeneration}:${this.branch[0]?.id ?? "-"}`;
+  }
+}
+
+/** Bytes read at once when a demoted index reads its rows back. */
+const MATERIALIZE_READ_BYTES = 4 * 1024 * 1024;
+
+/**
+ * One indexed line parsed again, exactly as processLine parsed it the first time (same text, same
+ * JSON.parse), or undefined when it is no longer an object.
+ */
+function parseIndexedRow(lineBuf: Buffer): unknown {
+  try {
+    const raw: unknown = JSON.parse(lineBuf.toString("utf8"));
+    return raw !== null && typeof raw === "object" ? raw : undefined;
+  } catch {
+    return undefined;
   }
 }
 
@@ -342,8 +617,24 @@ export function walkParentChain<E extends { parentId: string | null }>(
 // also caps the summed byte size of the indexed files as of each index's last refresh.
 // Ruling R31: 192 MiB sat at the real open-tab set (~170 MB) and thrashed, so the default is
 // 512 MiB, overridable in bytes by OPENCLAW_TRANSCRIPT_INDEX_MAX_BYTES.
-export const TRANSCRIPT_INDEX_REGISTRY_MAX_ENTRIES = 16;
-export const TRANSCRIPT_INDEX_REGISTRY_MAX_BYTES = 512 * 1024 * 1024;
+//
+// FORK 2026-11-29 (gateway-memory lane): the two caps now bound different things.
+//   - maxBytes bounds the PARSED ROWS: over it, the least recently used index is demoted (its rows
+//     dropped, its structure kept), not evicted. Its next read re-reads the rows with the same
+//     epoch, so a client's cursor stays valid, where an eviction rebuilt it under a new epoch.
+//   - maxEntries bounds the STRUCTURE (ids, parents, byte ranges: about STRUCTURE_BYTES_PER_ENTRY
+//     per line). Beyond it the least recently used index is evicted as before. It was 16 with 17
+//     open tabs on the Pi, so every poll round evicted one of them and rebuilt it; 32 holds the
+//     open-tab set with room.
+//   - maxBytes is 256 MiB (was 512). Measured with 17 tabs of 30-52 MB transcripts plus their
+//     Claude Code transcripts (gateway-memory report): the transcript caches retained 1,076 MB of
+//     heap at 512 + 256 MiB and 525 MB at 256 + 128 MiB, about 1.5x the file bytes they hold, and
+//     a poll round of the 17 tabs took 3.9 s and 5.5 s (9.0 s before this lane). A gateway meant
+//     to stay near 2 GB has no room for the first. The open-tab set R31 measured (~170 MB) fits.
+export const TRANSCRIPT_INDEX_REGISTRY_MAX_ENTRIES = 32;
+export const TRANSCRIPT_INDEX_REGISTRY_MAX_BYTES = 256 * 1024 * 1024;
+/** Heap estimate of the structure a demoted index keeps, per indexed line. */
+export const STRUCTURE_BYTES_PER_ENTRY = 256;
 export const TRANSCRIPT_INDEX_MAX_BYTES_ENV = "OPENCLAW_TRANSCRIPT_INDEX_MAX_BYTES";
 /** Evicting an index refreshed this recently means the working set does not fit the cap. */
 export const TRANSCRIPT_INDEX_THRASH_WINDOW_MS = 60_000;
@@ -365,7 +656,26 @@ const defaultRegistryLimits = () => ({
 let registryLimits = defaultRegistryLimits();
 const registry = new Map<string, TranscriptIndex>();
 
+/** FORK 2026-11-29: the registry's current caps (the read cache above it shares them). */
+export function transcriptIndexRegistryLimits(): { maxEntries: number; maxBytes: number } {
+  return { ...registryLimits };
+}
+
 const log = createSubsystemLogger("gateway/transcript-index");
+// FORK 2026-11-29: told the path of every index the registry demotes or evicts, so a cache that
+// holds rows projected from it (session-utils.fs.ts's read cache) lets them go as well.
+const releaseListeners = new Set<(filePath: string) => void>();
+// FORK 2026-11-29: files whose parsed rows a cache above holds (the read cache), which then owns
+// their byte budget: the registry neither counts nor demotes them, so the two LRUs, which see
+// different accesses, never undo each other's choices.
+let heldAbove: (filePath: string) => boolean = () => false;
+
+/** FORK 2026-11-29: see heldAbove. */
+export function setTranscriptIndexHeldAbove(predicate: (filePath: string) => boolean): void {
+  heldAbove = predicate;
+}
+let demotionsTotal = 0;
+let evictionsTotal = 0;
 let thrashLog: ((message: string) => void) | undefined;
 let lastThrashWarnMs = Number.NEGATIVE_INFINITY;
 let thrashEvictionsSinceWarn = 0;
@@ -414,7 +724,7 @@ export function flushTranscriptIndexRollup(nowMs: number = Date.now()): void {
     noops += held.stats.noops;
     tailParses += held.stats.tailParses;
     fullBuilds += held.stats.fullBuilds;
-    bytes += held.indexedBytes;
+    bytes += held.materializedBytes;
   }
   emitEvent("transcript.index.minute", {
     tsMs: indexWindowStartMs === 0 ? transcriptMinuteSlot(nowMs) : indexWindowStartMs,
@@ -435,6 +745,47 @@ export function flushTranscriptIndexRollup(nowMs: number = Date.now()): void {
   windowEvictions = 0;
   windowThrashEvictions = 0;
   indexWindowStartMs = transcriptMinuteSlot(nowMs);
+}
+
+/**
+ * FORK 2026-11-29: `listener` is called with the path of each index the registry demotes or
+ * evicts. Returns the unsubscribe.
+ */
+export function onTranscriptIndexRelease(listener: (filePath: string) => void): () => void {
+  releaseListeners.add(listener);
+  return () => releaseListeners.delete(listener);
+}
+
+function notifyRelease(filePath: string): void {
+  for (const listener of releaseListeners) {
+    listener(filePath);
+  }
+}
+
+/**
+ * FORK 2026-11-29 (secret keeper turn 20): forget the index for `filePath` whole, because the file was rewritten in
+ * place: the next read builds it again under a new epoch. The caches above are told, as on an eviction.
+ */
+export function dropTranscriptIndex(filePath: string): boolean {
+  if (!registry.delete(filePath)) {
+    return false;
+  }
+  notifyRelease(filePath);
+  return true;
+}
+
+/**
+ * FORK 2026-11-29: drop the parsed rows of the index for `filePath`, if the registry holds one,
+ * because a cache above it let go of what it projected from them. No release notice: the caller
+ * is the one letting go.
+ */
+export function demoteTranscriptIndex(filePath: string): boolean {
+  const held = registry.get(filePath);
+  if (!held?.demote()) {
+    return false;
+  }
+  demotionsTotal++;
+  return true;
 }
 
 function noteEviction(evicted: TranscriptIndex, key: string) {
@@ -490,22 +841,160 @@ export function getTranscriptIndex(filePath: string): TranscriptIndex {
   const ix = registry.get(filePath) ?? new TranscriptIndex(filePath);
   registry.delete(filePath);
   registry.set(filePath, ix);
-  let bytes = 0;
-  for (const held of registry.values()) bytes += held.indexedBytes;
+  enforceRegistryLimits(ix);
+  return ix;
+}
+
+/**
+ * Over the entry cap, evict least-recently-used indexes; over the byte cap, demote them (fork note
+ * above TRANSCRIPT_INDEX_REGISTRY_MAX_ENTRIES). Never `keep` (see getTranscriptIndex).
+ */
+function enforceRegistryLimits(keep: TranscriptIndex): void {
   for (const [key, held] of registry) {
-    if (registry.size <= registryLimits.maxEntries && bytes <= registryLimits.maxBytes) break;
-    if (held === ix) continue;
+    if (registry.size <= registryLimits.maxEntries) break;
+    if (held === keep) {
+      continue;
+    }
     registry.delete(key);
-    bytes -= held.indexedBytes;
     // Fold the evicted index's counters in before the instance is dropped, or the next window's
     // delta goes negative (logging.md §4.4).
-    retiredNoops += held.stats.noops;
-    retiredTailParses += held.stats.tailParses;
-    retiredFullBuilds += held.stats.fullBuilds;
+    retireIndexStats(held);
     windowEvictions++;
+    evictionsTotal++;
     noteEviction(held, key);
+    notifyRelease(key);
   }
-  return ix;
+  let bytes = 0;
+  for (const [key, held] of registry) {
+    if (!heldAbove(key)) bytes += held.materializedBytes;
+  }
+  for (const [key, held] of registry) {
+    if (bytes <= registryLimits.maxBytes) break;
+    if (held === keep || !held.isMaterialized || heldAbove(key)) {
+      continue;
+    }
+    const freed = held.materializedBytes;
+    held.demote();
+    bytes -= freed;
+    windowEvictions++;
+    demotionsTotal++;
+    noteEviction(held, key);
+    notifyRelease(key);
+  }
+}
+
+function retireIndexStats(held: TranscriptIndex): void {
+  retiredNoops += held.stats.noops;
+  retiredTailParses += held.stats.tailParses;
+  retiredFullBuilds += held.stats.fullBuilds;
+}
+
+/** Below this size a full build is short enough to run in one piece (the sync path). */
+export const TRANSCRIPT_INDEX_PREWARM_MIN_BYTES = 2 * 1024 * 1024;
+/** Bytes parsed per slice by prewarmTranscriptIndex: ~20-40 ms of parse on a Pi 5. */
+export const TRANSCRIPT_INDEX_PREWARM_SLICE_BYTES = 1024 * 1024;
+const prewarmsInFlight = new Map<string, Promise<void>>();
+
+const yieldToEventLoop = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+/**
+ * FORK 2026-11-28 — before a synchronous read of `filePath` (chat.history), do the one expensive
+ * thing `refresh()` might do, a full build, in slices that give the event loop back. On the Pi a
+ * full build of a 50 MB transcript was one 1.2 to 1.7 s block, and with 17 open tabs over a
+ * 16-file / 512 MiB registry the evicted indexes were rebuilt on almost every poll (the thrash
+ * warning, 168 times on 2026-11-28). The new index replaces the registry's (counted as a build,
+ * not an eviction), so the read that follows is a noop or a short tail parse. A tail, a fresh
+ * index, a small file, or a vanished one is left to `refresh()`. One build per file at a time.
+ */
+export async function prewarmTranscriptIndex(
+  filePath: string,
+  opts: {
+    minBytes?: number;
+    sliceBytes?: number;
+    pause?: () => Promise<void>;
+    runSlice?: <T>(fn: () => T) => T;
+  } = {},
+): Promise<void> {
+  const running = prewarmsInFlight.get(filePath);
+  if (running) {
+    return await running;
+  }
+  let st: fs.Stats;
+  try {
+    st = fs.statSync(filePath);
+  } catch {
+    return;
+  }
+  if (st.size < (opts.minBytes ?? TRANSCRIPT_INDEX_PREWARM_MIN_BYTES)) {
+    return;
+  }
+  const existing = registry.get(filePath);
+  let cause: string;
+  try {
+    cause = existing ? existing.plannedRefresh(st) : "first";
+  } catch {
+    return;
+  }
+  if ((cause === "noop" || cause === "tail") && existing && !existing.isMaterialized) {
+    // FORK 2026-11-29: a demoted index's rows, read back in slices (the refresh that follows
+    // finds them, or reads them itself if this was overtaken).
+    const materialize = (async () => {
+      try {
+        if (
+          await existing.materializeInSlices(
+            opts.sliceBytes ?? TRANSCRIPT_INDEX_PREWARM_SLICE_BYTES,
+            opts.pause ?? yieldToEventLoop,
+            opts.runSlice,
+          )
+        ) {
+          enforceRegistryLimits(existing);
+        }
+      } catch {
+        // vanished or unreadable: the synchronous read reports it as before
+      }
+    })();
+    prewarmsInFlight.set(filePath, materialize);
+    try {
+      await materialize;
+    } finally {
+      prewarmsInFlight.delete(filePath);
+    }
+    return;
+  }
+  if (cause === "noop" || cause === "tail") {
+    return;
+  }
+  const existingRefreshedAt = existing?.lastRefreshAtMs;
+  const build = (async () => {
+    const ix = new TranscriptIndex(filePath);
+    try {
+      await ix.buildInSlices(
+        st,
+        cause,
+        opts.sliceBytes ?? TRANSCRIPT_INDEX_PREWARM_SLICE_BYTES,
+        opts.pause ?? yieldToEventLoop,
+        opts.runSlice,
+      );
+    } catch {
+      return; // vanished or unreadable mid-build: the synchronous read reports it as before
+    }
+    const current = registry.get(filePath);
+    if (current !== existing || current?.lastRefreshAtMs !== existingRefreshedAt) {
+      return; // someone refreshed this path meanwhile; theirs stands
+    }
+    if (current) {
+      retireIndexStats(current);
+      registry.delete(filePath);
+    }
+    registry.set(filePath, ix);
+    enforceRegistryLimits(ix);
+  })();
+  prewarmsInFlight.set(filePath, build);
+  try {
+    await build;
+  } finally {
+    prewarmsInFlight.delete(filePath);
+  }
 }
 
 // FORK 2026-09-24 (final whole-branch review item 10) — a tree transcript the index cannot serve
@@ -590,6 +1079,10 @@ export function __setTranscriptParentCycleLogForTest(sink: (message: string) => 
  */
 export function __resetTranscriptIndexRegistryForTest(): void {
   registry.clear();
+  heldAbove = () => false;
+  demotionsTotal = 0;
+  evictionsTotal = 0;
+  prewarmsInFlight.clear();
   registryLimits = defaultRegistryLimits();
   thrashLog = undefined;
   lastThrashWarnMs = Number.NEGATIVE_INFINITY;
@@ -626,3 +1119,38 @@ export function __setTranscriptIndexRegistryLimitsForTest(limits: {
 export function __transcriptIndexRegistryKeysForTest(): string[] {
   return [...registry.keys()];
 }
+
+// FORK 2026-11-29: diag.caches row. Bytes = file bytes whose rows are held parsed (about 1.15x
+// that on the heap); the structure of every held index is in the note.
+registerCache("gateway.transcript-index", () => {
+  let parsedBytes = 0;
+  let parsed = 0;
+  let lines = 0;
+  let noops = retiredNoops;
+  let tailParses = retiredTailParses;
+  let fullBuilds = retiredFullBuilds;
+  let rereads = 0;
+  for (const held of registry.values()) {
+    parsedBytes += held.materializedBytes;
+    parsed += held.isMaterialized ? 1 : 0;
+    lines += held.entryCount;
+    noops += held.stats.noops;
+    tailParses += held.stats.tailParses;
+    fullBuilds += held.stats.fullBuilds;
+    rereads += held.rematerializations;
+  }
+  return {
+    entries: registry.size,
+    bytes: parsedBytes,
+    bytesBasis: "file",
+    limitBytes: registryLimits.maxBytes,
+    limitEntries: registryLimits.maxEntries,
+    hits: noops + tailParses,
+    misses: fullBuilds + rereads,
+    evictions: evictionsTotal + demotionsTotal,
+    note:
+      `${parsed} of ${registry.size} hold parsed rows; structure ${lines} lines ` +
+      `(~${Math.round((lines * STRUCTURE_BYTES_PER_ENTRY) / (1024 * 1024))} MB est.); ` +
+      `${demotionsTotal} demoted, ${evictionsTotal} evicted, ${rereads} row re-reads, ${fullBuilds} full builds`,
+  };
+});

@@ -253,7 +253,10 @@ object JarvisReader {
         if (named != null) tts.voice = named else JarvisTts.pickVoice(tts, Locale.forLanguageTag(lang.ifBlank { "en-GB" }))
       }
       tts.setSpeechRate(rate)
-      if (tts.speak(item.text, TextToSpeech.QUEUE_FLUSH, null, id) != TextToSpeech.SUCCESS) fail("the phone's speech engine refused the sentence")
+      // 2026-11-25: optional silence first (reader.leadSilenceMs, JarvisConfig); its id never matches a sentence.
+      val lead = app?.let { JarvisConfig.long(it, "reader.leadSilenceMs", 0, 1_000) } ?: 0L
+      if (lead > 0) tts.playSilentUtterance(lead, TextToSpeech.QUEUE_FLUSH, "lead-$id")
+      if (tts.speak(item.text, if (lead > 0) TextToSpeech.QUEUE_ADD else TextToSpeech.QUEUE_FLUSH, null, id) != TextToSpeech.SUCCESS) fail("the phone's speech engine refused the sentence")
     }
     update("at")
   }
