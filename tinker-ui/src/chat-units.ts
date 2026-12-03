@@ -1,6 +1,12 @@
 import { railCapHtml, railSegmentHtml, type ChatRail, type RailModel } from "./chat-rail.js";
 import { historyRowIdentity } from "./history-reconcile.js";
-import { narrationIndices, sentBackAnswerIndices, type RunMsgKind } from "./reply-grouping.js";
+import {
+  narrationIndices,
+  opensSpokenLine,
+  sentBackAnswerIndices,
+  spokenLineIndices,
+  type RunMsgKind,
+} from "./reply-grouping.js";
 import { isFractalSectionText } from "./sectioned-reply.js";
 /**
  * The chat transcript as KEYED UNITS — the run builder that used to live inline in app.ts
@@ -258,8 +264,10 @@ export function buildChatUnits(view: Row[], deps: ChatUnitDeps): ChatUnit[] {
       const runKinds: RunMsgKind[] = [];
       for (let j = runStart; j < i; j++) {
         const c = Array.isArray(view[j].content) ? view[j].content : [];
+        const firstText = c.find((b: Row) => b.type === "text");
         runKinds.push({
           isAssistantText: textIdxSet.has(j),
+          spokenLine: textIdxSet.has(j) && opensSpokenLine(String(firstText?.text ?? "")),
           hasTool: c.some((b: Row) => b.type === "tool_use" || b.type === "tool_result"),
           // FORK 2026-08-16 — feeds the dominant-answer guard: the run's largest text bubble is
           // never collapsed. Measured necessity: a 4,898-char answer was being hidden behind the
@@ -372,7 +380,9 @@ export function buildChatUnits(view: Row[], deps: ChatUnitDeps): ChatUnit[] {
         // the freeze (on a reload the Amygdala's feed arrives after the history rows), and the
         // rule that reads it only reveals: what the check judged becomes an answer, and nothing
         // becomes narration. A run with no mark is read back exactly as it was stamped.
-        for (const k of sentBackAnswerIndices(runKinds)) {
+        // FORK 2026-11-28 — same lowering for the purple spoken line: a run stamped before the
+        // rule existed shows it again.
+        for (const k of [...sentBackAnswerIndices(runKinds), ...spokenLineIndices(runKinds)]) {
           if (runMsgs[k]._narration === true) {
             runMsgs[k]._narration = false;
           }

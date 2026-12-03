@@ -315,56 +315,125 @@ test("CLI --pid anchors pid-liveness: an explicit dead pid is reclaimable immedi
 });
 
 // ── Atomicity under TRUE process concurrency — the mutual-exclusion guarantee ──
-// Spawns N real `node lease-core.mjs acquire` processes at once against ONE
-// already-stale lease. The lease's whole reason to exist is that AT MOST ONE
-// acquirer may win. (On a non-atomic steal this yields many winners.)
+// N real node processes race acquire() on ONE path per round. The lease's whole
+// reason to exist is that AT MOST ONE acquirer may win. (On a non-atomic claim or
+// steal this yields many winners.)
+//
+// The contenders are spawned ONCE per test and run every round. Each prints
+// "ready", then waits for a shared start time on stdin and fires round k at
+// startAt + k*GAP_MS. Spawning 64 processes per round (1,024 Node starts for the
+// two tests) took ~27 s on a loaded Raspberry Pi and tripped the bible runner's
+// 30 s per-verify timeout (2026-11-23). The barrier also lines the contenders up
+// on the same millisecond, which a spawn burst spread over ~1 s never did.
 
-function acquireAsync(args, root) {
-  return new Promise((resolve) => {
-    const c = spawn(process.execPath, [CLI, ...args, "--root", root], { encoding: "utf8" });
-    let out = "";
-    c.stdout.on("data", (d) => (out += d));
-    c.on("close", (code) => {
-      let json = null;
-      try {
-        json = JSON.parse(out);
-      } catch {
-        /* leave null */
-      }
-      resolve({ code, json });
-    });
-  });
-}
+const RACE_GAP_MS = 50;
+const CONTENDER = `
+import { acquire } from ${JSON.stringify(new URL("./lease-core.mjs", import.meta.url).href)};
+const [root, owner, prefix, rounds, gap] = process.argv.slice(1);
+process.stdout.write("ready\\n");
+let buf = "";
+process.stdin.on("data", (d) => {
+  buf += d;
+  if (!buf.includes("\\n")) return;
+  const startAt = Number(buf.trim());
+  const won = [];
+  for (let k = 0; k < Number(rounds); k += 1) {
+    const at = startAt + k * Number(gap);
+    while (Date.now() < at) {}
+    const r = acquire({ repo: "/r", path: prefix + k + ".ts", owner, pid: 0, root });
+    won.push(r.allowed === true);
+  }
+  process.stdout.write(JSON.stringify(won) + "\\n");
+  process.exit(0);
+});
+`;
 
-async function raceWinners(root, pathName, N, seedStale) {
+async function raceWinnersPerRound(root, prefix, N, rounds, seedStale) {
   if (seedStale) {
-    cli(["acquire", "--repo", "/r", "--path", pathName, "--owner", "seed", "--ttl", "1"], root);
+    for (let k = 0; k < rounds; k += 1) {
+      acquire({ repo: "/r", path: `${prefix}${k}.ts`, owner: "seed", pid: 0, ttlMs: 1, root });
+    }
     await new Promise((r) => setTimeout(r, 20)); // let the 1ms TTL elapse
   }
-  const results = await Promise.all(
-    Array.from({ length: N }, (_, i) =>
-      acquireAsync(["acquire", "--repo", "/r", "--path", pathName, "--owner", `s${i}`], root),
-    ),
-  );
-  return results.filter((r) => r.json && r.json.allowed === true).length;
+  const kids = Array.from({ length: N }, (_, i) => {
+    const c = spawn(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        CONTENDER,
+        root,
+        `s${i}`,
+        prefix,
+        String(rounds),
+        String(RACE_GAP_MS),
+      ],
+      { stdio: ["pipe", "pipe", "inherit"] },
+    );
+    let out = "";
+    const done = new Promise((resolve) => c.on("close", (code) => resolve({ code, out })));
+    const ready = new Promise((resolve) =>
+      c.stdout.on("data", (d) => {
+        out += d;
+        if (out.startsWith("ready\n")) resolve();
+      }),
+    );
+    return { c, ready: Promise.race([ready, done]), done };
+  });
+  await Promise.all(kids.map((k) => k.ready));
+  const startAt = Date.now() + 100;
+  for (const k of kids) k.c.stdin.end(`${startAt}\n`);
+  const results = await Promise.all(kids.map((k) => k.done));
+  const winners = Array(rounds).fill(0);
+  for (const { code, out } of results) {
+    assert.equal(code, 0, `contender exited ${code}: ${out}`);
+    const won = JSON.parse(out.slice("ready\n".length));
+    won.forEach((w, k) => {
+      if (w) winners[k] += 1;
+    });
+  }
+  return winners;
 }
 
+test("a lock that was just created and has no text yet is waited for, never removed as an old one", async () => {
+  // The holder creates the lock and writes its text in two steps. A waiter that reads it in between
+  // sees "", and Number("") is 0, a time in 1970: it removed the live lock and stole the lease too.
+  const root = freshRoot();
+  const seeded = acquire({ repo: "/r", path: "e0.ts", owner: "seed", pid: 0, ttlMs: 1, root });
+  await new Promise((r) => setTimeout(r, 20)); // let the 1ms TTL elapse
+  const lock = `${seeded.leaseFile}.lock`;
+  fs.writeFileSync(lock, "");
+  const c = spawn(
+    process.execPath,
+    ["--input-type=module", "-e", CONTENDER, root, "waiter", "e", "1", "0"],
+    { stdio: ["pipe", "pipe", "inherit"] },
+  );
+  let out = "";
+  c.stdout.on("data", (d) => (out += d));
+  const closed = new Promise((resolve) => c.on("close", resolve));
+  while (!out.startsWith("ready\n")) await new Promise((r) => setTimeout(r, 5));
+  c.stdin.end(`${Date.now()}\n`);
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(fs.existsSync(lock), true, "the waiter removed a lock that was just created");
+  assert.equal(out, "ready\n", "the waiter took the lease while the lock was held");
+  fs.rmSync(lock);
+  await closed;
+  assert.equal(fs.existsSync(lock), false);
+});
+
 test("concurrent acquirers of one STALE lease yield EXACTLY ONE winner each round (atomic steal)", async () => {
-  // Multiple rounds: a single round only races ~13% of the time, so loop to make
-  // the non-atomic steal reliably visible. The link-based fix is deterministically 1.
-  for (let round = 0; round < 8; round += 1) {
-    const root = freshRoot();
-    const winners = await raceWinners(root, `x${round}.ts`, 64, true);
-    assert.equal(winners, 1, `round ${round}: expected exactly 1 winner, got ${winners}`);
-  }
+  // Multiple rounds make a non-atomic steal reliably visible. The link-based fix is deterministically 1.
+  const winners = await raceWinnersPerRound(freshRoot(), "x", 64, 8, true);
+  winners.forEach((w, round) =>
+    assert.equal(w, 1, `round ${round}: expected exactly 1 winner, got ${w}`),
+  );
 });
 
 test("concurrent acquirers of one FREE path yield EXACTLY ONE winner each round (atomic claim)", async () => {
-  for (let round = 0; round < 8; round += 1) {
-    const root = freshRoot();
-    const winners = await raceWinners(root, `fresh${round}.ts`, 64, false);
-    assert.equal(winners, 1, `round ${round}: expected exactly 1 winner, got ${winners}`);
-  }
+  const winners = await raceWinnersPerRound(freshRoot(), "fresh", 64, 8, false);
+  winners.forEach((w, round) =>
+    assert.equal(w, 1, `round ${round}: expected exactly 1 winner, got ${w}`),
+  );
 });
 
 test("CLI with missing required args exits 1 (usage error → hook fails open)", () => {

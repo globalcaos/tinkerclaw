@@ -131,11 +131,15 @@ The script checks Node, installs, builds and asks a few questions. Then run `ope
 - **Next.** TinkerClaw for a team: several people on one agent, a budget for each, a record of every decision.
 - **Soon.** Hosted TinkerClaw: we run the server, you keep the agent.
 
+## Already out there
+
+Dozens of our skills and plugins are on [ClawHub](https://clawhub.ai/u/globalcaos), with tens of thousands of downloads between them. A growing shelf of [research papers](PAPERS.md) explains the parts, each one a real problem we hit and fixed. [See every skill and plugin →](CATALOG.md) · [See every paper →](PAPERS.md)
+
 ---
 
 <p align="center">
   <a href="https://thetinkerzone.com/">Website</a> ·
-  <a href="https://thetinkerzone.com/the-tinkerclaw-brain-we-mapped-agent-capabilities-onto-the-human-brain-then-built-it/">Papers</a> ·
+  <a href="PAPERS.md">Papers</a> ·
   <a href="https://youtube.com/@thetinkerzone">YouTube</a> ·
   <a href="https://clawhub.ai/u/globalcaos">ClawHub</a> ·
   <a href="CATALOG.md">Skills and plugins</a> ·

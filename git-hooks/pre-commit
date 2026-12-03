@@ -51,6 +51,23 @@ for file in "${files[@]}"; do
   fi
 done
 
+# FORK 2026-12-02 — the optics' privacy scan (pii-boundary.md's first check) only ran inside the slow
+# bible:invariants suite. That suite does not finish in one tool call on a small machine, and its
+# named-optic form skips the scan, so three commits on 2026-12-01 put four refused lines into two
+# optics and nothing ran the scan until the next day. It takes about a second: run it here whenever a
+# commit stages an optic. Like the suite, it reads the working copy of every optic.
+for file in "${files[@]}"; do
+  case "$file" in
+    TINKER_UI_DESIGN_BIBLE/*.md)
+      if ! node "$ROOT_DIR/scripts/bible/pii-optics-clean.mjs" >&2; then
+        echo "pre-commit: an optic holds text the privacy gate refuses (file named above). Reword it, then commit again." >&2
+        exit 1
+      fi
+      break
+      ;;
+  esac
+done
+
 # FORK 2026-09-26 — a staged file that ALSO has unstaged edits is partially staged. Formatting its
 # working copy and re-adding it commits those edits too: another session's WIP swept into this
 # commit, three times so far (2026-08-17, 2026-09-15, 2026-09-26), invisible until `git show --stat`.

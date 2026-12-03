@@ -39,6 +39,8 @@ class NodeForegroundService : Service() {
     }
     // FORK 2026-10-21 (the architect: phone picture backup) — nightly/weekly upload to the Pi (PhotoBackup.kt).
     if (BuildConfig.JARVIS_APP) ai.openclaw.app.jarvis.PhotoBackup.start(applicationContext)
+    // 2026-11-23 (side-key recorder): recordings the door did not take yet go up every 5 minutes.
+    if (BuildConfig.JARVIS_APP) ai.openclaw.app.jarvis.JarvisSideRec.start(applicationContext)
     // 2026-10-23 (plan "phone app self-update"): the content pack's start script, then a pack check.
     if (BuildConfig.JARVIS_APP) ai.openclaw.app.jarvis.JarvisPack.onAppStart(applicationContext)
     // 2026-10-22 (report each new installation back to the agent): the first start of
@@ -47,14 +49,21 @@ class NodeForegroundService : Service() {
       scope.launch {
         val vc = BuildConfig.VERSION_CODE
         val sp = getSharedPreferences("jarvis-update", MODE_PRIVATE)
+        // 2026-11-29 (battery C9): while no door answers, the wait doubles from 10 s up to 15 min.
+        var misses = 0
         while (sp.getInt("reportedVersionCode", 0) != vc) {
-          kotlinx.coroutines.delay(10_000L)
+          kotlinx.coroutines.delay(ai.openclaw.app.jarvis.doorBackoffMs(10_000L, misses))
           val prefs = (applicationContext as NodeApp).prefs
-          val token = prefs.loadJarvisDeviceToken() ?: continue
+          val token = prefs.loadJarvisDeviceToken()
           val origin =
-            ai.openclaw.app.jarvis.JarvisDoor.origin.value
-              ?: ai.openclaw.app.jarvis.JarvisDoor.resolve(prefs.jarvisDoorCandidates.value)
-              ?: continue
+            token?.let {
+              ai.openclaw.app.jarvis.JarvisDoor.origin.value
+                ?: ai.openclaw.app.jarvis.JarvisDoor.resolve(prefs.jarvisDoorCandidates.value)
+            }
+          if (token == null || origin == null) {
+            misses++
+            continue
+          }
           // 2026-10-23: who Android lists as installer and update owner. A silent self-update needs this
           // app to be both; anything else and Android asks for the tap every time.
           val src = runCatching { packageManager.getInstallSourceInfo(packageName) }.getOrNull()
@@ -70,7 +79,12 @@ class NodeForegroundService : Service() {
               "/door/app/installed?versionCode=$vc&installer=$installer&owner=$owner",
               token,
             )
-          if (ok != null) sp.edit().putInt("reportedVersionCode", vc).apply() else kotlinx.coroutines.delay(50_000L)
+          if (ok != null) {
+            sp.edit().putInt("reportedVersionCode", vc).apply()
+          } else {
+            misses++
+            kotlinx.coroutines.delay(50_000L)
+          }
         }
       }
     }
@@ -137,8 +151,17 @@ class NodeForegroundService : Service() {
   ): Int {
     when (intent?.action) {
       ACTION_STOP -> {
+        // 2026-11-29 (battery S5): after an idle drop or a give-up this is a second disconnect(); both sessions are
+        // already down and return at once (GatewayLinkLoop). The notification's Disconnect button needs the call.
         (application as NodeApp).peekRuntime()?.disconnect()
         stopSelf()
+        return START_NOT_STICKY
+      }
+      ACTION_STOP_AFTER_DROP -> {
+        // 2026-11-29: the idle drop and the give-up have already dropped the link; this only ends the service.
+        // The intent is handled later, on the main thread. A push that arrived in between has asked for the link
+        // again: then the service stays and nothing is disconnected. ACTION_STOP here would end that new link.
+        if ((application as NodeApp).peekRuntime()?.linkWanted() != true) stopSelf()
         return START_NOT_STICKY
       }
       ACTION_SET_VOICE_CAPTURE_MODE -> {
@@ -248,6 +271,7 @@ class NodeForegroundService : Service() {
     private const val NOTIFICATION_ID = 1
 
     private const val ACTION_STOP = "ai.openclaw.app.action.STOP"
+    private const val ACTION_STOP_AFTER_DROP = "ai.openclaw.app.action.STOP_AFTER_DROP"
     private const val ACTION_SET_VOICE_CAPTURE_MODE = "ai.openclaw.app.action.SET_VOICE_CAPTURE_MODE"
     private const val EXTRA_VOICE_CAPTURE_MODE = "ai.openclaw.app.extra.VOICE_CAPTURE_MODE"
 
@@ -258,6 +282,12 @@ class NodeForegroundService : Service() {
 
     fun stop(context: Context) {
       val intent = Intent(context, NodeForegroundService::class.java).setAction(ACTION_STOP)
+      context.startService(intent)
+    }
+
+    /** After the runtime dropped its own link (idle drop, give-up): end the service unless a link is wanted again. */
+    fun stopAfterDrop(context: Context) {
+      val intent = Intent(context, NodeForegroundService::class.java).setAction(ACTION_STOP_AFTER_DROP)
       context.startService(intent)
     }
 

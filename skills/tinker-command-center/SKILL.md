@@ -1,80 +1,50 @@
 ---
 name: tinker-command-center
-version: 1.0.4
-description: "Stop guessing what your AI costs. Tinker shows every token, every dollar, every context byte of your OpenClaw gateway in real time. Documentation-only skill: the dashboard itself is part of the publisher's own TinkerClaw repo (github.com/globalcaos/tinkerclaw), installed from a pinned commit."
+version: 1.0.6
+description: "Stop guessing what your AI costs. Tinker shows every token, every dollar, every context byte of your OpenClaw gateway in real time. Documentation-only skill: the dashboard itself is part of the publisher's own TinkerClaw repo (github.com/globalcaos/tinkerclaw), installed from a pinned public commit."
 metadata:
   openclaw:
     requires:
       bins: [git, node, pnpm]
     notes:
-      security: "This skill ships no code. It documents how to build Tinker from the publisher's own repository, github.com/globalcaos/tinkerclaw, pinned to commit 88f6f45e0ffe59810177a8b63cb329c22d5d93d3 and installed with the committed pnpm-lock.yaml. Tinker is a local web UI served by your own OpenClaw gateway under /tinker/. It is not read-only: it is a full chat client, and its gateway plugin has HTTP endpoints that read and write local files. At the pinned commit two of them, /tinker/api/kit-content (read) and /tinker/api/save-file (write), check the path with a string prefix test and do not normalize '..', so they can reach any file your user account can. With the default gateway settings every /tinker/ request needs the gateway token as an Authorization Bearer header. With gateway.controlUi.dangerouslyDisableDeviceAuth=true, only the page itself, /api/seat and /api/ui-state check the token; the file, kit, media, mute and context-anatomy endpoints answer without it. See What it touches."
+      security: "This skill ships no code. It documents how to build Tinker from the publisher's own repository, github.com/globalcaos/tinkerclaw, pinned to commit ca099ed018111d6aff47a9f4a4849872a4f64805 and installed with the committed pnpm-lock.yaml. Tinker is a local web UI served by your own OpenClaw gateway under /tinker/. It is a full chat client, so it is not read-only, and its gateway plugin has HTTP endpoints that read and write local files inside a fixed list of folders. With the default gateway settings every /tinker/ request needs the gateway token as an Authorization Bearer header. With gateway.controlUi.dangerouslyDisableDeviceAuth=true, only the page, /api/seat, /api/ui-state and /api/jarvis-voice check the token; the file, kit, media, mute and context-anatomy endpoints answer without it. See What it touches."
 ---
 
 # Tinker Command Center
 
-> **Your $200 Opus session didn't have to happen.** Tinker shows you exactly where every token goes — before the bill arrives.
+> One of dozens of skills and plugins in **[TinkerClaw](https://github.com/globalcaos/tinkerclaw)** — a self-improving OpenClaw fork that's been running 24/7 for months.
 
-## Changelog
+Your $200 Opus session didn't have to happen.
 
-- **1.0.4** — Corrected What it touches to match the pinned code: kit-content/save-file are not confined (no `..` normalization), which endpoints skip the token when `dangerouslyDisableDeviceAuth` is on, the login page is behind the Bearer gate in default mode, and the two differing `onlyBuiltDependencies` lists.
-- **1.0.3** — Install now pins the publisher's own repo to an exact commit and uses the committed lockfile; the Tinker UI build step is spelled out (root `pnpm build` does not build it); removed the inaccurate "read-only" and "no data leaves your machine" claims and the stale architecture paths and line count, replaced by a factual What it touches section.
+The bill tells you how much. It never tells you which file, which tool call or which forgotten paste did it.
 
-## The Problem
+Tinker draws the whole conversation as a map. The biggest box is the thing eating your money, and you see it while the agent is still talking. Next to the map you get what each reply cost, how much of your plan is left, and when it resets. It is also a complete chat window, so you can work in it all day instead of opening it after the damage.
 
-Running Opus through OpenClaw, a single deep conversation can burn **$20+ in tokens** with no warning. You check your provider dashboard days later and wonder what happened.
+**Part of [TinkerClaw](https://github.com/globalcaos/tinkerclaw)** — real-time token tracking, self-improving crons, persistent cognitive memory. This is one piece of that stack; the repo has dozens more.
 
-That's not a billing problem. That's a visibility problem.
+👉 **https://github.com/globalcaos/tinkerclaw**
 
-## What Tinker Does
+_Clone it. Fork it. Break it. Make it yours._
 
-Tinker is a **real-time command center** on top of your OpenClaw gateway. It shows what fills your context window, what each response costs, and where your budget stands — live.
+## What Tinker shows
 
-### 🗺️ Context Treemap
-
-Interactive squarified treemap of your context window: system prompt sections, conversation history, tool results. Drill down from categories → messages → raw text.
-
-### 📊 Response Treemap
-
-Same visualization for model output: text vs thinking vs tool calls, per LLM call within a run.
-
-### 💰 Live Cost Tracking
-
-Per-provider token usage, daily and monthly estimates, and the 5-hour Claude rate-limit window with a countdown.
-
-### ⚠️ Budget Alerts
-
-Set a monthly limit. Get warned at 70%, 90%, and 100%.
-
-### 🔄 Multi-Call Run View
-
-When your agent loops through tools, each call's context and cost is broken out individually.
-
-### 💬 Full Chat Interface
-
-A complete webchat with session switching, inline tool-call inspection and real-time streaming. It sends messages, so it is a working client, not just a monitor.
-
-## Pricing Reference
-
-List prices Tinker uses for estimates (per 1M tokens, at time of writing):
-
-| Model                 | Input      | Output     |
-| --------------------- | ---------- | ---------- |
-| Claude Opus 4 / 4.5   | **$15.00** | **$75.00** |
-| Claude Sonnet 4 / 3.5 | $3.00      | $15.00     |
-| Claude Haiku 3.5      | $0.80      | $4.00      |
-| Gemini 3 Pro          | $1.25      | $5.00      |
-| Gemini 2 Flash        | $0.10      | $0.40      |
+- **Context treemap.** Your context window as nested boxes: system prompt sections, conversation history, tool results. Click down from a category to a message to its raw text.
+- **Response treemap.** The same picture for the model's output: text, thinking and tool calls, one per model call inside a run.
+- **Context timeline.** How full the window was at each call, so you see the moment it jumped.
+- **Usage and budget.** Token use per provider, and the rate-limit windows with a countdown to the reset, for the providers whose usage your gateway can read.
+- **Multi-call runs.** When the agent loops through tools, each call's context and cost is listed on its own line.
+- **Chat.** Session switching, tool calls you can open inline, and streaming replies. It sends messages, so it is a working client.
 
 ## Install
 
-This skill contains only this document. Tinker is a bundled plugin in **TinkerClaw, the publisher's own OpenClaw fork** ([github.com/globalcaos/tinkerclaw](https://github.com/globalcaos/tinkerclaw)). The commands below check out one exact, immutable commit rather than a moving branch, so what you build is what that commit contains; review it there before building.
+This skill contains only this document. Tinker is a bundled plugin in **TinkerClaw, the publisher's own OpenClaw fork** ([github.com/globalcaos/tinkerclaw](https://github.com/globalcaos/tinkerclaw)). The commands below take one exact, immutable public commit and not a moving branch, so what you build is what that commit contains. Read it there before you build.
 
 ```bash
 # The publisher's own repo, pinned to an exact commit
 git clone https://github.com/globalcaos/tinkerclaw.git tinkerclaw
 cd tinkerclaw
-git checkout --detach 88f6f45e0ffe59810177a8b63cb329c22d5d93d3
-git rev-parse HEAD   # must print 88f6f45e0ffe59810177a8b63cb329c22d5d93d3
+git checkout --detach ca099ed018111d6aff47a9f4a4849872a4f64805
+git rev-parse HEAD   # must print ca099ed018111d6aff47a9f4a4849872a4f64805
 
 # Install exactly the committed lockfile
 pnpm install --frozen-lockfile
@@ -84,36 +54,42 @@ pnpm build
 pnpm --filter tinker-ui build
 ```
 
-`pnpm install` runs the repo's own `preinstall`/`postinstall`/`prepare` scripts from `package.json` (package-manager check, bundled-plugin setup, and pointing `core.hooksPath` at `git-hooks/`). Dependency build scripts are limited by the `onlyBuiltDependencies` allowlists; the commit has two that differ (`pnpm-workspace.yaml` adds `@napi-rs/canvas`, `package.json` adds `@tloncorp/tlon-skill`).
+Node 22.14 or newer. `pnpm install` also runs three lifecycle scripts of that repo, and the pages below are the exact files at the pinned commit, so you can read them before you run anything:
 
-Access: Tinker is served at `http://localhost:18789/tinker/`. With default gateway settings the gateway rejects any `/tinker/` request (including `/tinker/login`) that lacks `Authorization: Bearer <gateway token>`, so a plain browser tab gets 401. The browser login flow works only when `gateway.controlUi.dangerouslyDisableDeviceAuth` is `true`; see What it touches for what that opens. Development server: `cd tinker-ui && pnpm dev` → `http://localhost:18790/tinker/`.
+- [preinstall](https://github.com/globalcaos/tinkerclaw/blob/ca099ed018111d6aff47a9f4a4849872a4f64805/scripts/preinstall-package-manager-warning.mjs) prints a warning when you use another package manager than pnpm.
+- [postinstall](https://github.com/globalcaos/tinkerclaw/blob/ca099ed018111d6aff47a9f4a4849872a4f64805/scripts/postinstall-bundled-plugins.mjs) does two things in a source checkout: it removes leftover dependency folders of the bundled plugins, and it patches one file of the WhatsApp library it has just installed (`@whiskeysockets/baileys`). `OPENCLAW_DISABLE_BUNDLED_PLUGIN_POSTINSTALL=1` skips it.
+- [prepare](https://github.com/globalcaos/tinkerclaw/blob/ca099ed018111d6aff47a9f4a4849872a4f64805/package.json#L1488) sets the Git hooks folder of this clone to the repo's [hooks](https://github.com/globalcaos/tinkerclaw/tree/ca099ed018111d6aff47a9f4a4849872a4f64805/git-hooks). They run only when you commit or push from the clone. `git config --unset core.hooksPath` inside it turns them off.
+
+Dependency build scripts are limited by the `onlyBuiltDependencies` lists in the repo's [workspace file](https://github.com/globalcaos/tinkerclaw/blob/ca099ed018111d6aff47a9f4a4849872a4f64805/pnpm-workspace.yaml) and [package file](https://github.com/globalcaos/tinkerclaw/blob/ca099ed018111d6aff47a9f4a4849872a4f64805/package.json). The two lists differ: the first adds `@napi-rs/canvas`, the second `@tloncorp/tlon-skill`.
+
+Tinker is then served at `http://localhost:18789/tinker/`. With default gateway settings the gateway rejects any `/tinker/` request (including `/tinker/login`) that lacks `Authorization: Bearer <gateway token>`, so a plain browser tab gets 401. The browser login works only when `gateway.controlUi.dangerouslyDisableDeviceAuth` is `true`; the next section says what that opens.
 
 ## What it touches
 
-All of this is in the pinned commit, in `extensions/tinkerclaw-tinker/index.ts` and `tinker-ui/`.
+All of this is in the pinned commit: the [gateway plugin](https://github.com/globalcaos/tinkerclaw/blob/ca099ed018111d6aff47a9f4a4849872a4f64805/extensions/tinkerclaw-tinker/index.ts) and the [web app](https://github.com/globalcaos/tinkerclaw/tree/ca099ed018111d6aff47a9f4a4849872a4f64805/tinker-ui).
 
-- **Network:** the browser UI connects only to your own gateway (HTTP + WebSocket on the gateway port, 18789 by default). Tinker adds no external service; chat messages you send are handled by your gateway like any other chat.
+- **Network:** the page opens one WebSocket and its HTTP calls to your own gateway (port 18789 by default). Tinker adds no external service. Messages you send are handled by your gateway like any other chat.
 - **Auth, default settings:** the route is registered `auth: "gateway"`, so every `/tinker/` request needs the gateway token as a Bearer header.
-- **Auth, `dangerouslyDisableDeviceAuth: true`:** the route is registered `auth: "plugin"`. Only the HTML page, `/api/seat` and `/api/ui-state` check the token (header or login cookie). These answer without it: `/api/kit-content`, `/api/save-file`, `/api/media`, the generic `/api/*?path=` file reader, `/api/jarvis-mute`, and `/api/context-anatomy/*` (recorded prompts and responses). The last two also send `Access-Control-Allow-Origin: *`.
-- **Reads:** the context-anatomy SQLite data. `/api/media` and the generic `/api/*` reader resolve the real path and allow only `~/.openclaw`, `~/src/tinkerclaw`, `~/src/jarvis-icu`, `~/Documents`, `~/Downloads`, `~/Desktop`, `~/Pictures` (files up to 512 KB for the reader). `/api/kit-content` is meant for `~/src/tinkerclaw` and `~/.openclaw/workspace/kits`, but it checks an absolute path by string prefix without normalizing it, so `~/src/tinkerclaw/../../<anything>` passes and any readable file up to 512 KB is returned.
-- **Writes:** per-seat UI state and operator records under `~/.openclaw`; the mute flag at `~/.openclaw/data/jarvis-muted.json`. `/api/save-file` is meant for `~/src/tinkerclaw`, `~/.openclaw/workspace/kits` and `~/.openclaw/recipes`, but it has the same prefix check without normalization, so a `..` path writes any file your user can write.
+- **Auth, `dangerouslyDisableDeviceAuth: true`:** the route is registered `auth: "plugin"`. The HTML page, `/api/seat`, `/api/ui-state` and `/api/jarvis-voice/*` ask for the token (header or login cookie). These answer without it: `/api/kit-content`, `/api/save-file`, `/api/media`, the generic `/api/*?path=` file reader, `/api/jarvis-mute` and `/api/context-anatomy/*` (recorded prompts and responses). The last two also send `Access-Control-Allow-Origin: *`. Use that setting only on a gateway bound to loopback on a machine nobody else logs in to.
+- **Reads:** the context-anatomy SQLite data. `/api/media` and the generic `/api/*` reader resolve the real path first and allow only `~/.openclaw`, `~/src/tinkerclaw`, `~/src/jarvis-icu`, `~/Documents`, `~/Downloads`, `~/Desktop` and `~/Pictures`, up to 25 MB for an image and 512 KB for a text file. `/api/kit-content` allows only `~/src/tinkerclaw` and `~/.openclaw/workspace/kits`, up to 512 KB.
+- **Writes:** per-seat UI state and operator names under `~/.openclaw`, the mute flag at `~/.openclaw/data/jarvis-muted.json`, and phone-presence markers under `~/.openclaw/data/jarvis-voice`. `/api/save-file` writes only inside `~/src/tinkerclaw`, `~/.openclaw/workspace/kits` and `~/.openclaw/recipes`; it collapses `..` and follows symlinks before it compares the path.
 
-## Layout (at the pinned commit)
+## Where the code is (at the pinned commit)
 
-```
-tinker-ui/                         ← Vite + Lit app
-├── src/app.ts                     ← Main shell: sidebar, panels, WebSocket client
-├── src/panels/context-treemap.ts  ← What fills your context window
-├── src/panels/response-treemap.ts ← What each response costs
-├── src/panels/context-timeline.ts ← Context usage over time
-├── index.html
-└── vite.config.ts                 ← base /tinker/, dev port 18790
+- [Web app](https://github.com/globalcaos/tinkerclaw/tree/ca099ed018111d6aff47a9f4a4849872a4f64805/tinker-ui), built with Vite and Lit and served under `/tinker/`
+  - [main shell](https://github.com/globalcaos/tinkerclaw/blob/ca099ed018111d6aff47a9f4a4849872a4f64805/tinker-ui/src/app.ts): sidebar, panels, WebSocket client
+  - [context treemap](https://github.com/globalcaos/tinkerclaw/blob/ca099ed018111d6aff47a9f4a4849872a4f64805/tinker-ui/src/panels/context-treemap.ts), [response treemap](https://github.com/globalcaos/tinkerclaw/blob/ca099ed018111d6aff47a9f4a4849872a4f64805/tinker-ui/src/panels/response-treemap.ts), [context timeline](https://github.com/globalcaos/tinkerclaw/blob/ca099ed018111d6aff47a9f4a4849872a4f64805/tinker-ui/src/panels/context-timeline.ts)
+  - [build settings](https://github.com/globalcaos/tinkerclaw/blob/ca099ed018111d6aff47a9f4a4849872a4f64805/tinker-ui/vite.config.ts)
+- [Gateway plugin](https://github.com/globalcaos/tinkerclaw/tree/ca099ed018111d6aff47a9f4a4849872a4f64805/extensions/tinkerclaw-tinker) that serves the built app, and its [manifest](https://github.com/globalcaos/tinkerclaw/blob/ca099ed018111d6aff47a9f4a4849872a4f64805/extensions/tinkerclaw-tinker/openclaw.plugin.json)
 
-extensions/tinkerclaw-tinker/      ← OpenClaw plugin: serves tinker-ui/dist under /tinker/
-├── index.ts
-└── openclaw.plugin.json
-```
+## Pairs Well With
 
----
+- [token-panel-ultimate](https://clawhub.ai/globalcaos/token-panel-ultimate) — collects the usage numbers on a machine where you do not run the full UI
+- [smart-model-router](https://clawhub.ai/globalcaos/smart-model-router) — once you see which calls cost the most, this decides which model gets them
 
-_Built by [globalcaos](https://github.com/globalcaos) · [TinkerClaw](https://github.com/globalcaos/tinkerclaw)_
+## Changelog
+
+- **1.0.6** — Every file the page talks about is now a link to that file at the pinned commit, because none of them is in this skill. The install section says what each of the three install scripts does and how to switch off the two that change something.
+- **1.0.5** — The pinned commit is now `ca099ed…`, which is on GitHub; the one named in 1.0.4 never was. That commit also confines `/api/kit-content` and `/api/save-file`, so the warning about `..` paths is gone and the folder list is updated. Removed the price table (provider prices move faster than this page) and the `pnpm dev` line, which the commit does not have.
+- **1.0.4** — Corrected What it touches: which endpoints skip the token when `dangerouslyDisableDeviceAuth` is on, the login page behind the Bearer gate in default mode, and the two differing `onlyBuiltDependencies` lists.
+- **1.0.3** — Install pins the publisher's own repo to an exact commit and uses the committed lockfile; the UI build step is spelled out; the "read-only" and "no data leaves your machine" claims are gone.

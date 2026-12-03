@@ -66,9 +66,11 @@ vi.mock("./prompt-loader.js", async (importOriginal) => ({
   loadPromptFile: () => "",
 }));
 
+import { setSystemdUnitAnswerForTest } from "./systemd-run.js";
 import { ClaudeCodeWorker } from "./worker.js";
 
 beforeEach(() => {
+  setSystemdUnitAnswerForTest(true); // the systemd start, whatever machine runs the test
   harness.childPid = 4242;
   harness.spawns.length = 0;
   harness.children.length = 0;
@@ -91,6 +93,7 @@ beforeEach(() => {
   harness.children.length = 0;
 });
 afterEach(() => {
+  setSystemdUnitAnswerForTest(null);
   delete (globalThis as Record<symbol, unknown>)[SLOT];
 });
 

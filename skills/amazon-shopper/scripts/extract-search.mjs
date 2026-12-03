@@ -90,22 +90,12 @@ function parseCard(asin, card, position) {
   const is_prime = /class="[^"]*a-icon-prime[^"]*"/.test(card);
   const is_best_seller = /Best Seller|Más vendido/i.test(card);
 
-  // FORK 2026-08-06: amazon.es no longer emits the a-icon-prime badge (0 hits
-  // across 47 live cards) — is_prime alone can no longer answer "when does it
-  // arrive". Capture the delivery DATE text instead; callers filter by date.
-  //
-  // The first version of this regex required `el ` and a bare
-  // `<span class="a-text-bold">`, which silently missed the ONE case that
-  // matters most — amazon.es renders next-day delivery as
+  // The delivery text of the search page, as shown to a visitor with no account: a hint for the reader, and
+  // not a promise for an address. amazon.es no longer emits the a-icon-prime badge, so this text is the only
+  // delivery signal on the page. It comes in Spanish and, on the /-/en/ pages, in English:
   //   Entrega más rápida <span id="WVCRIAFWG" class="a-text-bold">mañana, 7 de ago
-  // with no "el" and a randomised id BEFORE class. 40 "mañana" strings were
-  // present on the page and the extractor reported zero next-day options.
-  // Tolerate optional "entre"/"el" and arbitrary attributes on the span.
-  // FORK 2026-08-06 (2): a SHARED LOGGED-IN tab serves the /-/en/ locale and
-  // renders the same promise in English:
   //   FREE delivery <span id="WVCRIAFWG" class="a-text-bold">Tomorrow, 7 Aug</span>
-  // plus a Prime badge <span class="a-icon-text">Tomorrow</span>. Matching only
-  // Spanish returned delivery for 0 of 59 real cards.
+  // Hence the optional "entre" and "el", and any attributes on the span.
   const BOLD = '<span[^>]*class="[^"]*a-text-bold[^"]*"[^>]*>([^<]+)<';
   const delivery_fastest =
     extractCardField(card, new RegExp(`Entrega más rápida(?:\\s+entre)?(?:\\s+el)?\\s*${BOLD}`)) ??

@@ -10,6 +10,7 @@ import {
   ruleLine,
   type RuleRef,
 } from "./amygdala-html.js";
+import { renderTold } from "./amygdala-inline.js";
 /**
  * Jev in the chat: after each reply, at most two windows in TypeSafe's look (design block 5b, §9.2), deliberately foreign
  * to the theme. 2026-10-05: two kinds of entry, a summary of the checks it ran that expands into a diagram of what it
@@ -470,6 +471,8 @@ export interface JevActionsOptions {
    * rows: `line` is what the amygdala says to the agent, `rules` what the opened bubble names and links.
    */
   words?: (a: JevAction) => { line?: string; rules: RuleRef[] };
+  /** The guard-change box at the end of an opened action (2026-11-28): the chat bubble passes it, the panel does not. */
+  guardBox?: (a: JevAction, rules: RuleRef[]) => string;
 }
 
 /** The decision an action's vote and explanation belong to, if it has one. */
@@ -533,7 +536,9 @@ export function renderAction(a: JevAction, o: JevActionsOptions): string {
       (reason
         ? `<div class="amy-jx-verdict"><span class="amy-mt">${esc(judgeName(x?.model))}</span>${esc(reason)}</div>`
         : "") +
-      rules.map(ruleLine).join("");
+      renderTold(a.iv?.told) +
+      rules.map(ruleLine).join("") +
+      (o.guardBox?.(a, rules) ?? "");
   }
   const extra = o.extra?.(a) ?? "";
   const tail = extra ? `<div class="amy-ja-extra">${extra}</div>` : "";

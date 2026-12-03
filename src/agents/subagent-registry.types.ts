@@ -10,6 +10,12 @@ export type SubagentRunRecord = {
   requesterSessionKey: string;
   requesterOrigin?: DeliveryContext;
   requesterDisplayKey: string;
+  /**
+   * FORK 2026-11-25 — the human chat this run shows under as a live row (Tinker), resolved to the
+   * top of the subagent -> requester chain at spawn. Display only: completion is still announced
+   * to `requesterSessionKey`, never here, so a headless spawn adds no message to the human tab.
+   */
+  chatSessionKey?: string;
   task: string;
   cleanup: "delete" | "keep";
   label?: string;

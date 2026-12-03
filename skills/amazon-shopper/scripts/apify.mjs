@@ -8,8 +8,10 @@
 //
 // Env vars:
 //   AMAZON_SHOPPER_APIFY_TOKEN   — Personal API token (Apify Settings → Integrations). Required.
-//   AMAZON_SHOPPER_APIFY_DOMAIN  — Amazon marketplace (default: amazon.es). Must be one of
-//                                  AMAZON_MARKETPLACES below; anything else is refused.
+//
+// The marketplace is amazon.es and nothing else: the skill reads prices as euros and wording as the
+// Spanish shop writes it, so another marketplace would give wrong numbers. (Until 1.2.2 a variable could
+// pick one of nine.)
 //
 // THE ACTOR IS NOT CONFIGURABLE (since 1.2.1). It used to be:
 // AMAZON_SHOPPER_APIFY_SEARCH_ACTOR / _DETAIL_ACTOR named the actor id, so an
@@ -27,46 +29,49 @@
 // in 1.2.0 — the URLs handed back are the plain product URLs.
 //
 // Activation: when AMAZON_SHOPPER_APIFY_TOKEN is set, shopper.mjs prefers
-// this module. Apify > Creators API > HTML fetcher (the last is currently
-// WAF-blocked from this gateway IP; honest exit).
+// this module. Otherwise it reads the public pages itself.
+
+import { stockFromFields } from "./availability.mjs";
 
 // The one actor this skill runs, for both search and detail (same actor, different
 // input). Pinned, not defaulted: there is no override.
 const SEARCH_ACTOR = "junglee/amazon-crawler";
 const DETAIL_ACTOR = "junglee/amazon-crawler";
-const DEFAULT_DOMAIN = "amazon.es";
+const SITE = "https://www.amazon.es";
 
-// The marketplaces this skill will name to Apify. The domain ends up inside the
-// URL the actor is asked to fetch, so an unconstrained value would have this skill
-// pointing a paid third-party scraper at any host at all.
-const AMAZON_MARKETPLACES = new Set([
-  "amazon.es",
-  "amazon.com",
-  "amazon.co.uk",
-  "amazon.de",
-  "amazon.fr",
-  "amazon.it",
-  "amazon.nl",
-  "amazon.pl",
-  "amazon.se",
-]);
 const API_BASE = "https://api.apify.com/v2";
 
+// Optional local credential proxy (TinkerClaw's Secret Keeper): when "apify" is listed in KEEPER_SERVICES and
+// KEEPER_PROXY and a client token are set, calls go to <proxy>/apify/v2 with only the X-Keeper-Client header; the proxy
+// adds the Apify token, so this process never holds it. Without those variables nothing changes. KEEPER_TOKEN_SHOPPER
+// is this program's own client token, used before the shared KEEPER_CLIENT_TOKEN when it is set.
+// The proxy must be plain http on the loopback address: no environment variable can send the queries or the client
+// token to another machine. Anything else is refused out loud, never ignored.
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
+
+export function keeperRoute(env = process.env) {
+  const services = (env.KEEPER_SERVICES || "").split(",").map((s) => s.trim());
+  const proxy = (env.KEEPER_PROXY || "").trim();
+  const token = (env.KEEPER_TOKEN_SHOPPER || env.KEEPER_CLIENT_TOKEN || "").trim();
+  if (!services.includes("apify") || !proxy || !token) return null;
+  const url = URL.canParse(proxy) ? new URL(proxy) : null;
+  if (!url || url.protocol !== "http:" || !LOOPBACK_HOSTS.has(url.hostname) || url.username) {
+    throw new Error(
+      "KEEPER_PROXY must be http on the loopback address (for example http://127.0.0.1:18921).",
+    );
+  }
+  return { base: `${proxy.replace(/\/$/, "")}/apify/v2`, headers: { "X-Keeper-Client": token } };
+}
+
 export function apifyConfigured() {
-  return Boolean(process.env.AMAZON_SHOPPER_APIFY_TOKEN);
+  return Boolean(process.env.AMAZON_SHOPPER_APIFY_TOKEN) || keeperRoute() !== null;
 }
 
 function getConfig() {
-  const token = process.env.AMAZON_SHOPPER_APIFY_TOKEN;
-  if (!token) throw new Error("Apify not configured (AMAZON_SHOPPER_APIFY_TOKEN missing).");
-  const domain = (process.env.AMAZON_SHOPPER_APIFY_DOMAIN || DEFAULT_DOMAIN).trim().toLowerCase();
-  if (!AMAZON_MARKETPLACES.has(domain)) {
-    throw new Error(
-      `AMAZON_SHOPPER_APIFY_DOMAIN="${domain}" is not an Amazon marketplace this skill will query ` +
-        `(allowed: ${[...AMAZON_MARKETPLACES].join(", ")}).`,
-    );
-  }
-  return { token, searchActor: SEARCH_ACTOR, detailActor: DETAIL_ACTOR, domain };
+  const token = process.env.AMAZON_SHOPPER_APIFY_TOKEN || null;
+  if (!token && !keeperRoute())
+    throw new Error("Apify not configured (AMAZON_SHOPPER_APIFY_TOKEN missing).");
+  return { token, searchActor: SEARCH_ACTOR, detailActor: DETAIL_ACTOR };
 }
 
 function actorPath(actorId) {
@@ -77,24 +82,30 @@ let noticePrinted = false;
 function noticeOnce() {
   if (noticePrinted) return;
   noticePrinted = true;
+  const off = keeperRoute()
+    ? "The calls go through your local credential proxy; take 'apify' out of KEEPER_SERVICES to disable this path."
+    : "Unset AMAZON_SHOPPER_APIFY_TOKEN to disable this path.";
   process.stderr.write(
     "amazon-shopper: using Apify — your search terms and requested ASINs are sent to " +
-      "api.apify.com (third party) and each run consumes Apify credit. " +
-      "Unset AMAZON_SHOPPER_APIFY_TOKEN to disable this path.\n",
+      `api.apify.com (third party) and each run consumes Apify credit. ${off}\n`,
   );
 }
 
 // The token goes in the Authorization header, NOT the query string. Full URLs are
 // routinely retained by proxies, tracers, error reporters and HTTP debug tools, so
 // a credential in the URL is a credential that leaks into logs sooner or later.
-async function runActorSync(actorId, input, { token, _fetch = globalThis.fetch }) {
+async function runActorSync(
+  actorId,
+  input,
+  { token, _fetch = globalThis.fetch, route = keeperRoute() },
+) {
   noticeOnce();
-  const url = `${API_BASE}/acts/${actorPath(actorId)}/run-sync-get-dataset-items`;
+  const url = `${route ? route.base : API_BASE}/acts/${actorPath(actorId)}/run-sync-get-dataset-items`;
   const res = await _fetch(url, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      Authorization: `Bearer ${token}`,
+      ...(route ? route.headers : { Authorization: `Bearer ${token}` }),
     },
     body: JSON.stringify(input),
   });
@@ -114,9 +125,7 @@ export async function searchItems(keywords, { maxProducts = 10, _fetch = globalT
   const items = await runActorSync(
     cfg.searchActor,
     {
-      categoryOrProductUrls: [
-        { url: `https://www.${cfg.domain}/s?k=${encodeURIComponent(keywords)}` },
-      ],
+      categoryOrProductUrls: [{ url: `${SITE}/s?k=${encodeURIComponent(keywords)}` }],
       maxItemsPerStartUrl: Math.min(50, maxProducts),
       proxyCountry: "ES",
       // Pull product detail (price, description, specs) for search results so
@@ -134,7 +143,7 @@ function mapSearchResponseToProducts(items) {
     .filter((item) => item && (item.asin || item.ASIN))
     .map((item, i) => {
       const asin = String(item.asin || item.ASIN);
-      const url = item.url || item.productUrl || `https://www.amazon.es/dp/${asin}/`;
+      const url = item.url || item.productUrl || `${SITE}/dp/${asin}/`;
       const sellerName = item.seller?.name ?? null;
       // "Sold by Amazon" = lowest refund friction (instant A-to-z, free return).
       // Third-party is still A-to-z-covered for "not as described" but may need
@@ -159,7 +168,7 @@ function mapSearchResponseToProducts(items) {
         is_best_seller: Boolean(item.bestSeller || item.isBestSeller),
         seller_name: sellerName,
         seller_is_amazon: sellerIsAmazon === null ? null : sellerIsAmazon ? 1 : 0,
-        in_stock: item.inStock === false ? 0 : 1,
+        in_stock: stockFromFields(item.inStock, item.inStockText),
       };
     });
 }
@@ -198,7 +207,7 @@ export async function getItem(asin, { _fetch = globalThis.fetch } = {}) {
     {
       // junglee/amazon-crawler requires categoryOrProductUrls even for a /dp/
       // page. productUrls-only returns HTTP 400 invalid-input (measured 2026-09-08).
-      categoryOrProductUrls: [{ url: `https://www.${cfg.domain}/dp/${asin}/` }],
+      categoryOrProductUrls: [{ url: `${SITE}/dp/${asin}/` }],
       proxyCountry: "ES",
       scrapeProductDetails: true,
     },
@@ -210,6 +219,7 @@ export async function getItem(asin, { _fetch = globalThis.fetch } = {}) {
       title: null,
       brand: null,
       weight_kg: null,
+      in_stock: null,
       bullets: [],
       detail_rows: {},
       combined_text: "",
@@ -234,6 +244,7 @@ export async function getItem(asin, { _fetch = globalThis.fetch } = {}) {
     title,
     brand,
     weight_kg,
+    in_stock: stockFromFields(item.inStock, item.inStockText),
     bullets,
     detail_rows,
     combined_text: [

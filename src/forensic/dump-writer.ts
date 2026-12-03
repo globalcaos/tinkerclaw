@@ -18,6 +18,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { STATE_DIR } from "../config/paths.js";
+import { redactDeep, redactText } from "../secret-keeper/api.js";
 import { safeJsonStringify } from "../utils/safe-json.js";
 import { isForensicMode } from "./mode.js";
 import { parseSystemPromptSections } from "./parse-system-prompt.js";
@@ -68,6 +69,64 @@ const sessionAccessOrder: string[] = []; // LRU tracking
 let legacyMigrationAttempted = false;
 
 // ─── Helpers ───
+
+// Secret keeper turn 21 (2026-11-29): persistSessionRun rewrites a session's file whole from memory on every dump, so a
+// key the scrubber redacted on disk came back at the next turn. A dump is redacted ONCE, as it enters memory
+// (`<redacted:RULE>`, rules/detectors.json; the live context is not touched). Messages are the live context objects,
+// the same from call to call, so each one is redacted once and its copy shared by every later dump; the system prompt
+// and tool schemas repeat as equal strings, so the last few are kept. Measured on the Pi, 3.3 MB dump, 456 messages:
+// redactDeep of the whole dump 205-633 ms per call; see status/21b-stores-real-size.md for the cached cost.
+const redactedMessages = new WeakMap<object, unknown>();
+const redactedStrings = new Map<string, string>();
+const REDACTED_STRINGS_MAX = 64;
+
+function redactStringCached(s: string): string {
+  const hit = redactedStrings.get(s);
+  if (hit !== undefined) {
+    return hit;
+  }
+  const out = redactText(s);
+  if (redactedStrings.size >= REDACTED_STRINGS_MAX) {
+    const oldest = redactedStrings.keys().next().value;
+    if (oldest !== undefined) {
+      redactedStrings.delete(oldest);
+    }
+  }
+  redactedStrings.set(s, out);
+  return out;
+}
+
+function redactMessageCached(m: unknown): unknown {
+  if (m === null || typeof m !== "object") {
+    return redactDeep(m);
+  }
+  const hit = redactedMessages.get(m);
+  if (hit !== undefined) {
+    return hit;
+  }
+  const out = redactDeep(m);
+  redactedMessages.set(m, out);
+  return out;
+}
+
+/**
+ * Turn 21: the scrubber rewrote `filePath` in place (transcript-rewrite-watch.ts reads its signal). Drop the session
+ * held in memory for that file, so the next dump reads the redacted file instead of writing the old text over it.
+ */
+export function forgetForensicSessionFile(filePath: string): boolean {
+  // Every session that writes this file: a name is cut at 60 characters and other characters become `_`, so two keys
+  // can share one file (3 of 528 store keys on 2026-11-29). Dropping only the first left the others to write the old
+  // text back.
+  const hits = [...sessionRuns.keys()].filter((sk) => sessionFilePath(sk) === filePath);
+  for (const sk of hits) {
+    sessionRuns.delete(sk);
+    const i = sessionAccessOrder.indexOf(sk);
+    if (i >= 0) {
+      sessionAccessOrder.splice(i, 1);
+    }
+  }
+  return hits.length > 0;
+}
 
 function sessionFilePath(sk: string): string {
   return path.join(FORENSIC_SESSION_DIR, `forensic-${sanitizeFilenameSegment(sk)}.json`);
@@ -267,13 +326,14 @@ export function getDumpByIndex(index: number): any {
 function buildDump(input: ForensicDumpInput): any {
   const now = new Date();
 
-  const sections = parseSystemPromptSections(input.systemPrompt);
+  const systemText = redactStringCached(input.systemPrompt);
+  const sections = parseSystemPromptSections(systemText);
   const systemChars = input.systemPrompt.length;
 
   const toolDefs = (input.tools ?? []).map((t: any) => ({
     name: t?.name ?? "unknown",
     schema_chars: charCount(t),
-    schema_text: safeJsonStringify(t) ?? "",
+    schema_text: redactStringCached(safeJsonStringify(t) ?? ""),
   }));
   const toolsJson = safeJsonStringify(input.tools) ?? "[]";
   const toolsChars = toolsJson.length;
@@ -300,7 +360,7 @@ function buildDump(input: ForensicDumpInput): any {
       modelApi: input.modelApi,
     },
     system_prompt: {
-      full_text: input.systemPrompt,
+      full_text: systemText,
       chars: systemChars,
       sections,
     },
@@ -313,10 +373,10 @@ function buildDump(input: ForensicDumpInput): any {
       message_count: msgs.length,
       chars: historyChars,
       by_role: byRole,
-      messages: msgs,
+      messages: msgs.map(redactMessageCached),
     },
     current_prompt: {
-      text: input.effectivePrompt,
+      text: redactText(input.effectivePrompt),
       chars: promptChars,
     },
     totals: {
@@ -410,7 +470,7 @@ export async function finalizeForensicRun(
     if (m?.role === "assistant") {
       const content = Array.isArray(m.content) ? m.content : [];
       if (content.length > 0) {
-        responses[totalDumps - 1] = content;
+        responses[totalDumps - 1] = redactDeep(content);
       }
       break;
     }

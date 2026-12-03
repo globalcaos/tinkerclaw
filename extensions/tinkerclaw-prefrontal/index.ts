@@ -99,6 +99,7 @@ import { createRecipeRpcs } from "./recipe-rpcs.js";
 import { resolveOwnRecipesDir } from "./recipe-runner.js";
 import { RecipeStore } from "./recipe-store.js";
 import { type EmbedFn } from "./semantic-matcher.js";
+import { slaveContractFor } from "./slave-contract.js";
 import { pruneTerminalRuns } from "./subagent-run-prune.js";
 import { TopologyStore } from "./topology.js";
 
@@ -670,6 +671,28 @@ export default function register(api: OpenClawPluginApi) {
         }
       }
     },
+  );
+
+  // FORK 2026-12-01: the master-slave contract (slave-contract.ts). A chain master is told each turn to
+  // load skill master-slave; a slave, to run each order's parts in parallel. Wake turns included.
+  api.on(
+    "before_prompt_build",
+    // oxlint-disable-next-line typescript-eslint/no-explicit-any
+    async (_event: any, ctx: any) => {
+      const sessionKey: string = ctx?.sessionKey ?? "";
+      const trigger: string = ctx?.trigger ?? "";
+      if (
+        !sessionKey ||
+        sessionKey.includes(":subagent:") ||
+        trigger === "heartbeat" ||
+        trigger === "cron"
+      ) {
+        return {};
+      }
+      const block = slaveContractFor(sessionKey);
+      return block ? { prependContext: block } : {};
+    },
+    { priority: 30 },
   );
 
   // P0: Anti-gold-plating + P3: Forcing questions — inject discipline rules and

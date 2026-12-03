@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { formatLocalIsoWithOffset, formatTimestamp, isValidTimeZone } from "./timestamps.js";
 
 describe("formatLocalIsoWithOffset", () => {
@@ -90,5 +90,71 @@ describe("isValidTimeZone", () => {
     expect(isValidTimeZone("not-a-tz")).toBe(false);
     expect(isValidTimeZone("yo agent's")).toBe(false);
     expect(isValidTimeZone("")).toBe(false);
+  });
+});
+
+// FORK 2026-11-28: formatters are kept per zone; the output must not change.
+describe("formatTimestamp with kept formatters", () => {
+  it("answers as a fresh formatter does, across zones and a changed TZ", () => {
+    const dates = [new Date("2025-01-01T04:00:00.123Z"), new Date("2025-07-01T12:34:56.789Z")];
+    const zones = ["UTC", "Asia/Shanghai", "America/New_York", "Europe/Madrid"];
+    const savedTz = process.env.TZ;
+    try {
+      for (const tz of [undefined, "Asia/Tokyo", "Not/AZone"]) {
+        if (tz === undefined) {
+          delete process.env.TZ;
+        } else {
+          process.env.TZ = tz;
+        }
+        for (const d of dates) {
+          for (const zone of [...zones, undefined]) {
+            const effective =
+              zone ??
+              (tz && tz !== "Not/AZone" ? tz : Intl.DateTimeFormat().resolvedOptions().timeZone);
+            const parts = Object.fromEntries(
+              new Intl.DateTimeFormat("en", {
+                timeZone: effective,
+                year: "numeric",
+                month: "2-digit",
+                day: "2-digit",
+                hour: "2-digit",
+                minute: "2-digit",
+                second: "2-digit",
+                hour12: false,
+                fractionalSecondDigits: 3,
+                timeZoneName: "longOffset",
+              })
+                .formatToParts(d)
+                .map((p) => [p.type, p.value]),
+            );
+            const offset = parts.timeZoneName === "GMT" ? "+00:00" : parts.timeZoneName.slice(3);
+            expect(formatTimestamp(d, { style: "long", timeZone: zone })).toBe(
+              `${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}:${parts.second}.${parts.fractionalSecond}${offset}`,
+            );
+          }
+        }
+      }
+    } finally {
+      if (savedTz === undefined) {
+        delete process.env.TZ;
+      } else {
+        process.env.TZ = savedTz;
+      }
+    }
+  });
+
+  it("builds no new formatter for a zone it has seen", () => {
+    formatTimestamp(new Date(), { timeZone: "Europe/Madrid" });
+    const spy = vi.spyOn(Intl, "DateTimeFormat");
+    try {
+      for (let i = 0; i < 50; i++) {
+        formatTimestamp(new Date(1_700_000_000_000 + i), { timeZone: "Europe/Madrid" });
+      }
+      expect(spy).not.toHaveBeenCalled();
+      expect(isValidTimeZone("Europe/Madrid")).toBe(true);
+      expect(isValidTimeZone("Not/AZone")).toBe(false);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

@@ -1,5 +1,6 @@
 import { createRequire } from "node:module";
 import path from "node:path";
+import { notePluginModuleRequired } from "./plugin-module-prewarm.js";
 
 const nodeRequire = createRequire(import.meta.url);
 
@@ -18,7 +19,10 @@ export function tryNativeRequireJavaScriptModule(
     return { ok: false };
   }
   try {
-    return { ok: true, moduleExport: nodeRequire(modulePath) };
+    const moduleExport = nodeRequire(modulePath);
+    // FORK 2026-11-29: recorded so the next gateway start can import it ahead of the first run.
+    notePluginModuleRequired(modulePath);
+    return { ok: true, moduleExport };
   } catch {
     return { ok: false };
   }

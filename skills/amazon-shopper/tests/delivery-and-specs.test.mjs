@@ -26,7 +26,7 @@ test("next-day delivery is detected in the Spanish no-'el' + randomised-id shape
   assert.equal(p.delivery_tomorrow, true);
 });
 
-test("next-day delivery is detected in the English logged-in-tab shape", async () => {
+test("next-day delivery is detected in the English page's shape", async () => {
   const p = (await load()).find((x) => x.asin === "B0FFENGLSH");
   assert.equal(p.delivery_tomorrow, true);
 });

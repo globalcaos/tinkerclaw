@@ -22,6 +22,8 @@ class NodeApp : Application() {
     // 2026-10-26: crash and abnormal-exit reports go to the Pi's door (the app kept stopping).
     if (BuildConfig.JARVIS_APP) ai.openclaw.app.jarvis.JarvisCrash.install(this)
     ai.openclaw.app.jarvis.JarvisLook.attachApp(this)
+    // 2026-11-29 (round 5): every process start re-arms the location trail's alarm (on its own thread, later).
+    if (BuildConfig.JARVIS_APP) ai.openclaw.app.jarvis.JarvisTrail.kick(this, "start")
     if (BuildConfig.DEBUG) {
       StrictMode.setThreadPolicy(
         StrictMode.ThreadPolicy

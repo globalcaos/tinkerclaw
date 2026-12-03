@@ -31,9 +31,10 @@ const CHROME =
   path.join(os.homedir(), ".cache/ms-playwright/chromium-1134/chrome-linux/chrome");
 let URL = process.env.UI_SHOT_URL || "http://localhost:18790";
 try {
-  const tok = JSON.parse(
-    fs.readFileSync(path.join(os.homedir(), ".openclaw", "openclaw.json"), "utf8"),
-  )?.gateway?.auth?.token;
+  const tok = resolveConfigRef(
+    JSON.parse(fs.readFileSync(path.join(os.homedir(), ".openclaw", "openclaw.json"), "utf8"))
+      ?.gateway?.auth?.token,
+  );
   if (tok) URL += (URL.includes("?") ? "&" : "?") + "token=" + encodeURIComponent(tok);
 } catch {
   /* unauthenticated — the UI will say so */
@@ -137,3 +138,24 @@ const el = (await page.$("#eeg-paper")) ?? (await page.$("#eeg-panel-body"));
 if (el) await el.screenshot({ path: OUT });
 console.log(`SHOT ${OUT}`);
 await browser.close();
+
+// Secret Keeper (2026-11-28): openclaw.json may hold "${NAME}" instead of the gateway token; resolved like the
+// gateway does (process env, then ~/.openclaw/.env). Canonical copy: ~/src/tinkerclaw/scripts/lib/config-ref.mjs
+// --- resolveConfigRef: begin (keep identical in every copy) ---
+function resolveConfigRef(v) {
+  const m = typeof v === "string" ? /^\$\{([A-Z_][A-Z0-9_]*)\}$/.exec(v) : null;
+  if (!m) return v;
+  if (process.env[m[1]]) return process.env[m[1]];
+  try {
+    const fs = process.getBuiltinModule("node:fs");
+    const p = process
+      .getBuiltinModule("node:path")
+      .join(process.getBuiltinModule("node:os").homedir(), ".openclaw", ".env");
+    for (const line of fs.readFileSync(p, "utf8").split("\n")) {
+      const k = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/.exec(line);
+      if (k && k[1] === m[1] && k[2]) return k[2].replace(/^(['"])(.*)\1$/, "$2");
+    }
+  } catch {}
+  return undefined;
+}
+// --- resolveConfigRef: end ---

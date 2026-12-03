@@ -14,14 +14,14 @@ export type UnroutableModel = {
 };
 
 // OpenRouter balance in USD when this file was written; null when it could not be read.
-export const OPENROUTER_BALANCE_USD: number | null = -0.04;
+export const OPENROUTER_BALANCE_USD: number | null = null;
 export const OPENROUTER_CREDITS_URL = "https://openrouter.ai/settings/credits";
 
 export const UNROUTABLE_MODELS: UnroutableModel[] = [
   {
     id: "aa:muse-wonder-full",
     name: "Muse Wonder Full",
-    score: 50.08,
+    score: 49.93,
     reason: "no-host",
     url: "https://artificialanalysis.ai/models/muse-wonder-full",
     note: "Nobody serves it yet: neither DeepInfra nor OpenRouter lists it. Wait for a host, or run it ourselves if its weights are public.",
@@ -37,7 +37,7 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
   {
     id: "aa:muse-wonder",
     name: "Muse Wonder",
-    score: 43.57,
+    score: 43.73,
     reason: "no-host",
     url: "https://artificialanalysis.ai/models/muse-wonder",
     note: "A closed model: we use OpenRouter and DeepInfra only for open-weight models, and its own lab is not set up here.",
@@ -45,7 +45,7 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
   {
     id: "aa:qwen4-max",
     name: "Qwen4 Max",
-    score: 42.89,
+    score: 42.79,
     reason: "no-host",
     url: "https://artificialanalysis.ai/models/qwen4-max",
     note: "A closed model: we use OpenRouter and DeepInfra only for open-weight models, and its own lab is not set up here.",
@@ -77,7 +77,7 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
   {
     id: "aa:muse-ember",
     name: "Muse Ember",
-    score: 36.02,
+    score: 36.09,
     reason: "no-host",
     url: "https://artificialanalysis.ai/models/muse-ember",
     note: "A closed model: we use OpenRouter and DeepInfra only for open-weight models, and its own lab is not set up here.",
@@ -107,12 +107,12 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
     note: "We route GPT only through OpenAI: the ChatGPT seat or the OpenAI API. Neither serves it here yet.",
   },
   {
-    id: "aa:inkling-2-small",
-    name: "Inkling 2 Small",
-    score: 30.63,
-    reason: "deepinfra",
-    url: "https://deepinfra.com/thinkingmachines/Inkling-2-Small",
-    note: "DeepInfra serves it as thinkingmachines/Inkling-2-Small, but it is not set up here yet. Add it to the DeepInfra provider.",
+    id: "aa:ernie-5-5-flash",
+    name: "ERNIE 5.5 Flash Preview",
+    score: 31.29,
+    reason: "no-host",
+    url: "https://artificialanalysis.ai/models/ernie-5-5-flash",
+    note: "Nobody serves it yet: neither DeepInfra nor OpenRouter lists it. Wait for a host, or run it ourselves if its weights are public.",
   },
   {
     id: "aa:gpt-5-2",
@@ -147,20 +147,20 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
     note: "Nobody serves it yet: neither DeepInfra nor OpenRouter lists it. Wait for a host, or run it ourselves if its weights are public.",
   },
   {
-    id: "aa:qwen3-8-flash-next",
-    name: "Qwen3.8-Flash-Next",
-    score: 28.58,
-    reason: "no-host",
-    url: "https://artificialanalysis.ai/models/qwen3-8-flash-next",
-    note: "Nobody serves it yet: neither DeepInfra nor OpenRouter lists it. Wait for a host, or run it ourselves if its weights are public.",
-  },
-  {
     id: "aa:gpt-5-2-codex",
     name: "GPT-5.2 Codex",
     score: 28.5,
     reason: "vendor",
     url: "https://platform.openai.com/docs/models",
     note: "We route GPT only through OpenAI: the ChatGPT seat or the OpenAI API. Neither serves it here yet.",
+  },
+  {
+    id: "aa:qwen3-8-flash-next",
+    name: "Qwen3.8-Flash-Next",
+    score: 28.47,
+    reason: "no-host",
+    url: "https://artificialanalysis.ai/models/qwen3-8-flash-next",
+    note: "Nobody serves it yet: neither DeepInfra nor OpenRouter lists it. Wait for a host, or run it ourselves if its weights are public.",
   },
   {
     id: "aa:qwen3-6-max",
@@ -193,6 +193,14 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
     reason: "vendor",
     url: "https://aistudio.google.com/",
     note: "Only Google serves it, and it is not set up here. Check Google's console for access.",
+  },
+  {
+    id: "aa:joyai-vl",
+    name: "JoyAI-VL-Preview",
+    score: 27.92,
+    reason: "no-host",
+    url: "https://artificialanalysis.ai/models/joyai-vl",
+    note: "Nobody serves it yet: neither DeepInfra nor OpenRouter lists it. Wait for a host, or run it ourselves if its weights are public.",
   },
   {
     id: "aa:grok-build-0-1-06-16",
@@ -238,9 +246,9 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
     id: "aa:mimo-v2-5-pro",
     name: "MiMo-V2.5-Pro",
     score: 25.99,
-    reason: "openrouter",
-    url: "https://openrouter.ai/xiaomi/mimo-v2.5-pro",
-    note: "OpenRouter serves it as xiaomi/mimo-v2.5-pro, but it is not set up here yet. Our OpenRouter balance is $-0.04: add credit to route it.",
+    reason: "no-host",
+    url: "https://artificialanalysis.ai/models/mimo-v2-5-pro",
+    note: "Nobody serves it yet: neither DeepInfra nor OpenRouter lists it. Wait for a host, or run it ourselves if its weights are public.",
   },
   {
     id: "aa:grok-4-20",
@@ -307,6 +315,14 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
     note: "DeepInfra serves it as inclusionAI/Ling-3.0-flash-VL, but it is not set up here yet. Add it to the DeepInfra provider.",
   },
   {
+    id: "aa:agnes-2-5-pro-theta",
+    name: "Agnes 2.5 Pro Theta",
+    score: 24.08,
+    reason: "no-host",
+    url: "https://artificialanalysis.ai/models/agnes-2-5-pro-theta",
+    note: "Nobody serves it yet: neither DeepInfra nor OpenRouter lists it. Wait for a host, or run it ourselves if its weights are public.",
+  },
+  {
     id: "aa:gpt-5-4-mini",
     name: "GPT-5.4 mini",
     score: 24.07,
@@ -321,14 +337,6 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
     reason: "no-host",
     url: "https://artificialanalysis.ai/models/solar-mini4",
     note: "A closed model: we use OpenRouter and DeepInfra only for open-weight models, and its own lab is not set up here.",
-  },
-  {
-    id: "aa:agnes-2-5-pro-theta",
-    name: "Agnes 2.5 Pro Theta",
-    score: 24.03,
-    reason: "no-host",
-    url: "https://artificialanalysis.ai/models/agnes-2-5-pro-theta",
-    note: "Nobody serves it yet: neither DeepInfra nor OpenRouter lists it. Wait for a host, or run it ourselves if its weights are public.",
   },
   {
     id: "aa:gpt-5-1-codex",
@@ -352,7 +360,23 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
     score: 23.46,
     reason: "openrouter",
     url: "https://openrouter.ai/moonshotai/kimi-k2.5",
-    note: "OpenRouter serves it as moonshotai/kimi-k2.5, but it is not set up here yet. Our OpenRouter balance is $-0.04: add credit to route it.",
+    note: "OpenRouter serves it as moonshotai/kimi-k2.5, but it is not set up here yet.",
+  },
+  {
+    id: "aa:ling-3-2-air",
+    name: "Ling-3.2-air",
+    score: 23.44,
+    reason: "openrouter",
+    url: "https://openrouter.ai/inclusionai/ling-3.2-air",
+    note: "OpenRouter serves it as inclusionai/ling-3.2-air, but it is not set up here yet.",
+  },
+  {
+    id: "aa:quasar-1-2-358b",
+    name: "quasar-1-2-358b",
+    score: 23.08,
+    reason: "no-host",
+    url: "https://artificialanalysis.ai/models/quasar-1-2-358b",
+    note: "Nobody serves it yet: neither DeepInfra nor OpenRouter lists it. Wait for a host, or run it ourselves if its weights are public.",
   },
   {
     id: "aa:qwen3-5-27b",
@@ -376,7 +400,7 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
     score: 22.8,
     reason: "openrouter",
     url: "https://openrouter.ai/minimax/minimax-m2.5",
-    note: "OpenRouter serves it as minimax/minimax-m2.5, but it is not set up here yet. Our OpenRouter balance is $-0.04: add credit to route it.",
+    note: "OpenRouter serves it as minimax/minimax-m2.5, but it is not set up here yet.",
   },
   {
     id: "aa:minimax-m2-7",
@@ -384,15 +408,15 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
     score: 22.76,
     reason: "openrouter",
     url: "https://openrouter.ai/minimax/minimax-m2.7",
-    note: "OpenRouter serves it as minimax/minimax-m2.7, but it is not set up here yet. Our OpenRouter balance is $-0.04: add credit to route it.",
+    note: "OpenRouter serves it as minimax/minimax-m2.7, but it is not set up here yet.",
   },
   {
     id: "aa:hy3-preview",
     name: "Hy3-preview",
     score: 22.74,
-    reason: "openrouter",
-    url: "https://openrouter.ai/tencent/hy3-preview",
-    note: "OpenRouter serves it as tencent/hy3-preview, but it is not set up here yet. Our OpenRouter balance is $-0.04: add credit to route it.",
+    reason: "no-host",
+    url: "https://artificialanalysis.ai/models/hy3-preview",
+    note: "Nobody serves it yet: neither DeepInfra nor OpenRouter lists it. Wait for a host, or run it ourselves if its weights are public.",
   },
   {
     id: "aa:ling-3-0-flash-fin",
@@ -430,9 +454,9 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
     id: "aa:mimo-v2-5-0424",
     name: "MiMo-V2.5",
     score: 21.82,
-    reason: "openrouter",
-    url: "https://openrouter.ai/xiaomi/mimo-v2.5",
-    note: "OpenRouter serves it as xiaomi/mimo-v2.5, but it is not set up here yet. Our OpenRouter balance is $-0.04: add credit to route it.",
+    reason: "no-host",
+    url: "https://artificialanalysis.ai/models/mimo-v2-5-0424",
+    note: "Nobody serves it yet: neither DeepInfra nor OpenRouter lists it. Wait for a host, or run it ourselves if its weights are public.",
   },
   {
     id: "aa:kat-coder-pro-v2",
@@ -515,14 +539,6 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
     note: "Only Anthropic serves it, and it is not set up here. Check Anthropic's console for access.",
   },
   {
-    id: "aa:nanbeige4-3-33b",
-    name: "Nanbeige4.3-33B",
-    score: 20.41,
-    reason: "no-host",
-    url: "https://artificialanalysis.ai/models/nanbeige4-3-33b",
-    note: "Nobody serves it yet: neither DeepInfra nor OpenRouter lists it. Wait for a host, or run it ourselves if its weights are public.",
-  },
-  {
     id: "aa:qwen3-5-omni-plus",
     name: "Qwen3.5 Omni Plus",
     score: 20.38,
@@ -547,6 +563,14 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
     note: "Only xAI serves it, and it is not set up here. Check xAI's console for access.",
   },
   {
+    id: "aa:nanbeige4-3-33b",
+    name: "Nanbeige4.3-33B",
+    score: 20.36,
+    reason: "no-host",
+    url: "https://artificialanalysis.ai/models/nanbeige4-3-33b",
+    note: "Nobody serves it yet: neither DeepInfra nor OpenRouter lists it. Wait for a host, or run it ourselves if its weights are public.",
+  },
+  {
     id: "aa:o3",
     name: "o3",
     score: 20.2,
@@ -568,7 +592,7 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
     score: 19.48,
     reason: "openrouter",
     url: "https://openrouter.ai/stepfun/step-3.7-flash",
-    note: "OpenRouter serves it as stepfun/step-3.7-flash, but it is not set up here yet. Our OpenRouter balance is $-0.04: add credit to route it.",
+    note: "OpenRouter serves it as stepfun/step-3.7-flash, but it is not set up here yet.",
   },
   {
     id: "aa:qwen3-5-35b-a3b",
@@ -582,9 +606,9 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
     id: "aa:longcat-2-0",
     name: "LongCat 2.0",
     score: 19.11,
-    reason: "openrouter",
-    url: "https://openrouter.ai/meituan/longcat-2.0",
-    note: "OpenRouter serves it as meituan/longcat-2.0, but it is not set up here yet. Our OpenRouter balance is $-0.04: add credit to route it.",
+    reason: "no-host",
+    url: "https://artificialanalysis.ai/models/longcat-2-0",
+    note: "Nobody serves it yet: neither DeepInfra nor OpenRouter lists it. Wait for a host, or run it ourselves if its weights are public.",
   },
   {
     id: "aa:jt-4-1-flash-236b-a21b",
@@ -616,7 +640,7 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
     score: 18.63,
     reason: "openrouter",
     url: "https://openrouter.ai/minimax/minimax-m2.7",
-    note: "OpenRouter serves it as minimax/minimax-m2.7, but it is not set up here yet. Our OpenRouter balance is $-0.04: add credit to route it.",
+    note: "OpenRouter serves it as minimax/minimax-m2.7, but it is not set up here yet.",
   },
   {
     id: "aa:kat-coder-pro-v1",
@@ -661,7 +685,7 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
   {
     id: "aa:k2-horizon-375b-a23b",
     name: "K2 Horizon 375B A23B",
-    score: 17.82,
+    score: 17.79,
     reason: "no-host",
     url: "https://artificialanalysis.ai/models/k2-horizon-375b-a23b",
     note: "Nobody serves it yet: neither DeepInfra nor OpenRouter lists it. Wait for a host, or run it ourselves if its weights are public.",
@@ -715,14 +739,6 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
     note: "We route GPT only through OpenAI: the ChatGPT seat or the OpenAI API. Neither serves it here yet.",
   },
   {
-    id: "aa:gemma-4-26b-a4b",
-    name: "Gemma 4 26B A4B",
-    score: 16.67,
-    reason: "deepinfra",
-    url: "https://deepinfra.com/google/gemma-4-26B-A4B-it",
-    note: "DeepInfra serves it as google/gemma-4-26B-A4B-it, but it is not set up here yet. Add it to the DeepInfra provider.",
-  },
-  {
     id: "aa:o4-mini",
     name: "o4 Mini (batch)",
     score: 16.65,
@@ -751,8 +767,8 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
     name: "Gemini 2.5 Pro",
     score: 16.08,
     reason: "vendor",
-    url: "https://aistudio.google.com/prompts/new_chat?model=gemini-2.5-pro",
-    note: "Google serves it directly on our key as gemini-2.5-pro, but it is not set up here yet. Add google/gemini-2.5-pro to the config.",
+    url: "https://aistudio.google.com/",
+    note: "Only Google serves it, and it is not set up here. Check Google's console for access.",
   },
   {
     id: "aa:qwen3-5-122b-a10b",
@@ -760,15 +776,15 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
     score: 15.57,
     reason: "openrouter",
     url: "https://openrouter.ai/qwen/qwen3.5-122b-a10b",
-    note: "OpenRouter serves it as qwen/qwen3.5-122b-a10b, but it is not set up here yet. Our OpenRouter balance is $-0.04: add credit to route it.",
+    note: "OpenRouter serves it as qwen/qwen3.5-122b-a10b, but it is not set up here yet.",
   },
   {
     id: "aa:gemini-3-1-flash-lite-preview",
     name: "Gemini 3.1 Flash Lite Preview",
     score: 15.55,
     reason: "vendor",
-    url: "https://aistudio.google.com/prompts/new_chat?model=gemini-3.1-flash-lite-preview",
-    note: "Google serves it directly on our key as gemini-3.1-flash-lite-preview, but it is not set up here yet. Add google/gemini-3.1-flash-lite-preview to the config.",
+    url: "https://aistudio.google.com/",
+    note: "Only Google serves it, and it is not set up here. Check Google's console for access.",
   },
   {
     id: "aa:gemini-2-5-flash-preview-09-2025-reasoning",
@@ -779,20 +795,12 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
     note: "Only Google serves it, and it is not set up here. Check Google's console for access.",
   },
   {
-    id: "aa:o1",
-    name: "o1",
-    score: 15.23,
-    reason: "no-host",
-    url: "https://artificialanalysis.ai/models/o1",
-    note: "Nobody serves it yet: neither DeepInfra nor OpenRouter lists it. Wait for a host, or run it ourselves if its weights are public.",
-  },
-  {
     id: "aa:glm-4-7-flash",
     name: "GLM-4.7-Flash",
     score: 14.87,
     reason: "openrouter",
     url: "https://openrouter.ai/z-ai/glm-4.7-flash",
-    note: "OpenRouter serves it as z-ai/glm-4.7-flash, but it is not set up here yet. Our OpenRouter balance is $-0.04: add credit to route it.",
+    note: "OpenRouter serves it as z-ai/glm-4.7-flash, but it is not set up here yet.",
   },
   {
     id: "aa:deepseek-v3-1-terminus-reasoning",
@@ -800,7 +808,7 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
     score: 14.76,
     reason: "openrouter",
     url: "https://openrouter.ai/deepseek/deepseek-v3.1-terminus",
-    note: "OpenRouter serves it as deepseek/deepseek-v3.1-terminus, but it is not set up here yet. Our OpenRouter balance is $-0.04: add credit to route it.",
+    note: "OpenRouter serves it as deepseek/deepseek-v3.1-terminus, but it is not set up here yet.",
   },
   {
     id: "aa:grok-3-mini-reasoning",
@@ -883,20 +891,20 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
     note: "Nobody serves it yet: neither DeepInfra nor OpenRouter lists it. Wait for a host, or run it ourselves if its weights are public.",
   },
   {
+    id: "aa:apodex-1-1",
+    name: "Apodex 1.1",
+    score: 13.72,
+    reason: "no-host",
+    url: "https://artificialanalysis.ai/models/apodex-1-1",
+    note: "Nobody serves it yet: neither DeepInfra nor OpenRouter lists it. Wait for a host, or run it ourselves if its weights are public.",
+  },
+  {
     id: "aa:deepseek-v3-1",
     name: "DeepSeek V3.1",
     score: 13.71,
     reason: "deepinfra",
     url: "https://deepinfra.com/deepseek-ai/DeepSeek-V3.1",
     note: "DeepInfra serves it as deepseek-ai/DeepSeek-V3.1, but it is not set up here yet. Add it to the DeepInfra provider.",
-  },
-  {
-    id: "aa:apodex-1-1",
-    name: "Apodex 1.1",
-    score: 13.67,
-    reason: "no-host",
-    url: "https://artificialanalysis.ai/models/apodex-1-1",
-    note: "Nobody serves it yet: neither DeepInfra nor OpenRouter lists it. Wait for a host, or run it ourselves if its weights are public.",
   },
   {
     id: "aa:qwen3-vl-235b-a22b-reasoning",
@@ -948,11 +956,11 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
   },
   {
     id: "aa:gemini-2-5-flash-reasoning",
-    name: "Gemini 2.5 Flash",
+    name: "Nano Banana (Gemini 2.5 Flash Image)",
     score: 13.11,
     reason: "vendor",
-    url: "https://aistudio.google.com/prompts/new_chat?model=gemini-2.5-flash",
-    note: "Google serves it directly on our key as gemini-2.5-flash, but it is not set up here yet. Add google/gemini-2.5-flash to the config.",
+    url: "https://aistudio.google.com/",
+    note: "Only Google serves it, and it is not set up here. Check Google's console for access.",
   },
   {
     id: "aa:gpt-5-nano",
@@ -984,7 +992,7 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
     score: 12.77,
     reason: "openrouter",
     url: "https://openrouter.ai/z-ai/glm-4.5",
-    note: "OpenRouter serves it as z-ai/glm-4.5, but it is not set up here yet. Our OpenRouter balance is $-0.04: add credit to route it.",
+    note: "OpenRouter serves it as z-ai/glm-4.5, but it is not set up here yet.",
   },
   {
     id: "aa:qwen3-235b-a22b-instruct-2507-reasoning",
@@ -1009,14 +1017,6 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
     reason: "no-host",
     url: "https://artificialanalysis.ai/models/qwen3-max-preview",
     note: "Nobody serves it yet: neither DeepInfra nor OpenRouter lists it. Wait for a host, or run it ourselves if its weights are public.",
-  },
-  {
-    id: "aa:inkling",
-    name: "Inkling",
-    score: 12.48,
-    reason: "deepinfra",
-    url: "https://deepinfra.com/thinkingmachines/Inkling-Small",
-    note: "DeepInfra serves it as thinkingmachines/Inkling-Small, but it is not set up here yet. Add it to the DeepInfra provider.",
   },
   {
     id: "aa:qwen3-5-omni-flash",
@@ -1120,7 +1120,7 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
     score: 11.76,
     reason: "openrouter",
     url: "https://openrouter.ai/nvidia/nemotron-3-ultra-550b-a55b",
-    note: "OpenRouter serves it as nvidia/nemotron-3-ultra-550b-a55b, but it is not set up here yet. Our OpenRouter balance is $-0.04: add credit to route it.",
+    note: "OpenRouter serves it as nvidia/nemotron-3-ultra-550b-a55b, but it is not set up here yet.",
   },
   {
     id: "aa:nvidia-nemotron-3-ultra-550b-a55b",
@@ -1159,8 +1159,8 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
     name: "Gemini 3.5 Flash-Lite",
     score: 11.66,
     reason: "vendor",
-    url: "https://aistudio.google.com/prompts/new_chat?model=gemini-3.5-flash-lite",
-    note: "Google serves it directly on our key as gemini-3.5-flash-lite, but it is not set up here yet. Add google/gemini-3.5-flash-lite to the config.",
+    url: "https://aistudio.google.com/",
+    note: "Only Google serves it, and it is not set up here. Check Google's console for access.",
   },
   {
     id: "aa:gemini-2-5-flash-reasoning-04-2025",
@@ -1208,7 +1208,7 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
     score: 11.22,
     reason: "openrouter",
     url: "https://openrouter.ai/z-ai/glm-4.6v",
-    note: "OpenRouter serves it as z-ai/glm-4.6v, but it is not set up here yet. Our OpenRouter balance is $-0.04: add credit to route it.",
+    note: "OpenRouter serves it as z-ai/glm-4.6v, but it is not set up here yet.",
   },
   {
     id: "aa:qwen3-next-80b-a3b-reasoning",
@@ -1232,15 +1232,15 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
     score: 11.09,
     reason: "openrouter",
     url: "https://openrouter.ai/z-ai/glm-4.5-air",
-    note: "OpenRouter serves it as z-ai/glm-4.5-air, but it is not set up here yet. Our OpenRouter balance is $-0.04: add credit to route it.",
+    note: "OpenRouter serves it as z-ai/glm-4.5-air, but it is not set up here yet.",
   },
   {
     id: "aa:ling-3-0-tiny",
     name: "Ling 3.0 Tiny",
     score: 11.06,
-    reason: "openrouter",
-    url: "https://openrouter.ai/inclusionai/ling-3.0-tiny",
-    note: "OpenRouter serves it as inclusionai/ling-3.0-tiny, but it is not set up here yet. Our OpenRouter balance is $-0.04: add credit to route it.",
+    reason: "no-host",
+    url: "https://artificialanalysis.ai/models/ling-3-0-tiny",
+    note: "Nobody serves it yet: neither DeepInfra nor OpenRouter lists it. Wait for a host, or run it ourselves if its weights are public.",
   },
   {
     id: "aa:mi-dm-k-2-5-pro-dec28",
@@ -1289,6 +1289,14 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
     reason: "no-host",
     url: "https://artificialanalysis.ai/models/intellect-3",
     note: "Nobody serves it yet: neither DeepInfra nor OpenRouter lists it. Wait for a host, or run it ourselves if its weights are public.",
+  },
+  {
+    id: "aa:midm-k-3-0-pro",
+    name: "Mi:dm K 3.0 Pro",
+    score: 10.58,
+    reason: "no-host",
+    url: "https://artificialanalysis.ai/models/midm-k-3-0-pro",
+    note: "A closed model: we use OpenRouter and DeepInfra only for open-weight models, and its own lab is not set up here.",
   },
   {
     id: "aa:k2-horizon-7b",
@@ -1391,8 +1399,8 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
     name: "DeepSeek V3 0324",
     score: 9.72,
     reason: "deepinfra",
-    url: "https://deepinfra.com/deepseek-ai/DeepSeek-V3.2",
-    note: "DeepInfra serves it as deepseek-ai/DeepSeek-V3.2, but it is not set up here yet. Add it to the DeepInfra provider.",
+    url: "https://deepinfra.com/deepseek-ai/DeepSeek-V3.1",
+    note: "DeepInfra serves it as deepseek-ai/DeepSeek-V3.1, but it is not set up here yet. Add it to the DeepInfra provider.",
   },
   {
     id: "aa:ling-2-6-flash",
@@ -1424,7 +1432,7 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
     score: 9.59,
     reason: "openrouter",
     url: "https://openrouter.ai/qwen/qwen3-coder-30b-a3b-instruct",
-    note: "OpenRouter serves it as qwen/qwen3-coder-30b-a3b-instruct, but it is not set up here yet. Our OpenRouter balance is $-0.04: add credit to route it.",
+    note: "OpenRouter serves it as qwen/qwen3-coder-30b-a3b-instruct, but it is not set up here yet.",
   },
   {
     id: "aa:gpt-4-5",
@@ -1472,7 +1480,7 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
     score: 9.3,
     reason: "openrouter",
     url: "https://openrouter.ai/meta-llama/llama-4-maverick",
-    note: "OpenRouter serves it as meta-llama/llama-4-maverick, but it is not set up here yet. Our OpenRouter balance is $-0.04: add credit to route it.",
+    note: "OpenRouter serves it as meta-llama/llama-4-maverick, but it is not set up here yet.",
   },
   {
     id: "aa:mistral-large-3",
@@ -1488,7 +1496,7 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
     score: 9.24,
     reason: "openrouter",
     url: "https://openrouter.ai/qwen/qwen3-coder-next",
-    note: "OpenRouter serves it as qwen/qwen3-coder-next, but it is not set up here yet. Our OpenRouter balance is $-0.04: add credit to route it.",
+    note: "OpenRouter serves it as qwen/qwen3-coder-next, but it is not set up here yet.",
   },
   {
     id: "aa:motif-2-12-7b",
@@ -1504,7 +1512,7 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
     score: 9.18,
     reason: "no-host",
     url: "https://artificialanalysis.ai/models/mistral-medium-3-1",
-    note: "A closed model: we use OpenRouter and DeepInfra only for open-weight models, and its own lab is not set up here.",
+    note: "Nobody serves it yet: neither DeepInfra nor OpenRouter lists it. Wait for a host, or run it ourselves if its weights are public.",
   },
   {
     id: "aa:ling-1t",
@@ -1534,9 +1542,9 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
     id: "aa:mistral-medium-3",
     name: "Mistral Medium 3",
     score: 9.05,
-    reason: "no-host",
-    url: "https://artificialanalysis.ai/models/mistral-medium-3",
-    note: "A closed model: we use OpenRouter and DeepInfra only for open-weight models, and its own lab is not set up here.",
+    reason: "openrouter",
+    url: "https://openrouter.ai/mistralai/mistral-medium-3-5",
+    note: "OpenRouter serves it as mistralai/mistral-medium-3-5, but it is not set up here yet.",
   },
   {
     id: "aa:a-x-k2",
@@ -1680,7 +1688,7 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
     score: 8.62,
     reason: "openrouter",
     url: "https://openrouter.ai/mistralai/devstral-2512",
-    note: "OpenRouter serves it as mistralai/devstral-2512, but it is not set up here yet. Our OpenRouter balance is $-0.04: add credit to route it.",
+    note: "OpenRouter serves it as mistralai/devstral-2512, but it is not set up here yet.",
   },
   {
     id: "aa:magistral-small-2509",
@@ -1695,8 +1703,8 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
     name: "Gemini 2.5 Flash Lite",
     score: 8.55,
     reason: "vendor",
-    url: "https://aistudio.google.com/prompts/new_chat?model=gemini-2.5-flash-lite",
-    note: "Google serves it directly on our key as gemini-2.5-flash-lite, but it is not set up here yet. Add google/gemini-2.5-flash-lite to the config.",
+    url: "https://aistudio.google.com/",
+    note: "Only Google serves it, and it is not set up here. Check Google's console for access.",
   },
   {
     id: "aa:gpt-4o",
@@ -1760,7 +1768,7 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
     score: 8.17,
     reason: "openrouter",
     url: "https://openrouter.ai/qwen/qwen3-vl-8b-instruct",
-    note: "OpenRouter serves it as qwen/qwen3-vl-8b-instruct, but it is not set up here yet. Our OpenRouter balance is $-0.04: add credit to route it.",
+    note: "OpenRouter serves it as qwen/qwen3-vl-8b-instruct, but it is not set up here yet.",
   },
   {
     id: "aa:nova-2-0-omni",
@@ -1920,7 +1928,7 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
     score: 7.63,
     reason: "openrouter",
     url: "https://openrouter.ai/qwen/qwen3-30b-a3b-instruct-2507",
-    note: "OpenRouter serves it as qwen/qwen3-30b-a3b-instruct-2507, but it is not set up here yet. Our OpenRouter balance is $-0.04: add credit to route it.",
+    note: "OpenRouter serves it as qwen/qwen3-30b-a3b-instruct-2507, but it is not set up here yet.",
   },
   {
     id: "aa:sonar-pro",
@@ -1952,7 +1960,7 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
     score: 7.56,
     reason: "openrouter",
     url: "https://openrouter.ai/z-ai/glm-4.5v",
-    note: "OpenRouter serves it as z-ai/glm-4.5v, but it is not set up here yet. Our OpenRouter balance is $-0.04: add credit to route it.",
+    note: "OpenRouter serves it as z-ai/glm-4.5v, but it is not set up here yet.",
   },
   {
     id: "aa:mistral-large-2",
@@ -1960,7 +1968,7 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
     score: 7.56,
     reason: "openrouter",
     url: "https://openrouter.ai/mistralai/mistral-large-2512",
-    note: "OpenRouter serves it as mistralai/mistral-large-2512, but it is not set up here yet. Our OpenRouter balance is $-0.04: add credit to route it.",
+    note: "OpenRouter serves it as mistralai/mistral-large-2512, but it is not set up here yet.",
   },
   {
     id: "aa:devstral-small-2",
@@ -2080,7 +2088,7 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
     score: 7.26,
     reason: "openrouter",
     url: "https://openrouter.ai/qwen/qwen3-vl-8b-instruct",
-    note: "OpenRouter serves it as qwen/qwen3-vl-8b-instruct, but it is not set up here yet. Our OpenRouter balance is $-0.04: add credit to route it.",
+    note: "OpenRouter serves it as qwen/qwen3-vl-8b-instruct, but it is not set up here yet.",
   },
   {
     id: "aa:qwen3-4b-instruct-reasoning",
@@ -2144,7 +2152,7 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
     score: 7.12,
     reason: "openrouter",
     url: "https://openrouter.ai/mistralai/mistral-small-3.1-24b-instruct",
-    note: "OpenRouter serves it as mistralai/mistral-small-3.1-24b-instruct, but it is not set up here yet. Our OpenRouter balance is $-0.04: add credit to route it.",
+    note: "OpenRouter serves it as mistralai/mistral-small-3.1-24b-instruct, but it is not set up here yet.",
   },
   {
     id: "aa:grok-2-1212",
@@ -2200,7 +2208,7 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
     score: 6.96,
     reason: "openrouter",
     url: "https://openrouter.ai/cohere/command-a",
-    note: "OpenRouter serves it as cohere/command-a, but it is not set up here yet. Our OpenRouter balance is $-0.04: add credit to route it.",
+    note: "OpenRouter serves it as cohere/command-a, but it is not set up here yet.",
   },
   {
     id: "aa:qwen3-5-2b",
@@ -2248,7 +2256,7 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
     score: 6.74,
     reason: "openrouter",
     url: "https://openrouter.ai/qwen/qwen-2.5-coder-32b-instruct",
-    note: "OpenRouter serves it as qwen/qwen-2.5-coder-32b-instruct, but it is not set up here yet. Our OpenRouter balance is $-0.04: add credit to route it.",
+    note: "OpenRouter serves it as qwen/qwen-2.5-coder-32b-instruct, but it is not set up here yet.",
   },
   {
     id: "aa:qwen3-14b-instruct",
@@ -2400,7 +2408,7 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
     score: 6.43,
     reason: "openrouter",
     url: "https://openrouter.ai/rekaai/reka-flash-3",
-    note: "OpenRouter serves it as rekaai/reka-flash-3, but it is not set up here yet. Our OpenRouter balance is $-0.04: add credit to route it.",
+    note: "OpenRouter serves it as rekaai/reka-flash-3, but it is not set up here yet.",
   },
   {
     id: "aa:llama-3-2-instruct-90b-vision",
@@ -2456,7 +2464,7 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
     score: 6.24,
     reason: "openrouter",
     url: "https://openrouter.ai/cohere/command-a-plus",
-    note: "OpenRouter serves it as cohere/command-a-plus, but it is not set up here yet. Our OpenRouter balance is $-0.04: add credit to route it.",
+    note: "OpenRouter serves it as cohere/command-a-plus, but it is not set up here yet.",
   },
   {
     id: "aa:gemini-1-5-flash-8b",
@@ -2536,7 +2544,7 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
     score: 5.99,
     reason: "openrouter",
     url: "https://openrouter.ai/liquid/lfm-3-1.7b",
-    note: "OpenRouter serves it as liquid/lfm-3-1.7b, but it is not set up here yet. Our OpenRouter balance is $-0.04: add credit to route it.",
+    note: "OpenRouter serves it as liquid/lfm-3-1.7b, but it is not set up here yet.",
   },
   {
     id: "aa:qwen3-8b-instruct",
@@ -2590,9 +2598,9 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
     id: "aa:phi-4",
     name: "Phi-4",
     score: 5.92,
-    reason: "deepinfra",
-    url: "https://deepinfra.com/microsoft/phi-4",
-    note: "DeepInfra serves it as microsoft/phi-4, but it is not set up here yet. Add it to the DeepInfra provider.",
+    reason: "openrouter",
+    url: "https://openrouter.ai/microsoft/phi-4",
+    note: "OpenRouter serves it as microsoft/phi-4, but it is not set up here yet.",
   },
   {
     id: "aa:claude-3-sonnet",
@@ -2728,7 +2736,7 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
     score: 5.65,
     reason: "openrouter",
     url: "https://openrouter.ai/rekaai/reka-flash-3",
-    note: "OpenRouter serves it as rekaai/reka-flash-3, but it is not set up here yet. Our OpenRouter balance is $-0.04: add credit to route it.",
+    note: "OpenRouter serves it as rekaai/reka-flash-3, but it is not set up here yet.",
   },
   {
     id: "aa:olmo-3-7b-think",
@@ -2792,7 +2800,7 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
     score: 5.53,
     reason: "openrouter",
     url: "https://openrouter.ai/nvidia/nemotron-3.5-lightning",
-    note: "OpenRouter serves it as nvidia/nemotron-3.5-lightning, but it is not set up here yet. Our OpenRouter balance is $-0.04: add credit to route it.",
+    note: "OpenRouter serves it as nvidia/nemotron-3.5-lightning, but it is not set up here yet.",
   },
   {
     id: "aa:deepseek-r1-distill-qwen-1-5b",
@@ -3280,15 +3288,15 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
     score: 4.65,
     reason: "openrouter",
     url: "https://openrouter.ai/mistralai/mistral-medium-3-5",
-    note: "OpenRouter serves it as mistralai/mistral-medium-3-5, but it is not set up here yet. Our OpenRouter balance is $-0.04: add credit to route it.",
+    note: "OpenRouter serves it as mistralai/mistral-medium-3-5, but it is not set up here yet.",
   },
   {
     id: "aa:gemma-4-31b",
     name: "Gemma 4 31B (Reasoning)",
     score: 4.38,
     reason: "deepinfra",
-    url: "https://deepinfra.com/google/gemma-4-31B-it-turbo",
-    note: "DeepInfra serves it as google/gemma-4-31B-it-turbo, but it is not set up here yet. Add it to the DeepInfra provider.",
+    url: "https://deepinfra.com/google/gemma-4-31B-it-Ultra",
+    note: "DeepInfra serves it as google/gemma-4-31B-it-Ultra, but it is not set up here yet. Add it to the DeepInfra provider.",
   },
   {
     id: "aa:mistral-small-4",
@@ -3297,6 +3305,14 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
     reason: "no-host",
     url: "https://artificialanalysis.ai/models/mistral-small-4",
     note: "Nobody serves it yet: neither DeepInfra nor OpenRouter lists it. Wait for a host, or run it ourselves if its weights are public.",
+  },
+  {
+    id: "aa:gemma-4-26b-a4b",
+    name: "Gemma 4 26B A4B (Reasoning)",
+    score: 3.97,
+    reason: "deepinfra",
+    url: "https://deepinfra.com/google/gemma-4-26B-A4B-it",
+    note: "DeepInfra serves it as google/gemma-4-26B-A4B-it, but it is not set up here yet. Add it to the DeepInfra provider.",
   },
   {
     id: "aa:gpt-oss-120b",
@@ -3317,7 +3333,7 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
   {
     id: "aa:north-mini-code",
     name: "North Mini Code",
-    score: 3.42,
+    score: 3.37,
     reason: "no-host",
     url: "https://artificialanalysis.ai/models/north-mini-code",
     note: "Nobody serves it yet: neither DeepInfra nor OpenRouter lists it. Wait for a host, or run it ourselves if its weights are public.",

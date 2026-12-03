@@ -1,4 +1,4 @@
-import { describe, expect, test } from "vitest";
+import { describe, expect, it, test } from "vitest";
 import {
   isResellerRoute,
   modelCatalogIdsForPickerAndPanel,
@@ -124,6 +124,15 @@ describe("picker + SMART MODELS cut at Copilot (display only)", () => {
 });
 
 describe("latestOfFamily: one version per model name (the architect 2026-11-13, 2026-11-18)", () => {
+  it("keeps the final release over its preview on the same route, in either order", () => {
+    const final = "deepinfra/tencent/Hy4";
+    const preview = "deepinfra/tencent/Hy4-preview";
+    expect(latestOfFamily([preview, final, "openrouter/tencent/hy4"])).toEqual([final]);
+    expect(latestOfFamily([final, preview])).toEqual([final]);
+    // the better route still decides first
+    expect(latestOfFamily(["openrouter/tencent/hy4", preview])).toEqual([preview]);
+  });
+
   test("keeps the newest version of EVERY name, not a hand-picked few", () => {
     const ids = [
       "claude-code/claude-fable-5",

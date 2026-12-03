@@ -58,6 +58,8 @@ describe("slow session store save warning", () => {
   let dir: string;
 
   beforeEach(async () => {
+    // FORK 2026-11-29: one atomic write per save is the single-file layout (store-layout.ts).
+    vi.stubEnv("OPENCLAW_SESSION_STORE_SPLIT", "0");
     warnMock.mockClear();
     slowWriteMs.value = 0;
     vi.useFakeTimers({ toFake: ["Date"] });
@@ -66,6 +68,7 @@ describe("slow session store save warning", () => {
   });
 
   afterEach(async () => {
+    vi.unstubAllEnvs();
     vi.useRealTimers();
     clearSessionStoreCacheForTest();
     resetSessionStoreLockRuntimeForTests();

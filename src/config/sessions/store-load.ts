@@ -5,11 +5,24 @@ import { getFileStatSnapshot } from "../cache-utils.js";
 import { hydrateSessionStoreSkillsSnapshots } from "./skills-snapshot-store.js";
 import {
   isSessionStoreCacheEnabled,
+  readColdParseCache,
   readSessionStoreCache,
   setSerializedSessionStore,
+  writeColdParseCache,
   writeSessionStoreCache,
 } from "./store-cache.js";
 import { normalizeStoreSessionKey } from "./store-entry.js";
+import {
+  installSessionStoreLazyFields,
+  markSessionStoreUnion,
+  recordColdFileState,
+  recordReportRefs,
+  resolveColdStorePath,
+  sameColdStat,
+  statColdFile,
+  type ColdFileStat,
+} from "./store-layout.js";
+import { cloneSessionEntry, cloneSessionStore, copySessionEntry } from "./store-lazy-fields.js";
 import { resolveMaintenanceConfig } from "./store-maintenance-runtime.js";
 import {
   capEntryCount,
@@ -55,18 +68,24 @@ function normalizeSessionEntryDelivery(entry: SessionEntry): SessionEntry {
   if (sameDelivery && sameLast) {
     return entry;
   }
-  return {
-    ...entry,
-    deliveryContext: nextDelivery,
-    lastChannel: normalized.lastChannel,
-    lastTo: normalized.lastTo,
-    lastAccountId: normalized.lastAccountId,
-    lastThreadId: normalized.lastThreadId,
-  };
+  // FORK 2026-11-29: a copy that keeps lazy fields lazy (was `{ ...entry, ... }`).
+  const next = copySessionEntry(entry);
+  next.deliveryContext = nextDelivery;
+  next.lastChannel = normalized.lastChannel;
+  next.lastTo = normalized.lastTo;
+  next.lastAccountId = normalized.lastAccountId;
+  next.lastThreadId = normalized.lastThreadId;
+  return next;
+}
+
+/** One entry as normalizeSessionStore leaves it. */
+export function normalizeSessionStoreEntry(entry: SessionEntry): SessionEntry {
+  return normalizeSessionEntryDelivery(normalizeSessionRuntimeModelFields(entry));
 }
 
 export function normalizeSessionStore(store: Record<string, SessionEntry>): void {
-  for (const [key, entry] of Object.entries(store)) {
+  for (const key of Object.keys(store)) {
+    const entry = store[key];
     if (!entry) {
       continue;
     }
@@ -90,7 +109,7 @@ export function loadSessionStore(
       clone: opts.clone,
     });
     if (cached) {
-      return cached;
+      return markSessionStoreUnion(cached);
     }
   }
 
@@ -102,26 +121,42 @@ export function loadSessionStore(
   let serializedFromDisk: string | undefined;
   const maxReadAttempts = process.platform === "win32" ? 3 : 1;
   const retryBuf = maxReadAttempts > 1 ? new Int32Array(new SharedArrayBuffer(4)) : undefined;
-  for (let attempt = 0; attempt < maxReadAttempts; attempt += 1) {
-    try {
-      const raw = fs.readFileSync(storePath, "utf-8");
-      if (raw.length === 0 && attempt < maxReadAttempts - 1) {
-        Atomics.wait(retryBuf!, 0, 0, 50);
-        continue;
+  // FORK 2026-11-29 — split layout (store-layout.ts): the cold file is read FIRST and stat'ed
+  // again after the hot file. A writer writes cold, hot, cold; a reader that saw the cold file
+  // change around its hot read retries, so it never misses an entry that is moving between them.
+  const coldPath = resolveColdStorePath(storePath);
+  let cold: LoadedColdFile | undefined;
+  for (let coldAttempt = 0; coldAttempt < MAX_COLD_CONSISTENCY_ATTEMPTS; coldAttempt += 1) {
+    const coldStatBefore = statColdFile(coldPath);
+    cold = coldStatBefore
+      ? readColdFile(storePath, coldPath, coldStatBefore, opts.skipCache === true)
+      : undefined;
+    store = {};
+    serializedFromDisk = undefined;
+    for (let attempt = 0; attempt < maxReadAttempts; attempt += 1) {
+      try {
+        const raw = fs.readFileSync(storePath, "utf-8");
+        if (raw.length === 0 && attempt < maxReadAttempts - 1) {
+          Atomics.wait(retryBuf!, 0, 0, 50);
+          continue;
+        }
+        const parsed = JSON.parse(raw);
+        if (isSessionStoreRecord(parsed)) {
+          store = parsed;
+          serializedFromDisk = raw;
+        }
+        fileStat = getFileStatSnapshot(storePath) ?? fileStat;
+        mtimeMs = fileStat?.mtimeMs;
+        break;
+      } catch {
+        if (attempt < maxReadAttempts - 1) {
+          Atomics.wait(retryBuf!, 0, 0, 50);
+          continue;
+        }
       }
-      const parsed = JSON.parse(raw);
-      if (isSessionStoreRecord(parsed)) {
-        store = parsed;
-        serializedFromDisk = raw;
-      }
-      fileStat = getFileStatSnapshot(storePath) ?? fileStat;
-      mtimeMs = fileStat?.mtimeMs;
+    }
+    if (sameColdStat(coldStatBefore, statColdFile(coldPath))) {
       break;
-    } catch {
-      if (attempt < maxReadAttempts - 1) {
-        Atomics.wait(retryBuf!, 0, 0, 50);
-        continue;
-      }
     }
   }
 
@@ -130,6 +165,32 @@ export function loadSessionStore(
   } else {
     setSerializedSessionStore(storePath, undefined);
   }
+
+  const reportRefs = new Set<string>(cold?.reportRefs ?? []);
+  installSessionStoreLazyFields({
+    storePath,
+    store: store as Record<string, unknown>,
+    reportRefs,
+  });
+  if (cold) {
+    // Hot entries first, then cold ones; a key in both files reads from the hot file.
+    for (const key of Object.keys(cold.entries)) {
+      if (!Object.hasOwn(store, key)) {
+        Object.defineProperty(store, key, {
+          value: cold.entries[key],
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+      }
+    }
+  }
+  recordColdFileState(storePath, {
+    stat: cold?.stat,
+    raw: cold?.raw,
+    keys: new Set(cold ? Object.keys(cold.entries) : []),
+  });
+  recordReportRefs(storePath, reportRefs);
 
   applySessionStoreMigrations(store);
   normalizeSessionStore(store);
@@ -174,10 +235,75 @@ export function loadSessionStore(
       mtimeMs,
       sizeBytes: fileStat?.sizeBytes,
       serialized: serializedFromDisk,
+      // FORK 2026-11-28: `store` is a fresh parse nothing else holds yet, so the cache adopts it.
+      // A `clone: false` caller gets the same object a later cache hit would hand back; a default
+      // caller gets its own clone below. Was a second deep clone of a 12 MB store on every reload.
+      adopt: true,
     });
   }
 
-  return opts.clone === false ? store : structuredClone(store);
+  // FORK 2026-11-29: marked as holding the cold entries too (see markSessionStoreUnion).
+  markSessionStoreUnion(store);
+  return opts.clone === false ? store : markSessionStoreUnion(cloneSessionStore(store));
+}
+
+const MAX_COLD_CONSISTENCY_ATTEMPTS = 3;
+
+type LoadedColdFile = {
+  stat: ColdFileStat;
+  raw: string | undefined;
+  /** Migrated, normalised entries with lazy fields. Shared (read-only) when from the cache. */
+  entries: Record<string, SessionEntry>;
+  reportRefs: ReadonlySet<string>;
+};
+
+/**
+ * The cold file changes only when entries move in or out, so readers keep its processed parse
+ * (store-cache.ts) while its stat (mtime, size, inode) is unchanged. A writer (`skipCache`)
+ * always parses it fresh: its mutator may change the objects, and they must never be the cached
+ * ones.
+ */
+function readColdFile(
+  storePath: string,
+  coldPath: string,
+  stat: ColdFileStat,
+  fresh: boolean,
+): LoadedColdFile | undefined {
+  if (!fresh) {
+    const cached = readColdParseCache(coldPath) as LoadedColdFile | undefined;
+    if (cached && sameColdStat(cached.stat, stat)) {
+      return cached;
+    }
+  }
+  let raw: string;
+  try {
+    raw = fs.readFileSync(coldPath, "utf-8");
+  } catch {
+    return undefined;
+  }
+  let entries: Record<string, SessionEntry> = {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (isSessionStoreRecord(parsed)) {
+      entries = parsed;
+    }
+  } catch {
+    log.warn("cold session store file is not valid JSON; reading it as empty", { coldPath });
+  }
+  const reportRefs = new Set<string>();
+  installSessionStoreLazyFields({
+    storePath,
+    store: entries as Record<string, unknown>,
+    reportRefs,
+  });
+  applySessionStoreMigrations(entries);
+  normalizeSessionStore(entries);
+  hydrateSessionStoreSkillsSnapshots({ storePath, store: entries });
+  const loaded: LoadedColdFile = { stat, raw, entries, reportRefs };
+  if (!fresh) {
+    writeColdParseCache(coldPath, loaded);
+  }
+  return loaded;
 }
 
 export type LoadSessionStoreEntryOptions = Omit<LoadSessionStoreOptions, "clone">;
@@ -197,7 +323,7 @@ export function loadSessionStoreEntry(
   // READ-ONLY borrow of the cached object: only the entry is copied out.
   const store = loadSessionStore(storePath, { ...opts, clone: false });
   const entry = Object.hasOwn(store, sessionKey) ? store[sessionKey] : undefined;
-  return entry === undefined ? undefined : structuredClone(entry);
+  return entry === undefined ? undefined : cloneSessionEntry(entry);
 }
 
 /**

@@ -8,7 +8,8 @@
  *   gateway        gateway-<pid>        source=process  RSS, the cpuUsage delta, maxRSS, the main
  *                                                       isolate's heap
  *   tinker_bridge  the systemd unit     source=cgroup   memory.current / memory.peak / cpu.stat /
- *                                                       pids.current of the UNIT (cgroup-reader.ts)
+ *                                                       pids.current of the UNIT (cgroup-reader.ts);
+ *                                                       no rows where systemd is absent (hasUnit)
  *   fts_thread     fts-<pid>-<ms>-<n>   source=isolate  the worker's own v8 heap, over the `stats`
  *                                                       message (src/memory/engram/fts-worker.ts)
  *   events_writer  events-writer-       source=isolate  the writer thread's own v8 heap, over ITS
@@ -388,6 +389,8 @@ interface TrackedWorker {
   readonly spawnedAtMs: number;
   /** Found by the orphan scan rather than reported by this process's bridge. */
   readonly orphan: boolean;
+  /** False: a direct child of the gateway (a machine without systemd). It is never sampled. */
+  readonly hasUnit: boolean;
   /** undefined until systemd has been asked; null once it had no cgroup to give. */
   cgroupDir: string | null | undefined;
   cgroupAttempts: number;
@@ -432,6 +435,12 @@ export interface WorkerSpawnReport {
   readonly workerId: string;
   /** Did the child start with `--resume` (an existing conversation) rather than fresh? */
   readonly resumed: boolean;
+  /**
+   * FORK 2026-12-02: false when no unit exists behind the id (a machine without systemd starts the
+   * worker as a direct child). Its spawn and exit rows are written, with no memory numbers, and
+   * the sampler skips it. Absent means it has one.
+   */
+  readonly hasUnit?: boolean;
 }
 
 /**
@@ -449,6 +458,7 @@ export function noteWorkerSpawn(report: WorkerSpawnReport): void {
         workerId: report.workerId,
         spawnedAtMs: nowMs,
         orphan: false,
+        hasUnit: report.hasUnit !== false,
         cgroupDir: undefined,
         cgroupAttempts: 0,
         baseline: null,
@@ -663,6 +673,9 @@ export function createWorkerResourceSampler(
   }
 
   async function sampleBridgeWorker(worker: TrackedWorker, nowMs: number): Promise<void> {
+    if (!worker.hasUnit) {
+      return; // a direct child: there is no unit to ask systemd about, and no cgroup of its own
+    }
     if (worker.busy) {
       return; // the first-sample timer and a tick met: one reading is enough
     }
@@ -845,6 +858,7 @@ export function createWorkerResourceSampler(
           workerId: unit,
           spawnedAtMs: parsed.spawnedAtMs,
           orphan: true,
+          hasUnit: true,
           cgroupDir: dir,
           cgroupAttempts: 1,
           baseline: null,

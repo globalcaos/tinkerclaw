@@ -25,7 +25,7 @@ import {
 // the router cannot disagree. The retired routing card keeps its own 3; its golden file pins it byte for byte.
 import { THALAMUS_DEFAULT_BIAS_IDX as BIAS_DEFAULT_IDX } from "../../src/shared/thalamus-frontier.js";
 import { renderExchangeRewound } from "./amygdala-cards.js";
-import { createAmygdalaUi, rowTime } from "./amygdala-ui.js";
+import { createAmygdalaUi, replyNamesAllow, rowTime } from "./amygdala-ui.js";
 import { createAskSessionUi } from "./ask-session-card.js";
 // FORK 2026-08-18. The ATTACHED ACTIVITY strip's pure rules — live age, row
 // order, button verb, and success-vs-refused classification — live in their own unit-tested module
@@ -81,8 +81,11 @@ import {
   FOLLOWING,
   isProgrammaticEcho,
   htmlFrameHeight,
+  anchorText,
+  anchorTextMatches,
   lateGrowthAdjustment,
   middleFraction,
+  nearestOffsetIndex,
   PANE_SETTLE_MS,
   paneResizeSettles,
   paneResizeStep,
@@ -270,8 +273,14 @@ import {
   shownPrefixEnd,
   type SegmentCursor,
 } from "./live-continuation.js";
-import { localHelperAvailable, openWithLocalApp, playWithLocalHelper } from "./local-helper.js";
+import {
+  localHelperAvailable,
+  openWithLocalApp,
+  playWithLocalHelper,
+  prefetchWav,
+} from "./local-helper.js";
 import { FS_PATH_CODE_RE, openExternalLinksInNewTab } from "./md-links.js";
+import { drawSecretHandlesAsChips } from "./md-secret-chip.js";
 // FORK 2026-10-02: models seen live in the last 30 min stay pinned in the collapsed SMART
 // MODELS group, and a row's hover names the tabs running it (or that ran it lately).
 import {
@@ -463,6 +472,7 @@ import { groupByOwner, type HiveMe } from "./panels/hive-owner-groups.ts";
 import { fetchTokenReport, tokenUsageGroup } from "./panels/token-users.ts";
 import { syncPinDock, wirePinDock } from "./pin-dock.js";
 import { providerSafeguardOutcome, renderProviderSafeguard } from "./provider-safeguard.js";
+import { applyRedactedRows, makeRedactionGate } from "./redaction-refresh.js";
 import {
   exchangeKey,
   hideRewound,
@@ -476,12 +486,19 @@ import {
   type ExchangeDeps,
 } from "./rewound-exchanges.js";
 import {
-  setVoiceHandedOff,
-  skipMissedVoiceLines,
+  nudgeVoice,
   playAudioToEnd,
+  prepareInBrowser,
+  prepareOnPhone,
+  speakInBrowser,
   speakOnPhone,
+  holdVoiceQueue,
   startVoicePolling,
+  stopVoiceQueue,
+  voiceEpoch,
+  type VoiceLine,
 } from "./voice-in-browser.js";
+import { initVoiceReader } from "./voice-reader.js";
 import {
   RECORDER_BITS_PER_SECOND,
   RECORDING_MAX_BYTES,
@@ -492,6 +509,7 @@ import {
   recordingFileName,
   recordingPromptText,
 } from "./voice-recorder.js";
+import { getVoiceVolumePercent, setVoiceVolumePercent } from "./voice-volume.js";
 // FORK 2026-10-06 — multi-user mode (hive door): who this page belongs to, null in single-user mode.
 let hiveMe: HiveMe | null = null;
 // One /me request per page load, shared by the banner, the USERS panel and the Users tab.
@@ -543,7 +561,9 @@ import {
   attachPresenceGraphs,
   applyLinkX,
   loadLinkX,
+  healthMarker,
   type GGroup,
+  type SeriesHealth,
 } from "./panels/presence-graph.js";
 // FORK 2026-08-04 (the architect): vendor-resolved logo + accent for OpenRouter models —
 // the MODEL id, not the provider key, carries the vendor.
@@ -675,6 +695,18 @@ import {
   type PhaseChild,
   type PhaseEntry,
 } from "./phase-group.js";
+import {
+  appPollTickDue,
+  DEBUG_SNAPSHOT_KEY,
+  deltaRenderDelay,
+  isJarvisApp,
+  PREFETCH_ALL_KEY,
+  rightDrawerHidden,
+  skipDrawerPanelPaint,
+  tabsToPrefetch,
+  takeDrawerPanelsStale,
+  uiSnapshotAllowed,
+} from "./phone/battery.js";
 import { isPdfPath, openPdfReader, pdfDictate } from "./phone/pdf-reader.js";
 import { initPhoneMode, phoneTabsChanged } from "./phone/phone-mode.js";
 import {
@@ -907,6 +939,10 @@ mdParser.linkify.set({ fuzzyLink: false, fuzzyEmail: false, fuzzyIP: false });
 // SPA away from the live session). Local file paths use `.fs-link` <code>, not
 // anchors, so they keep their click-to-open behavior untouched.
 openExternalLinksInNewTab(mdParser);
+// FORK 2026-11-29: a handle the Secret Keeper left in a transcript (`[[SECRET:xxxxxxxx]]`) is drawn
+// as a lock and a row of dots, and no link reads past it (md-secret-chip.ts). As plain text inside
+// a long address it read as one more random value, and a redacted page looked unredacted.
+drawSecretHandlesAsChips(mdParser);
 
 // FORK 2026-04-20: Prefrontal debug channel. Turn on by visiting the page with
 // ?pfdebug=1 or by running `__pf.debug=true` in devtools. When on, every
@@ -1098,6 +1134,9 @@ if (!TOKEN && !window.location.pathname.includes("/login")) {
   allowLeave(); // a planned leave: the leave guard does not ask
   window.location.replace(`${(import.meta.env.BASE_URL ?? "/tinker/").replace(/\/?$/, "/")}login`);
 }
+/** Every /tinker/api/* address asks for the token or the login cookie (extensions/tinkerclaw-tinker/index.ts). */
+const houseHeaders = (): Record<string, string> =>
+  TOKEN ? { Authorization: `Bearer ${TOKEN}` } : {};
 // In dev mode (vite), connect WS directly to the gateway; in prod the plugin serves from the gateway itself
 const GW_WS = import.meta.env.DEV
   ? `ws://localhost:18789`
@@ -1330,6 +1369,12 @@ function describePushedBuild(
 /** FORK 2026-11-14 — the page's one event stream from tinker-prod-ui (opened below), kept so the
  *  unread section can listen on it too ("tab-seen"). A second stream would count as a second page. */
 let uiEventStream: EventSource | null = null;
+/** 2026-11-29 (battery D1): every listener on that stream, so a stream reopened in the app gets them all. */
+const uiEventListeners: Array<[string, (ev: Event) => void]> = [];
+function onUiEvent(type: string, fn: (ev: Event) => void): void {
+  uiEventListeners.push([type, fn]);
+  uiEventStream?.addEventListener(type, fn);
+}
 
 /**
  * FORK 2026-09-30. Measured: every UI deploy of the night reached tinker-prod-ui and none reached his
@@ -1380,7 +1425,14 @@ if (!import.meta.hot) {
         // tinker-prod-ui briefly unreachable (restarting): the next check asks again
       });
   };
-  setInterval(checkUiBuild, 20_000);
+  setInterval(() => {
+    // 2026-11-29 (battery D2): in the app, no poll while the stream below is open: it pushes
+    // every new build. The check on becoming visible still runs.
+    if (isJarvisApp(window) && uiEventStream && uiEventStream.readyState === EventSource.OPEN) {
+      return;
+    }
+    checkUiBuild();
+  }, 20_000);
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") {
       checkUiBuild();
@@ -1391,9 +1443,34 @@ if (!import.meta.hot) {
   // skill's "live on your screen" check). EventSource reconnects by itself, across a restart of
   // tinker-prod-ui too; an older server answers 404 and the stream stays closed (the poll remains).
   if (ownBundle && typeof EventSource !== "undefined") {
-    const uiEvents = new EventSource(`/api/ui-events?have=${encodeURIComponent(ownBundle)}`);
-    uiEventStream = uiEvents;
-    uiEvents.addEventListener("ui-build", (ev) => {
+    const openUiEvents = () => {
+      const uiEvents = new EventSource(`/api/ui-events?have=${encodeURIComponent(ownBundle)}`);
+      uiEventStream = uiEvents;
+      for (const [type, fn] of uiEventListeners) {
+        uiEvents.addEventListener(type, fn);
+      }
+    };
+    openUiEvents();
+    // 2026-11-29 (battery D1): in the app the stream sleeps with the page. Left open, the server's
+    // pings woke the phone's radio every 25 s in the pocket. On show it opens again: the visible
+    // check above asks /api/ui-build at once (a build pushed meanwhile still reloads the page), and
+    // the server sends the seen stamps on connect. A stream the server refused stays closed.
+    let uiEventsRefused = false;
+    document.addEventListener("visibilitychange", () => {
+      if (!isJarvisApp(window)) {
+        return;
+      }
+      if (document.visibilityState === "hidden") {
+        if (uiEventStream) {
+          uiEventsRefused = uiEventStream.readyState === EventSource.CLOSED;
+          uiEventStream.close();
+          uiEventStream = null;
+        }
+      } else if (!uiEventStream && !uiEventsRefused) {
+        openUiEvents();
+      }
+    });
+    onUiEvent("ui-build", (ev) => {
       try {
         const d = JSON.parse((ev as MessageEvent<string>).data) as {
           bundle?: string | null;
@@ -4401,6 +4478,7 @@ import { FORTUNE_COOKIES, fortuneForKey, randomFortune } from "../../src/shared/
 // cannot drift. See src/shared/reseller-route-policy.ts for why it is a vendor-namespace
 // predicate rather than a list of banned model names.
 import { isRedundantResellerRoute } from "../../src/shared/reseller-route-policy.js";
+import { createChildTrailFetcher } from "./child-trail.js";
 // FORK 2026-10-05 (the architect: a Gantt tab between a chain's master and slave) — pure rules in gantt-tab.ts.
 import {
   GANTT_VIEW_CHOICE,
@@ -4412,6 +4490,7 @@ import {
 } from "./gantt-tab.js";
 import { createJobTrailUi, trailIsLive, type TrailWire } from "./job-trail.js";
 import {
+  CHILD_JOB_KIND,
   type IndicatorLayer,
   type LongjobJob,
   type LongjobRowDeps,
@@ -4442,6 +4521,8 @@ import {
   unroutableTraceId,
   unroutableModels,
 } from "./panels/unroutable-models.js";
+import { afterForeground, pageReadJoin, reconnectSpreadMs } from "./reconnect-pacing.js";
+import { pastedSecretRule, scrubDraftHistory, secretPasteWarning } from "./secret-paste.js";
 import { type ChainOverlay, createChainOverlay, type TabAnchor } from "./tab-chains-overlay.js";
 // FORK 2026-09-23 — master/slave tab chains for the
 // conversation-loop skill; pure list + rope physics in tab-chains.ts, canvas in the overlay.
@@ -4468,6 +4549,7 @@ import {
 // FORK 2026-09-15 — u7-tab-naming: the fortune/auto/manual origin rule lives in a pure module
 // (unit-tested under the tinker-ui vitest project); app.ts only wires it to the tab model.
 import {
+  titleSourceTexts,
   refreshAnchorInstruction,
   resolveTitleKind,
   sameSubject,
@@ -5969,6 +6051,22 @@ function openReasoningGroupOnForm(groupId: string, innerHtml: string): boolean {
 // keeps its own in TabState.viewport (chat-viewport.ts); this global is the viewed tab's live copy.
 let chatFollow = true;
 /**
+ * FORK 2026-12-01 (need: the voice must not pull the view away from what the owner reads). True when the owner
+ * himself parked the view away from the bottom during this visit of the tab: a scroll, a fold, a jump, words he
+ * selected. The voice brings the line it reads into view only while this is false: he is at the bottom, has just
+ * opened the tab, or the voice itself put the view where it is.
+ */
+let viewParkedByOwner = false;
+/** How long after his last input on the pane a scroll still counts as his while the voice holds an element. */
+const VOICE_HOLD_INPUT_MS = 1500;
+/** While set, repaints and late growth keep the element the voice reads this far below the pane's top (px). */
+let voiceHold: { offset: number } | null = null;
+/** The spoken line being read now (markVoiceReading), kept so a repaint can put its highlight back. */
+let voiceLineNow: VoiceLine | null = null;
+/** True once the view was offered the line being read (voiceFocus runs once per line). */
+let voiceLineFocused = false;
+let voiceReader: ReturnType<typeof initVoiceReader> | null = null;
+/**
  * Our last scroll write and when it was made (chat-viewport.ts isProgrammaticEcho). Consumed by the
  * echo it produces: until 2026-10-02 it was a bare value that matched forever, so scrolling up and
  * back down to an unchanged bottom produced an event equal to the last pin and was dropped as an
@@ -6062,13 +6160,104 @@ function captureViewportAnchor(el: HTMLElement): ViewportAnchor | null {
   if (!unit && !oc?.id) {
     return null;
   }
+  // FORK 2026-12-01: the first text block on screen, by its opening words (chat-viewport.ts ViewportAnchor.text).
+  let text: string | null = null;
+  let textOffset = 0;
+  const row = unit ? unitElement(el, unit) : null;
+  for (const block of row?.querySelectorAll(MIDDLE_BLOCKS) ?? []) {
+    const r = block.getBoundingClientRect();
+    if (r.height > 0 && r.bottom > top && rowShown(block)) {
+      const words = anchorText(block.textContent ?? "");
+      if (words) {
+        text = words;
+        textOffset = r.top - top;
+      }
+      break;
+    }
+  }
+  // And the text blocks at the pane's middle and three quarters down: the top row may fold away with its turn.
+  const wordsAt = (y: number): { words: string | null; offset: number } => {
+    let passed = row === null;
+    for (const child of Array.from(el.children)) {
+      passed ||= child === row;
+      if (!passed) {
+        continue;
+      }
+      const cr = child.getBoundingClientRect();
+      if (cr.top > y) {
+        break;
+      }
+      if (cr.bottom < y || cr.height <= 0) {
+        continue;
+      }
+      for (const block of child.querySelectorAll(MIDDLE_BLOCKS)) {
+        const r = block.getBoundingClientRect();
+        if (r.height > 0 && r.bottom >= y && rowShown(block)) {
+          const words = anchorText(block.textContent ?? "");
+          return { words: words || null, offset: r.top - top };
+        }
+      }
+      break;
+    }
+    return { words: null, offset: 0 };
+  };
+  const midAt = wordsAt(top + el.clientHeight * 0.5);
+  const lowAt = wordsAt(top + el.clientHeight * 0.75);
   return {
     unit,
     unitOffset,
     ocId: oc?.id || null,
     ocPart: oc?.part ?? "",
     ocOffset: oc?.offset ?? 0,
+    text,
+    textOffset,
+    midText: midAt.words,
+    midTextOffset: midAt.offset,
+    lowText: lowAt.words,
+    lowTextOffset: lowAt.offset,
   };
+}
+
+/** Rows searched below the top row for the block that sat at the pane's middle (a screenful holds fewer). */
+const ANCHOR_WORDS_ROWS = 16;
+
+/**
+ * FORK 2026-12-01: put the text block that opens with `words` back `was` px below the pane's top; among several,
+ * the one nearest to that place. False when no shown block carries the words.
+ */
+function restoreAnchorWords(
+  el: HTMLElement,
+  words: string | null | undefined,
+  was: number,
+  from: Element | null = null,
+): boolean {
+  if (!words) {
+    return false;
+  }
+  const top = el.getBoundingClientRect().top;
+  const offsets: number[] = [];
+  // `from`: only that row and the few after it (every reading repaint asks; the whole pane is for a lost row).
+  const rows: Element[] = [];
+  for (let row = from; row && rows.length < ANCHOR_WORDS_ROWS; row = row.nextElementSibling) {
+    rows.push(row);
+  }
+  for (const scope of from ? rows : [el]) {
+    for (const block of scope.querySelectorAll(MIDDLE_BLOCKS)) {
+      if (!anchorTextMatches(words, anchorText(block.textContent ?? ""))) {
+        continue;
+      }
+      const r = block.getBoundingClientRect();
+      if (r.height > 0 && rowShown(block)) {
+        offsets.push(r.top - top);
+      }
+    }
+  }
+  const hit = nearestOffsetIndex(offsets, was);
+  if (hit < 0) {
+    return false;
+  }
+  setChatScrollTop(el, el.scrollTop + (offsets[hit] - was));
+  return true;
 }
 
 /** Put the anchored row back where it sat. False when neither of its names is on the pane. */
@@ -6081,8 +6270,25 @@ function restoreViewportAnchor(el: HTMLElement, a: ViewportAnchor | null): boole
     const r = node?.getBoundingClientRect();
     if (r && r.height > 0) {
       setChatScrollTop(el, el.scrollTop + (r.top - el.getBoundingClientRect().top - a.unitOffset));
+      // FORK 2026-12-01: rows between the top row and the pane's middle can fold away (a turn ends and its
+      // thought and tool rows become one closed group). Then the top row and the text below cannot both stay; what
+      // he reads is lower, so the lowest named block that is still shown goes back where it sat.
+      if (!restoreAnchorWords(el, a.lowText, a.lowTextOffset ?? 0, node)) {
+        restoreAnchorWords(el, a.midText, a.midTextOffset ?? 0, node);
+      }
       return true;
     }
+  }
+  // FORK 2026-12-01: the row is gone under that key (a turn ended and its transcript row took its place). Its
+  // words are still on the page: the block that opens with them, nearest to where it sat, goes back there. Tried
+  // before the transcript row, which for a row written live is a row far above with the turn's fold in between.
+  // The lowest block that is still shown first (what he reads), else the top block.
+  if (
+    restoreAnchorWords(el, a.lowText, a.lowTextOffset ?? 0) ||
+    restoreAnchorWords(el, a.midText, a.midTextOffset ?? 0) ||
+    restoreAnchorWords(el, a.text, a.textOffset ?? 0)
+  ) {
+    return true;
   }
   return a.ocId
     ? restoreScrollAnchor(el, { id: a.ocId, part: a.ocPart, offset: a.ocOffset })
@@ -6130,6 +6336,11 @@ function enterViewport(tabId: string, m: ViewportMemory): void {
   pendingViewport =
     !m.follow && m.anchor ? { tabId, anchor: m.anchor, since: Date.now(), pages: 0 } : null;
   heldViewport = null;
+  // A new visit: nothing here was parked by his hand yet, and the voice holds nothing. A line being read as the
+  // tab comes on screen is offered to the view again, after the tab's own place has been set.
+  viewParkedByOwner = false;
+  voiceHold = null;
+  voiceLineFocused = false;
 }
 
 /**
@@ -6225,6 +6436,8 @@ function noteUserToggle(el: HTMLElement): void {
     { type: "user-toggle", distanceFromBottom: distanceFromBottom(el) },
     BOTTOM_EPS,
   ).follow;
+  viewParkedByOwner = !chatFollow;
+  voiceHold = null;
   scheduleViewportPersist();
 }
 
@@ -6232,6 +6445,8 @@ function noteUserToggle(el: HTMLElement): void {
 function noteUserNavigate(): void {
   releaseViewport();
   chatFollow = nextFollowState({ follow: chatFollow }, { type: "user-navigate" }).follow;
+  viewParkedByOwner = true;
+  voiceHold = null;
   scheduleViewportPersist();
 }
 
@@ -6421,6 +6636,9 @@ function restoreMiddleAnchor(el: HTMLElement): boolean {
 /** Late growth of `elem` by `growth` px (an image that loaded, a frame that reported its height). */
 function applyLateGrowth(el: HTMLElement, elem: Element, growth: number): void {
   const following = chatFollow || viewportSearchActive();
+  if (!following && restoreVoiceHold(el)) {
+    return;
+  }
   // A resize still settling: the middle anchor holds the view, not the first row.
   if (!following && paneSettling() && restoreMiddleAnchor(el)) {
     return;
@@ -6437,7 +6655,7 @@ function applyLateGrowth(el: HTMLElement, elem: Element, growth: number): void {
     growth,
   });
   if (adj.kind === "pin") {
-    setChatScrollTop(el, el.scrollHeight);
+    pinChatBottom(el);
   } else if (adj.kind === "shift") {
     setChatScrollTop(el, el.scrollTop + adj.by);
   }
@@ -6484,7 +6702,7 @@ function bindChatFollowListener(el: HTMLElement): void {
         extendPaneSettle(el);
       }
       if (step === "pin") {
-        setChatScrollTop(el, el.scrollHeight);
+        pinChatBottom(el);
       } else if (step === "none") {
         // Composer or keyboard: the top stays; the middle moved with the bottom edge.
         scheduleMiddleCapture(el);
@@ -6513,6 +6731,8 @@ function bindChatFollowListener(el: HTMLElement): void {
   for (const type of ["wheel", "touchmove", "pointerdown", "keydown"]) {
     el.addEventListener(type, noteScrollInput, { passive: true });
   }
+  // A key scrolls the pane also when the focus is elsewhere on the page (Page Down from the body).
+  document.addEventListener("keydown", noteScrollInput, { passive: true });
   // FORK 2026-10-02 — a markdown image carries no dimensions, so it lays out at zero height and
   // grows when it loads, after the pin: the OrbisVision tab's screenshots left the view short of
   // the bottom on every switch. `load` does not bubble; capture catches it.
@@ -6526,7 +6746,7 @@ function bindChatFollowListener(el: HTMLElement): void {
       const before = loadingChatImages.get(img);
       loadingChatImages.delete(img);
       if (chatFollow || viewportSearchActive()) {
-        setChatScrollTop(el, el.scrollHeight);
+        pinChatBottom(el);
       } else if (before !== undefined) {
         applyLateGrowth(el, img, img.getBoundingClientRect().height - before);
       }
@@ -6560,10 +6780,21 @@ function bindChatFollowListener(el: HTMLElement): void {
         // FORK 2026-11-15 — an in-between layout of a turn clamped scrollTop. Not a gesture: the
         // latch stays, nothing older is paged in, and the view is put back where it belongs.
         if (chatFollow || viewportSearchActive()) {
-          setChatScrollTop(el, el.scrollHeight);
+          pinChatBottom(el);
         } else {
           restoreMiddleAnchor(el);
         }
+        return;
+      }
+      // FORK 2026-12-01: while the voice holds an element, a scroll with no wheel, touch, pointer or key just
+      // before it is a layout's (rows arrived under a view parked at the very bottom), not his. Read as a gesture
+      // "at the bottom" it re-armed follow, and the next pin carried away the paragraph being read aloud
+      // (measured: 115 to 250 px, one run in three). The held element goes back and the latch stays.
+      if (
+        voiceHold &&
+        performance.now() - lastScrollInputAt > VOICE_HOLD_INPUT_MS &&
+        restoreVoiceHold(el)
+      ) {
         return;
       }
       if (paneSettling()) {
@@ -6589,6 +6820,9 @@ function bindChatFollowListener(el: HTMLElement): void {
         },
         BOTTOM_EPS,
       ).follow;
+      // FORK 2026-12-01: his own gesture. Away from the bottom, the view is his and the voice leaves it alone.
+      viewParkedByOwner = !chatFollow;
+      voiceHold = null;
       // FORK 2026-09-24 (R32 residual) — a gesture that leaves the owner off the bottom lifts the
       // pinned trim, so a hole fill it was holding back resumes here (fillHoleIfOwed), not at the
       // next loadChat. A no-op with no plan; asked first, so its page takes loadOlderPage's one
@@ -7844,6 +8078,10 @@ const TAB_TITLE_INTERVAL = 5;
 // swappable. Manual renames keep whatever the user types; auto-naming (periodic + the right-click
 // "Auto-name" action) both flow through generateTabTitle and get this prefix.
 const AUTO_NAME_ICON = "🏷️";
+// FORK 2026-11-25: the Main tab's name. A door whose Main is one chat a team shares (DOOR_SHARED_MAIN,
+// e.g. the chat a wiki's "Apply comments" button writes to) can rename it with DOOR_MAIN_TITLE; the page
+// takes it from the door's /me answer. Everyone else keeps "🏠 Main".
+let mainTabTitle = "🏠 Main";
 let tabContextMenuEl: HTMLElement | null = null;
 
 // FORK 2026-09-23 — the chain list is read FRESH from the
@@ -7944,6 +8182,67 @@ async function refreshGanttBoards(): Promise<void> {
     }
   }
   if (changed || first) renderTabs();
+}
+
+// FORK 2026-12-01 — an agent asked for a master-slave chain (`slave-chat.py create|release` files it,
+// tinker-prod-ui serves /api/chain/requests). Only this page may draw a chain: the desk file is
+// last-writer-wins from the page. Both ends open as tabs (the master too, if it was closed), the pair
+// is linked as the right-click "Set conversation slave" links it, and the request is cleared.
+// A guest seat's desk never draws the owner's chains.
+type ChainRequest = {
+  id: string;
+  op: "link" | "release";
+  masterKey: string;
+  slaveKey?: string;
+  /** The slave tab's title, locked as a manual rename (the owner reads "slave" in the tab bar). */
+  title?: string;
+};
+async function applyChainRequests(): Promise<void> {
+  if (sessionStorage.getItem("tinker.seatId")) return;
+  let requests: ChainRequest[];
+  try {
+    const res = await fetch("/api/chain/requests", { cache: "no-store" });
+    if (!res.ok) return;
+    requests = ((await res.json()) as { requests?: ChainRequest[] }).requests ?? [];
+  } catch (err) {
+    console.error("[chain-requests] fetch failed", err);
+    return;
+  }
+  for (const r of requests) {
+    if (r.op === "release") {
+      const master = tabs.find((t) => t.sessionKey && sessionKeyMatches(r.masterKey, t.sessionKey));
+      saveTabChains(
+        loadTabChains().filter(
+          (c) =>
+            !(
+              (master && c.master === master.id) ||
+              (c.masterKey && sessionKeyMatches(r.masterKey, c.masterKey))
+            ),
+        ),
+      );
+    } else if (r.slaveKey) {
+      const master = openSessionAsTab(r.masterKey);
+      const slave = openSessionAsTab(r.slaveKey);
+      // FORK 2026-12-01: the tab opens before sessions.list knows the new chat, so it would get a random
+      // fortune title. The request names it; locked like a manual rename and stored on the server.
+      if (r.title) {
+        slave.title = r.title;
+        slave.titleLocked = true;
+        slave.titleKind = "manual";
+        persistTabNameToServer(slave);
+      }
+      saveTabChains(linkTabs(loadTabChains(), master.id, slave.id));
+      snapshotChainKeys();
+      applyChainAdjacency(master.id);
+      saveTabs();
+    }
+    renderTabs();
+    updateSessionsPanel();
+    console.log(`[chain-requests] ${r.op} ${r.masterKey} ${r.slaveKey ?? ""}`);
+    await fetch(`/api/chain/requests?id=${encodeURIComponent(r.id)}`, { method: "DELETE" }).catch(
+      (err) => console.error("[chain-requests] clear failed", err),
+    );
+  }
 }
 
 function openGanttView(masterTabId: string): void {
@@ -8117,8 +8416,8 @@ function loadTabs() {
       // state on load so an old tab saved mid-generate isn't stuck blinking forever and the
       // dedup guard doesn't block its rename. (Defense-in-depth with the no-persist in saveTabs.)
       tab.titleGenerating = false;
-      if (tab.id === "tab-main" && tab.title !== "🏠 Main") {
-        tab.title = "🏠 Main";
+      if (tab.id === "tab-main" && tab.title !== mainTabTitle) {
+        tab.title = mainTabTitle;
         changed = true;
       }
     }
@@ -10614,7 +10913,9 @@ document.addEventListener("visibilitychange", () => {
   if (!inPhoneApp()) return;
   if (document.visibilityState === "hidden") {
     socketAsleep = true;
-    if (ws && ws.readyState === WebSocket.OPEN) {
+    // 2026-11-29 (battery D4): a dial still CONNECTING is closed too (this aborts it). Before, it
+    // finished in the pocket and the gateway streamed every row to a locked phone for hours.
+    if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
       try {
         ws.close(1000, "app off screen");
       } catch {
@@ -10748,6 +11049,93 @@ window.addEventListener("online", () => {
 // have received is retried for as long as the tab is open. It is cheap: `dueForReplay` returns
 // nothing at all unless something is genuinely unconfirmed, which on a healthy day is never.
 setInterval(() => void flushOutbox("tick"), 20_000);
+
+// FORK 2026-11-28 (Secret Keeper unit 2.6) — (1) when the scrubber redacts in the OPEN session's transcript, this page
+// drops its copy and reads the history again, so the handle replaces the key without a manual reload; (2) the locally
+// stored draft history loses any key; (3) a pasted key gets a one-line warning under the composer. All from
+// `keeper.status` (read-only, never a value; polled every minute, the scrubber's own rhythm). A gateway without the
+// method answers an error and nothing here changes.
+let keeperIngest: boolean | null = null;
+const keeperCursors = new Map<string, number>();
+const keeperReloadPending = new Set<string>();
+
+function purgeDraftHistorySecrets(): number {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(DRAFT_HISTORY_KEY) || "[]");
+    if (!Array.isArray(parsed)) return 0;
+    const [out, changed] = scrubDraftHistory(parsed);
+    if (changed) localStorage.setItem(DRAFT_HISTORY_KEY, JSON.stringify(out));
+    return changed;
+  } catch {
+    return 0;
+  }
+}
+
+function reloadAfterRedaction(sk: string): void {
+  // A page that holds rows is only merged into by a tail read, which would keep the old text of an old row; so the
+  // page is emptied and read as a first open. Not while a run is writing: that waits for a later poll.
+  if (sk !== sessionKey || viewedSessionBusy() || transcriptWriterLive()) {
+    keeperReloadPending.add(sk);
+    return;
+  }
+  keeperReloadPending.delete(sk);
+  messages = [];
+  const st = activeTabId ? tabStates.get(activeTabId) : undefined;
+  if (st) {
+    st.messages = [];
+    setTabWindow(st, sk, emptyWindow());
+  }
+  void loadChat({ force: true });
+}
+
+async function pollKeeperStatus(): Promise<void> {
+  const sk = sessionKey;
+  if (!sk || isUnusedNewTab(sk)) return;
+  try {
+    const r = await req<{ ingest: boolean; cursor: number; redacted: number }>("keeper.status", {
+      sessionKey: sk,
+      cursor: keeperCursors.get(sk),
+    });
+    keeperIngest = r.ingest === true;
+    keeperCursors.set(sk, r.cursor);
+    if (r.redacted > 0) {
+      purgeDraftHistorySecrets();
+      reloadAfterRedaction(sk);
+    } else if (keeperReloadPending.has(sk)) {
+      reloadAfterRedaction(sk);
+    }
+  } catch {
+    /* an older gateway without keeper.status: no warning state, no reload */
+  }
+}
+setInterval(() => void pollKeeperStatus(), 60_000);
+setTimeout(() => {
+  purgeDraftHistorySecrets();
+  void pollKeeperStatus();
+}, 5_000);
+
+document.addEventListener("paste", (e) => {
+  const ta = e.target as HTMLElement | null;
+  if (!ta || ta.id !== "chat-textarea") return;
+  const rule = pastedSecretRule(e.clipboardData?.getData("text") ?? "");
+  let line = document.getElementById("secret-paste-warning");
+  if (!rule) {
+    line?.remove();
+    return;
+  }
+  if (!line) {
+    line = document.createElement("div");
+    line.id = "secret-paste-warning";
+    line.setAttribute("role", "status");
+    line.style.cssText = "font-size:12px;line-height:1.4;margin:4px 2px 0;color:#8a5a12;";
+    ta.parentElement?.insertBefore(line, ta.nextSibling);
+  }
+  line.textContent = `🔐 ${secretPasteWarning(rule, keeperIngest)}`;
+  const shown = line;
+  window.setTimeout(() => {
+    if (shown.isConnected && shown.textContent?.startsWith("🔐")) shown.remove();
+  }, 20_000);
+});
 
 // FORK 2026-08-16 — and SHOW them. `reinjectOutboxBubbles` otherwise only runs inside loadChat,
 // which needs a live gateway — so a prompt rescued from disk after a reload stayed invisible for
@@ -10996,6 +11384,22 @@ document.addEventListener("click", (ev) => {
   const el = (ev.target as HTMLElement | null)?.closest("[data-amy-act]");
   if (el) void amyUi.handleClick(el);
 });
+// FORK 2026-11-28: the guard-change box in an opened amygdala bubble keeps its text across repaints, and Enter sends it.
+document.addEventListener("input", (ev) => {
+  const t = ev.target as HTMLInputElement | null;
+  const key = t?.classList?.contains("amy-guard-input")
+    ? t.getAttribute("data-amy-guard-key")
+    : null;
+  if (key) amyUi.guardDraft(key, t!.value);
+});
+document.addEventListener("keydown", (ev) => {
+  const t = ev.target as HTMLElement | null;
+  if (ev.key !== "Enter" || !t?.classList?.contains("amy-guard-input")) return;
+  ev.preventDefault();
+  ev.stopPropagation();
+  const btn = t.closest(".amy-guard-ask")?.querySelector("[data-amy-act]");
+  if (btn) void amyUi.handleClick(btn);
+});
 // FORK 2026-10-21. An ask-session `ask` call
 // draws as a purple card (ask-session-card.ts) instead of its Bash row; opening it loads the woken session's turn
 // through `askSession.slice`, and its tool calls open through the same `expandedTools` / `[data-tid]` path as the feed.
@@ -11036,21 +11440,58 @@ const jobTrailUi = createJobTrailUi({
   modelLabel: (m) => detailedModelLabel(m) || modelName(m),
   dotColor: (model, provider) => resolveEegGlowColor({ model, provider }),
 });
+// FORK 2026-11-25 — the owner asked that a child row (a subagent or fan-out unit this chat set running) opens into
+// the child's work, as if it ran in the foreground. Same trail renderer and placement as a long job's; the data is
+// the child session's own `chat.history` (child-trail.ts), polled on the same beat while the child runs. Read-only.
+const childTrailUi = createJobTrailUi({
+  fetchTrail: createChildTrailFetcher({
+    history: (params) => req<{ messages?: unknown[] } | null>("chat.history", params),
+    childOf: (id) => childCensus.jobs.find((j) => j?.id === id),
+  }),
+  repaint: () => updateChat(true),
+  storage: typeof localStorage !== "undefined" ? localStorage : null,
+  storageKey: "tinker.childTrails.open",
+  esc,
+  md,
+  toolSummary: (name, input) => toolSummary(askToolName(name), input),
+  toolDetail: (name, input) => toolExpandedDetail(askToolName(name), input),
+  isExpanded: (tid) => expandedTools.has(tid),
+  modelIcon,
+  modelLabel: (m) => detailedModelLabel(m) || modelName(m),
+  dotColor: (model, provider) => resolveEegGlowColor({ model, provider }),
+});
 /** The open trails of the chat on screen, as chat units: live ones at the end, finished ones by their end time. */
 function jobTrailUnits(): Array<{ key: string; html: string; at: number | null }> {
   if (!sessionKey) {
     return [];
   }
-  return jobTrailUi
-    .trailsFor((s) => sessionKeyMatches(s))
-    .map((t) => ({
-      key: `jobtrail:${t.id}`,
-      html: jobTrailUi.html(t),
-      at: trailIsLive(t) ? null : t.endedAt,
-    }));
+  return [jobTrailUi, childTrailUi].flatMap((ui) =>
+    ui
+      .trailsFor((s) => sessionKeyMatches(s))
+      .map((t) => ({
+        key: `jobtrail:${t.id}`,
+        html: ui.html(t),
+        at: trailIsLive(t) ? null : t.endedAt,
+      })),
+  );
 }
 /** A click on a job's row: open its trail from the start, or close it. */
-function toggleJobTrail(id: string): void {
+function toggleJobTrail(id: string, kind: string | null): void {
+  if (kind === CHILD_JOB_KIND) {
+    const child = childCensus.jobs.find((j) => j?.id === id);
+    if (!child?.childSessionKey) {
+      return;
+    }
+    childTrailUi.toggle({
+      id,
+      label: child.label,
+      session: child.session ?? sessionKey,
+      source: child.childSessionKey,
+      startedAt: child.startedAt ?? null,
+    });
+    updateChat(true);
+    return;
+  }
   const job = longjobCensus.jobs.find((j) => j?.id === id);
   jobTrailUi.toggle({
     id,
@@ -11069,9 +11510,13 @@ if (jobTrailWindow && !jobTrailWindow.__tinkerJobTrailWired) {
   setInterval(() => {
     if (document.visibilityState !== "hidden") {
       jobTrailUi.poll();
+      childTrailUi.poll();
     }
   }, JOB_TRAIL_POLL_MS);
-  document.addEventListener("visibilitychange", () => jobTrailUi.poll());
+  document.addEventListener("visibilitychange", () => {
+    jobTrailUi.poll();
+    childTrailUi.poll();
+  });
 }
 /** The ask cards of a finished run's folded Reasoning group, drawn below it so the card stays in the feed. */
 function askCardsInFold(
@@ -11239,7 +11684,29 @@ function onFrame(f: unknown) {
           : {}),
       })
         .then(async (hello: unknown) => {
+          // 2026-11-29 (battery D4): the app went off screen while this handshake was in flight.
+          // Close now; the close handler's ladder waits for the page to be shown again.
+          if (socketAsleep && document.visibilityState === "hidden") {
+            console.info("[gw] hello landed with the app off screen; closing the socket");
+            try {
+              ws?.close(1000, "app off screen");
+            } catch {
+              /* already closing; its close handler runs either way */
+            }
+            return;
+          }
           connected = true;
+          // FORK 2026-11-29 — everything heavy but the visible chat waits for `paced`: it opens a
+          // random 0.5-4 s (this page's own draw) after the visible chat's history settles, so the
+          // pages that reconnect together after a gateway restart do not ask in the same second.
+          let openForeground!: (p: Promise<unknown>) => void;
+          const foregroundStarted = new Promise<Promise<unknown>>((resolve) => {
+            openForeground = resolve;
+          });
+          const paced = afterForeground(
+            foregroundStarted.then((p) => p),
+            reconnectSpreadMs(),
+          );
           // FORK 2026-10-06 — a hello that is
           // NOT this page's first, over a page that still holds the viewed chat, is a reconnect: a
           // catch-up, never a reload. See `catchUp` below.
@@ -11265,16 +11732,22 @@ function onFrame(f: unknown) {
           void req("sessions.subscribe", {}).catch(() => {
             /* older gateway, or refused: fall back to the client lane alone */
           });
-          // Seed the persisted Amygdala feeds on connect. A reconnect keeps feeds already held: the
+          // Seed the persisted Amygdala feeds on connect. A reconnect keeps the v2 feed already held: the
           // v2 probe clears and re-reads its tabs, and a refusal from a gateway still starting
           // switched its panel off until the next hello (amygdala-ui.ts probe → setAvailable(false)).
-          if (!reconnectOverLoadedPage || amygdalaAll.length === 0) {
+          // FORK 2026-11-22: the hook feed is read on EVERY connect. It brings the held steps spooled while
+          // the socket was down, and the call is where the gateway hands learned-intuition the broadcast its
+          // live `amygdala.hook` event needs: skipped on a reconnect, a gateway restart left every open page
+          // without a held step's Allow button. A failed read keeps the rows already held, and onHookAction
+          // drops the rows it has.
+          const amygdalaWanted = !reconnectOverLoadedPage || !amyUi.available();
+          void paced.then(() => {
             void fetchAmygdalaAll();
-          }
-          if (!reconnectOverLoadedPage || !amyUi.available()) {
-            void amyUi.onConnected().then(() => renderAmygdalaPanel());
-          }
-          void jevChip.onConnected();
+            if (amygdalaWanted) {
+              void amyUi.onConnected().then(() => renderAmygdalaPanel());
+            }
+            void jevChip.onConnected();
+          });
           // FORK 2026-08-16 — the gateway is back, so replay anything it never provably received.
           // This is the exact moment the reported bug used to bite: a restart drops the socket,
           // every in-flight chat.send is rejected, and the prompt died there. Now the reconnect
@@ -11305,7 +11778,7 @@ function onFrame(f: unknown) {
           const defaultMainTab: Tab = {
             id: "tab-main",
             sessionKey: sessionKey,
-            title: "🏠 Main",
+            title: mainTabTitle,
             isAttached: true,
           };
           const restoredMain = restored.find((t) => t.id === "tab-main");
@@ -11452,24 +11925,22 @@ function onFrame(f: unknown) {
           let sessionsLoaded: Promise<void>;
           if (catchUp) {
             foregroundHistoryLoad = loadChat({ force: historyMergeOwed, catchUp: true });
-            sessionsLoaded = foregroundHistoryLoad
-              .catch(() => undefined)
-              .then(() => loadSessions());
-            void foregroundHistoryLoad
-              .catch(() => undefined)
-              .then(() => {
-                if (!budgetPanelLoaded()) {
-                  loadBudget();
-                }
-                if (!treemapLoaded()) {
-                  refreshTreemap();
-                }
-                if (!timelineCtrl?.hasEvents()) {
-                  refreshTimelineRespectingMode();
-                }
-              });
+            openForeground(foregroundHistoryLoad);
+            sessionsLoaded = paced.then(() => loadSessions());
+            void paced.then(() => {
+              if (!budgetPanelLoaded()) {
+                loadBudget();
+              }
+              if (!treemapLoaded()) {
+                refreshTreemap();
+              }
+              if (!timelineCtrl?.hasEvents()) {
+                refreshTimelineRespectingMode();
+              }
+            });
           } else {
             sessionsLoaded = loadSessions({ loadChat: true, forceChat: historyMergeOwed });
+            openForeground(sessionsLoaded.then(() => foregroundHistoryLoad));
             // FORK 2026-10-06 — the viewed tab's history waits for sessions.list (18.6 s on the 06:54
             // restart, the gateway's model catalog still loading), and nothing was on screen for it:
             // the indicator now covers the whole wait, list and history, from the moment of connect.
@@ -11480,9 +11951,11 @@ function onFrame(f: unknown) {
                 sessionsLoaded.then(() => foregroundHistoryLoad),
               ).catch(() => undefined);
             }
-            loadBudget();
-            refreshTreemap();
-            refreshTimelineRespectingMode();
+            void paced.then(() => {
+              loadBudget();
+              refreshTreemap();
+              refreshTimelineRespectingMode();
+            });
           }
           // FORK 2026-07-26 — the viewed sessionKey is only known here (restored from the
           // active tab), so this is the first point the cache panel can be filled from
@@ -11513,9 +11986,24 @@ function onFrame(f: unknown) {
           void (async () => {
             await sessionsLoaded.catch(() => undefined);
             await foregroundHistoryLoad.catch(() => undefined);
-            const toHydrate = others.filter(
-              // FORK 2026-09-16 — detached tabs are prefetched too (see hydrateTab).
-              (t) => t.sessionKey && t.id !== activeTabId,
+            await paced;
+            // FORK 2026-11-29 (battery D6) — inside the phone app only the tabs with an unread answer are
+            // read ahead; the others are read when opened (phone/battery.ts tabsToPrefetch). A cold open
+            // read 100 rows for each of 19 tabs: 15 to 19 MB before the first tap. Browsers: all, as before.
+            let prefetchFlag: string | null = null;
+            try {
+              prefetchFlag = localStorage.getItem(PREFETCH_ALL_KEY);
+            } catch {
+              /* storage blocked: no opt-in */
+            }
+            const toHydrate = tabsToPrefetch(
+              isJarvisApp(window),
+              prefetchFlag,
+              others.filter(
+                // FORK 2026-09-16 — detached tabs are prefetched too (see hydrateTab).
+                (t) => t.sessionKey && t.id !== activeTabId,
+              ),
+              unreadTabIds(),
             );
             for (const t of toHydrate) {
               try {
@@ -11525,13 +12013,15 @@ function onFrame(f: unknown) {
               }
             }
           })();
-          req("forensic.setMode", { enabled: true })
-            .then((res: unknown) => {
-              _forensicMode = res?.enabled ?? true;
-            })
-            .catch(() => {
-              _forensicMode = true;
-            });
+          void paced.then(() =>
+            req("forensic.setMode", { enabled: true })
+              .then((res: unknown) => {
+                _forensicMode = res?.enabled ?? true;
+              })
+              .catch(() => {
+                _forensicMode = true;
+              }),
+          );
         })
         .catch((e) => console.error("connect:", e));
       return;
@@ -11590,6 +12080,17 @@ function onFrame(f: unknown) {
 // debounced 300ms. Best-effort; failures are silent.
 let _uiSnapshotTimer: ReturnType<typeof setTimeout> | null = null;
 function scheduleUiSnapshotDump(messagesEl: HTMLElement): void {
+  // 2026-11-29 (battery D5): in the app every render, touch end and scroll to the top uploaded the
+  // whole chat. There it now runs only with localStorage["tinker.debugSnapshot"] = "1".
+  let snapshotFlag: string | null = null;
+  try {
+    snapshotFlag = localStorage.getItem(DEBUG_SNAPSHOT_KEY);
+  } catch {
+    /* storage blocked: no opt-in */
+  }
+  if (!uiSnapshotAllowed(isJarvisApp(window), snapshotFlag)) {
+    return;
+  }
   if (_uiSnapshotTimer) {
     clearTimeout(_uiSnapshotTimer);
   }
@@ -11647,6 +12148,18 @@ function scheduleUiSnapshotDump(messagesEl: HTMLElement): void {
         clientMeta: {
           htmlCards: htmlCardCensus(messagesEl),
           historyReconcile: lastHistoryReconcile,
+          // FORK 2026-11-29 (secret keeper turn 21): the last redaction patch on this page, any tab.
+          redaction: lastRedactionPatch,
+          // FORK 2026-12-01 (a chat froze with a highlighted line): what the voice holds on this page.
+          voice: {
+            line: voiceLineNow?.id ?? null,
+            lineChat: voiceLineNow?.session ?? null,
+            reader: voiceReader?.active() ?? false,
+            highlights: messagesEl.querySelectorAll(".voice-reading, .voice-reading-para").length,
+            toolboxShown: !(document.getElementById("tb-voice-ctl")?.hidden ?? true),
+            // 2026-12-01: the last selection's ▶ decision (shown, or why not, and where it sat).
+            lastSelection: voiceReader?.selState() ?? null,
+          },
           historyPaging: {
             window: tabWindowOf(activeTabId ? tabStates.get(activeTabId) : undefined, sessionKey),
             holdsServerRows: pageHoldsServerRows(messages),
@@ -11736,6 +12249,10 @@ function req<T = unknown>(
   // sample over, so tab auto-rename never once completed.
   opts?: { timeoutMs?: number },
 ): Promise<T> {
+  // FORK 2026-11-29 — an equal read already in flight answers this one (reconnect-pacing.ts).
+  return pageReadJoin.run(method, params, () => sendReq<T>(method, params, opts));
+}
+function sendReq<T>(method: string, params: unknown, opts?: { timeoutMs?: number }): Promise<T> {
   const timeoutMs = opts?.timeoutMs ?? REQ_TIMEOUT_MS;
   return new Promise((resolve, reject) => {
     if (!ws || ws.readyState !== WebSocket.OPEN) {
@@ -12159,25 +12676,69 @@ function buzzIfPhonePrompted(sessionKey: unknown): void {
     console.error("[phone-buzz] vibrate failed", err);
   }
 }
+// FORK 2026-12-01 (need: a phone left on a tab may speak that tab's new answers, by a switch of its own).
+// With the phone's switch on, the
+// chat open in the app is watched like a phone prompt: when its next answer ends with the screen off, the Pi
+// (phone-badge.mjs) buzzes the phone and plays that answer's line. Re-armed after every answer it sees.
+let phoneWatched = "";
+function notePhoneAwayTab(rearm = false): void {
+  if (!inPhoneApp()) return;
+  const want = getChoice("voice:away:phone", "off") === "on" ? chatTail(sessionKey) : "";
+  if (want === phoneWatched && !rearm) return;
+  if (phoneWatched && phoneWatched !== want && !phonePromptedChats.has(phoneWatched)) {
+    postPhoneAway([phoneWatched], "clear");
+  }
+  phoneWatched = want;
+  if (want) postPhoneAway([want], "away");
+}
+const phoneBeatChats = () =>
+  phoneWatched && !phonePromptedChats.has(phoneWatched)
+    ? [...phonePromptedChats, phoneWatched]
+    : [...phonePromptedChats];
 setInterval(() => {
-  if (document.visibilityState === "visible") postPhoneAway([...phonePromptedChats], "beat");
+  if (document.visibilityState === "visible") postPhoneAway(phoneBeatChats(), "beat");
 }, 3000);
-let phoneHandedOff = false;
-// While hidden, lines count as heard without playing (the phone speaks them natively), so an unlock
-// replays nothing.
+// 2026-11-21: the locked phone only buzzes; the line waits for its chat tab (voice-in-browser.ts).
+// 2026-12-01: unless the phone's "speak while I am away" switch is on (notePhoneAwayTab).
 document.addEventListener("visibilitychange", () => {
-  const hidden = document.visibilityState === "hidden";
-  if (hidden && phonePromptedChats.size) {
-    phoneHandedOff = true;
-    setVoiceHandedOff(true);
-  }
-  if (!hidden) {
-    if (phoneHandedOff) skipMissedVoiceLines();
-    phoneHandedOff = false;
-    setVoiceHandedOff(false);
-    postPhoneAway([...phonePromptedChats], "beat");
-  }
+  if (document.visibilityState !== "hidden") postPhoneAway(phoneBeatChats(), "beat");
 });
+// 2026-11-29 (battery D7): in the app each streamed delta redrew the whole chat, and the live bubble
+// was parsed again from its first character. There the deltas now share one redraw at most every
+// 120 ms; the first after a quiet spell draws at once. The text in `messages` is written per delta
+// exactly as before, so only the moment of drawing moves. The browser draws every delta as before.
+let streamRenderTimer: ReturnType<typeof setTimeout> | null = null;
+let streamRenderAt = 0;
+function renderStreamDelta(): void {
+  if (!isJarvisApp(window)) {
+    updateChat();
+    return;
+  }
+  if (streamRenderTimer) {
+    return; // a redraw is already due, and it draws this delta too
+  }
+  const wait = deltaRenderDelay(Date.now(), streamRenderAt);
+  if (wait === 0) {
+    streamRenderAt = Date.now();
+    updateChat();
+    return;
+  }
+  streamRenderTimer = setTimeout(() => {
+    streamRenderTimer = null;
+    streamRenderAt = Date.now();
+    updateChat();
+  }, wait);
+}
+/** D7: draw a delta still waiting for its redraw now. */
+function flushStreamRender(): void {
+  if (!streamRenderTimer) {
+    return;
+  }
+  clearTimeout(streamRenderTimer);
+  streamRenderTimer = null;
+  streamRenderAt = Date.now();
+  updateChat();
+}
 // Tool start/result events already handled, so the `agent` and `session.tool` copies draw once.
 const seenToolEvents = new Set<string>();
 function onEvent(evt: unknown) {
@@ -12249,6 +12810,8 @@ function onEvent(evt: unknown) {
     }
     if (terminalScope && p.state === "final") {
       buzzIfPhonePrompted(p.sessionKey);
+      // 2026-12-01: the Pi used up the watched chat's marker on this answer; arm it for the next one.
+      if (phoneWatched && chatTail(p.sessionKey) === phoneWatched) notePhoneAwayTab(true);
     }
     // FORK 2026-07-29 — record "this session finished" for EVERY session, deliberately ABOVE the
     // viewed-session gate below. This is the freshest evidence a client ever gets that a turn is
@@ -12716,8 +13279,9 @@ function onEvent(evt: unknown) {
           }
         }
       }
-      updateChat();
+      renderStreamDelta();
     } else if (p.state === "final" || p.state === "error" || p.state === "aborted") {
+      flushStreamRender(); // the last delta is drawn before the turn's end, as it always was
       // FORK 2026-06-19 (bug C — a prompt typed mid-turn jumped above the answer): the queued-prompt
       // FLUSH is now DEFERRED to AFTER assistant finalization below (search "flush queued prompts
       // NOW"). It used to run HERE, before the final-answer bubbles were promoted/pushed — but the
@@ -12973,7 +13537,29 @@ function onEvent(evt: unknown) {
             typeof p.runId === "string" && p.runId
               ? { _runId: p.runId, ...resumedRunStamp(p.runId) }
               : {};
-          if (!body || unshown === body) {
+          // FORK 2026-11-28 (bug-log `final-joined-after-reload`): the page reloaded mid-run and its
+          // history window does not reach the run's first rows, so nothing anchors and `unshown`
+          // is the whole body: every narration sentence of the turn joined to the answer. Pushing
+          // it drew one huge card that opened with working notes. The saved history holds the
+          // turn clean (each sentence its own row, the answer last), so reload it instead.
+          const runId = typeof p.runId === "string" ? p.runId : "";
+          const turn = runId ? runTurnStartOf(runId) : 0;
+          const orphaned =
+            !!body &&
+            unshown === body &&
+            runId !== "" &&
+            runShownTexts(messages, turn, "text", runScopeOf(runId)).length > 0;
+          if (orphaned) {
+            dupProv("final:orphan-reload", { runId: p.runId, len: body.length });
+            pendingHistoryReload = true;
+            // The turn-end re-arm below runs only when the session is already quiet.
+            setTimeout(() => {
+              if (pendingHistoryReload && !viewedSessionBusy() && !transcriptWriterLive()) {
+                pendingHistoryReload = false;
+                void loadChat();
+              }
+            }, 2000);
+          } else if (!body || unshown === body) {
             pushAssistantMsgDeduped({ ...msg, ...runStamp }, "final:no-temps-whole");
           } else if (unshown.trim()) {
             pushAssistantMsgDeduped(
@@ -13260,6 +13846,15 @@ function onEvent(evt: unknown) {
         updateChat();
       }
     }
+  }
+  // FORK 2026-11-29 (secret keeper turn 20): the scrubber rewrote this session's transcript (a pasted key became a
+  // label). Re-read it and replace, in place, the rows each page holds: the viewed tab and background tabs.
+  if (evt.event === "session.redacted") {
+    const p = (evt.payload ?? evt.data) as { sessionKey?: unknown };
+    if (typeof p?.sessionKey === "string") {
+      redactionGate(p.sessionKey);
+    }
+    return;
   }
   // FORK 2026-10-19 (the architect, phone + web app on one chat): a prompt typed on ANOTHER screen never
   // appeared here until a reload. chat.send writes it to the transcript and the gateway pushes it
@@ -14787,8 +15382,10 @@ function onEvent(evt: unknown) {
           const tn = currentTurnNumber;
           setTimeout(() => {
             if (sk && timelineCtrl) {
-              // Use relative URL so Vite proxy handles auth (avoids CORS preflight)
-              fetch(`/tinker/api/context-anatomy/${encodeURIComponent(sk)}?limit=10`)
+              // Same-origin relative URL: no address here answers another origin.
+              fetch(`/tinker/api/context-anatomy/${encodeURIComponent(sk)}?limit=10`, {
+                headers: houseHeaders(),
+              })
                 .then((r) => (r.ok ? r.json() : null))
                 .then((body) => {
                   const events: unknown[] = Array.isArray(body) ? body : (body?.events ?? []);
@@ -15996,6 +16593,17 @@ function mergeHistoryIntoSavedPage(ts: TabState, key: string, incoming: unknown[
   }
   // FORK 2026-05-09: reconstruct injection fields for background-tab history.
   settleHistoryRowFields(ts.messages);
+  // FORK 2026-11-29 (secret keeper turn 21): as in loadChat, a held row whose server copy now shows a redaction is
+  // patched. The rows this tab wrote itself are swept only while its session is quiet.
+  if (bg.mode !== "fresh") {
+    const patched = applyRedactedRows(ts.messages, incoming, {
+      settle: settleRedactedRow,
+      sweep: !sessionIsBusy(key),
+    });
+    if (patched > 0) {
+      noteRedactionPatch(key, patched, "merge");
+    }
+  }
   ts.currentTurnNumber = turnNumberOf(ts.messages, tabWindowOf(ts, key));
 }
 
@@ -16292,6 +16900,18 @@ async function loadChat(opts?: { force?: boolean; catchUp?: boolean }) {
           rec._promptStartedAt = parsed;
         }
       }
+    }
+  }
+  // FORK 2026-11-29 (secret keeper turn 21): a row this page already holds whose server copy now shows a redaction
+  // is patched here (redaction-refresh.ts), so a page that was asleep or disconnected when `session.redacted` went
+  // out is patched by its next read. No turn is being written at this point: the live-writer return is above.
+  if (!wroteFreshPage) {
+    const patched = applyRedactedRows(messages, incoming, {
+      settle: settleRedactedRow,
+      sweep: true,
+    });
+    if (patched > 0) {
+      noteRedactionPatch(keyAtStart, patched, "merge");
     }
   }
   // Sync turn counter from loaded history — from the transcript's start, not the page's (R36).
@@ -17344,6 +17964,116 @@ setInterval(trimIdleBackgroundTabs, 60_000);
 // simply missing from a list served while the store was warming — therefore never asked for its
 // history at all, and stayed blank until a hard refresh, or forever. chat.history is a READ and
 // the gateway answers it for a detached session, so reading no longer waits on attachment.
+/**
+ * FORK 2026-11-29 (secret keeper turns 20 and 21): after `session.redacted`, read the session's history once and
+ * patch the rows each page holds (redaction-refresh.ts). One read per event, shared by every tab on that session.
+ *
+ * The read is a plain tail of up to 1000 rows with NO cursor: a rewrite of the Claude Code copy alone leaves this
+ * tab's cursor valid, so a cursor read would bring no old row back. It is a read of its own, not
+ * fetchChatHistoryResilient: that one carries a newest-wins token per session, so this read would cancel a page
+ * load in flight for the same chat, and a page load would cancel this one. It moves no window and adds no row.
+ *
+ * A failed read is tried again, three times at most. After that, the next ordinary merge patches the page
+ * (loadChat and mergeHistoryIntoSavedPage call applyRedactedRows too).
+ */
+const redactedRefreshInFlight = new Set<string>();
+const redactedRefreshFailures = new Map<string, number>();
+/**
+ * What the last redaction patch did on this page, sent with the UI snapshot (`clientMeta.redaction`). The patch is
+ * silent by design, and for a tab in the background nothing on screen shows it, so this is the one place a reader
+ * of the snapshot can see that the event arrived and what it changed.
+ */
+let lastRedactionPatch: {
+  at: string;
+  sessionKey: string;
+  rows: number;
+  via: "event" | "merge";
+} | null = null;
+function noteRedactionPatch(key: string, rows: number, via: "event" | "merge"): void {
+  lastRedactionPatch = { at: new Date().toISOString(), sessionKey: key, rows, via };
+}
+const REDACTION_RETRY_MS = 15_000;
+/** A copy of a server row, shaped exactly as a first write to the page shapes it. */
+function settleRedactedRow(serverRow: Record<string, unknown>): Record<string, unknown> {
+  const copy = structuredClone(serverRow);
+  normalizeHistoryRenderBlocks([copy]);
+  settleHistoryRowFields([copy]);
+  return copy;
+}
+/** Turn 21: is any tab on that session holding a live turn (or is the viewed transcript still being written)? */
+function redactedSessionBusy(eventKey: string): boolean {
+  return tabs.some(
+    (t) =>
+      t.sessionKey &&
+      sessionKeyMatches(eventKey, t.sessionKey) &&
+      (sessionIsBusy(t.sessionKey) || (t.id === activeTabId && transcriptWriterLive())),
+  );
+}
+const redactionGate = makeRedactionGate({
+  isBusy: redactedSessionBusy,
+  run: (eventKey) => void refreshRedactedSession(eventKey),
+  schedule: (fn, ms) => void setTimeout(fn, ms),
+  retryMs: REDACTION_RETRY_MS,
+});
+async function refreshRedactedSession(eventKey: string): Promise<void> {
+  if (redactedRefreshInFlight.has(eventKey)) {
+    return;
+  }
+  const holders = tabs.filter((t) => t.sessionKey && sessionKeyMatches(eventKey, t.sessionKey));
+  if (holders.length === 0) {
+    return;
+  }
+  redactedRefreshInFlight.add(eventKey);
+  try {
+    const key = holders[0].sessionKey as string;
+    const res = await req<{ messages?: unknown[] } | null>("chat.history", {
+      sessionKey: key,
+      limit: 1000,
+    });
+    redactedRefreshFailures.delete(eventKey);
+    const rows = (res?.messages ?? []) as unknown[];
+    if (rows.length === 0) {
+      return;
+    }
+    if (redactedSessionBusy(eventKey)) {
+      // A turn started while the read was in flight. The gate asks again when the session is quiet.
+      setTimeout(() => redactionGate(eventKey), 0);
+      return;
+    }
+    const deps = { settle: settleRedactedRow, sweep: true };
+    let patched = 0;
+    for (const tab of holders) {
+      if (tab.id === activeTabId && sessionKey && sessionKeyMatches(eventKey, sessionKey)) {
+        const n = applyRedactedRows(messages, rows, deps);
+        patched += n;
+        if (n > 0) {
+          updateResponseMap();
+        }
+      } else {
+        const ts = tabStates.get(tab.id);
+        if (ts) {
+          patched += applyRedactedRows(ts.messages, rows, deps);
+        }
+      }
+    }
+    noteRedactionPatch(key, patched, "event");
+    // One render of the viewed tab, whichever tab was patched: it draws the patched rows when they are on screen,
+    // and it sends the snapshot that carries the note above.
+    updateChat(true);
+  } catch (err) {
+    console.error(`[redaction] chat.history failed for ${eventKey}`, err);
+    const failures = (redactedRefreshFailures.get(eventKey) ?? 0) + 1;
+    if (failures <= 3) {
+      redactedRefreshFailures.set(eventKey, failures);
+      setTimeout(() => redactionGate(eventKey), REDACTION_RETRY_MS);
+    } else {
+      redactedRefreshFailures.delete(eventKey);
+    }
+  } finally {
+    redactedRefreshInFlight.delete(eventKey);
+  }
+}
+
 async function hydrateTab(tab: Tab, opts?: { force?: boolean }): Promise<void> {
   if (!tab.sessionKey || tab.id === activeTabId) {
     return;
@@ -17464,12 +18194,10 @@ async function generateTabTitle(tab: Tab, opts: { reason?: TitleReason } = {}) {
   };
   // All user prompts with text, oldest → newest. `allUserCount` is the tab's user-turn count
   // (the same count the turn-end trigger uses), recorded as `titledAtTurn` when a name lands.
-  const allUserTexts: string[] = [];
-  for (const m of tabMessages) {
-    if ((m?.role || "").toLowerCase() !== "user") continue;
-    const text = msgText(m);
-    if (text) allUserTexts.push(text);
-  }
+  // FORK 2026-11-25: a tab is named by WHAT was said, never by its shape. A voice-only prompt's
+  // text is just its recording mark, so it is read through the reply that answered it (which
+  // restates the spoken ask); the marks never reach the namer. Rules: tab-title-policy.ts titleSourceTexts.
+  const allUserTexts = titleSourceTexts(tabMessages, msgText);
   const allUserCount = allUserTexts.length;
   // FORK 2026-09-15 — u7-tab-naming: on a refresh, judge the shift on what was said SINCE the
   // current name was chosen. If nothing new is recorded (e.g. the count was lost), fall back to
@@ -17528,6 +18256,7 @@ async function generateTabTitle(tab: Tab, opts: { reason?: TitleReason } = {}) {
       .join("\n");
     const prompt = [
       `Give this chat tab a SHORT, SPECIFIC name (it shows in a narrow tab strip) that captures what I am working on in THIS conversation and what makes it DIFFERENT from my other tabs.`,
+      `Name the SUBJECT, never the form: no "voice note", "voice prompt", "recording", "audio" or "message" unless that is literally the topic.`,
       `Base it ONLY on MY messages below — my intent is what matters. Weight the LAST messages most: they are what I'm working on now (the newest one is marked "(MOST RECENT)").`,
       siblingTitles.length
         ? `The title MUST NOT overlap or duplicate these existing tab names: ${siblingTitles.join("; ")}. Make it clearly distinct — name what is unique here; do not reuse their words or settle for a generic shared theme.`
@@ -19853,6 +20582,8 @@ async function send(text: string, reuseClientMsgId?: string, resendOf?: string, 
     // the latest row, exactly like the re-arming gesture the latch was built around.
     if (fromComposer) {
       chatFollow = nextFollowState({ follow: chatFollow }, { type: "owner-send" }).follow;
+      viewParkedByOwner = false;
+      voiceHold = null;
       // FORK 2026-10-02 — and a remembered row still being looked for is no longer wanted.
       releaseViewport();
       scheduleViewportPersist();
@@ -21864,6 +22595,12 @@ function renderUserBubbleWithPromptToggle(
     if (/^🌿\s*Fractal\b/u.test(label)) {
       return "";
     }
+    // FORK 2026-11-28 — an amygdala message that came in as a prompt (the fact check's wake) is an amygdala bubble:
+    // the same row as Jev's own bubbles (one line, the judge's chip, a caret), opening to what the model was told.
+    if (/^🧠\s*Amygdala\b/u.test(label)) {
+      const uid = msg._uid ?? `i${idx}`;
+      return amyUi.wakeHtml({ body, idx, key: uid });
+    }
     // A Tinker tab name is its cookie phrase, which already opens with an emoji ("📿 Loop"):
     // prefixing 🤖 there would read as two icons, so the robot is only added when there is none.
     const badge = /^\p{Extended_Pictographic}/u.test(label) ? label : `🤖 ${label}`;
@@ -23512,6 +24249,15 @@ const LONGJOB_HIDDEN_POLL_EVERY = 4;
 let longjobCensus: { jobs: LongjobJob[]; fetchedAt: number } = { jobs: [], fetchedAt: 0 };
 /** The background tasks of each open tab's session, keyed by the tab's session key. */
 const backgroundCensus = new Map<string, { jobs: LongjobJob[]; fetchedAt: number }>();
+/**
+ * FORK 2026-11-25 (a chat shows everything it set running, with no call by the agent) —
+ * every chat's child runs (subagents and fan-out units a chat launched, directly or through its own
+ * subagents), from the gateway's `fork.subagents.children`, each naming its human chat in `session`.
+ * Drawn with the long jobs, so no agent has to start a watch row by hand.
+ */
+let childCensus: { jobs: LongjobJob[]; fetchedAt: number } = { jobs: [], fetchedAt: 0 };
+const CHILD_RUNS_METHOD = "fork.subagents.children";
+let childPollFailing = false;
 let longjobPollFailing = false;
 let longjobPollCount = 0;
 let longjobPollInFlight = false;
@@ -23524,6 +24270,7 @@ function jobRowDeps(): LongjobRowDeps {
     dotColor: (model, provider) => resolveEegGlowColor({ model, provider }),
     phaseMs: thinkingDotsPhase(),
     trailOpen: (id) => jobTrailUi.isOpen(id),
+    childTrailOpen: (id) => childTrailUi.isOpen(id),
   };
 }
 
@@ -23536,7 +24283,7 @@ function viewedJobs(jobs: readonly LongjobJob[]): LongjobJob[] {
 }
 
 function longjobLayersNow(): IndicatorLayer[] {
-  const jobs = viewedJobs(longjobCensus.jobs);
+  const jobs = viewedJobs([...longjobCensus.jobs, ...childCensus.jobs]);
   return jobs.length === 0 ? [] : longjobLayers(jobs, Date.now(), jobRowDeps());
 }
 
@@ -23556,7 +24303,7 @@ function backgroundLayersNow(): IndicatorLayer[] {
 
 /** Every job list the census holds, for run-state.ts sessionJobActivity. */
 function jobCensusSlices(): JobCensusSlice[] {
-  return [longjobCensus, ...backgroundCensus.values()];
+  return [longjobCensus, childCensus, ...backgroundCensus.values()];
 }
 
 /**
@@ -23604,6 +24351,38 @@ async function fetchBackgroundTasks(session: string): Promise<LongjobJob[] | nul
       console.error("[longjob-rows] background task list failed", err);
     }
     backgroundPollFailing = true;
+    return null;
+  }
+}
+
+/**
+ * Every chat's child runs. [] when the gateway has no such method (one from before 2026-11-25): no rows.
+ * null when the call failed, read as "unknown", never as "finished".
+ */
+async function fetchChildRuns(): Promise<LongjobJob[] | null> {
+  try {
+    const res = await req<{ jobs?: unknown }>(
+      CHILD_RUNS_METHOD,
+      {},
+      { timeoutMs: BACKGROUND_TASKS_TIMEOUT_MS },
+    );
+    childPollFailing = false;
+    return Array.isArray(res?.jobs) ? (res.jobs as LongjobJob[]) : [];
+  } catch (err) {
+    const text =
+      typeof err === "string"
+        ? err
+        : err && typeof err === "object" && "message" in err
+          ? String((err as { message: unknown }).message)
+          : "";
+    if (UNKNOWN_METHOD_RE.test(text)) {
+      childPollFailing = false;
+      return [];
+    }
+    if (!childPollFailing) {
+      console.error("[longjob-rows] child run list failed", err);
+    }
+    childPollFailing = true;
     return null;
   }
 }
@@ -23692,11 +24471,25 @@ async function pollLongjobs(force = false): Promise<void> {
   ) {
     return;
   }
+  // 2026-11-29 (battery D2): in the app every open tab is asked only on every 5th tick (20 s) or a
+  // forced poll. The ticks between ask for the viewed chat alone, and only while something runs
+  // there. Other tabs' rows stay inside run-state's 45 s freshness bound.
+  const allTabs = force || appPollTickDue(isJarvisApp(window), false, longjobPollCount);
+  if (
+    !allTabs &&
+    !viewedSessionBusy() &&
+    longjobLayersNow().length === 0 &&
+    backgroundLayersNow().length === 0
+  ) {
+    return;
+  }
   longjobPollInFlight = true;
   try {
-    const keys = openTabSessionKeys();
-    const [jobs, ...background] = await Promise.all([
+    const open = openTabSessionKeys();
+    const keys = allTabs ? open : open.filter((k) => k === sessionKey);
+    const [jobs, children, ...background] = await Promise.all([
       fetchLongjobCensus(),
+      fetchChildRuns(),
       ...keys.map((k) => fetchBackgroundTasks(k)),
     ]);
     const at = Date.now();
@@ -23706,6 +24499,9 @@ async function pollLongjobs(force = false): Promise<void> {
     if (jobs !== null) {
       longjobCensus = { jobs, fetchedAt: at };
     }
+    if (children !== null) {
+      childCensus = { jobs: children, fetchedAt: at };
+    }
     keys.forEach((k, i) => {
       const list = background[i];
       if (list !== null && list !== undefined) {
@@ -23713,7 +24509,7 @@ async function pollLongjobs(force = false): Promise<void> {
       }
     });
     for (const k of [...backgroundCensus.keys()]) {
-      if (!keys.includes(k)) {
+      if (!open.includes(k)) {
         backgroundCensus.delete(k); // its tab closed
       }
     }
@@ -23828,7 +24624,7 @@ function tickUsageResets(): void {
     // FORK 2026-11-14: a Claude hover with a reserve account carries a second `reset:` row.
     const reserveIso = el.dataset.resetAtReserve;
     const next = reserveIso
-      ? refreshTooltipResets(hint, [iso, reserveIso], now)
+      ? refreshTooltipResets(hint, [iso, ...reserveIso.split(",")], now)
       : refreshTooltipReset(hint, iso, now);
     if (next !== hint) {
       el.dataset.hint = next;
@@ -23880,16 +24676,22 @@ function renderUsageBarsOnly(usage: ModelUsageInfo | null): string {
   // tick below can re-stamp the hover's countdown without a panel repaint.
   const resetAttr = usage.resetIso ? ` data-reset-at="${esc(usage.resetIso)}"` : "";
   const r = usage.reserve;
-  const reserveResetAttr = r?.resetIso ? ` data-reset-at-reserve="${esc(r.resetIso)}"` : "";
+  // One instant per `reset:` row below the live one; an account with no reset has no such row.
+  const reserveIsos = r?.resetIsos.filter(Boolean).join(",");
+  const reserveResetAttr = reserveIsos ? ` data-reset-at-reserve="${esc(reserveIsos)}"` : "";
   let h = '<span class="usage-bars-col">';
   h += `<span class="usage-bars-wrap" data-hint="${esc(usage.tooltip)}"${resetAttr}${reserveResetAttr}>`;
   if (r) {
-    // FORK 2026-11-14 (the architect): with a second Claude subscription, each bar splits in two halves:
-    // the account in use on top, the one in reserve below, a lighter shade of the same colour.
-    const fill = (w: number, color: string, cls = "") =>
-      `<span class="usage-bar-fill${cls}" style="width:${w}%;background:${color}"></span>`;
-    h += `<span class="usage-bar usage-bar-split">${fill(topW, topColor)}${fill(Math.min(r.topPct, 100), topColor, " usage-bar-reserve")}</span>`;
-    h += `<span class="usage-bar usage-bar-split">${fill(bottomW, bottomColor)}${fill(Math.min(r.bottomPct, 100), bottomColor, " usage-bar-reserve")}</span>`;
+    // FORK 2026-12-02 (the architect): one line per Claude subscription, the account in use first and the
+    // ones in reserve below it, lighter. Each line keeps both windows: 5 h on top, week below.
+    const line = (top: number, bottom: number, cls = "") =>
+      `<span class="usage-bar usage-bar-split${cls}">` +
+      `<span class="usage-bar-fill" style="width:${top}%;background:${topColor}"></span>` +
+      `<span class="usage-bar-fill" style="width:${bottom}%;background:${bottomColor}"></span></span>`;
+    h += line(topW, bottomW);
+    for (const l of r.lines) {
+      h += line(Math.min(l.topPct, 100), Math.min(l.bottomPct, 100), " usage-bar-reserve");
+    }
   } else {
     h += `<span class="usage-bar"><span class="usage-bar-fill" style="width:${topW}%;background:${topColor}"></span></span>`;
     h += `<span class="usage-bar"><span class="usage-bar-fill" style="width:${bottomW}%;background:${bottomColor}"></span></span>`;
@@ -24343,11 +25145,11 @@ function updateChat(skipScroll = false): ChatPositioning | null {
     amygdalaAfterRun: (userMsg, nextUserMsg, placed) => {
       const start = view.indexOf(userMsg);
       const end = nextUserMsg == null ? view.length : view.indexOf(nextUserMsg);
-      const safeguard =
-        start >= 0 &&
-        end > start &&
-        view.slice(start + 1, end).some((m) => providerSafeguardOutcome(m) !== null);
-      return amyUi.afterRun(userMsg, nextUserMsg, safeguard, placed);
+      const run = start >= 0 && end > start ? view.slice(start + 1, end) : null;
+      const safeguard = run !== null && run.some((m) => providerSafeguardOutcome(m) !== null);
+      // FORK 2026-11-24: a hook's Allow row the reply never asked for draws grey; a run not found draws as before.
+      const replyAsked = run === null ? undefined : replyNamesAllow(run);
+      return amyUi.afterRun(userMsg, nextUserMsg, safeguard, placed, replyAsked);
     },
     amygdalaStopBubbles: (userMsg, nextUserMsg) => amyUi.stopBubbles(userMsg, nextUserMsg),
     rowStartedAt: (m) => (m as { _bubbleStartedAt?: number })._bubbleStartedAt ?? rowTime(m),
@@ -24390,7 +25192,24 @@ function updateChat(skipScroll = false): ChatPositioning | null {
   // <details>, its running iframe and its bound listeners. The pane's HTML is exactly what the
   // assignment produced (chat-render.test.ts proves it frame by frame). `fresh` = the nodes this
   // pass created: the only ones the per-node listeners below still need.
+  // FORK 2026-11-28: a repaint of the live reply replaces a guard-change box the owner is typing in; give it its
+  // focus and caret back (its text comes back from the draft).
+  const guardFocus =
+    document.activeElement instanceof HTMLInputElement &&
+    document.activeElement.classList.contains("amy-guard-input")
+      ? {
+          key: document.activeElement.getAttribute("data-amy-guard-key") ?? "",
+          at: document.activeElement.selectionStart ?? 0,
+        }
+      : null;
   const fresh = renderChatInto(el, units, CHAT_UNIT_RENDER);
+  if (guardFocus && !(document.activeElement instanceof HTMLInputElement)) {
+    const box = [...el.querySelectorAll<HTMLInputElement>("input.amy-guard-input")].find(
+      (b) => b.getAttribute("data-amy-guard-key") === guardFocus.key,
+    );
+    box?.focus();
+    box?.setSelectionRange(guardFocus.at, guardFocus.at);
+  }
   // FORK 2026-10-13 (the architect): pinned answer docked above the chat; swaps on tab change.
   wirePinDock(el, () => sessionKey);
   syncPinDock();
@@ -24530,7 +25349,9 @@ function updateChat(skipScroll = false): ChatPositioning | null {
         const parentMsg = fileLink.closest(".msg") ?? fileLink.parentElement!;
         parentMsg.insertAdjacentElement("afterend", viewer);
         const fileApiBase = import.meta.env.DEV ? "/tinker-api" : "/tinker/api";
-        fetch(`${fileApiBase}/file-read?path=${encodeURIComponent(fp)}`)
+        fetch(`${fileApiBase}/file-read?path=${encodeURIComponent(fp)}`, {
+          headers: houseHeaders(),
+        })
           .then((r) => r.json())
           .then((data: unknown) => {
             if (data.error) {
@@ -24616,12 +25437,16 @@ function updateChat(skipScroll = false): ChatPositioning | null {
   // FORK 2026-10-02 — placed AFTER every mutation of this paint: the level-3 mount and the timing
   // graft above both change heights, and a pin taken before them left a followed view short of the
   // last line on any paint with no rAF re-pin behind it (skipScroll).
+  // FORK 2026-12-01: a repaint replaces the nodes of a changed row; the voice's highlight goes back on first,
+  // so the positioning below can hold the element being read.
+  reapplyVoiceMarks();
   let positioned: ChatPositioning;
   if (settlePendingViewport(el)) {
     positioned = "remembered";
   } else if (wasAtBottom) {
-    setChatScrollTop(el, el.scrollHeight);
-    positioned = "pinned";
+    positioned = pinChatBottom(el) ? "pinned" : "anchored";
+  } else if (restoreVoiceHold(el)) {
+    positioned = "anchored";
   } else if (restoreViewportAnchor(el, readingAnchor)) {
     positioned = "anchored";
   } else {
@@ -24770,7 +25595,7 @@ function adoptTabSeen(raw: string | undefined): void {
     tabSeen = map;
   }
 }
-uiEventStream?.addEventListener("tab-seen", (ev) => {
+onUiEvent("tab-seen", (ev) => {
   adoptTabSeen((ev as MessageEvent<string>).data);
 });
 
@@ -25633,8 +26458,13 @@ function attachPollAllowed(): boolean {
 
 function startAttachPolling(): void {
   if (!attachPollTimer) {
+    // 2026-11-29 (battery D2): in the app, with nothing attached and no turn running in the viewed
+    // chat, ask on every 5th tick (25 s). A tab switch, the page showing and focus still ask at once.
+    let ticks = 0;
     attachPollTimer = setInterval(() => {
-      if (attachPollAllowed()) {
+      ticks++;
+      const busy = attachRows.length > 0 || viewedSessionBusy();
+      if (attachPollAllowed() && appPollTickDue(isJarvisApp(window), busy, ticks)) {
         void refreshAttachments("poll");
       }
     }, ATTACH_POLL_MS);
@@ -25712,8 +26542,11 @@ function applyTabSwitch(tab: Tab) {
 
   if (tab.sessionKey) {
     sessionKey = tab.sessionKey;
+    nudgeVoice(); // 2026-11-21: a line waiting for this chat speaks now
+    notePhoneAwayTab(); // 2026-12-01: the phone watches the chat it shows
     // FORK: Restore per-tab state atomically — no async, no clearing
     loadTabState(tab.id);
+    voiceReader?.tabChanged(); // 2026-12-01: a selection being read belongs to its own chat
     updateSelect();
     const tmCanvas = $("treemap-canvas");
     if (tmCanvas) {
@@ -25939,7 +26772,7 @@ async function resyncTabsFromFile(): Promise<void> {
       const prev = byId.get(rec.id);
       const tab = prev ? Object.assign(prev, rec) : { ...rec };
       tab.titleGenerating = prev?.titleGenerating ?? false;
-      if (tab.id === "tab-main") tab.title = "🏠 Main";
+      if (tab.id === "tab-main") tab.title = mainTabTitle;
       return tab;
     });
     // The viewed tab closed elsewhere: go to Main while the old list still has both ends.
@@ -26572,10 +27405,10 @@ const AA_INTELLIGENCE_INDEX: Record<string, number> = {
   //
   // Entries marked "frozen" are genuinely ABSENT from AA (verified, not assumed),
   // which is why they keep their last measured value.
-  "claude-code/claude-opus-5-5": 59.106, // AA #1 2026-09-23; Max 20x seat (Claude Code 2.1.280; control claude-opus-9-9 unrecognized_model)
-  "claude-code/claude-haiku-5-5": 36.4845, // AA #~16 2026-10-08; Max 20x seat (Claude Code 2.1.292; control claude-haiku-9-9 refused). $0.10/$0.50 list (anthropic.com pricing, prompts up to 100k).
-  "claude-code/claude-sonnet-5-5": 54.5413, // AA #2 2026-09-29; Max 20x seat (Claude Code 2.1.284; control claude-sonnet-9-9 unrecognized_model). $2/$10 list, same sticker as Sonnet 5.
-  "claude-code/claude-fable-5-2": 64.5636, // AA #1 2026-11-10; Max 20x seat (Claude Code 2.1.314; control claude-fable-9-9 unrecognized_model). $8/$40 list.
+  "claude-code/claude-opus-5-5": 59.125, // AA #1 2026-09-23; Max 20x seat (Claude Code 2.1.280; control claude-opus-9-9 unrecognized_model)
+  "claude-code/claude-haiku-5-5": 36.535, // AA #~16 2026-10-08; Max 20x seat (Claude Code 2.1.292; control claude-haiku-9-9 refused). $0.10/$0.50 list (anthropic.com pricing, prompts up to 100k).
+  "claude-code/claude-sonnet-5-5": 54.7282, // AA #2 2026-09-29; Max 20x seat (Claude Code 2.1.284; control claude-sonnet-9-9 unrecognized_model). $2/$10 list, same sticker as Sonnet 5.
+  "claude-code/claude-fable-5-2": 64.7656, // AA #1 2026-11-10; Max 20x seat (Claude Code 2.1.314; control claude-fable-9-9 unrecognized_model). $8/$40 list.
   "claude-code/claude-fable-5-1": 50.0216, // Max 20x subscription route (verified on Claude Code 2.1.258)
   "claude-code/claude-fable-5": 49.6258, // Max 20x seat, probed 2026-10-13 on Claude Code 2.1.296 (control claude-fable-9-9 refused); AA base row, effort max in aa-effort-index
   "claude-code/claude-opus-5": 50.7771,
@@ -26605,13 +27438,13 @@ const AA_INTELLIGENCE_INDEX: Record<string, number> = {
   "openai-codex/gpt-6.1-sol": 54.6087,
   "openai/gpt-6.1-sol": 54.6087,
   // FORK 2026-10-27: GPT-6.1 Terra shipped 2026-10-26 (AA 48.1062, $1/$5). Seat probe OK, control 400s.
-  "openai-codex/gpt-6.1-terra": 51.3265,
-  "openai/gpt-6.1-terra": 51.3265,
+  "openai-codex/gpt-6.1-terra": 51.3908,
+  "openai/gpt-6.1-terra": 51.3908,
   // FORK 2026-11-18: GPT-6.2 Astra (AA max 62.1388, $8/$40) and GPT-6.2 Sol (AA max 57.2576,
   // $2/$10). The 08:44 run listed both as unroutable while the ChatGPT sign-in was dead; the seat
   // serves both since 15:31 (probe OK, -9-9 controls 400).
-  "openai-codex/gpt-6.2-astra": 62.1388,
-  "openai/gpt-6.2-astra": 62.1388,
+  "openai-codex/gpt-6.2-astra": 62.1893,
+  "openai/gpt-6.2-astra": 62.1893,
   "openai-codex/gpt-6.2-sol": 57.2576,
   "openai/gpt-6.2-sol": 57.2576,
   // FORK 2026-10-02: Gemini 4 Argon, announced
@@ -26619,24 +27452,24 @@ const AA_INTELLIGENCE_INDEX: Record<string, number> = {
   // Google gives it only to its Fairwind cyber-defence testers; no public model id yet.
   // Plotted from this table as a catalog dot, never added to the picker. Price in
   // rel-cost-table.ts ($2/$10 intro, $4/$20 after).
-  "google/gemini-4-argon": 50.4122,
+  "google/gemini-4-argon": 50.5132,
   // FORK 2026-11-11: Gemini 4 Carbon, AA 60.0257 (high; low 54.2206, medium 58.2588). Google's model list carries it
   // now; its key is out of prepaid credit (402), OpenRouter sells it at the same $2/$10. Price in rel-cost-table.ts.
-  "google/gemini-4-carbon": 60.0257,
+  "google/gemini-4-carbon": 60.1267,
   // 2026-11-13: Gemini 4 Hydrogen, AA 53.9192 (untagged headline; tagged low 26.89, medium 41.23, high 50.79).
   // Google serves it directly on our key, like Carbon and Argon.
-  "google/gemini-4-hydrogen": 53.9192,
+  "google/gemini-4-hydrogen": 54.0707,
   // 2026-11-19: Gemini 4 Neon, AA 61.3982 (xhigh, its best tag; AA gives it no untagged row; high 59.6189, medium 54.8623,
   // low 44.0832). Google serves it directly on our key, like Carbon, Argon and Hydrogen. Price in rel-cost-table.ts.
-  "google/gemini-4-neon": 61.3982,
+  "google/gemini-4-neon": 61.5498,
   "openai-codex/gpt-6-sol": 47.6305,
   "openai/gpt-6-sol": 47.6305,
   "openai-codex/gpt-6-luna": 27.8552,
   "openai/gpt-6-luna": 27.8552,
   "openai/gpt-5.6-sol": 46.9727,
   "openai-codex/gpt-5.6-sol": 46.9727,
-  "xai/grok-4.7": 35.485, // SuperGrok seat 2026-09-22; proxy catalog grok-4.7, control grok-4.7-9-9 404s
-  "openrouter/xiaomi/mimo-v2.6-pro": 29.8898, // panel model added 2026-09-22 ($0.435/$0.87 OR, Xiaomi seat, ctx 1.05M)
+  "xai/grok-4.7": 35.3663, // SuperGrok seat 2026-09-22; proxy catalog grok-4.7, control grok-4.7-9-9 404s
+  "openrouter/xiaomi/mimo-v2.6-pro": 29.9403, // panel model added 2026-09-22 ($0.435/$0.87 OR, Xiaomi seat, ctx 1.05M)
   "xai/grok-4.6": 44.3113,
   "openrouter/meta/muse-spark-1.3": 48.0923, // panel model added 2026-09-03 ($1.25/$4.25 OR, ctx 1M; 18+ attestation still gates live completions)
   "google/gemini-3.8-flash": 30.8468, // panel model added 2026-09-03 — native google, $0.75/$3.75 promo through 2026-12-31
@@ -26656,12 +27489,12 @@ const AA_INTELLIGENCE_INDEX: Record<string, number> = {
   "openai/gpt-5.6-luna": 37.3244,
   "google/gemini-3.5-flash": 33.6326,
   "google/gemini-3.6-flash": 33.9786,
-  "claude-code/claude-sonnet-4-6": 30.0576,
+  "claude-code/claude-sonnet-4-6": 24.6869,
   "github-copilot/claude-sonnet-4.6": 30.0576,
   // FORK 2026-09-09: Claude Code 2.1.265 now SERVES claude-opus-4-6 on the Max seat.
   // Probe (API key unset): weekly-limit, same as known-good claude-opus-5. Control
   // claude-opus-9-9 is unrecognized_model. Subscription route, not OpenRouter.
-  "claude-code/claude-opus-4-6": 31.9457,
+  "claude-code/claude-opus-4-6": 26.3534,
   "google/gemini-3.1-pro-preview": 29.7186,
   "github-copilot/gemini-3.1-pro-preview": 29.7186,
   "openai/gpt-5.3-codex": 32.5028,
@@ -26715,33 +27548,34 @@ const AA_INTELLIGENCE_INDEX: Record<string, number> = {
   //    configured OpenRouter key; every one has a verified cost row in
   //    EEG_COST_TABLE, so none of them plots at a made-up price.
   "openrouter/moonshotai/kimi-k3": 43.5938,
-  "openrouter/moonshotai/kimi-k3.1-pro": 46.4526, // AA 2026-10-24; OpenRouter $2.00/$10.00 (Moonshot AI first-party mxfp4, the only standard seat), ctx 1M (route retired for us, label only)
+  "openrouter/moonshotai/kimi-k3.1-pro": 46.5536, // AA 2026-10-24; OpenRouter $2.00/$10.00 (Moonshot AI first-party mxfp4, the only standard seat), ctx 1M (route retired for us, label only)
   "openrouter/qwen/qwen3.8-max-0902": 45.4152, // AA split 0902 off the 0803 snapshot 2026-09-16 (was 40.3049, now a real +5.13)
   "openrouter/qwen/qwen3.8-2.4t-a95b": 39.9462,
   "openrouter/meta/muse-wonder": 43.5748, // AA 2026-10-13; OpenRouter $4/$20, ctx 1M (route retired for us, label only)
-  "openrouter/inclusionai/ling-3.1-flash": 29.5701, // AA 2026-11-14 (1019 snapshot; was 41.0907 on the 1001 snapshot); OpenRouter $0.075/$0.225 (Novita), ctx 262k (route retired for us, label only)
+  "openrouter/inclusionai/ling-3.1-flash": 29.6547, // AA 2026-11-14 (1019 snapshot; was 41.0907 on the 1001 snapshot); OpenRouter $0.075/$0.225 (Novita), ctx 262k (route retired for us, label only)
   "openrouter/openai/gpt-5.4": 38.9756, // AA 2026-10-22; OpenRouter $2.50/$15, ctx 1.05M (route retired for us, label only)
   "openrouter/meta/muse-spark-1.2": 39.5759,
   // FORK 2026-11-11: Muse Ember (AA 36.0213, OpenRouter $0.10/$0.50, ctx 1M) and Motif 3 (AA 33.5666, first seller
   // OpenRouter $0.30/$1.20, ctx 262k). OpenRouter balance is negative: billing label only, nothing routes to them.
   "openrouter/meta/muse-ember": 36.0213,
+  "openrouter/amazon/ergo-1.0": 38.0206, // AA 2026-12-02 (first scored); OpenRouter $1.00/$3.00 Amazon first-party, open weights (Amazon-FMR/Ergo, 1.1T total / 55B active), ctx 1M
   "openrouter/motif-technologies/motif-3": 33.5666,
   "openrouter/meta/muse-spark-open": 24.8816, // AA 2026-10-16; OpenRouter $1.25/$4.25, ctx 1M, listed 2026-10-15 (route retired for us, label only)
   "google/gemini-3.7-flash": 39.6178, // panel model — native google provider
   "openrouter/meta/muse-spark-1.1": 33.7298,
   "openrouter/deepseek/deepseek-v4-pro": 23.0633, // undated slug
   "openrouter/deepseek/deepseek-v4-pro-0813": 35.9968, // dated alias (panel model)
-  "deepinfra/deepseek-ai/DeepSeek-V4.1-Flash-1017": 32.5896, // AA 2026-10-20 (10-17 snapshot, replaces the carried 39.4562 row); DeepInfra API $0.20/$0.60, ctx 1M
+  "deepinfra/deepseek-ai/DeepSeek-V4.1-Flash-1017": 32.4042, // AA 2026-10-20 (10-17 snapshot, replaces the carried 39.4562 row); DeepInfra API $0.20/$0.60, ctx 1M
   "openrouter/deepseek/deepseek-v4.1-flash": 39.4562, // panel model added 2026-09-11 ($0.30/$1.20 OR list, DeepInfra $0.20/$0.60, ctx 1M)
-  "openrouter/z-ai/glm-5.3": 31.6534,
-  "openrouter/z-ai/glm-5.3-flash": 27.8039, // added 2026-08-27 ($0.075/$0.250 OR, ctx 1.31M)
+  "openrouter/z-ai/glm-5.3": 31.5524,
+  "openrouter/z-ai/glm-5.3-flash": 27.743, // added 2026-08-27 ($0.075/$0.250 OR, ctx 1.31M)
   "openrouter/z-ai/glm-5.2": 33.7055, // AA re-scored 2026-09-13 (was 38.6393)
   "openrouter/qwen/qwen3.8-27b": 20.1069,
   "openrouter/deepseek/deepseek-v4-flash": 34.3305, // undated slug
   "openrouter/deepseek/deepseek-v4-flash-0731": 34.3305, // dated alias (panel model)
   "openrouter/deepseek/deepseek-v4-flash-vision-exp": 34.8391, // panel model added 2026-08-25 ($0.44/$1.32/M list, ctx 1M)
   "openrouter/qwen/qwen3.7-max": 29.4572,
-  "openrouter/minimax/minimax-m3": 18.8789,
+  "openrouter/minimax/minimax-m3": 19.0484,
   "openrouter/minimax/minimax-m3.1-flash": 29.0595, // AA 2026-10-23; OpenRouter $0.10/$0.50 (InferenceNet fp4 cheapest; Parasail/Together/MiniMax $0.15/$0.60), ctx 1M (route retired for us, label only)
   "openrouter/moonshotai/kimi-k2.6": 26.9792, // AA re-scored 2026-09-15 (was 31.3197)
   // FORK 2026-09-02 (the architect): `openrouter/openai/gpt-5.3-codex` removed — a GPT reached
@@ -26753,10 +27587,10 @@ const AA_INTELLIGENCE_INDEX: Record<string, number> = {
   // mimo-v2.6-pro is on the picker (see above); keep the 2.5-pro chart id as the predecessor.
   "openrouter/thinkingmachines/inkling": 12.4782,
   "openrouter/tencent/hy3": 25.2973,
-  "openrouter/tencent/hy4": 34.5552, // AA 2026-11-05 (new, tencent-hy4); OpenRouter $0.417/$1.2505, listed 2026-11-04
+  "openrouter/tencent/hy4": 34.5714, // AA 2026-11-05 (new, tencent-hy4); OpenRouter $0.417/$1.2505, listed 2026-11-04
   "openrouter/nex-agi/nex-n2-pro": 28.1991,
   "openrouter/upstage/solar-pro4": 14.1589, // AA rescored 26.56 -> 14.16, 2026-11-12 (was 28.15 -> 26.56, 2026-10-17)
-  "openrouter/reflection/beam-1.0-501b-a23b": 30.3334, // AA 2026-10-17 (new); OpenRouter $1.00/$3.00, ctx 1M, listed 2026-10-16 (route retired for us, label only)
+  "openrouter/reflection/beam-1.0-501b-a23b": 17.663, // AA 2026-10-17 (new); OpenRouter $1.00/$3.00, ctx 1M, listed 2026-10-16 (route retired for us, label only)
   "openrouter/thinkingmachines/inkling-small": 12.9102, // AA rescored 27.78 -> 25.66, 2026-10-16
   "openrouter/qwen/qwen3.6-max-preview": 28.3749, // panel model added 2026-08-22
   "openrouter/z-ai/glm-5.1": 26.0586,
@@ -26788,6 +27622,10 @@ const AA_INTELLIGENCE_INDEX: Record<string, number> = {
   // modelIsHiddenFromModelsPanel (hidden from the MODELS panel, still plotted on the chart as
   // the procurement argument), which is a different decision about a different vendor
   // relationship and was not what the architect asked to change.
+  // 2026-11-26: DeepInfra listings for the final Hy4 (11-21) and both Inkling 2 models (11-13, 11-24).
+  "deepinfra/tencent/Hy4": 34.5714,
+  "deepinfra/thinkingmachines/Inkling-2-Small": 30.6792,
+  "deepinfra/thinkingmachines/Inkling-2-Mini": 20.1315,
 };
 
 function configuredIntelligenceIndex(
@@ -26826,6 +27664,15 @@ function updateBudgetPanel() {
   // aborted mid-function and left whatever HTML was last written; an early return
   // on a missing host or a missing catalog looked identical to a healthy idle
   // panel. Failures always log; the per-paint census is gated on `__bp`.
+  // 2026-11-29 (battery D3): in the app, skip the paint while the right drawer is closed; it is
+  // painted once as it opens. What a paint does besides drawing still runs: the send path reads
+  // the pins this restores, and the panel keeps the models seen live in the meantime.
+  if (skipDrawerPanelPaint(isJarvisApp(window), document.body.classList)) {
+    loadEffortPin(sessionKey);
+    loadModelPin(sessionKey);
+    noteLiveModels(liveModelSessions(), Date.now());
+    return;
+  }
   BP_DEBUG_STATE.paintCount += 1;
   const paintStartedAt = Date.now();
   const el = $("budget-panel");
@@ -29711,12 +30558,34 @@ function paintThalamusTurn(): void {
   }
 }
 
+/**
+ * 2026-11-29 (battery D3): in the app the sessions and models panels skip their paints while the
+ * right drawer is closed (skipDrawerPanelPaint). Paint them once as it opens or starts to be dragged
+ * open: the class change lands before the frame, so the drawer slides in already up to date.
+ */
+function watchRightDrawerForPaint(): void {
+  if (!isJarvisApp(window) || typeof MutationObserver !== "function") {
+    return;
+  }
+  new MutationObserver(() => {
+    if (!rightDrawerHidden(true, document.body.classList) && takeDrawerPanelsStale()) {
+      updateSessionsPanel();
+      updateBudgetPanel();
+    }
+  }).observe(document.body, { attributes: true, attributeFilter: ["class"] });
+}
+
 function updateSessionsPanel() {
   // FORK 2026-07-29 — the tab bar's thinking sweep is driven from the SAME refresh as the
   // sessions panel's row glow, so a tab and its row can never contradict each other. Called
   // before the early return below: the tab bar is not inside #sessions-list, so it must stay
   // in sync even when that element is absent (collapsed panel).
   syncTabActivityGlow();
+  // 2026-11-29 (battery D3): in the app the closed right drawer is off screen but was rebuilt every
+  // 5 s or less. Skip it there; it is painted once as it opens (watchRightDrawerForPaint).
+  if (skipDrawerPanelPaint(isJarvisApp(window), document.body.classList)) {
+    return;
+  }
   const el = $("sessions-list");
   if (!el) {
     return;
@@ -29998,7 +30867,7 @@ function protectedSession(key: string): { isProtected: boolean; protectedLabel: 
   const isHeartbeatSession = key.endsWith(":heartbeat") || keySuffix === "heartbeat";
   return {
     isProtected: isMainSession || isHeartbeatSession,
-    protectedLabel: isMainSession ? "🏠 Main" : isHeartbeatSession ? "❤️ Heartbeat" : null,
+    protectedLabel: isMainSession ? mainTabTitle : isHeartbeatSession ? "❤️ Heartbeat" : null,
   };
 }
 
@@ -30218,7 +31087,7 @@ function scrollChat() {
       // FORK 2026-10-02 — or showing the latest row while a remembered one is looked for.
       const atBottom = chatFollow || viewportSearchActive();
       if (atBottom) {
-        setChatScrollTop(el, el.scrollHeight);
+        pinChatBottom(el);
       }
     }
   });
@@ -30272,6 +31141,190 @@ function paintRightRailFromSnapshots(): void {
   }
 }
 
+/**
+ * FORK 2026-11-28 (the owner follows the voice with his eyes): the
+ * purple line being spoken gets `voice-reading` and is scrolled to the middle of the chat. Found by its
+ * words; a line the Pi sent without text (not English) is read without a highlight. The tab may still be
+ * painting after a switch, so the search retries for two seconds.
+ */
+/** Wait (up to 60 s) until the Pi has written a line's wav: an English line is announced before it exists. */
+async function wavReady(url: string): Promise<void> {
+  const epoch = voiceEpoch(); // 2026-12-01: ⏹ while waiting ends the wait
+  for (let i = 0; i < 60 && epoch === voiceEpoch(); i++) {
+    const r = await fetch(url, { method: "HEAD", credentials: "same-origin" }).catch(() => null);
+    if (r?.ok) return;
+    await new Promise((res) => setTimeout(res, 1000));
+  }
+}
+
+let voiceReadingTry: ReturnType<typeof setTimeout> | null = null;
+/** 2026-12-01: the switch that speaks new answers while he is away is kept apart for the phone and the web. */
+function voiceAwayChoice(): string {
+  return inPhoneApp() ? "voice:away:phone" : "voice:away:web";
+}
+/** The element the voice reads now: the paragraph of a selection being read, else the highlighted spoken line. */
+function voiceTargetNow(): Element | null {
+  const block = voiceReader?.current() ?? null;
+  if (block) {
+    return block;
+  }
+  return voiceLineNow
+    ? ($("messages")?.querySelector(".jarvis-voice.voice-reading") ?? null)
+    : null;
+}
+
+/** Where an element the voice brings into view comes to rest below the pane's top (px). */
+function voiceTopMargin(el: HTMLElement): number {
+  return Math.round(Math.min(120, el.clientHeight * 0.18));
+}
+
+/** The voice stops the tab from following and parks the view where it stands, holding `target` in place. */
+function parkViewForVoice(el: HTMLElement, target: Element, byOwner: boolean): void {
+  releaseViewport();
+  chatFollow = nextFollowState({ follow: chatFollow }, { type: "user-navigate" }).follow;
+  viewParkedByOwner = byOwner;
+  voiceHold = { offset: target.getBoundingClientRect().top - el.getBoundingClientRect().top };
+  scheduleViewportPersist();
+}
+
+/**
+ * FORK 2026-12-01 (need: the voice focuses what it reads without fighting the chat's scroll). Every move the voice
+ * makes goes through the viewport model: one instant write through setChatScrollTop, never a smooth scroll (its
+ * frames were read as the owner's gestures and a pin cancelled it mid-flight), and the tab stops following first.
+ *   "line"    a waiting spoken line. Not when he parked the view himself. Following with the line on screen:
+ *             nothing moves, and pinChatBottom stops the stream before it pushes the line off the top.
+ *   "start"   he pressed play on words he selected; "jump" he pressed previous, next or play again.
+ *   "advance" the reading went on to the next paragraph by itself (voice-reader.ts asks only while he is with it).
+ * The view moves only when the element is not wholly on screen.
+ */
+function voiceFocus(target: Element, mode: "line" | "start" | "jump" | "advance"): void {
+  const el = $("messages");
+  if (!el || !el.contains(target)) {
+    return;
+  }
+  if (mode === "line" && !chatFollow && viewParkedByOwner) {
+    return; // he reads elsewhere by hand: the line is highlighted, the view stays his
+  }
+  const pane = el.getBoundingClientRect();
+  const r = target.getBoundingClientRect();
+  const whole = r.top >= pane.top + 4 && r.bottom <= pane.bottom - 4;
+  if (mode === "line" && chatFollow && whole) {
+    return;
+  }
+  if (!whole) {
+    const margin = r.height > el.clientHeight - 2 * voiceTopMargin(el) ? 8 : voiceTopMargin(el);
+    // Stop following BEFORE the write, as every jump does (scroll-follow.ts 'user-navigate').
+    chatFollow = nextFollowState({ follow: chatFollow }, { type: "user-navigate" }).follow;
+    setChatScrollTop(el, el.scrollTop + (r.top - pane.top) - margin);
+  }
+  parkViewForVoice(el, target, mode === "advance" ? viewParkedByOwner : mode !== "line");
+}
+
+/** Put the element the voice reads back where it was held. False when the voice holds nothing on this pane. */
+function restoreVoiceHold(el: HTMLElement): boolean {
+  if (!voiceHold || chatFollow) {
+    return false;
+  }
+  const target = voiceTargetNow();
+  if (!target || !el.contains(target)) {
+    return false;
+  }
+  const now = target.getBoundingClientRect().top - el.getBoundingClientRect().top;
+  setChatScrollTop(el, el.scrollTop + (now - voiceHold.offset));
+  return true;
+}
+
+/**
+ * Pin the bottom of a followed tab. FORK 2026-12-01: unless that would push the element the voice is reading above
+ * the top margin. Then the view comes to rest with it there and the tab stops following, so a streaming answer
+ * cannot carry away the line being read. True when the bottom was pinned.
+ */
+function pinChatBottom(el: HTMLElement): boolean {
+  const target = chatFollow ? voiceTargetNow() : null;
+  if (target && el.contains(target)) {
+    const top = target.getBoundingClientRect().top - el.getBoundingClientRect().top;
+    const max = Math.max(0, el.scrollHeight - el.clientHeight);
+    const margin = voiceTopMargin(el);
+    if (top >= 0 && top - (max - el.scrollTop) < margin) {
+      // Never back up for it: a line already above the margin stays where it is.
+      setChatScrollTop(el, Math.max(el.scrollTop, Math.min(max, el.scrollTop + top - margin)));
+      parkViewForVoice(el, target, false);
+      return false;
+    }
+  }
+  setChatScrollTop(el, el.scrollHeight);
+  return true;
+}
+
+/** The `.jarvis-voice` span that carries a spoken line's words, newest first. */
+function findVoiceLineSpan(text: string): HTMLElement | null {
+  const key = (t: string) =>
+    t
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}]+/gu, " ")
+      .trim()
+      .slice(0, 80);
+  const want = key(text);
+  if (!want) {
+    return null;
+  }
+  const spans = [...($("messages")?.querySelectorAll<HTMLElement>(".msg .jarvis-voice") ?? [])];
+  return (
+    spans.reverse().find((el) => {
+      const got = key(el.textContent ?? "");
+      return got.length > 10 && (got.startsWith(want) || want.startsWith(got));
+    }) ?? null
+  );
+}
+
+/** Put the highlight on the line being read (again, when a repaint replaced its node). True when it is on. */
+function applyVoiceLineMark(): boolean {
+  if (!voiceLineNow) {
+    return false;
+  }
+  const root = $("messages");
+  let span = root?.querySelector<HTMLElement>(".jarvis-voice.voice-reading") ?? null;
+  if (!span) {
+    span = findVoiceLineSpan(voiceLineNow.text);
+    span?.classList.add("voice-reading");
+  }
+  if (span && !voiceLineFocused) {
+    voiceLineFocused = true;
+    voiceFocus(span, "line");
+  }
+  return span !== null;
+}
+
+/** After a repaint: the spoken line's highlight and the paragraph of a selection being read go back on. */
+function reapplyVoiceMarks(): void {
+  applyVoiceLineMark();
+  voiceReader?.repainted();
+}
+
+function markVoiceReading(line: VoiceLine | null): void {
+  if (voiceReadingTry) clearTimeout(voiceReadingTry);
+  voiceReadingTry = null;
+  document.querySelectorAll(".jarvis-voice.voice-reading").forEach((el) => {
+    el.classList.remove("voice-reading");
+  });
+  voiceLineNow = line?.text ? line : null;
+  voiceLineFocused = false;
+  if (!voiceLineNow) {
+    if (!voiceReader?.active()) {
+      voiceHold = null; // the generic reading anchor keeps the view from here
+    }
+    return;
+  }
+  // The tab may still be painting after a switch, and a line can be announced before its answer is drawn.
+  const started = Date.now();
+  const tryMark = () => {
+    if (!applyVoiceLineMark() && Date.now() - started < 2000) {
+      voiceReadingTry = setTimeout(tryMark, 150);
+    }
+  };
+  tryMark();
+}
+
 function init() {
   if (initialized) {
     return;
@@ -30281,12 +31334,50 @@ function init() {
   // (the gateway's speaker is not where the architect is). voice-in-browser.ts.
   // FORK 2026-10-15 (the architect): through the Browser Relay plugin's local helper, the voice plays on
   // this machine's own speaker; the in-page <audio> is only the fallback without the plugin.
-  if (pageIsRemote(location.hostname)) {
+  // 2026-12-01: the phone app loads Tinker through its own relay on 127.0.0.1, which read as "the gateway's
+  // machine", so the phone never polled and stayed silent from 11-30 evening. The app always polls.
+  if (pageIsRemote(location.hostname) || inPhoneApp()) {
     startVoicePolling({
       base: "/tinker",
+      activeSession: () => sessionKey,
+      // 2026-11-28: in the phone app the phone makes the voice itself (speakOnPhone); elsewhere the line is
+      // made in this browser (speakInBrowser). The Pi's wav, which an English line may announce before it
+      // exists, is the fallback once it is there (and the only voice for a line in another language).
       play: (u, text) =>
         speakOnPhone(text) ||
-        localHelperAvailable().then((ok) => (ok ? playWithLocalHelper(u) : playAudioToEnd(u))),
+        speakInBrowser(text, () => {
+          const epoch = voiceEpoch();
+          return wavReady(u).then(() =>
+            epoch !== voiceEpoch()
+              ? undefined
+              : inPhoneApp()
+                ? playAudioToEnd(u)
+                : localHelperAvailable().then((ok) =>
+                    ok ? playWithLocalHelper(u) : playAudioToEnd(u),
+                  ),
+          );
+        }),
+      prefetch: (u, line) => {
+        prepareOnPhone(line.text || null);
+        prepareInBrowser(line.text || null);
+        if (!line.text) prefetchWav(u);
+      },
+      onLine: (line) => {
+        // 2026-12-01 (a chat froze with a highlighted line and no ⏹): the ⏹ goes up before the highlight, and a
+        // failure in the highlight never leaves one without the other.
+        voiceReader?.queueLine(line !== null);
+        try {
+          markVoiceReading(line);
+        } catch (err) {
+          console.error("[voice] the spoken line's highlight failed", err);
+        }
+      },
+      // 2026-12-01: read only while the speaker button is on. A chat's waiting lines are read at once when it
+      // opens (a 3 s wait was tried the same morning and dropped), in order, with a short breath between them.
+      enabled: () => document.getElementById("tb-voice")?.classList.contains("tb-active") ?? true,
+      away: () => getChoice(voiceAwayChoice(), "off") === "on",
+      blocked: () => voiceReader?.active() ?? false,
+      gapMs: 400,
     });
   }
   restoreProviderErrors();
@@ -30358,6 +31449,14 @@ function init() {
                (Amygdala button + section removed 2026-06-07.) -->
           <span id="tb-fractal" class="topbar-icon-btn tb-active" data-hint="Fractal reflection">🌿</span>
           <span id="tb-voice" class="topbar-icon-btn tb-active" data-hint="Voice">🔊</span>
+          <!-- FORK 2026-12-01 (the architect): reading controls, shown only while the voice reads. The purple lines of a
+               chat show ⏹ alone; a selection being read (voice-reader.ts) shows all four. -->
+          <span id="tb-voice-ctl" class="voice-ctl" hidden>
+            <span id="vc-prev" class="topbar-icon-btn" data-hint="Previous paragraph" hidden>⏮</span>
+            <span id="vc-play" class="topbar-icon-btn" data-hint="Pause" hidden>⏸</span>
+            <span id="vc-next" class="topbar-icon-btn" data-hint="Next paragraph" hidden>⏭</span>
+            <span id="vc-stop" class="topbar-icon-btn" data-hint="Stop reading">⏹</span>
+          </span>
           <span id="tb-timeline" class="topbar-icon-btn tb-active" data-hint="Timeline">📊</span>
           <!-- FORK 2026-04-27: renamed "Models" → "Side panel". The button
                expands/collapses the entire right rpanel cluster (models,
@@ -30628,6 +31727,7 @@ function init() {
       void loadSessions();
     },
   });
+  watchRightDrawerForPaint();
   // FORK 2026-10-27 — the window showing or hiding is a read of the chat in view (up to that instant),
   // and focus decides whether the title carries the unread count.
   document.addEventListener("visibilitychange", () => {
@@ -30647,6 +31747,12 @@ function init() {
   void getHiveMe().then((me) => {
     hiveMe = me;
     if (!me) return;
+    if (me.mainTitle && me.mainTitle !== mainTabTitle) {
+      mainTabTitle = me.mainTitle;
+      const main = tabs.find((t) => t.id === "tab-main");
+      if (main) main.title = mainTabTitle;
+      renderTabs();
+    }
     const usersBtn = document.querySelector<HTMLElement>('.nav-btn[data-tab="users"]');
     if (usersBtn) {
       usersBtn.style.display = "";
@@ -31490,19 +32596,57 @@ function init() {
       });
   });
 
+  // FORK 2026-12-01: select words in an answer, press ▶, and the voice reads from there (voice-reader.ts).
+  voiceReader = initVoiceReader({
+    messages: () => $("messages"),
+    stopQueue: holdVoiceQueue,
+    dropQueue: stopVoiceQueue,
+    session: () => sessionKey,
+    focus: voiceFocus,
+    released: () => {
+      voiceHold = null;
+    },
+    rowKey: (node) => {
+      const el = $("messages");
+      return el && el.contains(node) ? unitKeyOf(chatRowOf(el, node)) : null;
+    },
+    rowByKey: (key) => {
+      const el = $("messages");
+      return el ? unitElement(el, key) : null;
+    },
+  });
+  // FORK 2026-12-01: words selected in the chat are being read (or copied): the tab stops following, so text
+  // that arrives below cannot carry the selection away. A scroll back to the bottom follows again.
+  document.addEventListener("selectionchange", () => {
+    const sel = getSelection();
+    const el = $("messages");
+    if (
+      chatFollow &&
+      el &&
+      sel &&
+      !sel.isCollapsed &&
+      sel.anchorNode &&
+      el.contains(sel.anchorNode)
+    ) {
+      noteUserNavigate();
+    }
+  });
+  notePhoneAwayTab();
+
   // ─── Voice mute toggle (§5.36) ───
   const voiceBtn = $("tb-voice")!;
   const muteApi = "/tinker/api/jarvis-mute";
-  fetch(muteApi)
+  fetch(muteApi, { headers: houseHeaders() })
     .then((r) => (r.ok ? r.json() : Promise.reject()))
     .then((d: { muted: boolean }) => voiceBtn.classList.toggle("tb-active", !d.muted))
     .catch(() => {});
   voiceBtn.addEventListener("click", () => {
     const willMute = voiceBtn.classList.contains("tb-active");
     voiceBtn.classList.toggle("tb-active", !willMute);
+    if (willMute) stopVoiceQueue(); // 2026-12-01: off means quiet now, not after this line
     fetch(muteApi, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...houseHeaders() },
       body: JSON.stringify({ muted: willMute }),
     })
       .then((r) => (r.ok ? r.json() : Promise.reject()))
@@ -31766,6 +32910,9 @@ function init() {
     // (startedHere stays false); its new build arrives through the ui-build push instead.
     const checkRunning = () => {
       if (pollTimer) return;
+      // 2026-11-29 (battery D2): in the app these buttons sit in the right drawer, so ask only while
+      // it is open. A rebuild started from the button itself is followed as before.
+      if (rightDrawerHidden(isJarvisApp(window), document.body.classList)) return;
       void fetch(`/api/rebuild/${kind}`)
         .then((r) => r.json())
         .then((d: RebuildSnap) => {
@@ -34097,6 +35244,7 @@ function init() {
     template: string;
   };
   type KpiObservation = { metric_id: string; ts: number; value: number };
+  type KpiHealth = SeriesHealth & { id: string };
 
   let execKpiLastLoad = 0;
   const KPI_LABELS: Record<string, { icon: string; label: string }> = {
@@ -34206,7 +35354,12 @@ function init() {
     const tokenGroup = execTokenGroup(); // the door, not the gateway: runs beside the RPCs below
     await execAwaitGateway(); // after the loading paint, before the first RPC
     try {
-      const metricsRes = (await req("control-panel.list", {})) as { metrics: KpiMetric[] };
+      const metricsRes = (await req("control-panel.list", {})) as {
+        metrics: KpiMetric[];
+        health?: KpiHealth[];
+      };
+      // FORK 2026-11-21 — per-line health for the graph header marker (absent on older gateways).
+      const healthById = new Map((metricsRes.health ?? []).map((h) => [h.id, h]));
       const visible = (metricsRes.metrics ?? []).filter(
         (m) => (m.id.startsWith("kpi.") || m.id.startsWith("graph.")) && m.class === "SNAPSHOT",
       );
@@ -34576,6 +35729,7 @@ function init() {
         },
       };
       const presenceGroups = new Map<string, GGroup>();
+      const groupHealth = new Map<string, Array<{ label: string; health?: SeriesHealth }>>();
       for (const { metric, observations } of obsLists) {
         if (!isGraphTemplate(metric.template) || observations.length === 0) continue;
         const meta = groupMeta(metric.id);
@@ -34595,6 +35749,12 @@ function init() {
           points: observations.map((o) => ({ ts: o.ts, value: o.value })),
           ...(SERIES_STYLE[metric.id] ?? {}),
         });
+        const lines = groupHealth.get(meta.key) ?? [];
+        lines.push({ label, health: healthById.get(metric.id) });
+        groupHealth.set(meta.key, lines);
+      }
+      for (const [key, grp] of presenceGroups) {
+        grp.marker = healthMarker(groupHealth.get(key) ?? []) ?? undefined;
       }
       kpisBody.innerHTML = kpiHtml || `<div class="exec-kpi-empty">No KPIs configured yet.</div>`;
       const tokens = await tokenGroup;
@@ -39777,7 +40937,20 @@ function init() {
     );
     sub.textContent = `${valid ? "Valid" : "INVALID"} · ${models.length} model(s) · ${sections.length} section(s)${schema?.version ? ` · schema v${schema.version}` : ""}`;
 
+    // FORK 2026-11-22: volume of the spoken line, kept per device (voice-volume.ts).
+    const voicePct = getVoiceVolumePercent();
     body.innerHTML = `
+      <div class="alt-card" id="cfg-voice-card"><h3>Voice on this device</h3>
+        <label style="display:flex;align-items:center;gap:10px;font-size:11px">
+          <span style="color:var(--muted)">Volume</span>
+          <input type="range" id="cfg-voice-volume" min="0" max="100" step="1" value="${voicePct}" aria-label="Voice volume" style="flex:1;accent-color:var(--accent)">
+          <span id="cfg-voice-volume-val" style="min-width:36px;text-align:right;font-family:'SF Mono',monospace">${voicePct} %</span>
+        </label>
+        <label style="display:flex;align-items:center;gap:10px;font-size:11px;margin-top:8px" title="Off: a new answer waits until you look at its chat. On: the chat left open here speaks a new answer at once, even when you are not looking.">
+          <input type="checkbox" id="cfg-voice-away" ${getChoice(voiceAwayChoice(), "off") === "on" ? "checked" : ""} style="accent-color:var(--accent)">
+          <span>Speak new answers while I am away <span style="color:var(--muted)">(${inPhoneApp() ? "phone" : "web"})</span></span>
+        </label>
+      </div>
       <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px">
         <div class="alt-card"><h3>Status</h3>
           ${altRow("Valid", valid ? "Yes" : "No", valid ? "green" : "red")}
@@ -39842,6 +41015,20 @@ function init() {
       <div class="alt-card"><h3>Full Config</h3>
         <pre id="alt-config-raw" style="white-space:pre-wrap;word-break:break-all;font-size:10px;color:var(--muted);max-height:500px;overflow-y:auto;margin:0;line-height:1.5">${altEsc(JSON.stringify(configObj, null, 2))}</pre>
       </div>`;
+
+    const volInput = body.querySelector<HTMLInputElement>("#cfg-voice-volume");
+    const volVal = body.querySelector<HTMLElement>("#cfg-voice-volume-val");
+    volInput?.addEventListener("input", () => {
+      const p = setVoiceVolumePercent(Number(volInput.value));
+      if (volVal) volVal.textContent = `${p} %`;
+    });
+    // FORK 2026-12-01: one switch for the phone, one for the web (voiceAwayChoice). The phone's is read on
+    // the Pi too (phone-badge.mjs): with it on, a locked phone speaks the answer instead of only buzzing.
+    const awayBox = body.querySelector<HTMLInputElement>("#cfg-voice-away");
+    awayBox?.addEventListener("change", () => {
+      setChoice(voiceAwayChoice(), awayBox.checked ? "on" : "off", "off");
+      notePhoneAwayTab();
+    });
 
     // Wire section buttons
     body.querySelectorAll(".alt-config-section").forEach((btn) => {
@@ -40726,7 +41913,7 @@ function init() {
       // Fetch kit content
       const apiUrl = `/tinker/api/kit-content?path=${encodeURIComponent(filePath)}`;
       try {
-        const resp = await fetch(apiUrl);
+        const resp = await fetch(apiUrl, { headers: houseHeaders() });
         if (!resp.ok) {
           const err = (await resp.json().catch(() => ({ error: resp.statusText }))) as {
             error?: string;
@@ -40803,7 +41990,7 @@ function init() {
         try {
           const resp = await fetch("/tinker/api/save-file", {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers: { "Content-Type": "application/json", ...houseHeaders() },
             body: JSON.stringify({ path: resolvedPath, content }),
           });
           const result = (await resp.json()) as { ok?: boolean; error?: string };
@@ -41106,17 +42293,29 @@ function init() {
   // FORK 2026-09-23 — chain overlay + slave pick mode.
   // The pick click is taken in the CAPTURE phase so it never also switches tabs; any click
   // that is not on another tab cancels, as do Escape and a right-click.
-  chainOverlay = createChainOverlay({
-    chains: () => {
-      const open = new Set(tabs.map((t) => t.id));
-      return loadTabChains().filter((c) => open.has(c.master) && open.has(c.slave));
-    },
-    anchor: tabChainAnchor,
-  });
+  // 2026-11-29 (battery D11): not in the app. The app is always in phone mode, where the tab bar is
+  // hidden, and the overlay was a full-screen canvas layer plus a 500 ms layout read for nothing.
+  // Every use below is `chainOverlay?.`, so null is safe.
+  chainOverlay = isJarvisApp(window)
+    ? null
+    : createChainOverlay({
+        chains: () => {
+          const open = new Set(tabs.map((t) => t.id));
+          return loadTabChains().filter((c) => open.has(c.master) && open.has(c.slave));
+        },
+        anchor: tabChainAnchor,
+      });
   // FORK 2026-10-05 — Gantt tabs: which chain masters have a build plan. A new board shows within
   // 20 s of the master's first `gantt.py render`.
   void refreshGanttBoards();
-  setInterval(() => void refreshGanttBoards(), 20_000);
+  // 2026-11-29 (battery D2): no 20 s re-read in the app. Gantt tabs are drawn in the tab bar, which
+  // the app's phone mode hides. The read above still runs once.
+  if (!isJarvisApp(window)) {
+    setInterval(() => void refreshGanttBoards(), 20_000);
+    // FORK 2026-12-01: an agent's chain request is drawn within 5 s (the app has no tab bar: skipped).
+    void applyChainRequests();
+    setInterval(() => void applyChainRequests(), 5_000);
+  }
   // FORK 2026-10-25 — which chat Zen Mail is linked to; a change in its settings shows within a minute.
   void refreshZenLink();
   setInterval(() => void refreshZenLink(), 60_000);
@@ -41261,7 +42460,9 @@ function init() {
     const trailClose = target.closest("[data-job-trail-close]") as HTMLElement | null;
     if (trailClose) {
       e.stopPropagation();
-      jobTrailUi.close(trailClose.getAttribute("data-job-trail-close") ?? "");
+      const closeId = trailClose.getAttribute("data-job-trail-close") ?? "";
+      jobTrailUi.close(closeId);
+      childTrailUi.close(closeId);
       updateChat(true);
       return;
     }
@@ -41269,7 +42470,10 @@ function init() {
       ".thinking-run.job-run-openable[data-job-id]",
     ) as HTMLElement | null;
     if (jobRow) {
-      toggleJobTrail(jobRow.getAttribute("data-job-id") ?? "");
+      toggleJobTrail(
+        jobRow.getAttribute("data-job-id") ?? "",
+        jobRow.getAttribute("data-job-kind"),
+      );
       return;
     }
     const stop = target.closest(".thinking-stop");

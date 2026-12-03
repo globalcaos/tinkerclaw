@@ -20,6 +20,7 @@ import { createSubsystemLogger } from "../logging/subsystem.js";
 import { normalizeAgentId } from "../routing/session-key.js";
 import { resolveAgentIdFromSessionKey } from "../routing/session-key.js";
 import { defaultRuntime, type RuntimeEnv } from "../runtime.js";
+import { filterInboundText } from "../secret-keeper/api.js";
 import { applyVerboseOverride } from "../sessions/level-overrides.js";
 import { applyModelOverrideToSessionEntry } from "../sessions/model-overrides.js";
 import { resolveSendPolicy } from "../sessions/send-policy.js";
@@ -1259,6 +1260,9 @@ export async function agentCommandFromIngress(
   return await agentCommandInternal(
     {
       ...opts,
+      // Secret Keeper ingest site 3 (plan 4.6): the agent RPC, the OpenAI and OpenResponses endpoints, node events and
+      // boot. Dormant: with the switch off (or no keeper) the same string comes back and nothing is read or logged.
+      message: typeof opts.message === "string" ? filterInboundText(opts.message) : opts.message,
       senderIsOwner: opts.senderIsOwner,
       allowModelOverride: opts.allowModelOverride,
     },

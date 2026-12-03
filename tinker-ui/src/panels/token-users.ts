@@ -16,9 +16,8 @@
 //   - behind the hive door, for an admin: /tinker/door/api/usage (scripts/hive-door/usage.mjs).
 //     The admin looking is left out; every active person has a line, also at zero.
 //   - with no door (one person's own agent): /api/usage on the page's own server, when that server
-//     has it. Its report marks the owner's row `self`; next to other people's rows that line goes on
-//     the right-hand axis, because one person's whole agent can spend a hundred times what a
-//     colleague types into a shared one, and on one scale the others would lie flat.
+//     has it. Its report marks the owner's row `self`. All lines share one axis
+//     (the owner, 2026-11-20), so the sizes compare directly, even when one line is far above.
 
 import type { GGroup } from "./presence-graph.ts";
 
@@ -108,7 +107,6 @@ export function tokenUsageGroup(report: TokenReport): GGroup | null {
         id: `tokens.${r.id}`,
         label: r.status && r.status !== "active" ? `${r.name} (${r.status})` : r.name,
         points: report.days.map((day, i) => ({ ts: dayTs(day), value: totals[i] })),
-        ...(r.self && others ? { axis: "right" as const } : {}),
       };
     }),
   };

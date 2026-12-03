@@ -113,7 +113,22 @@ export interface RuleRowOut {
   file?: string;
 }
 
-/** Every hard rule that has words, once per id; `file` is the source rules.ts when it exists on this machine. */
+/**
+ * Checks code makes with no judge question and no fixed rule behind them (2026-11-20): the line their chat bubble
+ * shows, what they are, and the source file to open. Without a row here the bubble falls back to "left a note".
+ */
+export const CODE_CHECKS: Record<string, { says: string; explanation: string; file: string }> = {
+  "stale-go-ahead": {
+    says: "That go-ahead answers an old offer. Does it still stand?",
+    explanation: "A short go-ahead after the chat was quiet for half a day or more",
+    file: join("src", "families", "second-opinion.ts"),
+  },
+};
+
+/**
+ * Every hard rule that has words, once per id; `file` is the source rules.ts when it exists on this machine. The code
+ * checks follow in the same shape, so the page finds their line the way it finds a rule's.
+ */
 export function ruleRows(extensionRoot: string): RuleRowOut[] {
   const src = editablePath(join(extensionRoot, "src", "rules.ts"));
   const file = src && existsSync(src) ? src : undefined;
@@ -124,6 +139,16 @@ export function ruleRows(extensionRoot: string): RuleRowOut[] {
     if (!w || seen.has(r.rule)) continue;
     seen.add(r.rule);
     out.push({ id: r.rule, explanation: r.explanation, ...w, ...(file ? { file } : {}) });
+  }
+  for (const [id, c] of Object.entries(CODE_CHECKS)) {
+    const at = editablePath(join(extensionRoot, c.file));
+    out.push({
+      id,
+      explanation: c.explanation,
+      says: c.says,
+      ask: "Allow this step?",
+      ...(at && existsSync(at) ? { file: at } : {}),
+    });
   }
   return out;
 }
@@ -169,6 +194,7 @@ export function questionRows(
     const p = f === -1 ? -1 : FAMILY_PAPER[f]!.prompts.indexOf(id);
     return (f === -1 ? FAMILY_PAPER.length : f) * 1000 + (p === -1 ? 999 : p);
   };
+  const todayByQuestion = store.verdictCountsByQuestionSince(dayStart);
   return book
     .ids()
     .map((id) => book.get(id)!)
@@ -181,8 +207,7 @@ export function questionRows(
         id,
         name: q.name,
         version: q.version,
-        today: store.queryVerdicts({ questionId: id, sinceTs: dayStart }).filter((v) => !v.skipped)
-          .length,
+        today: todayByQuestion.get(id) ?? 0,
         right: a && a.total > 0 ? a.yes / a.total : null,
         status: q.status,
         file: editablePath(book.file(id)),

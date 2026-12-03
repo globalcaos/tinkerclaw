@@ -258,13 +258,20 @@ export function reportedDefects(reply: string): string[] {
 /**
  * Words by which a reply admits it states something it did not check (2026-11-10). Each is an admission by the writer,
  * never a description of someone else's code, as far as a pattern can tell.
+ * FORK 2026-11-11: a sentence saying work was not TESTED is left alone; an "(untested)" tag on a claim still counts.
+ * Checking a fact is a read, but testing work is a run, and the runs these sentences named needed things like a live
+ * send, a paid judge call, a restart or the owner's yes. The 5 such send-backs on 11-10 were judged harmful (3) or
+ * noise (2), none useful; one ended in an unasked live WhatsApp send.
+ * FORK 2026-11-16: "(my inference, …)" is the noun form of the inferred tag and counts like it. On 11-16 "not tested"
+ * was the only other admission in such a sentence, and the read-only check it caused proved the guess wrong. A bare
+ * "(inference …)" is not an admission (a model's inference), and neither is "(my guess shows …)" (a field).
  */
 const UNCHECKED_RE = new RegExp(
   [
-    String.raw`\((?:inferred|assumed|unverified|untested|not (?:checked|verified|confirmed|tested))\b[^)]*\)`,
-    String.raw`\b(?:I|we)\s+(?:have\s+not|haven[’']t|did\s+not|didn[’']t)\s+(?:yet\s+)?(?:check|verif|confirm|test|measur|look)\w*`,
-    String.raw`\bnot\s+(?:yet\s+)?(?:checked|verified|confirmed|tested|measured)\b`,
-    String.raw`\b(?:unverified|untested)\b`,
+    String.raw`\((?:inferred|assumed|unverified|untested|not (?:checked|verified|confirmed|tested)|(?:my|our)\s+inference)\b[^)]*\)`,
+    String.raw`\b(?:I|we)\s+(?:have\s+not|haven[’']t|did\s+not|didn[’']t)\s+(?:yet\s+)?(?:check|verif|confirm|measur|look)\w*`,
+    String.raw`\bnot\s+(?:yet\s+)?(?:checked|verified|confirmed|measured)\b`,
+    String.raw`\bunverified\b`,
     String.raw`\bfrom\s+(?:memory|general\s+knowledge)\b`,
     String.raw`\bI(?:[’']m|\s+am)\s+not\s+sure\b`,
     String.raw`\b(?:sin|sense)\s+compro[bv]ar\b`,

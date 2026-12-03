@@ -1,4 +1,7 @@
 import { resolveHeadlessRequesterSessionKey } from "../agents/headless-requester-session-key.js";
+import { subagentRuns } from "../agents/subagent-registry-memory.js";
+import { getSubagentRunsSnapshotForRead } from "../agents/subagent-registry-state.js";
+import type { SubagentRunRecord } from "../agents/subagent-registry.types.js";
 /**
  * FORK: fork.subagents.spawn -- provider-agnostic subagent-spawn RPC.
  *
@@ -37,6 +40,7 @@ import {
 import { ErrorCodes, errorShape } from "../gateway/protocol/index.js";
 import type { GatewayRequestHandlers } from "../gateway/server-methods/shared-types.js";
 import { createSubsystemLogger } from "../logging/subsystem.js";
+import { childJobsFromRuns, resolveChatSessionKey } from "./chat-attribution.js";
 
 const log = createSubsystemLogger("fork-subagents");
 
@@ -59,6 +63,43 @@ export function resolveRpcRequesterSessionKey(params: Record<string, unknown>): 
     return supplied;
   }
   return resolveHeadlessRequesterSessionKey(readStr(params, "requesterAgentId"));
+}
+
+/**
+ * FORK 2026-11-25 — every registry run (memory and disk) and a lookup of the newest run per child
+ * session key, for the chat-attribution walk (chat-attribution.ts).
+ */
+function registryRunsAndLookup(): {
+  runs: SubagentRunRecord[];
+  lookupRun: (childSessionKey: string) => SubagentRunRecord | null;
+} {
+  const runs = [...getSubagentRunsSnapshotForRead(subagentRuns).values()];
+  const byChild = new Map<string, SubagentRunRecord>();
+  for (const run of runs) {
+    const prev = byChild.get(run.childSessionKey);
+    if (!prev || run.createdAt >= prev.createdAt) {
+      byChild.set(run.childSessionKey, run);
+    }
+  }
+  return { runs, lookupRun: (key) => byChild.get(key) ?? null };
+}
+
+/**
+ * The human chat a new spawn shows under: the caller's `chatSessionKey` (the spawning chat's own key,
+ * TC_SESSION_KEY, which may itself be a subagent's) walked to the top, else the requester's chain.
+ * Exported for the test; undefined = no chat (a headless spawn nobody launched from a chat).
+ */
+export function resolveSpawnChatSessionKey(
+  params: Record<string, unknown>,
+  requesterSessionKey: string,
+  lookupRun: (
+    childSessionKey: string,
+  ) => { requesterSessionKey: string; chatSessionKey?: string } | null,
+): string | undefined {
+  return (
+    resolveChatSessionKey(readStr(params, "chatSessionKey"), lookupRun) ??
+    resolveChatSessionKey(requesterSessionKey, lookupRun)
+  );
 }
 
 function readNum(params: Record<string, unknown>, key: string): number | undefined {
@@ -170,6 +211,7 @@ export const forkSubagentsHandlers: GatewayRequestHandlers = {
       return;
     }
 
+    const requesterSessionKey = resolveRpcRequesterSessionKey(p);
     const ctx: SpawnSubagentContext = {
       // FORK 2026-08-04. The old comment here said "Parent session defaults to
       // main if not provided ... they all supply the requester". The second half
@@ -191,7 +233,14 @@ export const forkSubagentsHandlers: GatewayRequestHandlers = {
       // cannot be silently bypassed.
       //
       // An explicitly supplied key always wins untouched.
-      agentSessionKey: resolveRpcRequesterSessionKey(p),
+      agentSessionKey: requesterSessionKey,
+      // FORK 2026-11-25: the chat that shows this run as a row. Display only: the result is still
+      // announced to the requester above, so a headless spawn stays silent in the human tab.
+      chatSessionKey: resolveSpawnChatSessionKey(
+        p,
+        requesterSessionKey,
+        registryRunsAndLookup().lookupRun,
+      ),
       requesterAgentIdOverride: readStr(p, "requesterAgentId"),
       workspaceDir: readStr(p, "workspaceDir"),
     };
@@ -244,5 +293,25 @@ export const forkSubagentsHandlers: GatewayRequestHandlers = {
       log.error(`fork.subagents.spawn threw: ${msg}`);
       respond(false, undefined, errorShape(ErrorCodes.UNAVAILABLE, msg));
     }
+  },
+
+  // FORK 2026-11-25 — every child run a human chat set running, as rows for the Tinker page's job census
+  // (kind "child", `session` = the chat). Running ones, and those that ended in the last 90 s as done or
+  // failed. Read-only.
+  "fork.subagents.children": ({ respond }) => {
+    const { runs, lookupRun } = registryRunsAndLookup();
+    respond(true, { jobs: childJobsFromRuns(runs, Date.now(), lookupRun) });
+  },
+
+  // FORK 2026-11-25 — the human chat at the top of a session's subagent chain (null when none). longjob
+  // asks it at launch so a job a subagent starts is drawn in the human chat. Read-only.
+  "fork.subagents.resolveChat": ({ params, respond }) => {
+    const sessionKey = readStr(params ?? {}, "sessionKey");
+    if (!sessionKey) {
+      respond(false, undefined, errorShape(ErrorCodes.INVALID_REQUEST, "sessionKey is required"));
+      return;
+    }
+    const { lookupRun } = registryRunsAndLookup();
+    respond(true, { chatSessionKey: resolveChatSessionKey(sessionKey, lookupRun) ?? null });
   },
 };

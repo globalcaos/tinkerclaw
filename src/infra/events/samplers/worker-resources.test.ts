@@ -189,6 +189,34 @@ describe("tinker-bridge workers — the unit's cgroup, never the wrapper's pid",
   });
 });
 
+// FORK 2026-12-02 (bug-log `bridge-no-systemd`): a machine without systemd starts the worker as a
+// direct child of the gateway, so there is no unit to ask about and no cgroup to read.
+describe("a tinker-bridge worker with no unit", () => {
+  it("is never sampled, asks systemd nothing, and still has its spawn and exit rows", async () => {
+    const { run, calls } = systemctl({});
+    noteWorkerSpawn({
+      workerType: "tinker_bridge",
+      workerId: UNIT,
+      resumed: false,
+      hasUnit: false,
+    });
+    const time = clock(Date.now());
+    const sampler = makeSampler({ now: time.now, run });
+    for (let tick = 0; tick < 12; tick++) {
+      await sampler.sampleOnce();
+      time.advance(WORKER_SAMPLE_ACTIVE_INTERVAL_MS);
+    }
+    expect(samplesOf("tinker_bridge")).toHaveLength(0);
+    expect(calls).toEqual([]);
+
+    noteWorkerExit({ workerId: UNIT, code: 0, signal: null, killCause: null, turnsServed: 1 });
+    expect(rows.filter((row) => row.name === "worker.spawn")).toHaveLength(1);
+    const exits = rows.filter((row) => row.name === "worker.exit");
+    expect(exits).toHaveLength(1);
+    expect(exits[0].record).toMatchObject({ label: "clean", n3: null, n4: null });
+  });
+});
+
 describe("the idle-cadence switch", () => {
   it("drops an unchanged worker to one row per idle interval, and returns to every tick when it moves", async () => {
     const time = clock(Date.now());

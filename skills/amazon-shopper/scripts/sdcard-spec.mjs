@@ -113,7 +113,7 @@ export function speedTier(marks, readMbs) {
       why: "A2 random IOPS + 30 MB/s sustained write — best for an OS disk",
     };
   }
-  if (video === "V30" || uhs === "U3" || (readMbs && readMbs >= 150)) {
+  if (video === "V30" || uhs === "U3") {
     return {
       tier: 2,
       name: "Good",
@@ -127,7 +127,13 @@ export function speedTier(marks, readMbs) {
       why: "10 MB/s sustained write — photos and files, sluggish as an OS disk",
     };
   }
-  return { tier: 0, name: "Unrated", why: "no speed class stated in the listing" };
+  return {
+    tier: 0,
+    name: "Unrated",
+    why: readMbs
+      ? `no speed class stated; ${readMbs} MB/s is a read speed and says nothing about writing`
+      : "no speed class stated in the listing",
+  };
 }
 
 /** One call: everything derivable from a listing title. */

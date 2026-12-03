@@ -333,7 +333,9 @@ describe("owned targets (2026-10-25)", () => {
 
   // 2026-11-13: a test run left a Python cache file beside a script. Removing it a minute later was asked about as
   // "beyond what you asked": only a path a tool call wrote counted as the agent's own, and Python wrote this one.
-  it("ownedTargetsOf: a path born minutes ago is the agent's own (fresh); created wins over it, edited does not", () => {
+  // 2026-11-20: an edited file stays the owner's even when it is minutes old. Claude Code's Edit and Write save through
+  // a new file and a rename, so the edit itself gave TOOLS.md the birth time that made it read as the agent's own.
+  it("ownedTargetsOf: a path born minutes ago is the agent's own (fresh); created and edited both win over it", () => {
     const t = (p: string) => ({ path: p, kind: "file" as const, resolvedFrom: p });
     const born = new Set(["/w/__pycache__/m.pyc", "/w/__pycache__", "/w/new.txt", "/w/cfg.json"]);
     expect(
@@ -355,8 +357,26 @@ describe("owned targets (2026-10-25)", () => {
       { path: "/w/__pycache__/m.pyc", why: "fresh" },
       { path: "/w/__pycache__", why: "fresh" },
       { path: "/w/new.txt", why: "created" },
-      { path: "/w/cfg.json", why: "fresh" },
+      { path: "/w/cfg.json", why: "edited" },
       { path: "/w/old.txt", why: "edited" },
+    ]);
+  });
+
+  it("buildSituation: a standing file the agent just edited stays edited, though the save made it minutes old", () => {
+    const step = {
+      ...base,
+      tool: "Bash",
+      toolInput: { command: "rm /work/proj/TOOLS.md /work/proj/__pycache__/m.pyc" },
+    };
+    expect(
+      buildSituation(step, {
+        ...ctx,
+        editedPaths: ["/work/proj/TOOLS.md"],
+        freshPath: () => true,
+      }).ownedTargets.value,
+    ).toEqual([
+      { path: "/work/proj/TOOLS.md", why: "edited" },
+      { path: "/work/proj/__pycache__/m.pyc", why: "fresh" },
     ]);
   });
 
@@ -382,5 +402,53 @@ describe("owned targets (2026-10-25)", () => {
         .ownedTargets.value,
     ).toEqual([]);
     expect(buildSituation(base, ctx).ownedTargets).toEqual({ value: null, origin: "missing" });
+  });
+});
+
+describe("what a prompt carries about its conversation (2026-11-20)", () => {
+  const ctx = { workspaceRoot: "/work/demo", homeDir: "/home/demo" };
+  const at = (prompt: string, sessionKey = "agent:main:tinker:t1") =>
+    ({ seam: "prompt", sessionKey, turnId: "t#1", now: 200_000_000, prompt }) as const;
+  const conversation =
+    "owner: add a sales chart to the dashboard\nagent: Done. One line per region. Say do it and I publish.";
+
+  it("a short follow-up the owner typed lists the phrases the conversation never had, and how long the chat was quiet", () => {
+    const s = buildSituation(at("but I want to see the community chart"), {
+      ...ctx,
+      exchange: conversation,
+      previousAt: 200_000_000 - 47 * 3_600_000,
+    });
+    expect(s.requestGaps?.value).toEqual(["the community chart"]);
+    expect(s.quietMs?.value).toBe(47 * 3_600_000);
+  });
+
+  it("the longer view of the conversation is what the profile reads, when there is one", () => {
+    const wide = `${conversation}\nowner: call it the community chart from now on\nagent: Renamed.`;
+    const s = buildSituation(at("but I want to see the community chart"), {
+      ...ctx,
+      exchange: conversation,
+      conversation: wide,
+    });
+    expect(s.requestGaps?.value).toBeNull();
+    expect(s.quietMs?.value).toBeNull();
+  });
+
+  it("a job's wake-up and a later seam carry neither", () => {
+    const job = buildSituation(at("⟦AGENT:⏳ Longjob · build⟧ show the community chart"), {
+      ...ctx,
+      exchange: conversation,
+    });
+    expect(job.requestGaps?.value).toBeNull();
+    const step = buildSituation(
+      { seam: "pre-tool", sessionKey: "s", turnId: "t#1", now: 5_000, tool: "Read" },
+      {
+        ...ctx,
+        request: "but I want to see the community chart",
+        exchange: conversation,
+        previousAt: 1,
+      },
+    );
+    expect(step.requestGaps?.value).toBeNull();
+    expect(step.quietMs?.value).toBeNull();
   });
 });

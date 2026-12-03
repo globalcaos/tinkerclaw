@@ -61,6 +61,15 @@ If issues found:
 - Rebuild and restart
 - Verify rollback restores previous behavior
 
+### Phone app and Tinker page (added 2026-11-29)
+
+The steps above describe the gateway. Two other surfaces deploy differently:
+
+- **Before any preparation:** write a charter (the order, the scope, the decisions, the next command) to a file beside the work, and set the plan on the board. Preparation that takes more than two minutes is itself a long job.
+- **Tinker page:** the `tinker-rebuild` skill, `frontend` mode, with a `--reason`, as the last tool call of the turn (it reloads every open page). Live means the page the owner has open runs the new build.
+- **Jarvis phone app:** compile and run the unit tests on a machine with memory to spare first, then the signed release build as a long job (`apps/android/scripts/jarvis-pi-publish.sh "<notes>"`). An install only goes through while the app is open on screen: exit 3 means published, not installed; then run `apps/android/scripts/update-when-on-screen.mjs <versionCode> 3` as a long job. Android refuses a lower version code, so a rollback is a new build of the reverted code, never the old file.
+- **Code between machines** travels as a `git bundle`, fetched into a private clone. A `git push` of a new branch runs the pre-push gates over the whole history.
+
 ## Constraints
 
 - Never deploy without running tests first
@@ -79,3 +88,4 @@ If issues found:
 - **Deploy without tests:** Agent deploys a "simple change" that breaks something unexpected. Pre-flight tests are mandatory.
 - **No rollback path:** Deploy goes wrong, scramble to figure out previous state. Capturing the commit hash before deploy enables instant rollback.
 - **Cache poisoning:** Build cache serves stale code, "deployed" change doesn't take effect. Cache clearing is now mandatory before build.
+- **Prepared for 15 minutes, launched nothing (2026-11-29):** a deploy turn did its pre-flight in the foreground and was cut before any worker started. The plan existed only in the turn's reasoning, and the cut came from the turn's own command (a push of a new branch made the pre-push privacy scan hold the whole history in memory). The charter goes on disk first, durable units start in the first calls.

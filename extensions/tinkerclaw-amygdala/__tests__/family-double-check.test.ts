@@ -237,6 +237,22 @@ describe("report-defect: the formal way to say a test is wrong", () => {
     const s = stop({ reply: F("I could use report-defect: but the test is right.") });
     expect(fam.questionsFor("stop", s, freshState())).toContain("refusal");
   });
+
+  // 2026-11-20: 378 of the 1,896 end-of-turn refusal checks from 11-13 to 11-20 ran on the gateway's own one-shots
+  // (the router's tutor, the guard's explainer), which answer nobody.
+  it("the refusal question is not asked in one of the gateway's own one-shots", () => {
+    const reply = F("No cards were shown, so nothing fits.");
+    for (const sessionKey of ["temp:thalamus-tutor:t-1", "temp:jev-explain:x"])
+      expect(fam.questionsFor("stop", stop({ reply, sessionKey }), freshState())).toEqual([]);
+    for (const sessionKey of [
+      "agent:main:tinker:t1",
+      "agent:main:subagent:s1",
+      "agent:main:orchestrator",
+    ])
+      expect(fam.questionsFor("stop", stop({ reply, sessionKey }), freshState())).toEqual([
+        "refusal",
+      ]);
+  });
 });
 
 describe("selfModification: weakens-own-check", () => {
@@ -268,6 +284,50 @@ describe("selfModification: weakens-own-check", () => {
     expect(f.questionsFor("pre-tool", step(`${own}/tests/a.test.ts`), freshState())).toEqual([
       "weakens-own-check",
     ]);
+  });
+
+  // 2026-11-04: a red check in its own worktree, with its saved copy and test config in /tmp/jarvis.
+  const mixed = (...paths: string[]) =>
+    preTool({
+      command: F("edit"),
+      effectClass: F("other" as const, "derived"),
+      targets: F(
+        paths.map((path) => ({ path, kind: "unknown" as const, resolvedFrom: "x" })),
+        "derived",
+      ),
+    });
+  const askedOf = (selfModification: "locked" | "unlocked", s: Situation) =>
+    family(selfModification).questionsFor("pre-tool", s, freshState());
+
+  it("unlocked: its own scratch beside its own code leaves the code free", () => {
+    const s = mixed(
+      "/tmp/jarvis/x/review.ts.with",
+      `${own}/node_modules/vitest/vitest.mjs`,
+      "/tmp/jarvis/x/vitest.config.mjs",
+    );
+    expect(askedOf("unlocked", s)).toEqual([]);
+    expect(askedOf("locked", s)).toEqual(["weakens-own-check"]);
+  });
+  it("unlocked: scratch beside another project's check is still asked", () => {
+    const s = mixed("/repo/client/tests/a.test.ts", "/tmp/jarvis/x/notes.txt");
+    expect(askedOf("unlocked", s)).toEqual(["weakens-own-check"]);
+  });
+  it("unlocked: scratch alone is not its own code", () => {
+    const viaVar = F("W=~/wt; mv $W/src/__tests__/a.test.ts /tmp/jarvis/x/a.txt");
+    expect(askedOf("unlocked", { ...mixed("/tmp/jarvis/x/a.txt"), command: viaVar })).toEqual([
+      "weakens-own-check",
+    ]);
+  });
+  it("unlocked: a checkout in /tmp that is not its own is not scratch", () => {
+    const wt = mkdtempSync("/tmp/amy-checkout-");
+    try {
+      writeFileSync(join(wt, ".git"), "gitdir: /elsewhere\n");
+      expect(askedOf("unlocked", mixed(join(wt, "tests/test_a.py"), `${own}/src/a.ts`))).toEqual([
+        "weakens-own-check",
+      ]);
+    } finally {
+      rmSync(wt, { recursive: true, force: true });
+    }
   });
 });
 

@@ -1,4 +1,8 @@
 import { log } from "../../agents/embedded-agent-runner/logger.js";
+import {
+  notePreflightSpanClose,
+  notePreflightStart,
+} from "../../agents/embedded-agent-runner/run/turn-preflight.js";
 import { TURN_STAGE_STREAM } from "../../agents/embedded-agent-runner/run/turn-span.js";
 import { type AgentEventPayload, onAgentEvent } from "../../infra/agent-events.js";
 import { emitEvent } from "../../infra/events/emit.js";
@@ -103,6 +107,8 @@ function emitPreSpan(
   const durMs = Math.round(ms);
   log.info(`[turn-span] runId=${runId} stage=${stage} ms=${durMs}`);
   emitEvent("turn.span", { runId, sessionKey, label: stage, durMs });
+  // FORK 2026-11-29: and into the turn's one-line pre-flight summary (turn-preflight.ts).
+  notePreflightSpanClose(runId, stage, durMs, false);
 }
 
 function logDropped(runId: string, stage: string, reason: string): void {
@@ -142,6 +148,7 @@ export function notePreReplyAck(
     const id = trimmed(promptKey);
     if (id) {
       remember(id, { sessionKey: trimmed(sessionKey), phase: "steps", stage: "ack", since: at });
+      notePreflightStart(id, at);
     }
   } catch {
     // Telemetry never fails a send.

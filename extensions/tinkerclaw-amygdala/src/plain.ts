@@ -226,7 +226,7 @@ const OUTSIDE: ReadonlySet<ResolvedTarget["kind"]> = new Set(["url", "host", "ad
 /** The stored secret a command names (`laptop-sudo.secret`, `.env`, `credentials.json`), or null. */
 function secretName(command: string): string | null {
   const m =
-    /([\w.-]*\.secret|\.env(?:\.[\w-]+)?|credentials[\w.-]*|id_(?:rsa|dsa|ecdsa|ed25519))\b/.exec(
+    /([\w.-]*\.(?:secret|key|token)|\.env(?:\.[\w-]+)?|credentials[\w.-]*|id_(?:rsa|dsa|ecdsa|ed25519)|openclaw\.json|gh\/hosts\.yml|auth-profiles\.json|\.git-credentials)\b/.exec(
       command,
     );
   return m ? short(m[1]) : null;

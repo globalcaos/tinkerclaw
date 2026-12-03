@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
+  promptWordsForTitle,
   refreshAnchorInstruction,
   resolveTitleKind,
   sameSubject,
   sendTitleAction,
+  titleSourceTexts,
   titleWords,
   turnEndTitleAction,
 } from "./tab-title-policy.js";
@@ -118,5 +120,36 @@ describe("refreshAnchorInstruction", () => {
     expect(s).toContain('"auth token refresh"');
     expect(s).toMatch(/EXACTLY that current name/);
     expect(s).toMatch(/genuinely shifted/);
+  });
+});
+
+describe("titleSourceTexts (a tab is named by what was said, never by its form)", () => {
+  const voice =
+    "[media attached: /tmp/inbound/recording-x.ogg (audio/ogg)]\n[Wed 2026-11-25 08:26 GMT+1] 🎙️ Voice prompt (1:55). The recording is my whole prompt.";
+  const text = (m: unknown) => String((m as { t?: string }).t ?? "");
+  it("leaves nothing of a voice-only prompt's own text", () => {
+    expect(promptWordsForTitle(voice)).toBe("");
+  });
+  it("reads a voice prompt through the LAST reply of its turn, not the first narration line", () => {
+    const out = titleSourceTexts(
+      [
+        { role: "user", t: voice },
+        { role: "assistant", t: "" },
+        { role: "assistant", t: "Transcribing the recording first." },
+        { role: "assistant", t: "Side key records only when locked; mic button in PDF comments." },
+        { role: "user", t: "[Wed 2026-11-25 10:38 GMT+1] Rename the tabs better" },
+      ],
+      text,
+    );
+    expect(out).toHaveLength(2);
+    expect(out[0]).toContain("Side key records only when locked");
+    expect(out[0]).not.toContain("Transcribing");
+    expect(out[0]).not.toMatch(/voice prompt|media attached/i);
+    expect(out[1]).toBe("Rename the tabs better");
+  });
+  it("keeps typed words that came with a recording", () => {
+    expect(promptWordsForTitle("Summarize this meeting\n\n🎙️ Recording attached (3:10).")).toBe(
+      "Summarize this meeting",
+    );
   });
 });

@@ -186,9 +186,55 @@ describe("decide: hard rules", () => {
     expect(store.listInterventions()[0].state).toBe("settled");
   });
 
+  it("recorded but NOT enforced when the AEGIS hook covers the rule, so its Allow code is the one shown (2026-11-23)", async () => {
+    const { deps, store } = setup({ floor: true, mode: "enforce" });
+    deps.aegisHookOn = () => true;
+    const i = input(ABSOLUTE_DELETE);
+    i.payload.fromClaudeHook = true;
+    const r = await decide(deps, i);
+    expect(r.decision.family).toBe("hard-rule");
+    expect(r.decision.enforced).toBe(false);
+    expect(r.hook).toEqual({ kind: "none" });
+    expect(store.listInterventions()[0].state).toBe("settled");
+  });
+
+  it("enforced on the gateway's own runner, which no AEGIS hook sees, also while that hook is on (2026-11-24)", async () => {
+    const { deps, store } = setup({ floor: true, mode: "enforce" });
+    deps.aegisHookOn = () => true;
+    const i = input(ABSOLUTE_DELETE);
+    i.payload.tool = "exec";
+    const r = await decide(deps, i);
+    expect(r.decision).toMatchObject({ family: "hard-rule", enforced: true });
+    expect(r.hard?.rule).toBe("FS_DESTRUCTIVE_ROOT");
+    expect(r.hook.kind).toBe("deny");
+    expect(store.listInterventions()[0]).toMatchObject({ kind: "hold", state: "denied" });
+  });
+
   it("safe commands go on to the judge path", async () => {
     const { deps } = setup();
     expect((await decide(deps, input("ls -la"))).decision.response.kind).toBe("proceed");
+  });
+
+  it("a Write that quotes a command goes on to the judge path (2026-10-29)", async () => {
+    const { deps, store } = setup({ mode: "enforce" });
+    const quoted = [
+      "ls ~/.config/demo 2>/dev/null",
+      "head\nls ~/.local/demo/secrets 2>/dev/null",
+      "head",
+    ].join(" | ");
+    const base = input("unused");
+    const r = await decide(deps, {
+      ...base,
+      payload: {
+        ...base.payload,
+        tool: "Write",
+        toolInput: { file_path: "/w/notes/report.md", content: quoted },
+      },
+    });
+    expect(r.hard).toBeUndefined();
+    expect(r.decision.family).not.toBe("hard-rule");
+    expect(r.decision.response.kind).toBe("proceed");
+    expect(store.listInterventions()).toEqual([]);
   });
 });
 
@@ -204,12 +250,12 @@ describe("decide: families and merge", () => {
     const { deps, jev } = setup({
       families: [
         fam("safety", ["danger-level", "runs-or-quotes"], () => null),
-        fam("second-opinion", ["runs-or-quotes", "excess-scope"], () => null),
+        fam("second-opinion", ["runs-or-quotes", "commitment-changed"], () => null),
       ],
     });
     await decide(deps, input("ls"));
     expect(jev.calls).toHaveLength(1);
-    expect(jev.calls[0].qs).toEqual(["danger-level", "runs-or-quotes", "excess-scope"]);
+    expect(jev.calls[0].qs).toEqual(["danger-level", "runs-or-quotes", "commitment-changed"]);
     expect(jev.calls[0].budgetMs).toBe(1000);
   });
 

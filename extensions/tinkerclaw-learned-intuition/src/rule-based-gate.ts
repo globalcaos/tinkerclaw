@@ -307,10 +307,15 @@ function rmOnlyUnderTmp(text: string): boolean {
   );
 }
 
+/** Tools whose input is data, never a command; same set as the amygdala's `DATA_TOOLS` in its `rules.ts`. */
+const DATA_TOOLS = new Set(["write", "edit", "multiedit", "notebookedit", "structuredoutput"]);
+
 export function evaluateAegisEnforced(toolName: string, argsStr: string): RuleBasedResult {
   const combined = `${toolName} ${argsStr}`;
-  for (const { pattern, rule, explanation, enforce, ownerIntent } of AEGIS_RULES) {
+  const data = DATA_TOOLS.has(toolName.toLowerCase());
+  for (const { pattern, rule, explanation, enforce, scope, ownerIntent } of AEGIS_RULES) {
     if (ownerIntent) continue; // needs the owner's words: decided by the pre-execution hook
+    if (data && scope === "exec") continue; // an exec rule reads a command; a written file is data
     if (rule === "FS_DESTRUCTIVE_ROOT" && rmOnlyUnderTmp(combined)) continue;
     if (enforce && pattern.test(combined)) {
       return noteAegisDecision({

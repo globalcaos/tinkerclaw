@@ -168,6 +168,9 @@ export const PrefrontalKitOrchestrateParamsSchema = Type.Object(
     // Per-agent run ceiling. The 300s default starves real investigation/fix
     // agents (2026-07-20: both dup-answer repair agents timed out at 300s).
     runTimeoutSeconds: Type.Optional(Type.Integer({ minimum: 30, maximum: 7200 })),
+    // FORK 2026-11-25: the chat that launched the fan-out. Every unit is SHOWN there as a live row
+    // (display only; results still go to `sessionKey`). A subagent's key is walked to its human chat.
+    chatSessionKey: Type.Optional(Type.String({ maxLength: 200 })),
   },
   { additionalProperties: false },
 );

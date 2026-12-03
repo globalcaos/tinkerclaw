@@ -1,6 +1,7 @@
 package ai.openclaw.app.node
 
 import ai.openclaw.app.NotificationBurstLimiter
+import ai.openclaw.app.NotificationForwardingPolicy
 import ai.openclaw.app.SecurePrefs
 import ai.openclaw.app.allowsPackage
 import ai.openclaw.app.isWithinQuietHours
@@ -10,6 +11,7 @@ import android.app.RemoteInput
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import androidx.core.content.edit
@@ -20,6 +22,9 @@ import kotlinx.serialization.json.put
 
 private const val MAX_NOTIFICATION_TEXT_CHARS = 512
 private const val NOTIFICATIONS_CHANGED_EVENT = "notifications.changed"
+
+// The SecurePrefs file that holds every input of the forwarding policy.
+private const val NODE_PREFS_NAME = "openclaw.node"
 
 internal fun sanitizeNotificationText(value: CharSequence?): String? {
   val normalized = value?.toString()?.trim().orEmpty()
@@ -79,6 +84,43 @@ data class NotificationActionResult(
 
 internal fun actionRequiresClearableNotification(kind: NotificationActionKind): Boolean = kind == NotificationActionKind.Dismiss
 
+/** [stored] with [packageName] moved to the front, or null when there is nothing to write. */
+internal fun nextRecentPackages(
+  stored: String?,
+  packageName: String,
+  limit: Int,
+): String? {
+  val existing =
+    stored
+      .orEmpty()
+      .split(',')
+      .map { it.trim() }
+      .filter { it.isNotEmpty() && it != packageName }
+      .take(limit - 1)
+  val updated = (listOf(packageName) + existing).joinToString(",")
+  return updated.takeIf { it != stored }
+}
+
+/**
+ * 2026-11-29: keeps the forwarding policy until a preference in [inputs] changes. Building it reads
+ * the preferences and parses the package list, and that ran for every notification on the phone.
+ */
+internal class NotificationForwardingPolicyCache(
+  inputs: SharedPreferences,
+  private val load: () -> NotificationForwardingPolicy,
+) {
+  @Volatile private var cached: NotificationForwardingPolicy? = null
+
+  // Held in a field: SharedPreferences keeps only a weak reference to its listeners.
+  private val invalidate = SharedPreferences.OnSharedPreferenceChangeListener { _, _ -> cached = null }
+
+  init {
+    inputs.registerOnSharedPreferenceChangeListener(invalidate)
+  }
+
+  fun current(): NotificationForwardingPolicy = cached ?: load().also { cached = it }
+}
+
 private object DeviceNotificationStore {
   private val lock = Any()
   private var connected = false
@@ -130,6 +172,11 @@ private object DeviceNotificationStore {
 class DeviceNotificationListenerService : NotificationListenerService() {
   private val securePrefs by lazy { SecurePrefs(applicationContext) }
   private val forwardingLimiter = NotificationBurstLimiter()
+  private val forwardingPolicy by lazy {
+    NotificationForwardingPolicyCache(
+      applicationContext.getSharedPreferences(NODE_PREFS_NAME, Context.MODE_PRIVATE),
+    ) { securePrefs.getNotificationForwardingPolicy(appPackageName = packageName) }
+  }
 
   override fun onListenerConnected() {
     super.onListenerConnected()
@@ -215,7 +262,7 @@ class DeviceNotificationListenerService : NotificationListenerService() {
     if (normalizedPackage.isEmpty()) {
       return null
     }
-    val policy = securePrefs.getNotificationForwardingPolicy(appPackageName = this.packageName)
+    val policy = forwardingPolicy.current()
     if (!policy.enabled) {
       return null
     }
@@ -368,16 +415,11 @@ class DeviceNotificationListenerService : NotificationListenerService() {
       if (normalized.isEmpty() || normalized == service.packageName) return
       migrateLegacyRecentPackagesIfNeeded(service.applicationContext)
       val prefs = recentPackagesPrefs(service.applicationContext)
-      val existing =
-        prefs
-          .getString(recentPackagesPref, null)
-          .orEmpty()
-          .split(',')
-          .map { it.trim() }
-          .filter { it.isNotEmpty() && it != normalized }
-          .take(recentPackagesLimit - 1)
-      val updated = listOf(normalized) + existing
-      prefs.edit { putString(recentPackagesPref, updated.joinToString(",")) }
+      // 2026-11-29: no write when the package is already first. This runs for every notification.
+      val updated =
+        nextRecentPackages(prefs.getString(recentPackagesPref, null), normalized, recentPackagesLimit)
+          ?: return
+      prefs.edit { putString(recentPackagesPref, updated) }
     }
   }
 

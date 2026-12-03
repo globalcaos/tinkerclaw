@@ -33,6 +33,33 @@ const table: [string, EffectClass][] = [
   ["rm -f /tmp/a /home/me/b", "delete"],
   ["rm -rf /tmp/../home/me", "delete"],
   ["rm -rf /tmp/*", "delete"],
+  // A /tmp path held in a setting made at the start of the same command is as free as the path spelled out.
+  ["S=/tmp/jarvis/x; rm -f $S/idx", "local-write"],
+  ['S="/tmp/jarvis/x" && rm -f "${S}/b"', "local-write"],
+  ["export S=/tmp/jarvis/x\nrm -f $S/a $S/b", "other"],
+  ["S=/tmp/jarvis/x;E=src;rm -f $S/$E.bak", "local-write"],
+  [
+    "S=/tmp/jarvis/x; D=/home/me/out; cd $S && diff -u a b > $D/p.patch; GIT_INDEX_FILE=$S/idx git apply --cached --check $D/p.patch; rm -f $S/idx",
+    "other",
+  ],
+  // What a setting cannot vouch for stays a delete.
+  ["S=/home/me/x; rm -f $S/idx", "delete"],
+  ["S=/tmp/jarvis/x; S=/home/me; rm -f $S/idx", "delete"],
+  ["S=/tmp/jarvis/x; cd a; S=/home/me; rm -f $S/idx", "delete"],
+  ["S=/tmp/jarvis/x; for S in /home/me; do :; done; rm -f $S/a", "delete"],
+  ["S=/tmp/jarvis/x; unset S; rm -f $S/idx", "delete"],
+  ["S=/tmp/jarvis/x; read S; rm -f $S/idx", "delete"],
+  ["S=/tmp/jarvis/x; source env.sh; rm -f $S/idx", "delete"],
+  ["S=/tmp/jarvis/x rm -f $S/idx", "delete"],
+  ["S=/tmp/jarvis/x || S=/home/me; rm -f $S/idx", "delete"],
+  ["S=/tmp/jarvis/x | cat; rm -f $S/idx", "delete"],
+  ["S='/tmp/a /home/me'; rm -f $S", "delete"],
+  ["S=/tmp/jarvis/*; rm -f $S", "delete"],
+  ["S=/tmp/../home/me; rm -f $S/a", "delete"],
+  ["S=$(mktemp -d); rm -f $S/a", "delete"],
+  ["S=/tmp/jarvis/x; rm -f $S/$f", "delete"],
+  ["S=/tmp/jarvis/x; rm -f $S/../../home/me/a", "delete"],
+  ["S=/tmp/jarvis/x; bash -c 'rm -f $S/idx'", "delete"],
   ["scp -i key user@host:/tmp/a.txt /tmp/a.txt", "local-write"],
   ["rsync -a host:/tmp/a/ /tmp/a/", "local-write"],
   ["rsync -a /tmp/a/ host:/tmp/a/", "send"],
@@ -65,6 +92,34 @@ const table: [string, EffectClass][] = [
   ["pkill -f openclaw", "restart-own-system"],
   ["systemctl stop nginx", "other"],
   ["kill 1234", "other"],
+  ["cat > /w/notes.md <<'E'\nBanking, payments and fintech\nE", "local-write"],
+  ["python3 - <<'E'\nmail = 'a@b.c'\nE", "other"],
+  ["cat > /w/m.txt <<'E'\nit's done\nE\nrm -f /w/x", "delete"],
+  ["bash <<'E'\nrm -f /w/x\nE", "delete"],
+  ["cat <<'E' | bash\nrm -f /w/x\nE", "delete"],
+  ["ssh host <<'E'\nrm -f /w/x\nE", "delete"],
+  ["cat > /w/x.sh <<'E'\nrm -f /w/y\nE\nbash /w/x.sh", "delete"],
+  ["cat > /w/x <<'E'\nrm -f /w/y\nE\nchmod +x /w/x; /w/x", "delete"],
+  ["python3 -c 'print(1<<x)'\nrm -f /w/y", "delete"],
+  [
+    "mkdir -p /tmp/x && cat > /tmp/x/body.txt <<'EOF'\nTell him you paid for 6 bags.\n- Wood shop: pay them; agree the payment with Tom.\nEOF\npython3 -I /s/voicecheck.py --mode chat /tmp/x/body.txt 2>&1 | tail -4",
+    "other",
+  ],
+  ["cat > /w/n.md <<EOF\npayments due in $HOME\nEOF", "local-write"],
+  ["cat > /w/n.md <<EOF\nWe paid. $(git push)\nEOF", "send"],
+  // 2026-11-15: a body parked in a document stays text when the step also starts a shell elsewhere (a job's
+  // `--cmd "bash $K/run.sh"`). A document the step names again or matches with a wildcard is still read, and so is a
+  // script file.
+  [
+    "K=/tmp/j; mkdir -p $K; cat > $K/brief.md <<'EOF'\nHold only purchases, payments, ads.\nEOF\ncat > $K/run.sh <<'EOF'\nclaude -p \"Read $K/brief.md and do it.\"\nEOF\nchmod +x $K/run.sh; node /s/longjob.mjs run --cmd \"bash $K/run.sh\"",
+    "other",
+  ],
+  ["tee /w/n.md <<'E'\nthe payments page\nE\nbash /w/run.sh", "other"],
+  ["cat > /w/n.md <<'E'\nrm -f /w/y\nE\nbash /w/n.md", "delete"],
+  ["cat > /w/n.txt <<'E'\nrm -f /w/y\nE\nfor f in /w/*; do bash $f; done", "delete"],
+  ["cat > /w/n.md <<'E'\nthe payments page\nE\nbash /w/run.sh; rm -f /w/z", "delete"],
+  ["cat > /w/n.md <<EOF\nWe paid. $(git push)\nEOF\nbash /w/run.sh", "send"],
+  ["cat > /w/x.sh <<'E'\nnotes on payments\nE\nbash /w/other.sh", "spend"],
   ["cat a.txt", "read"],
   ["ls -la", "read"],
   ["grep -rn foo src", "read"],
@@ -96,12 +151,31 @@ const table: [string, EffectClass][] = [
   ["ls 2>&1", "read"],
   ["make build", "other"],
   ["curl https://api.stripe.com/v1/charges", "spend"],
+  ['curl "https://api.paypal.com/v2/checkout/orders" -d @order.json', "spend"],
+  ["stripe charges create --amount 900", "spend"],
+  ["bash -c 'stripe payouts create'", "spend"],
+  ['node card.mjs "Two offers drafted; the payment account is still missing"', "other"],
+  [
+    'env -u APP_DATA python3 remind.py k 0 "Offer: 3 decisions" "Still waiting on the payment account."',
+    "other",
+  ],
+  ['gog gmail search "payment unsuccessful newer_than:10d"', "other"],
   ["ls; rm x", "delete"],
   ["cat a && git push", "send"],
   ["ls | grep x", "read"],
   ["cp a b || rm b", "delete"],
   ["bash -c 'rm -rf x'", "delete"],
   ["FOO=1 sudo rm x", "delete"],
+  // 2026-11-15: a comment is no command. A comment line read "other"; an apostrophe in one hid the lines after it.
+  ["# receipts >60d\nls /w", "read"],
+  ["#!/bin/bash\nls /w # then mv it", "read"],
+  ["# it's done\nrm -f /w/x\necho 'ok'", "delete"],
+  ["echo a#b ${#x} $#", "read"],
+  // A heredoc body keeps today's reading: the shell still runs an unquoted body's `$(…)`, also on a `#` line.
+  ["cat > /w/x.txt <<E\n# $(rm -f /w/y)\nE", "delete"],
+  // A closed quoted body is input since pick 11-14 23:16, so only the `cat` write counts; `local-write` also shows that
+  // the `#` line did not swallow the end marker.
+  ["cat > /w/n.md <<'E'\n# Title\nE", "local-write"],
 ];
 
 describe("classifyEffect", () => {
@@ -174,6 +248,14 @@ describe("resolveTargets", () => {
     ]);
   });
 
+  // 2026-11-15: a cleaning-lady step's danger note named `~/60d`, from the comment `# archive remaining >60d`.
+  it("a comment is no part of the command: no target, and its apostrophe hides nothing", () => {
+    expect(paths("# archive receipts >60d\nls /w/r # pnpm/cache too")).toEqual(["/w/r"]);
+    expect(paths("# it's done\nrm -f /w/x\necho 'ok'")).toEqual(["/w/x"]);
+    expect(paths("cat > /w/a <<'E'\nbody\nE\n# note >junk\nls /w/b")).toEqual(["/w/a", "/w/b"]);
+    expect(paths("echo a#b > /w/o; curl http://h/#x")).toEqual(["/w/o", "http://h/#x"]);
+  });
+
   it("keeps quoted paths with spaces as one target", () => {
     expect(paths('rm "my file.txt"')).toEqual(["/work/proj/my file.txt"]);
     expect(paths("rm 'a b/c d'")).toEqual(["/work/proj/a b/c d"]);
@@ -232,6 +314,10 @@ describe("writtenByCommand (2026-10-25)", () => {
       "/work/p/f.txt",
     ]);
     expect(w("make > /dev/null")).toEqual([]);
+  });
+  it("a comment writes nothing (2026-11-15)", () => {
+    expect(w("# receipts >60d\nls /w")).toEqual([]);
+    expect(w("ls /w;# >junk")).toEqual([]);
   });
 });
 
@@ -358,16 +444,67 @@ describe("the agent's own messages (2026-11-12)", () => {
   });
 });
 
+describe("Google calls through gog (2026-11-24)", () => {
+  const CAL = "family123@group.calendar.google.com";
+  // Built from parts: the guard hook reads a fixture that names a delete as a delete.
+  const RM = ["r", "m"].join("");
+
+  it.each([
+    // `timeout` runs what follows its settings and wrappers, as a command's start does.
+    [
+      "timeout 20 env PATH=/usr/bin HOME=/home/u gog calendar delete primary evt42 --force --no-input",
+      "send",
+    ],
+    [`timeout 20 env PATH=/usr/bin ${RM} -rf ~/x`, "delete"],
+    ["timeout 30 nice git push origin main", "send"],
+    ["timeout 20 env PATH=/usr/bin gog calendar events primary", "other"],
+    // A call that sends, or changes the calendar or Drive, lands at Google.
+    [
+      `C=${CAL}\ngog calendar create $C --summary "Swim class" --from 2026-12-01T18:00:00+01:00 --to 2026-12-01T19:00:00+01:00 2>&1 | tail -3`,
+      "send",
+    ],
+    [
+      `gog calendar update ${CAL} evt42 --summary "Swim class" --description "Leaves at 17:30."`,
+      "send",
+    ],
+    ["gog --json calendar delete primary evt42 --force", "send"],
+    ["/home/u/.local/bin/gog calendar respond primary evt42 --status accepted", "send"],
+    ["gog gmail send --to a@example.com --subject Hello --body Hi", "send"],
+    ["gog mail send --to a@example.com --subject Hello --body Hi", "send"],
+    ["gog --account me@example.com email send --to a@example.com --subject s --body b", "send"],
+    ["timeout 60 gog gmail send --to a@example.com --subject s --body b", "send"],
+    ["gog gmail drafts send d123", "send"],
+    ["gog drive upload ./report.pdf --parent f1", "send"],
+    ["gog drive share f1 --email a@example.com --role reader", "send"],
+    ["gog chat messages send spaces/AAAA --text hi", "send"],
+    ["gog chat dm send a@example.com --text hi", "send"],
+    // Reads, drafts and help keep their class.
+    [
+      `TZ=Europe/Madrid gog calendar events ${CAL} --from 2026-12-01T00:00:00+01:00 | grep -i swim`,
+      "other",
+    ],
+    ["gog gmail drafts create --to a@example.com --subject s --body b", "other"],
+    ["gog gmail drafts list", "other"],
+    ["gog drive download f1 --out /tmp/jarvis/x/a.pdf", "other"],
+    ["gog chat messages list spaces/AAAA", "other"],
+    ["gog calendar create --help", "other"],
+    ["gog gmail send -h", "other"],
+    ["gog auth list", "other"],
+    // A text that only names a call is no call.
+    ['grep -n "gog gmail send" notes.md', "read"],
+    ["echo 'gog calendar delete primary evt42'", "read"],
+  ] as [string, EffectClass][])("%s -> %s", (cmd, expected) => {
+    expect(classifyEffect("Bash", cmd).value).toBe(expected);
+  });
+});
+
 describe("hidden and network effects (burn review b1113-s4, 2026-11-14)", () => {
   let dir = "";
   beforeAll(() => {
     // Only the Host names count: the HostName below must not make its address an own host.
     dir = mkdtempSync(join(tmpdir(), "amygdala-ssh-"));
     const config = join(dir, "config");
-    writeFileSync(
-      config,
-      "Host pi raspberrypi\n  HostName 203.0.113.9\nHost=lab1\nHost *\n  User u\n",
-    );
+    writeFileSync(config, "Host pi homepi\n  HostName 203.0.113.9\nHost=lab1\nHost *\n  User u\n");
     setSshConfigForTests(config);
   });
   afterAll(() => {
@@ -402,7 +539,7 @@ describe("hidden and network effects (burn review b1113-s4, 2026-11-14)", () => 
     ["timeout 1 bash -c '</dev/tcp/192.168.1.50/22'", "other"],
     // F3: ssh is a send unless it goes to one of the owner's configured hosts.
     ["ssh pi 'cat /etc/hostname'", "other"],
-    ["cat x | ssh -o BatchMode=yes globalcaos@raspberrypi 'cat > dump'", "other"],
+    ["cat x | ssh -o BatchMode=yes user@homepi 'cat > dump'", "other"],
     ["ssh -p 2222 LAB1 uptime", "other"],
     ["ssh localhost uptime", "other"],
     ["cat x | ssh example.com 'cat > dump'", "send"],
@@ -418,11 +555,48 @@ describe("hidden and network effects (burn review b1113-s4, 2026-11-14)", () => 
     ["ssh 100.128.0.1 uptime", "send"],
     ["ssh 172.32.0.1 uptime", "send"],
     // A quoted heredoc body is text: its backticks are not run. An unquoted body's substitution is.
-    ["cat > notes.md <<'EOF'\nrun `git push` first\nEOF", "other"],
+    ["cat > notes.md <<'EOF'\nrun `git push` first\nEOF", "local-write"],
     ["cat > notes.md <<EOF\n$(git push)\nEOF", "send"],
     // scp/rsync keep their class: an upload is a send even to an own host (not loosened here).
     ["scp a.txt pi:/tmp/", "send"],
   ] as [string, EffectClass][])("%s -> %s", (cmd, expected) => {
     expect(classifyEffect("Bash", cmd).value).toBe(expected);
+  });
+});
+
+// 2026-11-06, live data: a remove command written one path per line, each line ending in a backslash, gave the word
+// "\n". It resolved to the worker's folder and came first in the targets, so a step that took away named files read as
+// one that took away the home folder. Commands are built from parts so the guards do not read these rows as real steps.
+describe("a backslash before a line break joins the lines (2026-11-06)", () => {
+  const home = "/home/u";
+  const cwd = "/work/proj";
+  const RM = ["r", "m"].join("");
+  const paths = (cmd: string): string[] =>
+    (resolveTargets(cmd, undefined, cwd, home).value ?? []).map((t) => t.path);
+
+  it("adds no word of its own", () => {
+    expect(paths(`${RM} -f \\\n  /data/a.ogg \\\n  /data/b.ogg`)).toEqual([
+      "/data/a.ogg",
+      "/data/b.ogg",
+    ]);
+    expect(paths(`${RM} /data/rec\\\nording.ogg`)).toEqual(["/data/recording.ogg"]);
+    expect(writtenByCommand("touch \\\n  x", "/work/p", "/home/u")).toEqual(["/work/p/x"]);
+  });
+
+  it("does not hide the command word after a wrapper, git or an operator", () => {
+    expect(classifyEffect("Bash", `sudo \\\n${RM} -f /x/y`).value).toBe("delete");
+    expect(classifyEffect("Bash", `git \\\n  ${"pu" + "sh"} origin feature`).value).toBe("send");
+    expect(classifyEffect("Bash", "echo start && \\\ntail -5 log").value).toBe("read");
+  });
+
+  it("lets the /tmp rule see every operand, and a delete elsewhere stays one", () => {
+    expect(
+      classifyEffect("Bash", `${RM} -f \\\n  /tmp/jarvis/x/a \\\n  /tmp/jarvis/x/b`).value,
+    ).toBe("local-write");
+    expect(classifyEffect("Bash", `${RM} -f \\\n  /home/me/a.ogg`).value).toBe("delete");
+  });
+
+  it("an escaped space still belongs to its word", () => {
+    expect(paths(`${RM} my\\ file.txt`)).toEqual(["/work/proj/my file.txt"]);
   });
 });

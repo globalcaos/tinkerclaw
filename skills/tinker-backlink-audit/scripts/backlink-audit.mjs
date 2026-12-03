@@ -4,7 +4,8 @@
 //
 // Sources:
 //   --source github     target = "owner/repo"; uses `gh api .../traffic/popular/referrers`
-//                        (repo-scoped REFERRERS = traffic proxy, not raw backlinks)
+//                        (repo-scoped REFERRERS = traffic proxy, not raw backlinks).
+//                        Uses the GitHub login your `gh` already has.
 //   --source urls       any target; classifies a list of links you found yourself
 //                        (--urls "a,b,c" or --urls-file <path>). Fully offline.
 //   --source backlinks  target = "domain"; uses backlinks.sh API (Common Crawl webgraph);
@@ -32,15 +33,25 @@
 //        --login   read a backlinks.sh API key from STDIN and store it in the OS keychain
 //        --logout  clear that key from the keychain, and delete any legacy plaintext file (off switch)
 //
-// Only the `backlinks` source needs a credential. Nothing else here reads, writes
-// or transmits a secret. See the "Permissions, Data Flow & Consent" section of
-// SKILL.md for the full map.
+// Two sources use a credential, and only when you name them with --source (there is
+// no default source): `backlinks` sends your backlinks.sh API key, and `github` runs
+// the `gh` CLI, which signs the request with the GitHub login it already has. This
+// script never sees that login. See the "Permissions, Data Flow & Consent" section
+// of SKILL.md for the full map.
 
-import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  githubReferrers,
+  kcDelete,
+  kcGet,
+  kcSet,
+  KC_ACCOUNT,
+  KC_BIN,
+  KC_SERVICE,
+} from "./programs.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_STATE = path.join(
@@ -54,6 +65,7 @@ const DEFAULT_STATE = path.join(
 const USER_ALLOWLIST = path.join(os.homedir(), ".config", "backlink-audit", "ours-allowlist.json");
 const LOCAL_ALLOWLIST = path.join(HERE, "..", "assets", "ours-allowlist.json");
 const EXAMPLE_ALLOWLIST = path.join(HERE, "..", "assets", "ours-allowlist.example.json");
+const GITHUB_REPO_RE = /^[A-Za-z0-9][A-Za-z0-9-]*\/(?!\.{1,2}$)[A-Za-z0-9._-]+$/;
 const TARGET_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 function die(msg, code = 2) {
@@ -176,12 +188,11 @@ function warnExampleAllowlist() {
 
 // ── sources ────────────────────────────────────────────────────────────────
 function fromGithub(target) {
-  if (!/^[^/]+\/[^/]+$/.test(target))
-    throw new Error(`github source needs "owner/repo", got "${target}"`);
-  const out = execFileSync("gh", ["api", `repos/${target}/traffic/popular/referrers`], {
-    encoding: "utf8",
-  });
-  return JSON.parse(out).map((r) => ({
+  if (!GITHUB_REPO_RE.test(target)) die(`the github source needs "owner/repo", got "${target}"`);
+  console.error(
+    `github: asking api.github.com for the referrers of ${target}, with the GitHub login your gh CLI already has.`,
+  );
+  return JSON.parse(githubReferrers(target)).map((r) => ({
     source: r.referrer,
     count: r.count,
     uniques: r.uniques,
@@ -200,76 +211,8 @@ function fromGithub(target) {
 // long-lived API key sitting in the clear. `--login` now REFUSES rather than downgrading
 // your storage silently; a legacy file is still detected (so you are told why your key
 // stopped working) and still deleted by `--logout`, but it is never read as a credential.
-const KC_SERVICE = "backlinks-sh";
-const KC_ACCOUNT = "api-key";
 const CRED_FILE = path.join(os.homedir(), ".config", "backlinks-sh", "credentials.json");
 const ACCOUNT_URL = "https://backlinks.sh";
-const QUIET = { encoding: "utf8", stdio: ["pipe", "pipe", "ignore"] };
-const KC_BIN = process.platform === "darwin" ? "security" : "secret-tool";
-
-function kcGet() {
-  try {
-    const out =
-      process.platform === "darwin"
-        ? execFileSync(
-            "security",
-            ["find-generic-password", "-s", KC_SERVICE, "-a", KC_ACCOUNT, "-w"],
-            QUIET,
-          )
-        : execFileSync(
-            "secret-tool",
-            ["lookup", "service", KC_SERVICE, "account", KC_ACCOUNT],
-            QUIET,
-          );
-    return out.trim() || null;
-  } catch {
-    return null;
-  } // tool absent, keychain locked, or no entry — all "not found"
-}
-
-function kcSet(key) {
-  try {
-    if (process.platform === "darwin") {
-      // `security add-generic-password -w <key>` puts the secret in an argv element,
-      // where `ps` shows it to every process on the machine for the life of the call.
-      // `security -i` reads the SAME command from stdin instead, so the key never
-      // appears in the process table. Quote it, because -i uses shell-like tokenising.
-      const q = '"' + String(key).replace(/([\\"])/g, "\\$1") + '"';
-      execFileSync("security", ["-i"], {
-        ...QUIET,
-        input: `add-generic-password -U -s ${KC_SERVICE} -a ${KC_ACCOUNT} -w ${q}\n`,
-      });
-      // -i reports per-command failures on stderr but still exits 0, so confirm the
-      // entry is actually readable rather than trusting the exit code.
-      if (kcGet() !== key) return false;
-    } else {
-      execFileSync(
-        "secret-tool",
-        ["store", "--label=backlinks.sh API key", "service", KC_SERVICE, "account", KC_ACCOUNT],
-        { ...QUIET, input: key },
-      );
-    }
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function kcDelete() {
-  try {
-    if (process.platform === "darwin")
-      execFileSync(
-        "security",
-        ["delete-generic-password", "-s", KC_SERVICE, "-a", KC_ACCOUNT],
-        QUIET,
-      );
-    else
-      execFileSync("secret-tool", ["clear", "service", KC_SERVICE, "account", KC_ACCOUNT], QUIET);
-    return true;
-  } catch {
-    return false;
-  }
-}
 
 /** Does a legacy plaintext credentials file exist? Used ONLY to explain, never to authenticate. */
 function legacyFileExists() {
@@ -433,8 +376,10 @@ const args = parseArgs(process.argv.slice(2));
 if (args.logout) cmdLogout();
 if (args.login) cmdLogin();
 const target = args._[0];
-const source = args.source ?? (target && /^[^/]+\/[^/]+$/.test(target) ? "github" : null);
-if (!target || !source) {
+// No default: an owner/repo target used to pick `github` by itself, and with it your
+// GitHub login. Every source is now your choice on that run.
+const source = args.source;
+if (!target || !source || source === true) {
   console.error(
     "usage: backlink-audit <target> --source github|urls|backlinks|gsc-csv [--csv f] [--urls a,b | --urls-file f]",
   );
@@ -527,12 +472,17 @@ if (args.json) {
 if (statePath) {
   // Opt-in by flag: this is the only thing the tool writes outside its own folder.
   // Start from an empty store if the file does not exist yet (fresh install).
+  // A file that exists but cannot be read is left alone: replacing it would throw
+  // away the counts of every other target in it.
   let st = {};
-  try {
-    st = JSON.parse(fs.readFileSync(statePath, "utf8"));
-  } catch {
-    fs.mkdirSync(path.dirname(statePath), { recursive: true });
-  }
+  if (fs.existsSync(statePath)) {
+    try {
+      st = JSON.parse(fs.readFileSync(statePath, "utf8"));
+      if (!st || typeof st !== "object" || Array.isArray(st)) throw new Error("not a JSON object");
+    } catch (e) {
+      die(`cannot read the state file ${statePath}: ${e.message}. Nothing was written.`, 1);
+    }
+  } else fs.mkdirSync(path.dirname(statePath), { recursive: true });
   st.inbound_targets = st.inbound_targets ?? {};
   st.inbound_targets[targetKey] = { external: report.totals.organic, ours: report.totals.ours };
   st.last_run = new Date().toISOString();

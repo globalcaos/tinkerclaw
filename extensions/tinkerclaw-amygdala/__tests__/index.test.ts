@@ -67,12 +67,14 @@ describe("tinkerclaw-amygdala entry", () => {
       expect(route.match).toBe("exact");
     }
     expect(r.methods.toSorted()).toEqual([
+      "amygdala2.allowReviews",
       "amygdala2.answer",
       "amygdala2.approve",
       "amygdala2.canary",
       "amygdala2.effectRevert",
       "amygdala2.effects",
       "amygdala2.feed",
+      "amygdala2.guardVote",
       "amygdala2.label",
       "amygdala2.nightly",
       "amygdala2.propose",

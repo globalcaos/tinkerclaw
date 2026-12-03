@@ -50,6 +50,8 @@ describe("compilePolicy", () => {
     expect(p.generatedAt).toBe(42);
     expect(p.mode).toBe("shadow");
     expect(p.floorActive).toBe(false);
+    expect(p.aegisHookOn).toBe(true);
+    expect(compilePolicy({ mode: "enforce", v31Enforcing: false }).aegisHookOn).toBe(false);
     expect(p.failClosed).toBe(true);
     expect(p.rules.length).toBe(ALL_RULES.length);
   });

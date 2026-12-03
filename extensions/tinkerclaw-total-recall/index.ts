@@ -31,6 +31,13 @@ import {
 } from "openclaw/plugin-sdk/core";
 import { declareInstrument, noteInstrumentFired } from "openclaw/plugin-sdk/fork-instrumentation";
 import { isSlashCommandPrompt } from "openclaw/plugin-sdk/fork-prompt-envelope";
+
+/** Same marker as `isAgentTabMessage` in src/gateway/tab-chain-contract.ts, at the start of any line,
+ *  after the gateway's own envelope: the `</turn_context>` block and the `[Sun 2026-11-29 18:11 GMT+1] `
+ *  time stamp it puts in front of every prompt (2026-11-29: without the stamp the check never fired). */
+export function isAgentOrder(prompt: string): boolean {
+  return /(^|\n)\s*(?:\[[^\]\n]{1,60}\]\s*)?⟦AGENT(?::[^⟧]*)?⟧/.test(prompt);
+}
 // The ENGRAM library is NOT vendored into this extension. It lives once, at
 // src/memory/engram/, and reaches this plugin through the sanctioned SDK
 // surface. A private copy used to live in ./src/ and drifted for four months —
@@ -732,7 +739,15 @@ function getCcExperienceStore(): EventStore {
     /* not written yet — "absent" is a valid stamp and still detects first appearance */
   }
   if (stamp !== ccStoreStamp) {
-    storeCache.delete(CC_EXPERIENCE_SESSION_KEY);
+    // FORK 2026-11-28: the file is append-only and reached 146 MB; parsing it whole again on the
+    // gateway's event loop after every sync took seconds. A loaded store reads only what was
+    // appended (and reloads itself in full if the file was replaced or shrank).
+    const loaded = storeCache.get(CC_EXPERIENCE_SESSION_KEY);
+    if (loaded?.syncFromDisk) {
+      loaded.syncFromDisk();
+    } else {
+      storeCache.delete(CC_EXPERIENCE_SESSION_KEY);
+    }
     ccStoreStamp = stamp;
   }
   return getOrCreateStore(CC_EXPERIENCE_SESSION_KEY);
@@ -1423,6 +1438,13 @@ export default definePluginEntry({
 
         const query = payload.query ?? payload.userMessage ?? payload.prompt ?? "";
         if (!query.trim() || isSlashCommandPrompt(query)) {
+          return;
+        }
+        // FORK 2026-11-29: a master's order to its slave tab (`⟦AGENT…⟧`, the tab-chain marker) is
+        // minimal-context delegation: the slave must see the order, not the chat's past. Recall put
+        // 12 KB of that chat's earlier turns (refusal text included) around a 1 KB order, and the
+        // order was refused on an empty, rewound conversation (one worker tab, 11-29 17:15).
+        if (isAgentOrder(query)) {
           return;
         }
 

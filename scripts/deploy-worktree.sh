@@ -10,6 +10,11 @@
 # chunk). This script makes the safe path the easy path. The exact procedure
 # it encodes ran successfully 09:27-09:46 on 2026-07-29.
 #
+# House rebuilds (Pi / laptop / NX) go through the skill, not a search from here:
+#   python3 ~/.openclaw/workspace/skills/tinker-rebuild/scripts/tinker_rebuild.py
+# Co-access 2026-11-23: this file led to tinker_rebuild.py in 90 sessions (59 of
+# those after a search). Undo: delete these four comment lines.
+#
 # USAGE
 #   scripts/deploy-worktree.sh [--sha <SHA>] [--note <text>] [--keep-worktree] [--dry-run]
 #

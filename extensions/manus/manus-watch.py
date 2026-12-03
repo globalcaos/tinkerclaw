@@ -11,6 +11,7 @@ When the task completes, sends a cron wake event with the result summary.
 import argparse
 import json
 import os
+import re
 import requests
 import sys
 import time
@@ -27,15 +28,47 @@ def get_api_key():
         if config_path.exists():
             with open(config_path) as f:
                 config = json.load(f)
-                key = config.get("env", {}).get("MANUS_API_KEY")
+                key = resolve_config_ref(config.get("env", {}).get("MANUS_API_KEY"))
     return key
+
+
+def resolve_config_ref(v):
+    """openclaw.json may hold "${NAME}" since the Secret Keeper moved its values to ~/.openclaw/.env (2026-11-28).
+    Resolve it like the gateway does: the process env, then ~/.openclaw/.env. Unresolved gives None, never the text.
+    Same rule as scripts/lib/config-ref.mjs."""
+    m = re.match(r"^\$\{([A-Z_][A-Z0-9_]*)\}$", v) if isinstance(v, str) else None
+    if not m:
+        return v
+    if os.environ.get(m.group(1)):
+        return os.environ[m.group(1)]
+    try:
+        for line in (Path.home() / ".openclaw" / ".env").read_text(encoding="utf-8").splitlines():
+            k = re.match(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$", line)
+            if k and k.group(1) == m.group(1) and k.group(2):
+                return re.sub(r"^(['\"])(.*)\1$", r"\2", k.group(2))
+    except OSError:
+        pass
+    return None
+
+
+def keeper_route(env=None):
+    """Secret Keeper `http` verb (optional): with "manus" listed in KEEPER_SERVICES and KEEPER_PROXY and
+    KEEPER_CLIENT_TOKEN set, calls go to <proxy>/manus/v1/tasks with only the X-Keeper-Client header and the keeper
+    adds the Manus key; this process never holds it. Otherwise None and nothing changes."""
+    env = os.environ if env is None else env
+    services = [x.strip() for x in env.get("KEEPER_SERVICES", "").split(",")]
+    proxy, token = env.get("KEEPER_PROXY", "").strip(), env.get("KEEPER_CLIENT_TOKEN", "").strip()
+    if "manus" not in services or not proxy or not token:
+        return None
+    return {"base": proxy.rstrip("/") + "/manus/v1/tasks", "headers": {"X-Keeper-Client": token}}
 
 
 def poll_task(task_id: str, api_key: str) -> dict:
     """Poll Manus API for task status."""
+    route = keeper_route()
     r = requests.get(
-        f"{MANUS_API}/{task_id}",
-        headers={"API_KEY": api_key},
+        f"{route['base'] if route else MANUS_API}/{task_id}",
+        headers=route["headers"] if route else {"API_KEY": api_key},
         timeout=30
     )
     r.raise_for_status()
@@ -97,7 +130,7 @@ def main():
     args = parser.parse_args()
 
     api_key = get_api_key()
-    if not api_key:
+    if not api_key and keeper_route() is None:
         print("ERROR: MANUS_API_KEY not found", file=sys.stderr)
         sys.exit(1)
 

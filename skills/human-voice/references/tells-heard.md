@@ -1,8 +1,7 @@
 # What people actually catch (2025–2026) — the crowd's tells, ranked
 
-**For:** the owner's point on 2026-09-24: people who watch a few AI manhwa recaps a week start hearing
-the same machine in every other video, "and the rest of the population will catch up with that
-soon". This card is what that trained ear hears, in text and in scripts. **From:** the second
+**For:** people who watch a few AI video recaps a week start hearing the same machine in every other
+video, and everyone else will follow. This card is what that trained ear hears, in text and in scripts. **From:** the second
 research wave (2026-09-25): a measured corpus of 291,370 words of AI recap narration, ~6,200 HN
 comments, Reddit via the Arctic Shift archive (r/youtube, r/manhwa, r/isthisAI, r/AmITheAngel,
 r/Professors), Graphite _AI Tells_ (100k articles, Sep 2026), StoryScope (arXiv 2604.03136),

@@ -34,6 +34,9 @@ describe("templates", () => {
           "p",
           "pick",
           "sources",
+          "phrase",
+          "clash",
+          "age",
         ].map((k) => [k, "v"]),
       );
       const out = renderTemplate(id, slots);

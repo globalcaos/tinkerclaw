@@ -9,6 +9,8 @@
 //   • one point per day = that day's LAST reading (gauges; averaging would lie)
 //   • no legend — lines identified via the hover tooltip
 //   • header = icon + permanent name; click to collapse; pointer-drag to reorder (persisted)
+//   • header health marker (2026-11-21): a line that stopped says so ("⚠ no data
+//     since 19 Sep: <poller's reason>"); a line ended on purpose says "ended <date>"
 //   • optional linked X axis: all charts share the longest series' window; zoom/pan one, all follow
 //   • horizontal (secondary) wheel or Ctrl/⌘+wheel zooms the time window (plain
 //     vertical wheel scrolls the page); drag pans;
@@ -33,7 +35,18 @@ export type GGroup = {
   first?: boolean;
   /** The first view shows only the last N days; zooming out still reaches the whole series. */
   spanDays?: number;
+  /** Header marker for lines that stopped or were ended (see healthMarker). */
+  marker?: GMarker;
 };
+
+/** Per-line health as served by pulsepanel.list `health` (store/health.ts in the pulse panel). */
+export type SeriesHealth = {
+  state: "ok" | "stale" | "ended" | "unwatched";
+  newestTs: number | null;
+  retiredAt: number | null;
+  reason: string | null;
+};
+export type GMarker = { kind: "stale" | "ended"; text: string; title: string };
 
 const PALETTE = [
   "#8ECAE6",
@@ -533,12 +546,82 @@ function renderSvg(g: GGroup): string {
   return svg;
 }
 
+const REASON_SHORT = 60;
+
+function dayLabel(ts: number, now: number): string {
+  const d = new Date(ts);
+  const y = d.getFullYear() === new Date(now).getFullYear() ? "" : ` ${d.getFullYear()}`;
+  return `${d.getDate()} ${MON[d.getMonth()]}${y}`;
+}
+
+function shortReason(r: string | null): string {
+  if (!r) {
+    return "";
+  }
+  return `: ${r.length > REASON_SHORT ? `${r.slice(0, REASON_SHORT - 1)}…` : r}`;
+}
+
+/**
+ * FORK 2026-11-21 — the header marker for one graph. A graph whose lines have
+ * all stopped reads "⚠ no data since 19 Sep: <reason>"; when only some have,
+ * "⚠ 4 of 44 lines: no data since …". Lines ended on purpose read "ended
+ * <date>" and never warn. The full per-line list goes in the tooltip. Null when
+ * every line is fine.
+ */
+export function healthMarker(
+  lines: Array<{ label: string; health?: SeriesHealth }>,
+  now = Date.now(),
+): GMarker | null {
+  const stale = lines.filter((l) => l.health?.state === "stale");
+  const ended = lines.filter((l) => l.health?.state === "ended");
+  if (stale.length) {
+    const oldest = stale.reduce<{ label: string; health?: SeriesHealth } | null>((a, l) => {
+      const t = l.health?.newestTs ?? -Infinity;
+      return !a || t < (a.health?.newestTs ?? -Infinity) ? l : a;
+    }, null)!;
+    const since =
+      oldest.health?.newestTs == null
+        ? "no data yet"
+        : `no data since ${dayLabel(oldest.health.newestTs, now)}`;
+    const live = lines.length - ended.length;
+    const count = stale.length === live ? "" : `${stale.length} of ${live} lines: `;
+    const title = stale
+      .map((l) => {
+        const h = l.health!;
+        const when =
+          h.newestTs == null ? "no data yet" : `no data since ${dayLabel(h.newestTs, now)}`;
+        return `${l.label}: ${when}${h.reason ? `: ${h.reason}` : ""}`;
+      })
+      .join("\n");
+    return {
+      kind: "stale",
+      text: `⚠ ${count}${since}${shortReason(oldest.health?.reason ?? null)}`,
+      title,
+    };
+  }
+  if (ended.length) {
+    const last = Math.max(...ended.map((l) => l.health?.retiredAt ?? 0));
+    const title = ended
+      .map((l) => `${l.label}: ended ${dayLabel(l.health?.retiredAt ?? 0, now)}`)
+      .join("\n");
+    const text =
+      ended.length === lines.length
+        ? `ended ${dayLabel(last, now)}`
+        : `${ended.length} line${ended.length === 1 ? "" : "s"} ended`;
+    return { kind: "ended", text, title };
+  }
+  return null;
+}
+
 function chartHtml(g: GGroup): string {
   const collapsed = loadCollapsed()[g.key] ? " collapsed" : "";
+  const marker = g.marker
+    ? `<span class="pg-health pg-health-${g.marker.kind}" title="${esc(g.marker.title)}">${esc(g.marker.text)}</span>`
+    : "";
   return `
     <div class="pg-chart${collapsed}" data-group="${esc(g.key)}">
       <div class="pg-head" title="Drag to reorder · click to collapse">
-        <span class="pg-grip">⠿</span><span class="pg-icon">${icon(g.key)}</span><span class="pg-name">${esc(g.title)}</span>${g.accent ? `<span class="pg-accent">${esc(g.accent)}</span>` : ""}
+        <span class="pg-grip">⠿</span><span class="pg-icon">${icon(g.key)}</span><span class="pg-name">${esc(g.title)}</span>${g.accent ? `<span class="pg-accent">${esc(g.accent)}</span>` : ""}${marker}
       </div>
       <div class="pg-body">${renderSvg(g)}</div>
     </div>`;

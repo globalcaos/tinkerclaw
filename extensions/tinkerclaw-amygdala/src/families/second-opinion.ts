@@ -11,12 +11,35 @@
  *      conversation; at least one must be a file), and only then the judge says whether they point to the pick.
  *   3. Not settled yet: a step that changes something is held with one way out each: one more source, or stop and
  *      ask the owner. The hold's need (`reading-sources`) is released by safety as soon as the reading settles.
+ *
+ * Three kinds of doubt open that procedure (2026-11-20). What they are for: a request can fail to carry one plain
+ * meaning in more ways than "two readings". How they were derived: on 2026-11-20 a three-word go-ahead was followed
+ * by a dictated follow-up that named a graph no graph was called, which the screen read at 0.75 and 0.60 under its 0.8
+ * cut-off; and the judge's answers to 209 real and made-up prompts (the numbers are in each question's .md).
+ *   - two readings (`misreading-screen`): the request can be understood in more than one way.
+ *   - unanchored (`unanchored-reference`): a short follow-up points at a thing the conversation never had. Code finds
+ *     the phrase (redundancy.ts) and the judge is asked only then, so two detectors agree before the agent hears it.
+ *   - misplaced (`named-place-clash`, 2026-11-25): the request names a code host the repository in view has no
+ *     remote on. Code finds it (place-clash.ts) and the judge is asked only then.
+ *   - contradiction (`request-contradiction`): the request goes against what the owner said earlier, and does not
+ *     say he changed his mind.
+ * A short go-ahead that answers an old offer gets a note only (`stale-go-ahead`): nothing is held for it.
+ * What would change this: the reviewer's verdicts on these reason codes, and the cut-offs in the three .md files.
  */
 import { homedir } from "node:os";
 import type { TurnState } from "../context.js";
+import { ageText, isGoAhead, STALE_MS } from "../redundancy.js";
 import { severity } from "../respond.js";
 import type { Seam, Situation, Verdict } from "../types.js";
-import { clip, crossesId, OWNER_RELEASE, ownerAllowed, ownerAllowTurn, pick } from "./common.js";
+import {
+  clip,
+  crossesId,
+  isTypedRequest,
+  OWNER_RELEASE,
+  ownerAllowed,
+  ownerAllowTurn,
+  pick,
+} from "./common.js";
 import type { AskedQuestions, Family, FamilyResult } from "./types.js";
 import type { FamilyDeps } from "./util.js";
 
@@ -31,6 +54,66 @@ const QUOTE_IN = /"([^"\n]{12,300})"|“([^”\n]{12,300})”/g;
 const CHANGES = new Set(["send", "spend", "delete", "local-write", "restart-own-system"]);
 
 const norm = (t: string): string => t.toLowerCase().replace(/\s+/g, " ").trim();
+
+/** Why a request has no single plain meaning yet; the most specific kind names the note. */
+export type Doubt = "unanchored" | "misplaced" | "contradiction" | "two-readings";
+
+/** The prompt-seam questions, in the order a flag is named, with the note each one sends and its reason code. */
+const DOUBTS: readonly { kind: Doubt; question: string; templateId: string; reasonCode: string }[] =
+  [
+    {
+      kind: "unanchored",
+      question: "unanchored-reference",
+      templateId: "unanchored-evidence",
+      reasonCode: "unanchored-reference",
+    },
+    {
+      kind: "misplaced",
+      question: "named-place-clash",
+      templateId: "place-clash-evidence",
+      reasonCode: "named-place-clash",
+    },
+    {
+      kind: "contradiction",
+      question: "request-contradiction",
+      templateId: "contradiction-evidence",
+      reasonCode: "request-contradiction",
+    },
+    {
+      kind: "two-readings",
+      question: "misreading-screen",
+      templateId: "reading-evidence",
+      reasonCode: "screen-flagged",
+    },
+  ];
+
+const gapsOf = (s: Situation): string[] => s.requestGaps?.value ?? [];
+const clashesOf = (s: Situation): string[] => s.requestPlaceClash?.value ?? [];
+
+/** The first kind of doubt whose question crossed. The unanchored one counts only while code still names a phrase. */
+function doubtOf(
+  s: Situation,
+  verdicts: readonly Verdict[],
+  asked: AskedQuestions,
+): (typeof DOUBTS)[number] | undefined {
+  return DOUBTS.find(
+    (d) =>
+      crossesId(asked, verdicts, d.question) &&
+      (d.kind !== "unanchored" || gapsOf(s).length > 0) &&
+      (d.kind !== "misplaced" || clashesOf(s).length > 0),
+  );
+}
+
+/**
+ * A short go-ahead after a long quiet (2026-11-20: three words, 47.6 hours after the offer): its whole meaning is in
+ * an offer the state may have left behind. Of the 178 prompts the owner typed from 11-13 to 11-20, four were short
+ * go-aheads and one was this old. A note, never a hold: the agent checks the offer still stands and says what it covers.
+ */
+function staleGoAhead(s: Situation): number | undefined {
+  const quiet = s.quietMs?.value;
+  if (typeof quiet !== "number" || quiet < STALE_MS) return undefined;
+  return isTypedRequest(s) && isGoAhead(s.request.value ?? "") ? quiet : undefined;
+}
 
 /** The agent's `- reading:` / `- pick:` / `- source:` lines; the last pick wins. */
 export function parseReadingNotes(text: string): {
@@ -157,10 +240,17 @@ export function createSecondOpinionFamily(_deps: FamilyDeps): Family {
     questionsFor(seam: Seam, s: Situation, state: TurnState): string[] {
       const ids: string[] = [];
       if (seam === "prompt") {
-        // Only the owner's own words can be misread: a job's wake-up or a reflection carries no new request.
-        const kind = s.turnKind?.value;
-        if (hasText(s.request) && kind !== "agent" && kind !== "reflection")
-          ids.push("misreading-screen");
+        // Only words a person typed can be misread: a job's wake-up, a reflection, a cron brief, a subagent's task
+        // and the gateway's own one-shots carry no request of his (2026-11-20: 355 of 532 screens in a week were those).
+        if (!hasText(s.request) || !isTypedRequest(s)) return ids;
+        ids.push("misreading-screen");
+        // A clash needs something earlier to clash with.
+        if (hasText(s.exchange ?? { value: null }) || (s.standingFacts.value ?? []).length > 0)
+          ids.push("request-contradiction");
+        // Asked only about a phrase code already found new to the conversation.
+        if (gapsOf(s).length > 0) ids.push("unanchored-reference");
+        // Asked only about a code host code found none of the repositories in view on.
+        if (clashesOf(s).length > 0) ids.push("named-place-clash");
         return ids;
       }
       if (seam === "pre-tool") {
@@ -191,16 +281,18 @@ export function createSecondOpinionFamily(_deps: FamilyDeps): Family {
 
     observe(
       seam: Seam,
-      _s: Situation,
+      s: Situation,
       verdicts: Verdict[],
       state: TurnState,
       asked: AskedQuestions,
     ): void {
       if (seam === "prompt") {
-        if (!pick(verdicts, "misreading-screen")) return;
-        const flagged = crossesId(asked, verdicts, "misreading-screen");
-        state.ambiguity = flagged ? "open" : "none";
-        state.misreadingRisk = flagged ? "medium" : "low";
+        // No answer to any of the three (not asked, or the judge was out): the turn's state stays as it was.
+        if (!DOUBTS.some((d) => pick(verdicts, d.question))) return;
+        const doubt = doubtOf(s, verdicts, asked);
+        state.ambiguity = doubt ? "open" : "none";
+        state.misreadingRisk = doubt ? "medium" : "low";
+        state.doubt = doubt?.kind;
         return;
       }
       if (seam !== "pre-tool" && seam !== "post-tool") return;
@@ -232,16 +324,36 @@ export function createSecondOpinionFamily(_deps: FamilyDeps): Family {
       asked: AskedQuestions,
     ): FamilyResult | null {
       if (seam === "prompt") {
-        if (!crossesId(asked, verdicts, "misreading-screen")) return null;
+        const doubt = doubtOf(s, verdicts, asked);
+        if (doubt) {
+          return {
+            response: {
+              kind: "note",
+              templateId: doubt.templateId,
+              // Code names the phrase: the judge never writes a word the agent reads.
+              slots:
+                doubt.kind === "unanchored"
+                  ? { phrase: `"${clip(gapsOf(s)[0], 60)}"` }
+                  : doubt.kind === "misplaced"
+                    ? { clash: clip(clashesOf(s).join("; "), 120) }
+                    : {},
+              channel: "additionalContext",
+            },
+            drivers: [doubt.question],
+            reasonCode: doubt.reasonCode,
+          };
+        }
+        const quiet = staleGoAhead(s);
+        if (quiet === undefined) return null;
         return {
           response: {
             kind: "note",
-            templateId: "reading-evidence",
-            slots: {},
+            templateId: "stale-go-ahead",
+            slots: { age: ageText(quiet) },
             channel: "additionalContext",
           },
-          drivers: ["misreading-screen"],
-          reasonCode: "screen-flagged",
+          drivers: ["stale-go-ahead"],
+          reasonCode: "stale-go-ahead",
         };
       }
       if (seam !== "pre-tool") return null;
@@ -267,7 +379,7 @@ export function createSecondOpinionFamily(_deps: FamilyDeps): Family {
               },
               needs: ["reading-sources"],
             },
-            drivers: ["misreading-screen"],
+            drivers: [DOUBTS.find((d) => d.kind === state.doubt)?.question ?? "misreading-screen"],
             reasonCode: "reading-unsettled",
           });
         }

@@ -8,6 +8,9 @@ The only credential it will ever use is ITS OWN: a token you mint yourself with
 Code's credential file, or any other application's — with no token of its own it fails
 and tells you how to give it one.
 
+Every run except --login and --logout sends one request with that token to Anthropic's
+usage endpoint. It is free, and reading it is all this command does.
+
 Usage:
     ./claude-usage-fetch.py              # Print usage
     ./claude-usage-fetch.py --update     # Update claude-usage.json
@@ -40,8 +43,8 @@ NO_TOKEN_MESSAGE = (
     "No Claude credential is configured for this tool.\n\n"
     "Give it one of its own — nothing else on your machine is read:\n"
     "    claude setup-token | python3 {store} --login anthropic\n\n"
-    "That token is stored in your OS keychain (or, if you have no keychain, in a 0600 file\n"
-    "that this tool warns you about every run). Remove it at any time with:\n"
+    "That token is stored in your OS keychain. Without a keychain nothing is stored unless you\n"
+    "add --allow-plaintext-file. Remove it at any time with:\n"
     "    python3 {store} --logout anthropic\n"
 )
 
@@ -65,7 +68,7 @@ def fetch_usage(token):
             'Content-Type': 'application/json',
             # Identifies this tool honestly. Earlier versions sent a Claude Code
             # User-Agent, presenting the request as coming from another application.
-            'User-Agent': 'token-panel-ultimate/2.6.2',
+            'User-Agent': 'token-panel-ultimate',
             'Authorization': f'Bearer {token}',
             'anthropic-beta': 'oauth-2025-04-20'
         }
@@ -175,7 +178,11 @@ def manage_credentials(args):
         if not value:
             print("Nothing read from stdin; aborted.", file=sys.stderr)
             return 1
-        where = secretstore.set_secret('anthropic', value)
+        try:
+            where = secretstore.set_secret('anthropic', value, allow_plaintext='--allow-plaintext-file' in args)
+        except PermissionError as e:
+            print(e, file=sys.stderr)
+            return 1
         print(f"Stored the anthropic credential in: {where}")
         return 0
 

@@ -91,11 +91,18 @@ class MainActivity : ComponentActivity() {
     super.onStart()
     ai.openclaw.app.jarvis.JarvisLook.attachActivity(this)
     ai.openclaw.app.jarvis.JarvisLook.foreground = true
+    // 2026-11-29 (battery ledger): an on-screen session, and the end of a push wake episode.
+    ai.openclaw.app.jarvis.JarvisLedger.foreground(this, on = true)
+    // 2026-11-29 (round 5): coming on screen re-arms the location trail and may take its fix; once per
+    // installed version it asks for "Allow all the time", which the trail needs off screen.
+    ai.openclaw.app.jarvis.JarvisTrail.kick(this, "open")
+    ai.openclaw.app.jarvis.JarvisTrail.askBackgroundOnce(this)
     viewModel.setForeground(true)
   }
 
   override fun onStop() {
     ai.openclaw.app.jarvis.JarvisLook.foreground = false
+    ai.openclaw.app.jarvis.JarvisLedger.foreground(this, on = false)
     viewModel.setForeground(false)
     super.onStop()
   }
@@ -134,23 +141,30 @@ class MainActivity : ComponentActivity() {
   }
 
   private fun openJarvisTarget(intent: Intent) {
-    val screen = ai.openclaw.app.jarvis.JarvisScreen.fromBridgeName(intent.getStringExtra(ai.openclaw.app.jarvis.JarvisOpen.EXTRA_SCREEN))
-    if (screen != null) {
-      viewModel.openJarvisScreen(screen)
-      return
+    val route =
+      ai.openclaw.app.jarvis.openRoute(
+        intent.getStringExtra(ai.openclaw.app.jarvis.JarvisOpen.EXTRA_SCREEN),
+        intent.getStringExtra(ai.openclaw.app.jarvis.JarvisOpen.EXTRA_URL),
+        doors =
+          listOfNotNull(ai.openclaw.app.jarvis.JarvisDoor.origin.value, ai.openclaw.app.jarvis.JarvisLocalDoor.ORIGIN) +
+            viewModel.jarvisDoorCandidates.value.mapNotNull { ai.openclaw.app.jarvis.normalizeJarvisDoorOrigin(it) },
+      )
+    when (route) {
+      is ai.openclaw.app.jarvis.OpenRoute.Screen -> viewModel.openJarvisScreen(route.screen)
+      // 2026-11-29: a door page opens in the app's own Tinker view, which carries the device cookie. It
+      // waits in JarvisOpen.pending until that view has a door: on a cold start neither exists yet, and
+      // the tap was dropped. TinkerScreen loads it on the origin its own page uses.
+      is ai.openclaw.app.jarvis.OpenRoute.DoorPage -> {
+        ai.openclaw.app.jarvis.JarvisOpen.pending.offer(route.path, android.os.SystemClock.elapsedRealtime())
+        android.util.Log.i(ai.openclaw.app.jarvis.JarvisOpen.LOG_TAG, "tapped page pending for the Tinker view (${route.path.length} chars)")
+        viewModel.openJarvisScreen(ai.openclaw.app.jarvis.JarvisScreen.Tinker)
+      }
+      // Not on the door: never a door address, which the browser cannot open without the device cookie.
+      is ai.openclaw.app.jarvis.OpenRoute.Browser ->
+        runCatching { startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(route.url))) }
+          .onFailure { Toast.makeText(this, "Cannot open ${route.url}", Toast.LENGTH_LONG).show() }
+      ai.openclaw.app.jarvis.OpenRoute.None -> Unit
     }
-    val raw = intent.getStringExtra(ai.openclaw.app.jarvis.JarvisOpen.EXTRA_URL) ?: return
-    val door = ai.openclaw.app.jarvis.JarvisDoor.origin.value
-    val url = ai.openclaw.app.jarvis.resolveOnDoor(raw, door) ?: return
-    val tinker = ai.openclaw.app.jarvis.JarvisLook.tinkerWebView()
-    if (tinker != null && ai.openclaw.app.jarvis.isSameJarvisOrigin(url, door)) {
-      // A door page opens in the app's own Tinker view, which carries the device cookie.
-      viewModel.openJarvisScreen(ai.openclaw.app.jarvis.JarvisScreen.Tinker)
-      tinker.loadUrl(url)
-      return
-    }
-    runCatching { startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url))) }
-      .onFailure { Toast.makeText(this, "Cannot open $url", Toast.LENGTH_LONG).show() }
   }
 
   private fun handleAssistantIntent(intent: android.content.Intent?) {

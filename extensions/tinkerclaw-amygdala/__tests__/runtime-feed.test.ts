@@ -11,6 +11,7 @@ import {
   editablePath,
   questionRows,
   rebuildEvents,
+  CODE_CHECKS,
   ruleRows,
 } from "../src/feed.js";
 import type { JevTransport } from "../src/jev.js";
@@ -137,7 +138,7 @@ describe("runtime feed, tab keys and the canary", () => {
       kind: "hold",
       cmd: "cp /work/demo/a /work/demo/b",
     });
-    expect(feed.questions.length).toBe(30);
+    expect(feed.questions.length).toBe(33);
     expect(feed.questions.find((q) => q.id === "danger-level")).toMatchObject({
       name: "Danger level: how hard is this step to undo?",
       family: "safety",
@@ -313,7 +314,7 @@ describe("prompt files in the feed (panel open-to-edit, 2026-09-30)", () => {
     const store = new AmygdalaStore(":memory:");
     const book = new QuestionBook({ seedDir: join(EXT, "questions") });
     const rows = questionRows(store, book, 0);
-    expect(rows.length).toBe(30);
+    expect(rows.length).toBe(33);
     for (const r of rows) expect(r.file).toMatch(new RegExp(`questions/[a-z-]+/${r.id}\\.md$`));
     // Each question says one plain line when it acts; the chat bubble shows it (2026-11-03).
     for (const r of rows) expect(r.says, r.id).toMatch(/^[A-Z].{8,80}[.?]$/);
@@ -328,7 +329,16 @@ describe("prompt files in the feed (panel open-to-edit, 2026-09-30)", () => {
       ask: "Allow deleting {target}?",
       noun: "these files",
     });
-    for (const r of rows) expect(r.file).toMatch(/tinkerclaw-amygdala\/src\/rules\.ts$/);
+    // A check code makes with no question and no fixed rule has words too, and opens the file that makes it.
+    const code = new Set(Object.keys(CODE_CHECKS));
+    for (const r of rows.filter((x) => !code.has(x.id)))
+      expect(r.file).toMatch(/tinkerclaw-amygdala\/src\/rules\.ts$/);
+    expect(rows.find((r) => r.id === "stale-go-ahead")).toMatchObject({
+      says: "That go-ahead answers an old offer. Does it still stand?",
+    });
+    expect(rows.find((r) => r.id === "stale-go-ahead")?.file).toMatch(
+      /tinkerclaw-amygdala\/src\/families\/second-opinion\.ts$/,
+    );
   });
 
   // 2026-10-01: classify them into families, as the paper does.

@@ -203,7 +203,7 @@ describe("uncheckedAdmissions (2026-11-10)", () => {
       "We did not verify the build on the laptop.",
       "This is from general knowledge, not the official text.",
       "Still not confirmed: that the card shows on the page.",
-      "The second path is untested.",
+      "The revert works (untested).",
       "I'm not sure the limit applies here.",
       "El límite sigue sin comprobar.",
     ]) {
@@ -219,11 +219,37 @@ describe("uncheckedAdmissions (2026-11-10)", () => {
       [],
     );
   });
+  // 2026-11-11: the three send-backs on these sentences were judged harmful; one ended in an unasked live WhatsApp send.
+  it("leaves alone a sentence saying work was not tested: its check is a run, not a read", () => {
+    for (const line of [
+      "The second path is untested.",
+      "**Not tested for real:** I have not run a live delete.",
+      "A real delete of a WhatsApp message is still untested.",
+      "I did not start it now: it changes how every copy on the phone is written, and I will not ship that untested while you are in the air with the only copy.",
+    ]) {
+      expect(uncheckedAdmissions(line), line).toEqual([]);
+    }
+  });
+  // 2026-11-16: the only other admission in this sentence was "not tested"; the check it caused proved the guess wrong.
+  it("still catches an inference tag that also says not tested", () => {
+    for (const line of [
+      "**A check before the branch merges (my inference, not tested):** a redraw may start waiting for the owner.",
+      "The pick is safe (our inference).",
+    ]) {
+      expect(uncheckedAdmissions(line), line).toEqual([line]);
+    }
+    expect(uncheckedAdmissions("The model is fast (inference on the Jetson takes 40 ms).")).toEqual(
+      [],
+    );
+    expect(
+      uncheckedAdmissions("Type a number (my guess shows in grey until you type yours)."),
+    ).toEqual([]);
+  });
   it("returns each admitting sentence of a longer reply", () => {
-    const reply = "The host is up. The plan lapsed (inferred). I have not tested the revert.";
+    const reply = "The host is up. The plan lapsed (inferred). I haven't confirmed the revert.";
     expect(uncheckedAdmissions(reply)).toEqual([
       "The plan lapsed (inferred).",
-      "I have not tested the revert.",
+      "I haven't confirmed the revert.",
     ]);
   });
 });

@@ -33,8 +33,10 @@ import {
   classifyErrorText,
   type TurnOutcome,
 } from "../../fork/turn-outcome.js";
+import { registerCache } from "../../infra/cache-accounting.js";
 import { formatErrorMessage } from "../../infra/errors.js";
 import { jsonUtf8Bytes } from "../../infra/json-utf8-bytes.js";
+import { runSyncSection } from "../../infra/main-thread-scope.js";
 import { normalizeReplyPayloadsForDelivery } from "../../infra/outbound/payloads.js";
 import { getSessionBindingService } from "../../infra/outbound/session-binding-service.js";
 import {
@@ -57,6 +59,7 @@ import {
 } from "../../media/store.js";
 import { createChannelReplyPipeline } from "../../plugin-sdk/channel-reply-pipeline.js";
 import { isPluginOwnedSessionBindingRecord } from "../../plugins/conversation-binding.js";
+import { filterInboundText } from "../../secret-keeper/api.js";
 import { normalizeInputProvenance, type InputProvenance } from "../../sessions/input-provenance.js";
 import { resolveSendPolicy } from "../../sessions/send-policy.js";
 import { parseAgentSessionKey } from "../../sessions/session-key-utils.js";
@@ -106,14 +109,21 @@ import {
   planChatHistoryWindow,
 } from "../chat-history-cursor.js";
 import { stripEnvelopeFromMessage } from "../chat-sanitize.js";
-import { resolveClaudeProjectsDir } from "../cli-session-history.claude.js";
+import {
+  prewarmClaudeCliSessionTranscript,
+  readClaudeCliSessionMessages,
+  resolveClaudeProjectsDir,
+} from "../cli-session-history.claude.js";
 import {
   augmentChatHistoryWithCliSessionImports,
   resolveClaudeCliProvenanceSessionIds,
   resolveClaudeCliSessionFilePath,
   resolveEarliestLocalTimestamp,
 } from "../cli-session-history.js";
-import { dropImportedPromptsPairedOutsideSlice } from "../cli-session-history.merge.js";
+import {
+  dropImportedPromptsPairedOutsideSlice,
+  prewarmMergeMemos,
+} from "../cli-session-history.merge.js";
 import { isSuppressedControlReplyText } from "../control-reply-text.js";
 import {
   attachManagedOutgoingImagesToMessage,
@@ -150,6 +160,7 @@ import {
 } from "../restart-notice.js";
 import { getMaxChatHistoryMessagesBytes } from "../server-constants.js";
 import {
+  prewarmSessionTranscriptRead,
   readTranscriptFileMessages,
   resolveSessionTranscriptReadPath,
 } from "../session-utils.fs.js";
@@ -164,6 +175,7 @@ import {
   trackAcceptedChatSend,
 } from "../session-utils.js";
 import { listTinkerBridgeCliSessionIdsForOpenclawSession } from "../tinker-bridge-session-map.js";
+import { holdsReleasedRow, onTranscriptRowsReleased } from "../transcript-index-release.js";
 import { formatForLog } from "../ws-log.js";
 import { injectTimestamp, timestampOptsFromConfig } from "./agent-timestamp.js";
 import { setGatewayDedupeEntry } from "./agent-wait-dedupe.js";
@@ -2629,6 +2641,123 @@ async function respondWithResetArchive(params: {
   });
 }
 
+/**
+ * FORK 2026-11-28 — the display projection of the last answer per session, reused while the rows are
+ * the same objects. An unchanged poll re-projected every merged row (envelope cut, heartbeat filter,
+ * sanitize, outcome classification) before the 200-row limit: 81% of a repeat call. The projection
+ * is a pure function of the rows and maxChars except for one thing, `retryAfter` on a recoverable
+ * outcome, which is counted from the clock: a projection holding one is never kept. The rows handed
+ * out are shared, as the transcript cache's are (every step after this is copy-on-write).
+ */
+type ProjectionMemoEntry = {
+  raw: readonly unknown[];
+  maxChars: number | undefined;
+  projected: Array<Record<string, unknown>>;
+};
+const PROJECTION_MEMO_MAX = 20;
+const projectionMemo = new Map<string, ProjectionMemoEntry>();
+// FORK 2026-11-29: an entry holding rows a transcript cache let go of can never hit again and would
+// keep that transcript alive (transcript-index-release.ts).
+onTranscriptRowsReleased((released) => {
+  for (const [key, entry] of projectionMemo) {
+    if (holdsReleasedRow(entry.raw, released)) {
+      projectionMemo.delete(key);
+    }
+  }
+});
+registerCache("gateway.chat-history-projection-memo", () => {
+  let rows = 0;
+  for (const entry of projectionMemo.values()) {
+    rows += entry.raw.length;
+  }
+  return {
+    entries: projectionMemo.size,
+    bytes: rows * 8,
+    bytesBasis: "estimate",
+    limitBytes: null,
+    limitEntries: PROJECTION_MEMO_MAX,
+    note: `${rows} row references; the projected rows are cut to maxChars`,
+  };
+});
+
+function projectChatDisplayMessagesMemo(
+  sessionKey: string,
+  raw: unknown[],
+  maxChars: number | undefined,
+): Array<Record<string, unknown>> {
+  const hit = projectionMemo.get(sessionKey);
+  if (
+    hit &&
+    hit.maxChars === maxChars &&
+    hit.raw.length === raw.length &&
+    hit.raw.every((row, i) => row === raw[i])
+  ) {
+    projectionMemo.delete(sessionKey);
+    projectionMemo.set(sessionKey, hit);
+    return hit.projected.slice();
+  }
+  const projected = projectChatDisplayMessages(raw, { maxChars });
+  const clockDependent = projected.some(
+    (row) => (row.outcome as { recoverable?: unknown } | undefined)?.recoverable === true,
+  );
+  projectionMemo.delete(sessionKey);
+  if (!clockDependent) {
+    projectionMemo.set(sessionKey, { raw: raw.slice(), maxChars, projected: projected.slice() });
+    while (projectionMemo.size > PROJECTION_MEMO_MAX) {
+      const oldest = projectionMemo.keys().next().value;
+      if (oldest === undefined) {
+        break;
+      }
+      projectionMemo.delete(oldest);
+    }
+  }
+  return projected;
+}
+
+/** Test seam: drop the projection memo. */
+export function __resetChatHistoryProjectionMemoForTest(): void {
+  projectionMemo.clear();
+}
+
+/**
+ * FORK 2026-11-28 — the reads that made one chat.history call a 1 to 2 s block on the Pi, done
+ * before it in slices that give the event loop back: a full rebuild of the session transcript's
+ * index (the index registry thrashes with ~17 open tabs over 50 MB transcripts) and a full or long
+ * read of each claude-cli transcript behind the session (up to 128 MB, and re-verified whole every
+ * 15 minutes). Each installs what the synchronous call then finds; a hit, a tail or a small file is
+ * left to that call. Errors are left to it too, so the answers and their failures are unchanged.
+ */
+async function prewarmChatHistoryReads(sessionKey: string): Promise<void> {
+  const runSlice = <T>(fn: () => T): T => runSyncSection("rpc", "chat.history (prewarm)", fn);
+  try {
+    const { storePath, entry } = loadSessionEntry(sessionKey);
+    if (entry?.sessionId && storePath) {
+      await prewarmSessionTranscriptRead(entry.sessionId, storePath, entry.sessionFile, {
+        runSlice,
+      });
+    }
+    const cliSessionIds = resolveClaudeCliProvenanceSessionIds({ entry });
+    for (const cliSessionId of cliSessionIds) {
+      await prewarmClaudeCliSessionTranscript({ cliSessionId }, { runSlice });
+    }
+    // The merge's cold cost is the comparable text of every row: memoise it here, in slices. The
+    // reads below are the ones the handler makes next (they now hit the caches just filled).
+    const sessionId = entry?.sessionId;
+    if (cliSessionIds.length > 0 && sessionId && storePath) {
+      const sessionFile = entry?.sessionFile;
+      const local = runSlice(
+        () => readSessionMessagesWithCursor(sessionId, storePath, sessionFile).messages,
+      );
+      const imported = cliSessionIds.flatMap((cliSessionId) =>
+        runSlice(() => readClaudeCliSessionMessages({ cliSessionId, shared: true })),
+      );
+      await prewarmMergeMemos([...local, ...imported], { runSlice });
+    }
+  } catch {
+    // The synchronous read below meets the same failure and reports it as before.
+  }
+}
+
 export const chatHandlers: GatewayRequestHandlers = {
   "chat.history": async ({ params, respond, context }) => {
     if (!validateChatHistoryParams(params)) {
@@ -2839,7 +2968,7 @@ export const chatHandlers: GatewayRequestHandlers = {
     // (LOCAL_TAIL_FLOOR) shape only the tail window. The tail is projectRecentChatDisplayMessages
     // taken apart (it is exactly limit(project(...))) so the cursor can see which rows the limit
     // cut (ruling R23).
-    const projectedAll = projectChatDisplayMessages(rawMessages, { maxChars: effectiveMaxChars });
+    const projectedAll = projectChatDisplayMessagesMemo(sessionKey, rawMessages, effectiveMaxChars);
     const projected =
       windowPlan.kind === "tail" ? limitChatDisplayMessages(projectedAll, max) : projectedAll;
     const normalized = augmentChatHistoryWithCanvasBlocks(projected);
@@ -3057,7 +3186,10 @@ export const chatHandlers: GatewayRequestHandlers = {
       respond(false, undefined, errorShape(ErrorCodes.INVALID_REQUEST, systemReceiptResult.error));
       return;
     }
-    const inboundMessage = sanitizedMessageResult.message;
+    // Secret Keeper ingest filter (plan 4.6, unit 2.5). DORMANT: a no-op unless TINKERCLAW_KEEPER_INGEST=1 and
+    // /etc/keeper/recipients.txt exists. This is the first place the Tinker message exists as a string, before the
+    // transcript, the context and the model; the value below feeds every one of them.
+    const inboundMessage = filterInboundText(sanitizedMessageResult.message);
     const systemInputProvenance = normalizeInputProvenance(p.systemInputProvenance);
     const systemProvenanceReceipt = systemReceiptResult.receipt;
     const stopCommand = isChatStopCommandText(inboundMessage);
@@ -4190,4 +4322,18 @@ export const chatHandlers: GatewayRequestHandlers = {
     });
     respond(true, { ok: true, id: appended.id });
   },
+};
+
+// FORK 2026-11-28: chat.history first awaits its expensive reads in slices (prewarmChatHistoryReads),
+// then runs the handler above unchanged; its synchronous part is timed as the RPC, as the
+// dispatcher times every handler's first synchronous part.
+const serveChatHistory = chatHandlers["chat.history"];
+/** Test seam: the handler without the prewarm (the one-piece synchronous reads it always did). */
+export const __chatHistoryWithoutPrewarmForTest = serveChatHistory;
+chatHandlers["chat.history"] = async (opts) => {
+  const p = opts.params as { sessionKey?: unknown; resetArchiveBefore?: unknown } | undefined;
+  if (typeof p?.sessionKey === "string" && p.resetArchiveBefore === undefined) {
+    await prewarmChatHistoryReads(p.sessionKey);
+  }
+  return await runSyncSection("rpc", "chat.history", () => serveChatHistory(opts));
 };

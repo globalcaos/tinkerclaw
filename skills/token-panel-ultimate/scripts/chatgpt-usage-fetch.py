@@ -35,6 +35,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import secretstore
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _secure_write import write_private_json  # owner-only JSON writes
+from _key_status import key_status
 
 USAGE_JSON_PATH = Path.home() / '.openclaw/workspace/memory/chatgpt-usage.json'
 
@@ -59,7 +60,7 @@ def get_api_key():
 
     Earlier versions read OPENAI_API_KEY straight from the environment and could be
     pointed at an env-style file to scrape. Both are gone: the credential comes from
-    secretstore, which means the keychain, its warned 0600 fallback, or the namespaced
+    secretstore, which means the keychain, the 0600 file you allowed, or the namespaced
     TOKEN_PANEL_OPENAI_KEY variable. A generic OPENAI_API_KEY set for some other tool is
     used only if you opt in with TOKEN_PANEL_ALLOW_PROVIDER_ENV=1.
     """
@@ -146,6 +147,7 @@ def build_output(probes):
 
         models[model] = {
             "status": result.get("status"),
+            "code": result.get("code"),
             "model_used": result.get("model_used", model),
             "rate_limits": rl,
             "utilization_pct": utilization,
@@ -157,7 +159,7 @@ def build_output(probes):
     return {
         "provider": "openai",
         "fetchedAt": datetime.utcnow().isoformat() + 'Z',
-        "api_key_status": "valid",
+        "api_key_status": key_status(probes),
         "probe_cost_tokens": total_tokens_used,
         "models": models,
         "plus_subscription_limits": PLUS_LIMITS,
@@ -176,7 +178,7 @@ def print_usage(output):
     print("║         CHATGPT / OPENAI API USAGE           ║")
     print("╠══════════════════════════════════════════════╣")
 
-    print(f"║ API Key: ✅ valid                             ║")
+    print(f"║ API Key: {output.get('api_key_status', 'unknown'):<36}║")
     print(f"║ Probe cost: {output.get('probe_cost_tokens', 0)} tokens                      ║")
     print("║──────────────────────────────────────────────║")
     print("║ API Rate Limits (per model):                 ║")

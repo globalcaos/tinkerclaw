@@ -1,0 +1,14 @@
+# Secret Keeper live scrubber, one pass (plan 4.7). User unit; installed by the master (GO-LIVE-RUNBOOK.md), not by code.
+# Switches: ~/.config/keeper/scrubber.json. Stop everything at once: touch ~/.config/keeper/STOP
+[Unit]
+Description=Secret Keeper scrubber pass
+After=default.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I %h/src/tinkerclaw/extensions/tinkerclaw-secret-keeper/scrubber/scrubberd.py pass
+Nice=19
+IOSchedulingClass=idle
+CPUSchedulingPolicy=idle
+MemoryMax=600M
+TimeoutStartSec=300

@@ -2,7 +2,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import JSON5 from "json5";
-import { NON_PACKAGED_BUNDLED_PLUGIN_DIRS } from "./lib/bundled-plugin-build-entries.mjs";
+import {
+  DORMANT_OVERLAY_PLUGIN_DIRS,
+  NON_PACKAGED_BUNDLED_PLUGIN_DIRS,
+} from "./lib/bundled-plugin-build-entries.mjs";
 import { shouldBuildBundledCluster } from "./lib/optional-bundled-clusters.mjs";
 import {
   removeFileIfExists,
@@ -17,6 +20,9 @@ const TRANSIENT_COPY_ERROR_CODES = new Set(["EEXIST", "ENOENT", "ENOTEMPTY", "EB
 const COPY_RETRY_DELAYS_MS = [10, 25, 50];
 
 function shouldCopyBundledPluginMetadata(id, env) {
+  if (DORMANT_OVERLAY_PLUGIN_DIRS.has(id) || id.includes(".disabled")) {
+    return false;
+  }
   if (!NON_PACKAGED_BUNDLED_PLUGIN_DIRS.has(id)) {
     return true;
   }

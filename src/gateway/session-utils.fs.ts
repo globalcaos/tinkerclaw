@@ -26,6 +26,7 @@ import {
   type UsageMark,
   type UsageRegistry,
 } from "../fork/usage-attribution.js";
+import { registerCache } from "../infra/cache-accounting.js";
 import { jsonUtf8Bytes } from "../infra/json-utf8-bytes.js";
 import { hasInterSessionUserProvenance } from "../sessions/input-provenance.js";
 import { extractAssistantVisibleText } from "../shared/chat-message-content.js";
@@ -53,13 +54,20 @@ import {
   cleanupArchivedSessionTranscripts,
 } from "./session-transcript-files.fs.js";
 import type { SessionPreviewItem } from "./session-utils.types.js";
+import { releaseTranscriptRows } from "./transcript-index-release.js";
 import {
   __resetTranscriptIndexRegistryForTest,
   type BranchView,
+  demoteTranscriptIndex,
   getTranscriptIndex,
+  prewarmTranscriptIndex,
   type IndexFidelity,
   noteLegacyLoaderFallback,
   noteTranscriptParentCycle,
+  onTranscriptIndexRelease,
+  setTranscriptIndexHeldAbove,
+  dropTranscriptIndex,
+  transcriptIndexRegistryLimits,
   walkParentChain,
 } from "./transcript-index.js";
 
@@ -258,16 +266,119 @@ type CachedTranscriptRead = {
   mtimeMs: number;
   epoch: string | null;
   messages: readonly unknown[];
+  /** FORK 2026-11-29: Date.now() when it entered the cache, and whether it was read again since. */
+  admittedAt: number;
+  protected: boolean;
 };
 
+/**
+ * FORK 2026-11-29: a read at least this long after an entry entered the cache protects it (one
+ * chat.history call reads the transcript more than once within milliseconds; a poll comes back
+ * seconds later).
+ */
+export const TRANSCRIPT_CACHE_PROTECT_AFTER_MS = 1000;
+
 const transcriptReadCache = new Map<string, CachedTranscriptRead>();
-const TRANSCRIPT_READ_CACHE_MAX_ENTRIES = 16;
+const transcriptReadCacheStats = { hits: 0, misses: 0, evictions: 0 };
+
+/**
+ * FORK 2026-11-29 (gateway-memory lane): the cache is bounded like the index registry beneath it,
+ * by the same caps (transcriptIndexRegistryLimits): entries, and the summed file bytes of what it
+ * holds. Its rows share their objects with the index's parsed rows, so either one holding a file
+ * keeps that file's rows alive. They let go together: an entry dropped here demotes the file's
+ * index, and an index the registry demotes or evicts drops its entry here. Either way the memos
+ * above are told (transcript-index-release.ts). It was 16 entries with 17 open tabs, so each poll
+ * round of the tabs missed on every one of them.
+ */
+function dropTranscriptRead(filePath: string, demoteIndex: boolean): void {
+  const cached = transcriptReadCache.get(filePath);
+  if (!cached) {
+    return;
+  }
+  transcriptReadCache.delete(filePath);
+  transcriptReadCacheStats.evictions++;
+  if (demoteIndex) {
+    demoteTranscriptIndex(filePath);
+  }
+  releaseTranscriptRows(cached.messages);
+}
+
+onTranscriptIndexRelease((filePath) => dropTranscriptRead(filePath, false));
+
+/**
+ * FORK 2026-11-29 (secret keeper turn 20): the scrubber rewrote `filePath` in place. Drop what this process parsed
+ * from it (the read cache, the index under it, and the memos above), so the next chat.history serves the file as it
+ * is on disk, under a new epoch. Called by transcript-rewrite-watch.ts.
+ */
+export function forgetRewrittenTranscript(filePath: string): void {
+  dropTranscriptRead(filePath, false);
+  dropTranscriptIndex(filePath);
+}
+setTranscriptIndexHeldAbove((filePath) => transcriptReadCache.has(filePath));
+
+/**
+ * Over a cap, drop first the entries never read again since they entered (`protected` false),
+ * most recently used first, then the protected ones, least recently used first; never `keep`.
+ * Plain LRU missed on every read once the open tabs' transcripts outgrew the byte cap and the tabs
+ * were polled in turn: each newcomer pushed out the entry the next poll wanted. This way the
+ * entries that survive a round are re-read and protected, and newcomers displace each other, so a
+ * cap that holds k of n polled tabs serves about k of every n reads. One-off reads go first.
+ */
+function enforceTranscriptReadCacheLimits(keep: string): void {
+  const { maxEntries, maxBytes } = transcriptIndexRegistryLimits();
+  let bytes = 0;
+  for (const cached of transcriptReadCache.values()) {
+    bytes += cached.size;
+  }
+  const over = () => transcriptReadCache.size > maxEntries || bytes > maxBytes;
+  if (!over()) {
+    return;
+  }
+  const lruFirst = [...transcriptReadCache];
+  const order = [
+    ...lruFirst.filter(([, cached]) => !cached.protected).toReversed(),
+    ...lruFirst.filter(([, cached]) => cached.protected),
+  ];
+  for (const [key, cached] of order) {
+    if (!over()) {
+      return;
+    }
+    if (key === keep) {
+      continue;
+    }
+    bytes -= cached.size;
+    dropTranscriptRead(key, true);
+  }
+}
 
 /** Test-only reset: the result cache AND the TranscriptIndex registry beneath it. */
 export function __resetTranscriptReadCacheForTest(): void {
   transcriptReadCache.clear();
+  transcriptReadCacheStats.hits = 0;
+  transcriptReadCacheStats.misses = 0;
+  transcriptReadCacheStats.evictions = 0;
   __resetTranscriptIndexRegistryForTest();
+  setTranscriptIndexHeldAbove((filePath) => transcriptReadCache.has(filePath));
 }
+
+registerCache("gateway.transcript-read-cache", () => {
+  let bytes = 0;
+  let rows = 0;
+  for (const cached of transcriptReadCache.values()) {
+    bytes += cached.size;
+    rows += cached.messages.length;
+  }
+  const { maxEntries, maxBytes } = transcriptIndexRegistryLimits();
+  return {
+    entries: transcriptReadCache.size,
+    bytes,
+    bytesBasis: "file",
+    limitBytes: maxBytes,
+    limitEntries: maxEntries,
+    ...transcriptReadCacheStats,
+    note: `${rows} served rows; they share their objects with the index's parsed rows`,
+  };
+});
 
 /**
  * A transcript's served rows plus the cursor epoch they are numbered under: the TranscriptIndex
@@ -317,6 +428,10 @@ export function readSessionMessagesWithCursor(
     // LRU touch: delete+re-insert so this key becomes the most-recently-used for eviction order.
     transcriptReadCache.delete(filePath);
     transcriptReadCache.set(filePath, cached);
+    transcriptReadCacheStats.hits++;
+    if (!cached.protected && Date.now() - cached.admittedAt >= TRANSCRIPT_CACHE_PROTECT_AFTER_MS) {
+      cached.protected = true;
+    }
     // The cached array is frozen (shared across hits); each caller gets its OWN fresh array so
     // it can never mutate what the next cache hit hands out. Message objects inside are shared —
     // callers must treat them as read-only (see Step 4 in the M20 plan: the chat.history
@@ -325,6 +440,11 @@ export function readSessionMessagesWithCursor(
   }
 
   const read = readTranscriptFileMessages(filePath);
+  transcriptReadCacheStats.misses++;
+  // A file that changed is the same tab: it keeps its place (an active session would otherwise
+  // re-enter unprotected on every append and be the first one dropped).
+  const previous = transcriptReadCache.get(filePath);
+  const now = Date.now();
   transcriptReadCache.delete(filePath);
   transcriptReadCache.set(filePath, {
     ino: stat.ino,
@@ -332,14 +452,45 @@ export function readSessionMessagesWithCursor(
     mtimeMs: stat.mtimeMs,
     epoch: read.epoch,
     messages: Object.freeze(read.messages.slice()),
+    admittedAt: previous?.admittedAt ?? now,
+    protected:
+      previous !== undefined &&
+      (previous.protected || now - previous.admittedAt >= TRANSCRIPT_CACHE_PROTECT_AFTER_MS),
   });
-  if (transcriptReadCache.size > TRANSCRIPT_READ_CACHE_MAX_ENTRIES) {
-    const oldestKey = transcriptReadCache.keys().next().value;
-    if (typeof oldestKey === "string") {
-      transcriptReadCache.delete(oldestKey);
+  // A replaced entry (the file changed) is not released: the read that replaced it is the one
+  // chat.history merges and projects next, and each memo replaces its own entry for that session.
+  enforceTranscriptReadCacheLimits(filePath);
+  return read;
+}
+
+/**
+ * FORK 2026-11-28 — the async half of `readSessionMessagesWithCursor`: when the next call would
+ * miss the result cache above and rebuild the transcript's index from byte 0, build it first in
+ * slices that give the event loop back (prewarmTranscriptIndex). A hit, a tail, or a small file is
+ * left to the synchronous read. Never throws; what it read is what the next call reads.
+ */
+export async function prewarmSessionTranscriptRead(
+  sessionId: string,
+  storePath: string | undefined,
+  sessionFile?: string,
+  opts?: Parameters<typeof prewarmTranscriptIndex>[1],
+): Promise<void> {
+  const filePath = resolveSessionTranscriptReadPath(sessionId, storePath, sessionFile);
+  if (!filePath) {
+    return;
+  }
+  const cached = transcriptReadCache.get(filePath);
+  if (cached) {
+    try {
+      const stat = fs.statSync(filePath);
+      if (cached.ino === stat.ino && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) {
+        return;
+      }
+    } catch {
+      return;
     }
   }
-  return read;
+  await prewarmTranscriptIndex(filePath, opts);
 }
 
 /**
@@ -1846,143 +1997,183 @@ function extractLatestUsageFromTranscriptChunk(
    */
   contextWindow?: number,
 ): SessionTranscriptUsageSnapshot | null {
-  const lines = chunk.split(/\r?\n/).filter((line) => line.trim().length > 0);
-  const snapshot: SessionTranscriptUsageSnapshot = {};
-  let sawSnapshot = false;
-  let inputTokens = 0;
-  let outputTokens = 0;
-  let cacheRead = 0;
-  let cacheWrite = 0;
-  let sawInputTokens = false;
-  let sawOutputTokens = false;
-  let sawCacheRead = false;
-  let sawCacheWrite = false;
-  let costUsdTotal = 0;
-  let sawCost = false;
+  const st = createUsageFold();
+  foldUsageText(st, chunk, contextWindow);
+  return finishUsageFold(st);
+}
 
-  for (const line of lines) {
-    try {
-      const parsed = JSON.parse(line) as Record<string, unknown>;
-      const message =
-        parsed.message && typeof parsed.message === "object" && !Array.isArray(parsed.message)
-          ? (parsed.message as Record<string, unknown>)
-          : undefined;
-      if (!message) {
-        continue;
-      }
-      const role = typeof message.role === "string" ? message.role : undefined;
-      if (role && role !== "assistant") {
-        continue;
-      }
-      const usageRaw =
-        message.usage && typeof message.usage === "object" && !Array.isArray(message.usage)
-          ? message.usage
-          : parsed.usage && typeof parsed.usage === "object" && !Array.isArray(parsed.usage)
-            ? parsed.usage
-            : undefined;
-      const usage = normalizeUsage(usageRaw);
-      const totalTokens = resolvePositiveUsageNumber(
-        deriveSessionTotalTokens({ usage, contextTokens: contextWindow }),
-      );
-      const costUsd = extractTranscriptUsageCost(usageRaw);
-      const modelProvider =
-        typeof message.provider === "string"
-          ? message.provider.trim()
-          : typeof parsed.provider === "string"
-            ? parsed.provider.trim()
-            : undefined;
-      const model =
-        typeof message.model === "string"
-          ? message.model.trim()
-          : typeof parsed.model === "string"
-            ? parsed.model.trim()
-            : undefined;
-      // FORK 2026-07-31 — TRANSCRIPT-ONLY SENTINELS. `provider:"openclaw"` assistant entries with
-      // model `delivery-mirror` (channel delivery mirror, src/config/sessions/transcript.ts) or
-      // `gateway-injected` (restart warnings / abort envelopes, see
-      // src/gateway/server-methods/chat-transcript-inject.ts) are records the gateway wrote into
-      // the transcript ITSELF, not model output. This scan feeds the SESSION ROW, so a sentinel
-      // that reaches `snapshot.model` poisons every downstream reader of that row: the Tinker UI
-      // thinking indicator loses its provider colour (a grey dot reading "gatewa..." while opus
-      // was answering) and the Models panel counts live runs under "gateway-injected". Only
-      // `delivery-mirror` was excluded here before; `gateway-injected` leaked. NOTE the real
-      // injected envelope carries `usage.cost.total: 0`, which makes `hasMeaningfulUsage` true —
-      // so the zero-usage early-continue below never catches it and this guard is the only stop.
-      // KEEP IN SYNC — no shared module owns this list yet; the other copies are:
-      //   - src/agents/embedded-agent-runner/replay-history.ts (TRANSCRIPT_ONLY_OPENCLAW_MODELS)
-      //   - src/agents/embedded-agent-subscribe.handlers.messages.ts
-      //     (isTranscriptOnlyOpenClawAssistantMessage)
-      //   - tinker-ui/src/transcript-only-models.ts (UI-side filter)
-      const isTranscriptOnlySentinel =
-        modelProvider === "openclaw" &&
-        (model === "delivery-mirror" || model === "gateway-injected");
-      const hasMeaningfulUsage =
-        hasNonzeroUsage(usage) ||
-        typeof totalTokens === "number" ||
-        (typeof costUsd === "number" && Number.isFinite(costUsd));
-      const hasModelIdentity = Boolean(modelProvider || model);
-      if (!hasMeaningfulUsage && !hasModelIdentity) {
-        continue;
-      }
-      if (isTranscriptOnlySentinel && !hasMeaningfulUsage) {
-        continue;
-      }
+/**
+ * FORK 2026-11-28: the scan above as a fold over lines, so a full scan can stop at a byte offset and
+ * carry on from there when the transcript grows (`readLatestSessionUsageFromTranscript`).
+ */
+type UsageFold = {
+  snapshot: SessionTranscriptUsageSnapshot;
+  sawSnapshot: boolean;
+  inputTokens: number;
+  outputTokens: number;
+  cacheRead: number;
+  cacheWrite: number;
+  sawInputTokens: boolean;
+  sawOutputTokens: boolean;
+  sawCacheRead: boolean;
+  sawCacheWrite: boolean;
+  costUsdTotal: number;
+  sawCost: boolean;
+};
 
-      sawSnapshot = true;
-      if (!isTranscriptOnlySentinel) {
-        if (modelProvider) {
-          snapshot.modelProvider = modelProvider;
-        }
-        if (model) {
-          snapshot.model = model;
-        }
-      }
-      if (typeof usage?.input === "number" && Number.isFinite(usage.input)) {
-        inputTokens += usage.input;
-        sawInputTokens = true;
-      }
-      if (typeof usage?.output === "number" && Number.isFinite(usage.output)) {
-        outputTokens += usage.output;
-        sawOutputTokens = true;
-      }
-      if (typeof usage?.cacheRead === "number" && Number.isFinite(usage.cacheRead)) {
-        cacheRead += usage.cacheRead;
-        sawCacheRead = true;
-      }
-      if (typeof usage?.cacheWrite === "number" && Number.isFinite(usage.cacheWrite)) {
-        cacheWrite += usage.cacheWrite;
-        sawCacheWrite = true;
-      }
-      if (typeof totalTokens === "number") {
-        snapshot.totalTokens = totalTokens;
-        snapshot.totalTokensFresh = true;
-      }
-      if (typeof costUsd === "number" && Number.isFinite(costUsd)) {
-        costUsdTotal += costUsd;
-        sawCost = true;
-      }
-    } catch {
-      // skip malformed lines
+function createUsageFold(): UsageFold {
+  return {
+    snapshot: {},
+    sawSnapshot: false,
+    inputTokens: 0,
+    outputTokens: 0,
+    cacheRead: 0,
+    cacheWrite: 0,
+    sawInputTokens: false,
+    sawOutputTokens: false,
+    sawCacheRead: false,
+    sawCacheWrite: false,
+    costUsdTotal: 0,
+    sawCost: false,
+  };
+}
+
+function cloneUsageFold(st: UsageFold): UsageFold {
+  return { ...st, snapshot: { ...st.snapshot } };
+}
+
+function foldUsageText(st: UsageFold, text: string, contextWindow?: number): void {
+  for (const line of text.split(/\r?\n/)) {
+    if (line.trim().length > 0) {
+      foldUsageLine(st, line, contextWindow);
     }
   }
+}
 
-  if (!sawSnapshot) {
+function foldUsageLine(st: UsageFold, line: string, contextWindow?: number): void {
+  try {
+    const parsed = JSON.parse(line) as Record<string, unknown>;
+    const message =
+      parsed.message && typeof parsed.message === "object" && !Array.isArray(parsed.message)
+        ? (parsed.message as Record<string, unknown>)
+        : undefined;
+    if (!message) {
+      return;
+    }
+    const role = typeof message.role === "string" ? message.role : undefined;
+    if (role && role !== "assistant") {
+      return;
+    }
+    const usageRaw =
+      message.usage && typeof message.usage === "object" && !Array.isArray(message.usage)
+        ? message.usage
+        : parsed.usage && typeof parsed.usage === "object" && !Array.isArray(parsed.usage)
+          ? parsed.usage
+          : undefined;
+    const usage = normalizeUsage(usageRaw);
+    const totalTokens = resolvePositiveUsageNumber(
+      deriveSessionTotalTokens({ usage, contextTokens: contextWindow }),
+    );
+    const costUsd = extractTranscriptUsageCost(usageRaw);
+    const modelProvider =
+      typeof message.provider === "string"
+        ? message.provider.trim()
+        : typeof parsed.provider === "string"
+          ? parsed.provider.trim()
+          : undefined;
+    const model =
+      typeof message.model === "string"
+        ? message.model.trim()
+        : typeof parsed.model === "string"
+          ? parsed.model.trim()
+          : undefined;
+    // FORK 2026-07-31 — TRANSCRIPT-ONLY SENTINELS. `provider:"openclaw"` assistant entries with
+    // model `delivery-mirror` (channel delivery mirror, src/config/sessions/transcript.ts) or
+    // `gateway-injected` (restart warnings / abort envelopes, see
+    // src/gateway/server-methods/chat-transcript-inject.ts) are records the gateway wrote into
+    // the transcript ITSELF, not model output. This scan feeds the SESSION ROW, so a sentinel
+    // that reaches `snapshot.model` poisons every downstream reader of that row: the Tinker UI
+    // thinking indicator loses its provider colour (a grey dot reading "gatewa..." while opus
+    // was answering) and the Models panel counts live runs under "gateway-injected". Only
+    // `delivery-mirror` was excluded here before; `gateway-injected` leaked. NOTE the real
+    // injected envelope carries `usage.cost.total: 0`, which makes `hasMeaningfulUsage` true —
+    // so the zero-usage early-continue below never catches it and this guard is the only stop.
+    // KEEP IN SYNC — no shared module owns this list yet; the other copies are:
+    //   - src/agents/embedded-agent-runner/replay-history.ts (TRANSCRIPT_ONLY_OPENCLAW_MODELS)
+    //   - src/agents/embedded-agent-subscribe.handlers.messages.ts
+    //     (isTranscriptOnlyOpenClawAssistantMessage)
+    //   - tinker-ui/src/transcript-only-models.ts (UI-side filter)
+    const isTranscriptOnlySentinel =
+      modelProvider === "openclaw" && (model === "delivery-mirror" || model === "gateway-injected");
+    const hasMeaningfulUsage =
+      hasNonzeroUsage(usage) ||
+      typeof totalTokens === "number" ||
+      (typeof costUsd === "number" && Number.isFinite(costUsd));
+    const hasModelIdentity = Boolean(modelProvider || model);
+    if (!hasMeaningfulUsage && !hasModelIdentity) {
+      return;
+    }
+    if (isTranscriptOnlySentinel && !hasMeaningfulUsage) {
+      return;
+    }
+
+    st.sawSnapshot = true;
+    if (!isTranscriptOnlySentinel) {
+      if (modelProvider) {
+        st.snapshot.modelProvider = modelProvider;
+      }
+      if (model) {
+        st.snapshot.model = model;
+      }
+    }
+    if (typeof usage?.input === "number" && Number.isFinite(usage.input)) {
+      st.inputTokens += usage.input;
+      st.sawInputTokens = true;
+    }
+    if (typeof usage?.output === "number" && Number.isFinite(usage.output)) {
+      st.outputTokens += usage.output;
+      st.sawOutputTokens = true;
+    }
+    if (typeof usage?.cacheRead === "number" && Number.isFinite(usage.cacheRead)) {
+      st.cacheRead += usage.cacheRead;
+      st.sawCacheRead = true;
+    }
+    if (typeof usage?.cacheWrite === "number" && Number.isFinite(usage.cacheWrite)) {
+      st.cacheWrite += usage.cacheWrite;
+      st.sawCacheWrite = true;
+    }
+    if (typeof totalTokens === "number") {
+      st.snapshot.totalTokens = totalTokens;
+      st.snapshot.totalTokensFresh = true;
+    }
+    if (typeof costUsd === "number" && Number.isFinite(costUsd)) {
+      st.costUsdTotal += costUsd;
+      st.sawCost = true;
+    }
+  } catch {
+    // skip malformed lines
+  }
+}
+
+function finishUsageFold(st: UsageFold): SessionTranscriptUsageSnapshot | null {
+  if (!st.sawSnapshot) {
     return null;
   }
-  if (sawInputTokens) {
-    snapshot.inputTokens = inputTokens;
+  const snapshot: SessionTranscriptUsageSnapshot = { ...st.snapshot };
+  if (st.sawInputTokens) {
+    snapshot.inputTokens = st.inputTokens;
   }
-  if (sawOutputTokens) {
-    snapshot.outputTokens = outputTokens;
+  if (st.sawOutputTokens) {
+    snapshot.outputTokens = st.outputTokens;
   }
-  if (sawCacheRead) {
-    snapshot.cacheRead = cacheRead;
+  if (st.sawCacheRead) {
+    snapshot.cacheRead = st.cacheRead;
   }
-  if (sawCacheWrite) {
-    snapshot.cacheWrite = cacheWrite;
+  if (st.sawCacheWrite) {
+    snapshot.cacheWrite = st.cacheWrite;
   }
-  if (sawCost) {
-    snapshot.costUsd = costUsdTotal;
+  if (st.sawCost) {
+    snapshot.costUsd = st.costUsdTotal;
   }
   return snapshot;
 }
@@ -2050,17 +2241,144 @@ export function readLatestSessionUsageFromTranscript(
     if (stat.size === 0) {
       return null;
     }
+    // FORK 2026-11-28: sessions.list and every chat event's session row ask this for each session.
+    // An unchanged file answers from the cache; a grown one only reads what was appended.
+    const cached = TRANSCRIPT_USAGE_CACHE.get(filePath);
+    const sameFile =
+      cached !== undefined &&
+      cached.dev === stat.dev &&
+      cached.ino === stat.ino &&
+      cached.contextWindow === contextWindow;
+    if (sameFile && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) {
+      touchTranscriptUsageCache(filePath, cached);
+      return cached.result ? { ...cached.result } : null;
+    }
+    const resumeFrom =
+      sameFile && cached.full && fullScanPrefixUnchanged(fd, stat.size, cached.full)
+        ? cached.full
+        : undefined;
+    const remember = (
+      result: SessionTranscriptUsageSnapshot | null,
+      full: TranscriptUsageFullScan | undefined,
+    ) => {
+      touchTranscriptUsageCache(filePath, {
+        dev: stat.dev,
+        ino: stat.ino,
+        size: stat.size,
+        mtimeMs: stat.mtimeMs,
+        contextWindow,
+        result: result ? { ...result } : null,
+        full,
+      });
+      return result;
+    };
     const tailChunk = readTranscriptTailChunk(fd, stat.size, USAGE_TAIL_MAX_BYTES);
     const tailSnapshot = extractLatestUsageFromTranscriptChunk(tailChunk, contextWindow);
     if (tailSnapshot) {
-      return tailSnapshot;
+      return remember(tailSnapshot, resumeFrom);
     }
     // Nothing usage-bearing in the tail — either the transcript has none at all, or the tail cut
     // it off entirely (the usage-bearing lines are earlier than this window). Either way only a
-    // full scan can tell the difference, so fall back to it for correctness.
-    const fullChunk = fs.readFileSync(fd, "utf-8");
-    return extractLatestUsageFromTranscriptChunk(fullChunk, contextWindow);
+    // full scan can tell the difference, so fall back to it for correctness. The scan reads in
+    // bounded chunks and resumes from the last complete line it folded before.
+    const scanned = scanTranscriptUsageFrom(fd, stat.size, resumeFrom, contextWindow);
+    return remember(scanned.result, scanned.full);
   });
+}
+
+/** Where a full usage scan stopped: after its last complete line, with the fold up to there. */
+type TranscriptUsageFullScan = {
+  offset: number;
+  state: UsageFold;
+  /** The bytes just before `offset`, to notice a file rewritten in place. */
+  guard: Buffer;
+};
+
+type TranscriptUsageCacheEntry = {
+  dev: number;
+  ino: number;
+  size: number;
+  mtimeMs: number;
+  contextWindow: number | undefined;
+  result: SessionTranscriptUsageSnapshot | null;
+  full: TranscriptUsageFullScan | undefined;
+};
+
+const TRANSCRIPT_USAGE_CACHE_MAX = 4096;
+const TRANSCRIPT_USAGE_SCAN_CHUNK_BYTES = 1024 * 1024;
+const TRANSCRIPT_USAGE_GUARD_BYTES = 64;
+const TRANSCRIPT_USAGE_CACHE = new Map<string, TranscriptUsageCacheEntry>();
+
+function touchTranscriptUsageCache(filePath: string, entry: TranscriptUsageCacheEntry): void {
+  TRANSCRIPT_USAGE_CACHE.delete(filePath);
+  TRANSCRIPT_USAGE_CACHE.set(filePath, entry);
+  if (TRANSCRIPT_USAGE_CACHE.size > TRANSCRIPT_USAGE_CACHE_MAX) {
+    const oldest = TRANSCRIPT_USAGE_CACHE.keys().next().value;
+    if (oldest !== undefined) {
+      TRANSCRIPT_USAGE_CACHE.delete(oldest);
+    }
+  }
+}
+
+/** Test seam: forget every cached transcript usage answer. */
+export function clearTranscriptUsageCacheForTest(): void {
+  TRANSCRIPT_USAGE_CACHE.clear();
+}
+
+function readGuardBytes(fd: number, offset: number): Buffer {
+  const start = Math.max(0, offset - TRANSCRIPT_USAGE_GUARD_BYTES);
+  const buf = Buffer.alloc(offset - start);
+  const n = buf.length > 0 ? fs.readSync(fd, buf, 0, buf.length, start) : 0;
+  return buf.subarray(0, n);
+}
+
+function fullScanPrefixUnchanged(fd: number, size: number, full: TranscriptUsageFullScan): boolean {
+  return size >= full.offset && readGuardBytes(fd, full.offset).equals(full.guard);
+}
+
+/**
+ * The full scan of `extractLatestUsageFromTranscriptChunk`, in bounded chunks from `from.offset`
+ * (or the start). Only complete lines go into the saved fold; a last line without its newline is
+ * folded into a copy for this answer, as the whole-file read did, and read again next time.
+ */
+function scanTranscriptUsageFrom(
+  fd: number,
+  size: number,
+  from: TranscriptUsageFullScan | undefined,
+  contextWindow: number | undefined,
+): { result: SessionTranscriptUsageSnapshot | null; full: TranscriptUsageFullScan } {
+  const state = from ? cloneUsageFold(from.state) : createUsageFold();
+  let pos = from?.offset ?? 0;
+  let complete = pos;
+  let carry = Buffer.alloc(0);
+  const buf = Buffer.allocUnsafe(
+    Math.min(TRANSCRIPT_USAGE_SCAN_CHUNK_BYTES, Math.max(1, size - pos)),
+  );
+  while (pos < size) {
+    const n = fs.readSync(fd, buf, 0, Math.min(buf.length, size - pos), pos);
+    if (n <= 0) {
+      break;
+    }
+    pos += n;
+    const data = carry.length > 0 ? Buffer.concat([carry, buf.subarray(0, n)]) : buf.subarray(0, n);
+    const nl = data.lastIndexOf(0x0a);
+    if (nl === -1) {
+      carry = Buffer.from(data);
+      continue;
+    }
+    foldUsageText(state, data.subarray(0, nl + 1).toString("utf-8"), contextWindow);
+    complete = pos - (data.length - (nl + 1));
+    carry = Buffer.from(data.subarray(nl + 1));
+  }
+  const full: TranscriptUsageFullScan = {
+    offset: complete,
+    state: cloneUsageFold(state),
+    guard: readGuardBytes(fd, complete),
+  };
+  if (carry.length > 0) {
+    foldUsageText(state, carry.toString("utf-8"), contextWindow);
+  }
+  return { result: finishUsageFold(state), full };
 }
 
 const PREVIEW_READ_SIZES = [64 * 1024, 256 * 1024, 1024 * 1024];

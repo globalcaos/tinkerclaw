@@ -65,6 +65,8 @@ object PhotoBackup {
   private const val RUN_BUDGET_MS = 60 * 60 * 1000L
   private const val TICK_MS = 15 * 60 * 1000L
   private const val WEEK_EXTRA_DAYS = 6L
+  private const val FAILS_BEFORE_PROBE = 5
+  private const val FAILS_IN_A_ROW_MAX = 20
 
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private var ticker: Job? = null
@@ -181,6 +183,7 @@ object PhotoBackup {
       st.put("phonePictures", photos.size).put("alreadyOnPi", photos.size - todo.size).put("pendingAtStart", todo.size)
       var uploaded = 0
       var failed = 0
+      var inARow = 0
       var bytes = 0L
       for (photo in todo) {
         if (System.currentTimeMillis() >= deadline) {
@@ -196,10 +199,14 @@ object PhotoBackup {
         if (ok >= 0) {
           uploaded++
           bytes += ok
+          inARow = 0
         } else {
           failed++
-          if (failed >= 20 && uploaded == 0) {
-            stop = "every upload failing"
+          inARow++
+          val why = stopAfterFailures(inARow) { doorAnswers(origin, token) }
+          if (why != null) {
+            st.put("failed", failed)
+            stop = why
             break
           }
         }
@@ -225,6 +232,41 @@ object PhotoBackup {
       Log.i(TAG, "run ended: $st")
     }
   }
+
+  /**
+   * 2026-11-29 (battery C6): the stop reason after `inARow` failed uploads in a row, or null to go on.
+   * A link that died mid-run used to keep the wake lock and the service for the rest of the hour. At
+   * 5 in a row the door is probed once: gone, the run stops and the next one goes on from there
+   * (the manifest says what the Pi has); still there, the files failed, and 20 in a row stop it.
+   */
+  internal suspend fun stopAfterFailures(
+    inARow: Int,
+    doorAnswers: suspend () -> Boolean,
+  ): String? =
+    when {
+      inARow == FAILS_BEFORE_PROBE && !doorAnswers() -> "door lost after $inARow failures in a row"
+      inARow >= FAILS_IN_A_ROW_MAX -> "every upload failing"
+      else -> null
+    }
+
+  /**
+   * One probe of the door on the run's own route. The public address forwards /door/backup/ only, so
+   * this is a HEAD there, which the door answers with 404; a 5xx comes from a front end without it.
+   */
+  private suspend fun doorAnswers(
+    origin: String,
+    token: String,
+  ): Boolean =
+    runCatching {
+      val request =
+        Request
+          .Builder()
+          .url("$origin/door/backup/manifest")
+          .header(JARVIS_DEVICE_HEADER, token)
+          .head()
+          .build()
+      JarvisDoor.http.newCall(request).await().use { it.code < 500 }
+    }.getOrDefault(false)
 
   private data class Photo(
     val uri: Uri,

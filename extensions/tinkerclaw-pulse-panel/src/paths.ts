@@ -13,7 +13,12 @@
  *     outbound request this plugin makes traces back to a metric someone added.
  */
 import path from "node:path";
+import { resolveSecretInputString, type SecretInput } from "openclaw/plugin-sdk/secret-input";
 import { resolveUserPath } from "openclaw/plugin-sdk/text-runtime";
+
+/** Config path of the GitHub token, used in messages (never the value). */
+export const GITHUB_TOKEN_CONFIG_PATH =
+  "plugins.entries.tinkerclaw-pulse-panel.config.credentials.githubToken";
 
 /** One metric to create on boot if it does not already exist. */
 export type SeedMetricConfig = {
@@ -22,6 +27,9 @@ export type SeedMetricConfig = {
   source: string;
   cadenceSeconds?: number;
   template?: "sparkline" | "single-stat";
+  /** 2026-11-21: ISO date the metric was ended on purpose (its source is gone).
+   *  An ended metric is not polled and never counts as stale. */
+  retiredAt?: string;
 };
 
 /**
@@ -36,6 +44,10 @@ export type PollerCredentialConfig = {
    *  the traffic (views/clones) endpoints. Without it, github pollers run
    *  unauthenticated against public endpoints only. */
   githubToken?: string;
+  /** Set when `githubToken` is configured as a SecretRef the gateway did not
+   *  resolve: the ref's label (`source:provider:id`), never a value. The
+   *  github pollers fail closed on it instead of calling anonymously. */
+  githubTokenUnresolvedRef?: string;
   /** Path to a JSON file containing `{ "api_key": "..." }` for the Moltbook
    *  pollers. */
   moltbookApiKeyFile?: string;
@@ -43,6 +55,14 @@ export type PollerCredentialConfig = {
   youtubeApiKeyFile?: string;
   /** Path to a Google service-account JSON granted Viewer on the GA4 property. */
   ga4ServiceAccountFile?: string;
+};
+
+/** Credentials as written in plugin config: the token may be a SecretRef. */
+export type PollerCredentialInput = Omit<
+  PollerCredentialConfig,
+  "githubToken" | "githubTokenUnresolvedRef"
+> & {
+  githubToken?: SecretInput;
 };
 
 /**
@@ -62,9 +82,14 @@ export type ControlPanelPluginConfig = {
     enabled?: boolean;
     tickSeconds?: number;
   };
-  credentials?: PollerCredentialConfig;
+  credentials?: PollerCredentialInput;
   /** Metrics to create on first boot. Empty by default. */
   seedMetrics?: SeedMetricConfig[];
+  /** 2026-11-21: when a graph counts as stopped, and whether to tell the owner. */
+  staleness?: {
+    defaultDays?: number;
+    raiseTask?: boolean;
+  };
   calendarSync?: {
     enabled?: boolean;
     cadenceSeconds?: number;
@@ -89,6 +114,10 @@ export type ControlPanelResolvedConfig = {
   };
   credentials: PollerCredentialConfig;
   seedMetrics: SeedMetricConfig[];
+  staleness: {
+    defaultDays: number;
+    raiseTask: boolean;
+  };
   calendarSync: {
     enabled: boolean;
     cadenceSeconds: number;
@@ -121,6 +150,10 @@ export function resolveControlPanelConfig(
     },
     credentials: resolvePollerCredentials(cfg.credentials),
     seedMetrics: cfg.seedMetrics ?? [],
+    staleness: {
+      defaultDays: Math.max(1, cfg.staleness?.defaultDays ?? 3),
+      raiseTask: cfg.staleness?.raiseTask ?? true,
+    },
     calendarSync: {
       enabled: cfg.calendarSync?.enabled ?? true,
       cadenceSeconds: cfg.calendarSync?.cadenceSeconds ?? 1800,
@@ -141,14 +174,29 @@ export function resolveControlPanelConfig(
  * Config is the only source: no environment variable is consulted. Absent
  * stays absent — an unset credential disables its poller rather than falling
  * back to a well-known location in another application's config directory.
+ *
+ * `githubToken` may be a SecretRef. The gateway resolves refs into the runtime
+ * config snapshot before plugins register, so a ref normally arrives here as
+ * the token string. A ref that is still an object did not resolve: keep only
+ * its label so the github pollers can fail closed and say which ref it was.
  */
 export function resolvePollerCredentials(
-  cfg: PollerCredentialConfig | undefined,
+  cfg: PollerCredentialInput | undefined,
 ): PollerCredentialConfig {
   const file = (configured: string | undefined): string | undefined =>
     configured ? resolveUserPath(configured) : undefined;
+  const token = resolveSecretInputString({
+    value: cfg?.githubToken,
+    path: GITHUB_TOKEN_CONFIG_PATH,
+    mode: "inspect",
+  });
   return {
-    githubToken: cfg?.githubToken || undefined,
+    githubToken: token.status === "available" ? token.value : undefined,
+    ...(token.status === "configured_unavailable"
+      ? {
+          githubTokenUnresolvedRef: `${token.ref.source}:${token.ref.provider}:${token.ref.id}`,
+        }
+      : {}),
     moltbookApiKeyFile: file(cfg?.moltbookApiKeyFile),
     youtubeApiKeyFile: file(cfg?.youtubeApiKeyFile),
     ga4ServiceAccountFile: file(cfg?.ga4ServiceAccountFile),

@@ -5,6 +5,7 @@ import {
 } from "../../config/sessions/paths.js";
 import type { SessionEntry } from "../../config/sessions/types.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
+import { runSyncSection } from "../../infra/main-thread-scope.js";
 import { loadProviderUsageSummary } from "../../infra/provider-usage.js";
 import type {
   CostUsageSummary,
@@ -714,15 +715,18 @@ export const usageHandlers: GatewayRequestHandlers = {
 
     for (const merged of limitedEntries) {
       const agentId = parseAgentSessionKey(merged.key)?.agentId;
-      const usage = await loadSessionCostSummary({
-        sessionId: merged.sessionId,
-        sessionEntry: merged.storeEntry,
-        sessionFile: merged.sessionFile,
-        config,
-        agentId,
-        startMs,
-        endMs,
-      });
+      const usage = await loadSessionCostSummary(
+        {
+          sessionId: merged.sessionId,
+          sessionEntry: merged.storeEntry,
+          sessionFile: merged.sessionFile,
+          config,
+          agentId,
+          startMs,
+          endMs,
+        },
+        SESSIONS_USAGE_FOLD_SLICES,
+      );
 
       if (usage) {
         aggregateTotals.input += usage.input;
@@ -998,4 +1002,67 @@ export const usageHandlers: GatewayRequestHandlers = {
   },
   // usage.budget removed (2026-02-10) — fake API-pricing cost model.
   // Real budget data served by budget-panel plugin via budget.usage endpoint.
+};
+
+// FORK 2026-11-28 — one sessions.usage per question at a time. Every open Tinker tab asks the same
+// question (the budget panel's 7-day window, every 300 s and on each load), and two such calls ran
+// side by side for 80-100 s on 2026-11-28. A call whose parameters equal a running call's joins it
+// and gets the same answer (or the same failure). Each session's fold slice is timed for the stall
+// watchdog under this RPC's name.
+const SESSIONS_USAGE_FOLD_SLICES = {
+  runSlice: <T>(fn: () => T): T => runSyncSection("rpc", "sessions.usage (fold)", fn),
+};
+type RespondArgs = Parameters<RespondFn>;
+const sessionsUsageInFlight = new Map<string, Promise<RespondArgs>>();
+
+function stableKey(value: unknown): string {
+  if (Array.isArray(value)) {
+    return `[${value.map(stableKey).join(",")}]`;
+  }
+  if (value && typeof value === "object") {
+    const keys = Object.keys(value).toSorted();
+    return `{${keys.map((k) => `${JSON.stringify(k)}:${stableKey((value as Record<string, unknown>)[k])}`).join(",")}}`;
+  }
+  return JSON.stringify(value) ?? "undefined";
+}
+
+const serveSessionsUsage = usageHandlers["sessions.usage"];
+usageHandlers["sessions.usage"] = async (opts) => {
+  const key = stableKey(opts.params ?? null);
+  const running = sessionsUsageInFlight.get(key);
+  if (running) {
+    opts.respond(...(await running));
+    return;
+  }
+  let settle!: (args: RespondArgs) => void;
+  let fail!: (err: unknown) => void;
+  const answer = new Promise<RespondArgs>((resolve, reject) => {
+    settle = resolve;
+    fail = reject;
+  });
+  answer.catch(() => undefined); // a failure with no joiner is the caller's alone
+  sessionsUsageInFlight.set(key, answer);
+  let answered = false;
+  try {
+    await serveSessionsUsage({
+      ...opts,
+      respond: (...args: RespondArgs) => {
+        if (!answered) {
+          answered = true;
+          settle(args);
+        }
+        opts.respond(...args);
+      },
+    });
+    if (!answered) {
+      fail(new Error("sessions.usage returned without an answer"));
+    }
+  } catch (err) {
+    fail(err);
+    throw err;
+  } finally {
+    if (sessionsUsageInFlight.get(key) === answer) {
+      sessionsUsageInFlight.delete(key);
+    }
+  }
 };

@@ -50,6 +50,13 @@ describe("isSensitiveConfigPath", () => {
     expect(isSensitiveConfigPath("channels.nostr.privateKey")).toBe(true);
     expect(isSensitiveConfigPath("channels.nostr.accounts.default.privateKey")).toBe(true);
   });
+
+  it("redacts an env session key and keeps camelCase sessionKey routing fields readable (2026-11-21)", () => {
+    expect(isSensitiveConfigPath("env.CLAUDE_AI_SESSION_KEY")).toBe(true);
+    expect(isSensitiveConfigPath("env.claude_ai_session_key")).toBe(true);
+    expect(isSensitiveConfigPath("hooks.mappings.sessionKey")).toBe(false);
+    expect(isSensitiveConfigPath("hooks.sessionKey")).toBe(false);
+  });
 });
 
 describe("plugin-owned channel hint paths", () => {

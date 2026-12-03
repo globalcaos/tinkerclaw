@@ -19,10 +19,10 @@ test("liquid with litres and explicit concentration", () => {
   assert.ok(s.confidence >= 0.75);
 });
 
-test("hydrochloric detected + default concentration", () => {
+test("hydrochloric detected, strength not stated", () => {
   const s = parseSpecFromTitle("QUIMICAMP Hydrochloride Liquid pH Reducer 25 L");
   assert.equal(s.active_ingredient, "hydrochloric acid");
-  assert.equal(s.concentration_pct, 22); // default for HCl
+  assert.equal(s.concentration_pct, null);
   assert.equal(s.form, "liquid");
   assert.equal(s.package_size_l, 25);
 });
@@ -34,10 +34,10 @@ test("mixed L+kg title prefers liquid form", () => {
   assert.equal(s.package_size_kg, 12.5);
 });
 
-test("bisulfate 100% concentration default", () => {
+test("bisulfate detected, strength not stated", () => {
   const s = parseSpecFromTitle("ctx10 pH Minus Bisulfato 5kg");
   assert.equal(s.active_ingredient, "sodium bisulfate");
-  assert.equal(s.concentration_pct, 100);
+  assert.equal(s.concentration_pct, null);
   assert.equal(s.package_size_kg, 5);
 });
 

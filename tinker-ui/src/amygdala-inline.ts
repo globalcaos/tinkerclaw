@@ -22,6 +22,8 @@ export interface HookAction {
   enforced: boolean;
   /** A hard-rule deny's owner grant code (2026-10-29): the Allow button under the reply sends "allow <grant>". */
   grant?: string | null;
+  /** The words the hook handed the agent (2026-11-28); absent on rows from an older hook. */
+  said?: string | null;
 }
 
 /** Decisions that earn a bubble. `allow` (a sampled benign call) and `observe` (a rule matched, nothing done) do not. */
@@ -113,6 +115,7 @@ export function hookActionFrom(raw: unknown): HookAction | null {
   const toolUseId = str(r.toolUseId) ?? str(r.tool_use_id);
   const rule = ruleOf(r);
   const grant = str(r.grant);
+  const said = str(r.said);
   return {
     id: str(r.id) ?? fallbackId(ts, toolUseId, rule),
     ts,
@@ -123,11 +126,45 @@ export function hookActionFrom(raw: unknown): HookAction | null {
     toolUseId,
     enforced: Boolean(r.enforced),
     ...(grant ? { grant } : {}),
+    ...(said ? { said } : {}),
   };
 }
 
 function clip(s: string, max: number): string {
   return s.length > max ? s.slice(0, max - 1) + "…" : s;
+}
+
+/**
+ * What the amygdala told the model, shown when a bubble is opened (2026-11-28). A step that let the agent through tells
+ * it nothing, so it reads as such.
+ */
+export function renderTold(text: string | null | undefined): string {
+  return text
+    ? `<div class="amy-told"><span class="amy-mt">Told the agent</span><div class="amy-told-text">${esc(text)}</div></div>`
+    : "";
+}
+
+/** Who and what the guard-change box is about: the prompt it sends names the guard and the file that holds it. */
+export interface GuardRef {
+  /** Stable key for the box's draft text (the bubble id). */
+  key: string;
+  /** The guard's name as the owner reads it. */
+  name: string;
+  file?: string;
+}
+
+/**
+ * The box at the end of an opened bubble (2026-11-28): the owner types what to change about this guard and the chat
+ * gets it as his prompt. `draft` keeps what he typed across a repaint.
+ */
+export function renderGuardBox(g: GuardRef, draft = ""): string {
+  return (
+    `<div class="amy-guard-ask">` +
+    `<input class="amy-guard-input" type="text" data-amy-guard-key="${esc(g.key)}" value="${esc(draft)}" ` +
+    `placeholder="Ask Jarvis to change this guard…" aria-label="Ask Jarvis to change this guard">` +
+    `<button class="amy-btn amy-small" data-amy-act="guard-change" data-key="${esc(g.key)}" ` +
+    `data-name="${esc(g.name)}" data-file="${esc(g.file ?? "")}">Send</button></div>`
+  );
 }
 
 /** The shared shell: pink, brain-led, addressable by bubble id and by the tool call it judged. */
@@ -162,7 +199,7 @@ export function hookAsk(rule: RuleRow | undefined, command: string): string {
  */
 export function renderHookBubble(
   a: HookAction,
-  o: { focused: boolean; open?: boolean; rule?: RuleRow },
+  o: { focused: boolean; open?: boolean; rule?: RuleRow; draft?: string },
 ): string {
   const line =
     a.decision === "deny"
@@ -173,7 +210,13 @@ export function renderHookBubble(
     `<div class="amy-jc-head amy-jc-toggle" data-amy-act="amy-detail" data-action="${esc(a.id)}">` +
     `<span class="amy-jline">${esc(line)}</span>${note}<span class="amy-jx-more">${o.open ? "▾" : "▸"}</span></div>`;
   const name = o.rule?.explanation ?? a.rule;
-  const body = o.open && name ? ruleLine({ name, file: o.rule?.file }) : "";
+  const told =
+    a.decision === "deny" ? (a.said ?? "(not kept: this row is older than 2026-11-28)") : line;
+  const body = o.open
+    ? renderTold(told) +
+      (name ? ruleLine({ name, file: o.rule?.file }) : "") +
+      renderGuardBox({ key: a.id, name: name ?? a.decision, file: o.rule?.file }, o.draft)
+    : "";
   return shell(
     { id: a.id, toolUseId: a.toolUseId, focused: o.focused },
     `<div class="amy-jact${o.open ? " amy-jact-open" : ""}"><div class="amy-ja-main">${head}${body}</div></div>`,
@@ -189,4 +232,58 @@ export function renderJevBubble(
   o: { id: string; toolUseId: string | null; focused: boolean },
 ): string {
   return shell(o, actionRowHtml);
+}
+
+/** Where the fact check lives: the guard-change box names it. */
+export const FACT_CHECK_FILE = "~/src/tinkerclaw/extensions/tinkerclaw-amygdala/src/fact-check.ts";
+
+/**
+ * The one-line summary of an amygdala wake (2026-11-28): the fact check quotes a statement and why it is not carried,
+ * `"…" (the evidence shows less than that)`. Anything else reads as its first sentence.
+ */
+export function wakeSummary(body: string): { line: string; why?: string } {
+  const m = /"([^"]{1,240})"\s*\(([^)]{1,120})\)/.exec(body);
+  if (m) return { line: `Checked as fact: “${clip(m[1]!, 140)}”`, why: m[2] };
+  const first = body.split(/(?<=[.!?])\s/)[0] ?? body;
+  return { line: clip(first.trim(), 160) };
+}
+
+/**
+ * An amygdala message that entered the chat as a prompt (the fact check's wake, `⟦AGENT:🧠 Amygdala · …⟧`), drawn
+ * exactly like Jev's own action bubbles (2026-11-28: one format for every amygdala message, the
+ * "Sent the reply back to be finished" row): one line in the amygdala's voice, the judge's chip and a caret, toggled by
+ * the same `amy-detail` action. Opened: the statement it questioned, the whole text the model read, the rule and the
+ * guard-change box.
+ */
+export function renderAmygdalaWake(o: {
+  body: string;
+  idx: number;
+  /** Stable key (the message uid): the bubble id is `wake:<key>`. */
+  key: string;
+  open?: boolean;
+  draft?: string;
+  /** The model family that judged it (the fact check runs on Claude). */
+  judge?: string;
+}): string {
+  const id = `wake:${o.key}`;
+  const { line, why } = wakeSummary(o.body);
+  const chip = why
+    ? `<span class="amy-jverdict amy-jv-bad">${esc(o.judge ?? "Claude")}: ${esc(why)}</span>`
+    : "";
+  const head =
+    `<div class="amy-jc-head amy-jc-toggle" data-amy-act="amy-detail" data-action="${esc(id)}">` +
+    `<span class="amy-jline">${why ? "Asked to check a claim stated as fact" : esc(line)}</span>${chip}` +
+    `<span class="amy-jx-more">${o.open ? "▾" : "▸"}</span></div>`;
+  const body = o.open
+    ? (why ? `<div class="amy-jx-jev">${esc(line)}</div>` : "") +
+      renderTold(o.body) +
+      ruleLine({ name: "Fact check", file: FACT_CHECK_FILE }) +
+      renderGuardBox({ key: id, name: "Fact check", file: FACT_CHECK_FILE }, o.draft)
+    : "";
+  return (
+    `<div class="amy-inline" data-amy-bubble="${esc(id)}" data-tool-use="" data-msg-idx="${o.idx}">` +
+    `<span class="amy-inline-icon">🧠</span><div class="amy-inline-body">` +
+    `<div class="amy-jact${o.open ? " amy-jact-open" : ""}"><div class="amy-ja-main">${head}${body}</div></div>` +
+    `</div></div>`
+  );
 }

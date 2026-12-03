@@ -45,6 +45,16 @@ data class PackState(
   val bad: List<Long> = emptyList(),
 )
 
+/**
+ * 2026-11-29 (battery C8): the JS engine could not run the script at all (its sandbox process is gone,
+ * the bind or the evaluation timed out). Not the pack's fault, so install and startCurrent neither roll
+ * back nor mark the pack bad for it: the start is simply tried again next time.
+ */
+class PackEngineUnavailable(
+  message: String,
+  cause: Throwable? = null,
+) : Exception(message, cause)
+
 sealed interface PackOutcome {
   /** Nothing to do (not newer, known bad, needs a newer app). */
   data class Skipped(
@@ -98,6 +108,20 @@ internal fun verifyPackSignature(
     verifier.update(zip, 0, zip.size)
     verifier.verifySignature(sig)
   }.getOrDefault(false)
+
+/** 2026-11-29 (battery C3): a service start or a wake fetches pack.json at most this often. */
+const val PACK_CHECK_INTERVAL_MS = 6L * 60 * 60 * 1000
+
+/**
+ * Whether a service start or a wake should fetch pack.json: never checked, a different app build (a
+ * pack may have waited for it), the clock went back, or the interval passed since the last check.
+ */
+internal fun packCheckDue(
+  nowMs: Long,
+  lastMs: Long,
+  lastApp: Long,
+  app: Long,
+): Boolean = lastMs <= 0L || lastApp != app || nowMs < lastMs || nowMs - lastMs >= PACK_CHECK_INTERVAL_MS
 
 internal fun packSha256Hex(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(Locale.US, it) }
 
@@ -168,6 +192,9 @@ class PackStore(
     }
     try {
       start(dir)
+    } catch (err: PackEngineUnavailable) {
+      dir.deleteRecursively()
+      return PackOutcome.Skipped("JS engine unavailable, try again later: ${err.message}")
     } catch (err: Throwable) {
       dir.deleteRecursively()
       save(before.copy(bad = (before.bad + pointer.version).takeLast(20)))
@@ -181,7 +208,8 @@ class PackStore(
   /**
    * At app start: runs the active pack's start script; if it throws, that pack is marked bad and the
    * previous one (or the factory pack) takes over. Returns the version that ended up active (null =
-   * factory) and the error that caused a roll back, if any.
+   * factory) and the error that caused a roll back, if any. A PackEngineUnavailable passes through
+   * with nothing rolled back.
    */
   suspend fun startCurrent(start: suspend (File?) -> Unit): Pair<Long?, String?> {
     val s = state()
@@ -189,6 +217,8 @@ class PackStore(
     try {
       start(dir)
       return s.current to null
+    } catch (err: PackEngineUnavailable) {
+      throw err
     } catch (err: Throwable) {
       if (s.current == null) return null to (err.message ?: err.javaClass.simpleName)
       val back = s.previous?.takeIf { File(root, it.toString()).isDirectory }

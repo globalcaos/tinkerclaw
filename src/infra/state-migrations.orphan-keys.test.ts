@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import type { OpenClawConfig } from "../config/config.js";
+import { readSessionStoreReadOnly } from "../config/sessions/store-read.js";
 import { withTempDir } from "../test-helpers/temp-dir.js";
 import { migrateOrphanedSessionKeys } from "./state-migrations.js";
 
@@ -10,8 +11,10 @@ function writeStore(storePath: string, store: Record<string, unknown>): void {
   fs.writeFileSync(storePath, JSON.stringify(store));
 }
 
+// The store as its readers see it: the split session store keeps closed chats (here, fixtures
+// last updated in 1970) in sessions.cold.json beside sessions.json.
 function readStore(storePath: string): Record<string, unknown> {
-  return JSON.parse(fs.readFileSync(storePath, "utf-8"));
+  return JSON.parse(JSON.stringify(readSessionStoreReadOnly(storePath)));
 }
 
 async function withStateFixture(

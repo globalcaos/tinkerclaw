@@ -3,17 +3,14 @@
 // the concentration ("15%"), volume ("20 L"), net weight ("25 kg"), and
 // dimensions right on the label — data the text fields often omit.
 //
-// Pipeline: download the image to a temp file → vision LLM reads the label →
-// parse the same spec shape title-spec.mjs / research.mjs use. Wired as a
-// research-ladder step for low-confidence products only (vision calls cost
-// tokens, so it's gated, not blanket).
+// The photo is downloaded from Amazon's image servers (url-guard.mjs checks the destination) and goes to
+// the LLM client inside the message. It is never written to disk. Asked only when the title says too
+// little, because every photo costs a call.
 
-import { writeFile, unlink, rm, mkdtemp } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { callLLMVision } from "./llm.mjs";
+import { callLLMVision, visionEnabled } from "./llm.mjs";
 import { fetchImageSafely, MAX_IMAGE_BYTES } from "./url-guard.mjs";
 
+// The name is in English so that one substance has one name in the ranking.
 const VISION_PROMPT = `\
 You are reading an Amazon product photo of a pool/spa chemical. Extract ONLY
 what is VISIBLE printed on the packaging label — do not guess from the product
@@ -33,37 +30,19 @@ Return ONLY this JSON:
 
 If the label is not legible or shows none of these, set confidence < 0.3.`;
 
-// downloadImage — product image URLs come from marketplace HTML or a third-party
-// scraper, so they are untrusted input. Every destination check (HTTPS, Amazon
-// image CDN host, public IP, no redirects, image content-type, size cap) lives in
-// url-guard.mjs; this function only turns the vetted bytes into a temp file.
-async function downloadImage(url, _fetch, _lookup) {
-  const opts = { _fetch, maxBytes: MAX_IMAGE_BYTES };
-  if (_lookup) opts._lookup = _lookup;
-  const { buffer, contentType } = await fetchImageSafely(url, opts);
-  const dir = await mkdtemp(join(tmpdir(), "ashop-img-"));
-  // Extension comes from the SERVER's content-type, not from the URL string, so
-  // a crafted URL cannot pick the extension the vision tool will sniff.
-  const ext =
-    { "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp" }[
-      contentType.split(";")[0].trim()
-    ] || "jpg";
-  const path = join(dir, `product.${ext}`);
-  await writeFile(path, buffer, { mode: 0o600 });
-  return { path, dir };
-}
-
 // analyzeProductImage — returns a spec object (same fields as title-spec) with
 // spec_source:"image", or null when no image / low confidence / error.
 export async function analyzeProductImage(
   imageUrl,
-  { _fetch = globalThis.fetch, _vision = callLLMVision, _lookup = null, minConfidence = 0.4 } = {},
+  { _fetch = undefined, _vision = callLLMVision, _lookup = null, minConfidence = 0.4 } = {},
 ) {
-  if (!imageUrl) return null;
-  let path, dir;
+  if (!imageUrl || (_vision === callLLMVision && !visionEnabled())) return null;
   try {
-    ({ path, dir } = await downloadImage(imageUrl, _fetch, _lookup));
-    const r = await _vision({ call_site: "image_spec", prompt: VISION_PROMPT, imagePath: path });
+    const opts = { _fetch, maxBytes: MAX_IMAGE_BYTES };
+    if (_lookup) opts._lookup = _lookup;
+    const { buffer, contentType } = await fetchImageSafely(imageUrl, opts);
+    const image = { buffer: Buffer.from(buffer), contentType: contentType.split(";")[0].trim() };
+    const r = await _vision({ call_site: "image_spec", system: VISION_PROMPT, image });
     const confidence = typeof r.confidence === "number" ? r.confidence : 0;
     if (confidence < minConfidence) return null;
     return {
@@ -78,9 +57,5 @@ export async function analyzeProductImage(
     };
   } catch {
     return null;
-  } finally {
-    // Best-effort cleanup of the temp file AND the directory holding it.
-    if (path) await unlink(path).catch(() => {});
-    if (dir) await rm(dir, { recursive: true, force: true }).catch(() => {});
   }
 }

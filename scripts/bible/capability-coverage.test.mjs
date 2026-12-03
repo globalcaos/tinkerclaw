@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { isTestFile } from "./capability-coverage.mjs";
+import { isGeneratedFile, isTestFile } from "./capability-coverage.mjs";
 // Tests for the capability-coverage scorer's test-file filter. Dependency-free; run with:
 //   node --test scripts/bible/capability-coverage.test.mjs
 //
@@ -39,4 +39,13 @@ test("real modules are not test code, including ones that merely mention fixture
     "dev-capture-fixtures.mjs",
   ])
     assert.equal(isTestFile(name), false, name);
+});
+
+// 2026-11-23: `unroutable-models.generated.ts` and `cn-provider-prices.generated.ts`, data tables a
+// nightly script rewrites, were scored as BLIND UI panels. Generated data has no code to go silent.
+test("generated data files are not capabilities", () => {
+  for (const name of ["unroutable-models.generated.ts", "cn-provider-prices.generated.ts"])
+    assert.equal(isGeneratedFile(name), true, name);
+  for (const name of ["unroutable-models.ts", "generated-config.ts", "regenerate.ts"])
+    assert.equal(isGeneratedFile(name), false, name);
 });

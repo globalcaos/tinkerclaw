@@ -138,11 +138,11 @@ If something nearly fits, **improve it** (a new step, a param, a trigger) instea
 **Done when:** The top matches are listed with slug, owner and one line each, and any worth reading have been read.
 
 ```
-clawhub search "<idea in 3–6 words>" --limit 10
-clawhub explore            # latest-updated, to see what is moving
+npx -y clawhub search "<idea in 3–6 words>" --limit 10   # the CLI is often not installed; npx needs no install
+npx -y clawhub explore            # latest-updated, to see what is moving
 ```
 
-Search two or three phrasings — vector search is phrasing-sensitive. To read a candidate's actual content without touching your live skills, install it into a scratch folder: `clawhub install <slug> --workdir /tmp/prior-art`. Read its SKILL.md. Delete the scratch folder afterwards.
+Search two or three phrasings — vector search is phrasing-sensitive. To read a candidate's actual content without touching your live skills, install it into a scratch folder: `npx -y clawhub install <slug> --workdir /tmp/prior-art`. Read its SKILL.md. Delete the scratch folder afterwards.
 
 ### 3. Prior art — Journey kits (full agent workflows)
 
@@ -246,6 +246,7 @@ Where a decision makes a live agent restart, stage it for the next start or pick
 
 ## Failures Overcome
 
+- 2026-11-27: the prior-art sweep called a bare `clawhub`, which was not on the PATH; three searches failed before the CLI was found. Step 2 now runs it through `npx -y clawhub`.
 - 2026-10-06: a per-person-token door for the Goku gateway was built, deployed and merged as a private script, and the review asked how cloners would set it up and whether the installer dialog had been updated. It had no placement decision, no installer question, and private host and colleague names in the tree. Step 9 rule 10 exists because of it; the work was redone as the opt-in `scripts/hive-door/` with a question in `scripts/setup.sh` (company setting only, default no).
 - 2026-09-29: an owner kept two model-vendor plugins on a purchasing agent, reading their names as shopping platforms. Step 9 rule 1 (read the manifest before placing by name) exists because of it.
 

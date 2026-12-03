@@ -31,12 +31,12 @@ instead of spawning subagents one at a time:
 node {{ORCHESTRATE_BIN}} --script-file <plan.js> --json
 ```
 
-**A fan-out that will outlive the turn (more than about two minutes) is started detached, with a row
-the owner can see.** Add `--detach --id <slug>`: it runs as its own unit and wakes this chat when it
-ends. A detached fan-out draws nothing in the chat by itself, so start its row in the same step:
-`node ~/.claude/skills/longjob/scripts/longjob.mjs run --id <slug>-watch --kind agents --total <N> --unit reports --label "<what is running>" --cmd "until [ -f ~/.openclaw/fanout/<slug>/done.json ]; do sleep 20; done" --progress-cmd "<a command that prints how many units have finished>"`.
-Have each unit write its report to a file, so the count has something to read. Then end the turn.
-(2026-11-13: a 14-minute audit ran with no row, and the owner reported that he saw no progress.)
+**A fan-out that will outlive the turn (more than about two minutes) is started detached.** Add
+`--detach --id <slug>`: it runs as its own unit and wakes this chat when it ends. Then end the turn.
+You do not start a row for it: every unit it spawns shows in this chat by itself, as a live row under
+the thinking indicator, and stays a short while as done or failed when it ends. The gateway puts each
+child under the chat at the top of its chain, a subagent's children included; nothing is announced
+into the chat. (2026-11-25: the rows were built into the code after a hand-started one was forgotten.)
 
 `plan.js` is a small script using `agent(task, {label, model, schema})`,
 `parallel(thunks)`, `pipeline(items, ...stages)`, `phase(title)`, `log(msg)`, `args`.
@@ -81,7 +81,7 @@ EFFORT/thinking = task depth (how much deliberation this instance needs).
 
 | model (claude-code/…)                                                                                        | low effort                                             | medium                                | high                                       | max                                        |
 | ------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------ | ------------------------------------- | ------------------------------------------ | ------------------------------------------ |
-| `claude-haiku-4-5` (1×, SEPARATE budget ≈ free)                                                              | ✅ scans, lookups, extraction, classify — fan out wide | ✅ light drafting                     | ⚠️ ceiling — wrong model if it needs this  | ❌ false economy: burns tokens circling    |
+| `claude-haiku-5-5` (1×, SEPARATE budget ≈ free)                                                              | ✅ scans, lookups, extraction, classify — fan out wide | ✅ light drafting                     | ⚠️ ceiling — wrong model if it needs this  | ❌ false economy: burns tokens circling    |
 | `claude-sonnet-5-5` (2×, default)                                                                            | ✅ routine edits                                       | ✅ standard implementation, synthesis | ⚠️ consider opus                           | —                                          |
 | `claude-opus-5-5` (4×)                                                                                       | ⚠️ overkill for easy work                              | ✅ workhorse: solid implementation    | ✅ hard single-shot reasoning              | ⚠️ you probably need fable                 |
 | `claude-fable-5-2` (10× sticker; ~⅓ tokens on long tasks → effective ≪ sticker; lead GROWS with task length) | ❌ wasteful                                            | ✅ hard problems, first try           | ✅ long/complex work nothing else finishes | ✅ research-grade, days-of-work-equivalent |

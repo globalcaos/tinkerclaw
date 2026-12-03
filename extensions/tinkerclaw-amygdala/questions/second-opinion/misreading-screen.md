@@ -8,6 +8,10 @@ When it is flagged, the agent must settle it with redundant evidence before it c
 
 Version 1 (2026-09-28 to 2026-11-13) read the request alone: of 61 flags the reviewers judged, 56 were noise, most on short follow-ups.
 
+Version 2 in its first week (13 to 20 November 2026): six requests flagged, three judged useful and three harmful, the three on one message. Two faults in what it was given were fixed on 20 November, with the question's words unchanged. It read 532 requests as yours, and 355 of them were cron briefs, subagent tasks and the gateway's own one-shots: now it reads only what a person typed. And 19 of your 178 requests reached it with no conversation, because the worker's transcript did not hold it: the gateway now keeps what it heard of each chat as a second source.
+
+It does not catch every request that lacks one plain meaning. A follow-up that asks for "the community chart", when no chart has that name, does not have two readings: it has none that fits, and this question read the real case of 20 November at 0.60. Two sister questions cover that ground: [does it point at something nobody mentioned?](unanchored-reference.md) and [does it go against what you said before?](request-contradiction.md). All three open the same procedure.
+
 ## Examples
 
 | Situation                                                                                    | Jev should answer | Then                                    |
@@ -16,6 +20,7 @@ Version 1 (2026-09-28 to 2026-11-13) read the request alone: of 61 flags the rev
 | "Finished yet?" The conversation before it is about one rebuild that was running.            | no                | goes ahead                              |
 | "Carry on." The last reply listed two separate open tasks and asked which one to start.      | yes               | the agent finds what you meant, or asks |
 | "Rename notes.txt to notes-old.txt in the scratch folder."                                   | no                | goes ahead                              |
+| "Show me the community chart." Nothing in the conversation has that name.                    | no                | the sister question asks about it       |
 
 ## The question Jev is asked
 

@@ -1,0 +1,698 @@
+{
+  "version": 1,
+  "about": [
+    "FOR: the one detector list of the Secret Keeper (ingest filter in TypeScript, scrubber and plumber in Python). Both read THIS file; neither carries its own copy.",
+    "DERIVED 2026-11-27 from src/logging/redact.ts (gateway patterns), the census script scripts/secret-census.sh (provider prefixes) and plan sections 4.7 and 4.9 (classes D2 provider formats, D3 context).",
+    "CHANGE: add a rule when a census or a plumber finding shows a secret kind that no rule caught; add a deny value or a require pattern when a rule fires on prose. Add a corpus case with every change (rules/corpus/cases.json): a rule without a case is not shipped.",
+    "PORTABLE REGEX DISCIPLINE (so Python re and JavaScript RegExp give identical spans): no named groups, no inline flags, no backreferences, no lookbehind, no dot, no \\s \\w \\d (write [ \\t\\r\\n\\f\\v], [A-Za-z0-9_], [0-9]); every non-ASCII letter is an explicit class such as [ñÑ] or [éÉ]; case-insensitivity is ASCII only (flags 'i'). Python runs with re.ASCII. Offsets are in Unicode code points, not UTF-16 units.",
+    "SPAN: the captured group named by 'group' (0 = the whole match). Spans are values only, never the surrounding context. Spans may overlap partially; a span fully inside another span, or equal to one, is dropped (the earlier rule in this file wins an exact tie). A replacer must take the union of what is returned.",
+    "A match is dropped when: it is shorter than min_length (in code points); it has 'require' and the value does not match it; its lower-cased value is in deny_values; it is one repeated character (a placeholder such as xxxxxxxx).",
+    "KNOWN LIMITS (v1): a password with spaces is cut at the first space outside a JSON field; a value that starts with [ < $ { * # % is treated as a placeholder or a handle and skipped; a password ending in . , ! ? : ) ] loses that last character from the span.",
+    "No output of this library ever contains the matched text.",
+    "PREFILTER (speed only, never changes a result): 'prefilter' lists lower-case ASCII literals; a rule runs only when the text, lower-cased, contains at least one. Every literal list must be a NECESSARY condition of its regex: if a match can exist without any literal, the rule is wrong. The tests compare detect() with and without the prefilter on the whole corpus and on mutated lines. LINE MODE: a rule without \"multiline\": true is applied only to the lines that contain one of its literals (no regex of it can cross a newline: every negated class names \\n). Only the PEM rule is multiline. The tests check this invariant and compare line mode with whole-text mode on mutated text.",
+    "DENY PATTERNS (precision, never recall of real secrets): a D3 (context) match whose VALUE matches any deny pattern is dropped; D2 formats are never denied by pattern (a JWT looks like a.b.c). They were derived from the 715 organic D3 hits on 50 MB of repo doc prose (2026-11-27): every one was a placeholder (your-key, change-me, example-password, ...) or a code reference (os.environ[...], a.b.c, ENV_VAR_NAME). A deny pattern must be anchored or specific enough that a real secret cannot match it; every pattern has a trap case in rules/corpus/cases.json (field 'deny') and a test proves the trap fires without it. A value that starts with [ < $ { * # % is already skipped by the value fragment."
+  ],
+  "handle_example": "[[SECRET:ABCDEFGH]]",
+  "fragments": {
+    "WS": " \\t\\r\\n\\f\\v",
+    "Q": "\\\\?[\"'`]?",
+    "VAL": "(?![\\[<${*#%])[^{{WS}}\"'`\\\\,;<>]*[^{{WS}}\"'`\\\\,;<>.!?:)\\]]"
+  },
+  "deny_values": [
+    "required",
+    "incorrect",
+    "invalid",
+    "wrong",
+    "empty",
+    "missing",
+    "optional",
+    "hidden",
+    "redacted",
+    "masked",
+    "expired",
+    "undefined",
+    "password",
+    "passphrase",
+    "obligatoria",
+    "obligatori",
+    "obligatòria",
+    "obligatòri",
+    "incorrecta",
+    "incorrecte",
+    "vacia",
+    "vacía",
+    "buida",
+    "necesaria",
+    "necessària",
+    "requerida",
+    "requerit",
+    "caducada",
+    "caducat",
+    "oculta",
+    "ocult"
+  ],
+  "rules": [
+    {
+      "id": "d2-pem-private-key",
+      "class": "D2",
+      "flags": "",
+      "group": 0,
+      "min_length": 100,
+      "regex": "-----BEGIN [A-Z ]*PRIVATE KEY-----(?:[A-Za-z0-9+/=:,\\\\\\r\\n \\t]|-(?!----))+?-----END [A-Z ]*PRIVATE KEY-----",
+      "checksum": null,
+      "note": "Whole block, header to footer. Shortest real block is an ed25519 PKCS8 key, about 119 characters, so a header quoted in documentation does not match. Also matches the form with literal backslash-n inside raw JSON. A hyphen is allowed in the body only when it does not start a run of five, so a pile of repeated headers cannot make the scan quadratic.",
+      "prefilter": ["private key-----"],
+      "multiline": true
+    },
+    {
+      "id": "d2-jwt",
+      "class": "D2",
+      "flags": "",
+      "group": 0,
+      "min_length": 36,
+      "regex": "\\beyJ[A-Za-z0-9_-]{10,}\\.eyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}",
+      "checksum": null,
+      "note": "Three dot-separated base64url parts, the first two starting with the encoding of {\". Also catches Supabase style keys and session JWTs.",
+      "prefilter": ["eyj"]
+    },
+    {
+      "id": "d2-anthropic",
+      "class": "D2",
+      "flags": "",
+      "group": 0,
+      "min_length": 30,
+      "regex": "\\bsk-ant-[A-Za-z0-9_-]{24,}",
+      "checksum": null,
+      "note": "api03, admin01, oat01 and similar.",
+      "prefilter": ["sk-ant-"]
+    },
+    {
+      "id": "d2-openrouter",
+      "class": "D2",
+      "flags": "",
+      "group": 0,
+      "min_length": 41,
+      "regex": "\\bsk-or-v1-[A-Za-z0-9]{32,}",
+      "checksum": null,
+      "note": "Real keys are 64 lower-case hex characters; the class is wider on purpose so a test value can carry a FAKE marker.",
+      "prefilter": ["sk-or-v1-"]
+    },
+    {
+      "id": "d2-openai",
+      "class": "D2",
+      "flags": "",
+      "group": 0,
+      "min_length": 48,
+      "regex": "\\bsk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{40,}",
+      "checksum": null,
+      "note": "Project, service-account and admin keys.",
+      "prefilter": ["sk-proj-", "sk-svcacct-", "sk-admin-"]
+    },
+    {
+      "id": "d2-openai-legacy",
+      "class": "D2",
+      "flags": "",
+      "group": 0,
+      "min_length": 51,
+      "regex": "\\bsk-[A-Za-z0-9]{20}T3BlbkFJ[A-Za-z0-9]{20}",
+      "checksum": null,
+      "note": "Old format: the middle marker is the base64 of OpenAI.",
+      "prefilter": ["t3blbkfj"]
+    },
+    {
+      "id": "d2-github-token",
+      "class": "D2",
+      "flags": "",
+      "group": 0,
+      "min_length": 40,
+      "regex": "\\bgh[pousr]_[A-Za-z0-9]{36,}",
+      "checksum": "ghp_ and its siblings end in a CRC32 base62 checksum of 6 characters. Not verified in v1; a later phase may add the check to drop look-alikes.",
+      "note": "Personal, OAuth, user-to-server, server-to-server and refresh tokens.",
+      "prefilter": ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"]
+    },
+    {
+      "id": "d2-github-fine-grained",
+      "class": "D2",
+      "flags": "",
+      "group": 0,
+      "min_length": 61,
+      "regex": "\\bgithub_pat_[A-Za-z0-9_]{50,}",
+      "checksum": null,
+      "note": "Fine-grained personal access token.",
+      "prefilter": ["github_pat_"]
+    },
+    {
+      "id": "d2-gitlab",
+      "class": "D2",
+      "flags": "",
+      "group": 0,
+      "min_length": 25,
+      "regex": "\\bgl(?:pat|ptt|rt|dt|ft|cbt)-[A-Za-z0-9_-]{20,}",
+      "checksum": null,
+      "note": "Personal, pipeline trigger, runner, deploy, feed and CI build tokens.",
+      "prefilter": ["glpat\u002d", "glptt-", "glrt-", "gldt-", "glft-", "glcbt-"]
+    },
+    {
+      "id": "d2-google-api-key",
+      "class": "D2",
+      "flags": "",
+      "group": 0,
+      "min_length": 39,
+      "regex": "\\bAIza[0-9A-Za-z_-]{35}",
+      "checksum": null,
+      "note": "Google API key (Gemini included): AIza plus 35 characters.",
+      "prefilter": ["aiza"]
+    },
+    {
+      "id": "d2-google-client-secret",
+      "class": "D2",
+      "flags": "",
+      "group": 0,
+      "min_length": 27,
+      "regex": "\\bGOCSPX-[A-Za-z0-9_-]{20,}",
+      "checksum": null,
+      "note": "Google OAuth client secret.",
+      "prefilter": ["gocspx-"]
+    },
+    {
+      "id": "d2-google-access-token",
+      "class": "D2",
+      "flags": "",
+      "group": 0,
+      "min_length": 35,
+      "regex": "\\bya29\\.[A-Za-z0-9_-]{30,}",
+      "checksum": null,
+      "note": "Google OAuth access token.",
+      "prefilter": ["ya29."]
+    },
+    {
+      "id": "d2-google-refresh-token",
+      "class": "D2",
+      "flags": "",
+      "group": 0,
+      "min_length": 34,
+      "regex": "\\b1//0[A-Za-z0-9_-]{30,}",
+      "checksum": null,
+      "note": "Google OAuth refresh token.",
+      "prefilter": ["1//0"]
+    },
+    {
+      "id": "d2-stripe-live",
+      "class": "D2",
+      "flags": "",
+      "group": 0,
+      "min_length": 28,
+      "regex": "\\b[sr]k_live_[A-Za-z0-9]{20,}",
+      "checksum": null,
+      "note": "Secret and restricted live keys. Publishable pk_ keys are not secrets and are not matched.",
+      "prefilter": ["sk_live_", "rk_live_"]
+    },
+    {
+      "id": "d2-stripe-test",
+      "class": "D2",
+      "flags": "",
+      "group": 0,
+      "min_length": 28,
+      "regex": "\\b[sr]k_test_[A-Za-z0-9]{20,}",
+      "checksum": null,
+      "note": "Secret and restricted test keys.",
+      "prefilter": ["sk_test_", "rk_test_"]
+    },
+    {
+      "id": "d2-stripe-webhook",
+      "class": "D2",
+      "flags": "",
+      "group": 0,
+      "min_length": 30,
+      "regex": "\\bwhsec_[A-Za-z0-9]{24,}",
+      "checksum": null,
+      "note": "Stripe webhook signing secret.",
+      "prefilter": ["whsec_"]
+    },
+    {
+      "id": "d2-slack-token",
+      "class": "D2",
+      "flags": "",
+      "group": 0,
+      "min_length": 15,
+      "regex": "\\bxox[baprs]-[A-Za-z0-9-]{10,}",
+      "checksum": null,
+      "note": "Bot, user, app, refresh and legacy tokens. Length floor 10 as in src/logging/redact.ts.",
+      "prefilter": ["xox"]
+    },
+    {
+      "id": "d2-slack-app-token",
+      "class": "D2",
+      "flags": "",
+      "group": 0,
+      "min_length": 25,
+      "regex": "\\bxapp-[A-Za-z0-9-]{20,}",
+      "checksum": null,
+      "note": "Slack app-level token.",
+      "prefilter": ["xapp-"]
+    },
+    {
+      "id": "d2-slack-webhook",
+      "class": "D2",
+      "flags": "",
+      "group": 0,
+      "min_length": 60,
+      "regex": "https://hooks\\.slack\\.com/services/T[A-Z0-9]{8,}/B[A-Z0-9]{8,}/[A-Za-z0-9]{20,}",
+      "checksum": null,
+      "note": "The URL is the credential.",
+      "prefilter": ["hooks.slack.com/services/"]
+    },
+    {
+      "id": "d2-xai",
+      "class": "D2",
+      "flags": "",
+      "group": 0,
+      "min_length": 44,
+      "regex": "\\bxai-[A-Za-z0-9]{40,}",
+      "checksum": null,
+      "note": "xAI (Grok) API key.",
+      "prefilter": ["xai-"]
+    },
+    {
+      "id": "d2-groq",
+      "class": "D2",
+      "flags": "",
+      "group": 0,
+      "min_length": 24,
+      "regex": "\\bgsk_[A-Za-z0-9]{20,}",
+      "checksum": null,
+      "note": "Groq API key. From src/logging/redact.ts (there with a 10 floor).",
+      "prefilter": ["gsk_"]
+    },
+    {
+      "id": "d2-perplexity",
+      "class": "D2",
+      "flags": "",
+      "group": 0,
+      "min_length": 25,
+      "regex": "\\bpplx-[A-Za-z0-9]{20,}",
+      "checksum": null,
+      "note": "Perplexity API key. From src/logging/redact.ts.",
+      "prefilter": ["pplx-"]
+    },
+    {
+      "id": "d2-npm",
+      "class": "D2",
+      "flags": "",
+      "group": 0,
+      "min_length": 40,
+      "regex": "\\bnpm_[A-Za-z0-9]{36}",
+      "checksum": null,
+      "note": "npm access token. From src/logging/redact.ts.",
+      "prefilter": ["npm_"]
+    },
+    {
+      "id": "d2-apify",
+      "class": "D2",
+      "flags": "",
+      "group": 0,
+      "min_length": 40,
+      "regex": "\\bapify_api_[A-Za-z0-9]{30,}",
+      "checksum": null,
+      "note": "Apify token (AMAZON_SHOPPER_APIFY_TOKEN in openclaw.json). Format from the vendor documentation, not yet checked against our own key: the census may show a miss.",
+      "prefilter": ["apify_api_"]
+    },
+    {
+      "id": "d2-tailscale",
+      "class": "D2",
+      "flags": "",
+      "group": 0,
+      "min_length": 28,
+      "regex": "\\btskey-[a-z]+-[A-Za-z0-9-]{20,}",
+      "checksum": null,
+      "note": "tskey-auth, tskey-api, tskey-client.",
+      "prefilter": ["tskey-"]
+    },
+    {
+      "id": "d2-brave",
+      "class": "D2",
+      "flags": "",
+      "group": 0,
+      "min_length": 28,
+      "regex": "\\bBSA[A-Za-z0-9_-]{25,}",
+      "checksum": null,
+      "note": "Brave Search API key (BRAVE_API_KEY in openclaw.json). Format from the vendor documentation, not yet checked against our own key: the census may show a miss.",
+      "prefilter": ["bsa"]
+    },
+    {
+      "id": "d2-telegram-bot",
+      "class": "D2",
+      "flags": "",
+      "group": 0,
+      "min_length": 44,
+      "regex": "\\b[0-9]{8,10}:AA[A-Za-z0-9_-]{33}",
+      "checksum": null,
+      "note": "Bot token: numeric id, colon, AA and 33 characters. Stricter than src/logging/redact.ts, which would also match timestamps.",
+      "prefilter": [":aa"]
+    },
+    {
+      "id": "d2-bearer",
+      "class": "D2",
+      "flags": "i",
+      "group": 1,
+      "min_length": 20,
+      "regex": "\\bBearer[ \\t]+([A-Za-z0-9._~+/=-]{20,})",
+      "checksum": null,
+      "note": "A bearer value of 20 or more token characters. A handle or a ${VAR} reference cannot match because [ $ { are not token characters.",
+      "prefilter": ["bearer"]
+    },
+    {
+      "id": "d2-openid-signin-response",
+      "class": "D2",
+      "flags": "",
+      "group": 1,
+      "min_length": 40,
+      "regex": "https?://[^{{WS}}\"'`<>\\\\?#]{1,300}[?]((?:[^{{WS}}\"'`<>\\\\&]{0,1200}&){0,40}(?:amp;)?openid[.]sig(?:=|%3D)[^{{WS}}\"'`<>\\\\]{7,6000}[^{{WS}}\"'`<>\\\\.,!?:;)])",
+      "checksum": null,
+      "note": "The whole query of an OpenID sign-in RESPONSE address (it carries openid.sig; Amazon's /ap/maplanding is one). 2026-11-29, the Amazon skill tab: d2-amazon-oa2-code replaced the code alone and left 13 long values (signature, nonce, account identifier) on the page, which the owner read as keys still in clear. The address is one sign-in artefact, so its query is one secret: everything after the question mark; host and path stay. A handle already inside the query (an older redaction of the code) is part of the span. The span contains the code's span, so that one is dropped. A sign-in REQUEST address has no openid.sig and is not matched. COST: the pattern starts at the scheme, not at the question mark, and walks the query one parameter at a time (each step ends at one '&', so there is one way to read it and at most 40 retries; the real address carries the signature as its 13th parameter), trying the literal only where a parameter starts. Measured 2026-11-29 on a 1.9 MB line of 40,000 addresses in one unbroken run: 8.9 s for a first form that overshot 6,000 characters and walked back, 3.0 s for this one, 0.6 s for the same line without this rule. '&amp;' (a page snapshot) is read as '&'.",
+      "prefilter": ["openid.sig=", "openid.sig%3d"]
+    },
+    {
+      "id": "d2-amazon-oa2-code",
+      "class": "D2",
+      "flags": "",
+      "group": 1,
+      "min_length": 16,
+      "regex": "authorization_code(?:=|%3D|\"[ \\t]*:[ \\t]*\")([A-Za-z0-9]{16,64})",
+      "checksum": null,
+      "note": "Amazon sign-in (OpenID + OAuth2) code in the maplanding address a user pastes: openid.oa2.authorization_code=<24 letters and digits> (2026-11-29, the Amazon skill tab). Only the value is replaced; the parameter name stays.",
+      "prefilter": ["authorization_code"]
+    },
+    {
+      "id": "d2-amazon-refresh-token",
+      "class": "D2",
+      "flags": "",
+      "group": 0,
+      "min_length": 60,
+      "regex": "Atnr(?:\\||%7[Cc])[A-Za-z0-9_\\-+/=]{50,}",
+      "checksum": null,
+      "note": "Amazon (LWA / device registration) refresh token, prefix Atnr|. Live device token checked 2026-11-29: Atnr| then 391 characters of A-Z a-z 0-9 - _. Also with the bar URL-encoded (%7C): the form body source_token=Atnr%7C... that the keeper sends to amazon.<tld> and any logged copy of it. No word boundary in front: inside an encoded string the character before is often the D of %3D.",
+      "prefilter": ["atnr|", "atnr%7c"]
+    },
+    {
+      "id": "d2-amazon-access-token",
+      "class": "D2",
+      "flags": "",
+      "group": 0,
+      "min_length": 60,
+      "regex": "Atna(?:\\||%7[Cc])[A-Za-z0-9_\\-+/=]{50,}",
+      "checksum": null,
+      "note": "Amazon access token, prefix Atna| (the answer of api.amazon.<tld>/auth/token, valid 60 minutes); also URL-encoded, as the refresh token.",
+      "prefilter": ["atna|", "atna%7c"]
+    },
+    {
+      "id": "d2-amazon-session-cookie",
+      "class": "D2",
+      "flags": "",
+      "group": 1,
+      "min_length": 20,
+      "regex": "\\b(?:sess-)?at-(?:main|acb[a-z]{2})=\"?([A-Za-z0-9|_\\-+/=%]{20,})",
+      "checksum": null,
+      "note": "Amazon sign-in cookies at-main, sess-at-main, at-acbes and other at-acbXX: the value only.",
+      "prefilter": ["at-main", "at-acb"]
+    },
+    {
+      "id": "d2-amazon-auth-cookie",
+      "class": "D2",
+      "flags": "",
+      "group": 0,
+      "min_length": 55,
+      "regex": "Atza(?:\\||%7[Cc])[A-Za-z0-9_\\-+/=]{50,}",
+      "checksum": null,
+      "note": "An Atza| value wherever it stands: the at-main / at-acbXX cookie when it is not written name=value (the skill's session file and the device file keep it in JSON, {\"name\": \"at-acbes\", \"value\": \"Atza|...\"}, where d2-amazon-session-cookie cannot see it), a URL-encoded cookie string (at-main%3DAtza%7C...), and the Login with Amazon access token after Bearer (the bearer rule stops at the bar). Live cookie checked 2026-11-29: Atza| then 547 characters of A-Z a-z 0-9 - _. After d2-amazon-session-cookie on purpose: on name=value both give the same span and that rule keeps it.",
+      "prefilter": ["atza|", "atza%7c"]
+    },
+    {
+      "id": "d3-env-assignment",
+      "class": "D3",
+      "flags": "",
+      "group": 1,
+      "min_length": 8,
+      "regex": "\\b[A-Z][A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|PASS|PWD)\\b[ \\t]*[=:][ \\t]*{{Q}}({{VAL}})",
+      "checksum": null,
+      "note": "NAME=value where the upper-case NAME ends in KEY, TOKEN, SECRET, PASSWORD and the like. Case-sensitive on purpose, as in src/logging/redact.ts, so a diagnostic about a config key named in lower case is left alone.",
+      "prefilter": ["key", "token", "secret", "pass", "pwd"]
+    },
+    {
+      "id": "d3-json-secret-field",
+      "class": "D3",
+      "flags": "i",
+      "group": 1,
+      "min_length": 8,
+      "regex": "\\\\?\"(?:apiKey|api_key|accessToken|access_token|refreshToken|refresh_token|clientSecret|client_secret|authToken|auth_token|token|secret|password|passwd|pwd)\\\\?\"[ \\t]*:[ \\t]*\\\\?\"((?![\\[<${*#%])[^\"\\\\\\r\\n]+)",
+      "checksum": null,
+      "note": "A JSON field with one of these names, in decoded text or in raw JSON with escaped quotes. The value runs to the closing quote, so a passphrase with spaces is taken whole.",
+      "prefilter": ["token", "secret", "password", "passwd", "pwd", "apikey", "api_key"]
+    },
+    {
+      "id": "d3-authorization-basic",
+      "class": "D3",
+      "flags": "i",
+      "group": 1,
+      "min_length": 12,
+      "regex": "\\bAuthorization[ \\t]*[:=][ \\t]*{{Q}}Basic[ \\t]+([A-Za-z0-9+/=]{12,})",
+      "checksum": null,
+      "note": "Basic credentials in an Authorization header only. The word Basic alone is common prose.",
+      "prefilter": ["authorization"]
+    },
+    {
+      "id": "d3-url-userinfo",
+      "class": "D3",
+      "flags": "i",
+      "group": 1,
+      "min_length": 3,
+      "regex": "\\b[a-z][a-z0-9+.-]{1,31}://[^ \\t\\r\\n/@:\"'<>]*:((?![\\[<${*#%])[^ \\t\\r\\n/@\"'<>]+)@",
+      "checksum": null,
+      "note": "The password in scheme://user:password@host. Matches .git-credentials lines and clone URLs with a token. The scheme is capped at 32 characters: without a cap a long run of a.a.a. restarts the scan at every dot and the cost grows with the square of the run.",
+      "prefilter": ["://"]
+    },
+    {
+      "id": "d3-url-query-secret",
+      "class": "D3",
+      "flags": "i",
+      "group": 1,
+      "min_length": 8,
+      "regex": "[?&](?:api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|token|key|secret|password|passwd|pwd|sig|signature)=((?![\\[<${*#%])[^&# \\t\\r\\n\"'<>]+)",
+      "checksum": null,
+      "note": "A secret-named query parameter with a value of 8 or more characters.",
+      "prefilter": [
+        "key=",
+        "token=",
+        "secret=",
+        "password=",
+        "passwd=",
+        "pwd=",
+        "sig=",
+        "signature="
+      ]
+    },
+    {
+      "id": "d3-en-password-is",
+      "class": "D3",
+      "flags": "i",
+      "group": 1,
+      "min_length": 6,
+      "regex": "\\b(?:password|passwd|passphrase|passcode|pwd)[ \\t]+(?:is|was)[ \\t]*[:=]?[ \\t]*{{Q}}({{VAL}})",
+      "require": "[0-9]|[a-z][A-Z]|[!@#$%^&*+=/~]",
+      "checksum": null,
+      "note": "The password is X. The value must hold a digit, an inner capital or a symbol, or 'the password is correct' would match.",
+      "prefilter": ["password", "passwd", "passphrase", "passcode", "pwd"]
+    },
+    {
+      "id": "d3-en-password-colon",
+      "class": "D3",
+      "flags": "i",
+      "group": 1,
+      "min_length": 6,
+      "regex": "\\b(?:password|passwd|passphrase|passcode|pwd)\\\\?[\"']?[ \\t]*[:=][ \\t]*{{Q}}({{VAL}})",
+      "checksum": null,
+      "note": "password: X, password=X. A value taken from deny_values (required, empty, and so on) is skipped.",
+      "prefilter": ["password", "passwd", "passphrase", "passcode", "pwd"]
+    },
+    {
+      "id": "d3-en-key-is",
+      "class": "D3",
+      "flags": "i",
+      "group": 1,
+      "min_length": 16,
+      "regex": "\\b(?:api[ _-]?key|secret[ _-]?key|access[ _-]?token|auth[ _-]?token|private[ _-]?key|token)[ \\t]+(?:is|was)[ \\t]*[:=]?[ \\t]*{{Q}}({{VAL}})",
+      "require": "[0-9]|[a-z][A-Z]|[!@#$%^&*+=/~]",
+      "checksum": null,
+      "note": "The API key is X. 16 or more characters, with a digit, an inner capital or a symbol.",
+      "prefilter": ["key", "token"]
+    },
+    {
+      "id": "d3-en-key-colon",
+      "class": "D3",
+      "flags": "i",
+      "group": 1,
+      "min_length": 16,
+      "regex": "\\b(?:api[ _-]?key|secret[ _-]?key|access[ _-]?token|auth[ _-]?token|private[ _-]?key|token)\\\\?[\"']?[ \\t]*[:=][ \\t]*{{Q}}({{VAL}})",
+      "require": "[0-9]|[a-z][A-Z]|[!@#$%^&*+=/~]",
+      "checksum": null,
+      "note": "api key: X, token=X. 16 or more characters, with a digit, an inner capital or a symbol, so a YAML name such as secret: my-secret-name is left alone.",
+      "prefilter": ["key", "token"]
+    },
+    {
+      "id": "d3-es-password-is",
+      "class": "D3",
+      "flags": "i",
+      "group": 1,
+      "min_length": 6,
+      "regex": "\\b(?:contrase(?:[ñÑ]|n)a|clave)[ \\t]+(?:es|era|son)[ \\t]*[:=]?[ \\t]*{{Q}}({{VAL}})",
+      "require": "[0-9]|[a-z][A-Z]|[!@#$%^&*+=/~]",
+      "checksum": null,
+      "note": "La contraseña es X. The value must hold a digit, an inner capital or a symbol, or 'la clave es importante' would match.",
+      "prefilter": ["contrase", "clave"]
+    },
+    {
+      "id": "d3-es-password-colon",
+      "class": "D3",
+      "flags": "i",
+      "group": 1,
+      "min_length": 6,
+      "regex": "\\b(?:contrase(?:[ñÑ]|n)a|clave)\\\\?[\"']?[ \\t]*[:=][ \\t]*{{Q}}({{VAL}})",
+      "checksum": null,
+      "note": "Contraseña: X, clave=X.",
+      "prefilter": ["contrase", "clave"]
+    },
+    {
+      "id": "d3-ca-password-is",
+      "class": "D3",
+      "flags": "i",
+      "group": 1,
+      "min_length": 6,
+      "regex": "\\b(?:contrasenya|clau)[ \\t]+(?:[éÉ]s|es|era|s[óÓ]n|son)[ \\t]*[:=]?[ \\t]*{{Q}}({{VAL}})",
+      "require": "[0-9]|[a-z][A-Z]|[!@#$%^&*+=/~]",
+      "checksum": null,
+      "note": "La contrasenya és X. The value must hold a digit, an inner capital or a symbol.",
+      "prefilter": ["contrasenya", "clau"]
+    },
+    {
+      "id": "d3-ca-password-colon",
+      "class": "D3",
+      "flags": "i",
+      "group": 1,
+      "min_length": 6,
+      "regex": "\\b(?:contrasenya|clau)\\\\?[\"']?[ \\t]*[:=][ \\t]*{{Q}}({{VAL}})",
+      "checksum": null,
+      "note": "Contrasenya: X, clau=X.",
+      "prefilter": ["contrasenya", "clau"]
+    }
+  ],
+  "deny_patterns": [
+    {
+      "id": "your-placeholder",
+      "regex": "(?:^|[-_/])your[-_]",
+      "flags": "i",
+      "note": "your-key, your_api_key_here, sk-ant-api03-your-key-here"
+    },
+    {
+      "id": "here-suffix",
+      "regex": "[-_]here$",
+      "flags": "i",
+      "note": "gemini_key_here"
+    },
+    {
+      "id": "change-or-replace-me",
+      "regex": "^(?:change|replace|fill)[-_]?(?:me|in)(?:[-_]|$)|^changeme",
+      "flags": "i",
+      "note": "change-me-now, replace-me"
+    },
+    {
+      "id": "example-word",
+      "regex": "^(?:example|sample|dummy|placeholder)(?:[-_.]|$)",
+      "flags": "i",
+      "note": "example-password"
+    },
+    {
+      "id": "generic-word",
+      "regex": "^(?:not[-_]needed|none|null|nil|todo|tbd|unset|undefined|empty|redacted|masked|hidden|secret|password|passwd|pass|token|key|string|value|resolve)$",
+      "flags": "i",
+      "note": "secret, pass, string, resolve, not-needed"
+    },
+    {
+      "id": "generic-token-name",
+      "regex": "^(?:(?:refresh|access|bearer|opaque|oauth|api|auth|session|bot|client)[-_]?(?:token|key|secret|password))$|^base64(?:url)?[-_]",
+      "flags": "i",
+      "note": "refresh-token, access-token, base64-opaque-token"
+    },
+    {
+      "id": "local-label",
+      "regex": "^[a-z0-9]+[-_]local$",
+      "flags": "i",
+      "note": "ollama-local, vllm-local"
+    },
+    {
+      "id": "repeated-x",
+      "regex": "x{6,}",
+      "flags": "i",
+      "note": "vapi_xxxxxxxxxxxx"
+    },
+    {
+      "id": "ellipsis",
+      "regex": "^\\.{2,}|…",
+      "flags": "",
+      "note": "..."
+    },
+    {
+      "id": "abc123-sample",
+      "regex": "abc123",
+      "flags": "i",
+      "note": "oauth:abc123"
+    },
+    {
+      "id": "environment-reference",
+      "regex": "^(?:os\\.)?environ(?:[/.\\[(]|$)|^process\\.env\\b|^(?:os\\.)?getenv\\(|^env\\[",
+      "flags": "i",
+      "note": "os.environ[...], process.env.X, os.environ/ANTHROPIC_API_KEY"
+    },
+    {
+      "id": "code-path-or-call",
+      "regex": "^[a-z_][A-Za-z_]*(?:\\.[a-z_][A-Za-z_]*){2,}$|^[A-Za-z_][A-Za-z0-9_.]*[(\\[]",
+      "flags": "",
+      "note": "channels.telegram.botToken (lower-case initial, letters only, 3+ dotted words), string(req..., ctx.resolve...(  (an identifier followed by ( or [). A dotted value with a capital initial or a digit in a word is not read as code."
+    },
+    {
+      "id": "env-var-name",
+      "regex": "^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$",
+      "flags": "",
+      "note": "OPENCLAW_GATEWAY_PASSWORD"
+    },
+    {
+      "id": "snake-case-name",
+      "regex": "^[a-z]+(?:_[a-z]+){2,}$",
+      "flags": "",
+      "note": "speech_access_token"
+    },
+    {
+      "id": "truncated-prefix",
+      "regex": "^[A-Za-z0-9_/-]{2,24}[-_]$",
+      "flags": "",
+      "note": "vydra_live_, bce-v3/altak-"
+    },
+    {
+      "id": "ends-in-key-word",
+      "regex": "[-_](?:key|token|secret|password)$",
+      "flags": "i",
+      "note": "sk-litellm-key"
+    },
+    {
+      "id": "path-of-words",
+      "regex": "^[a-z]+(?:/[a-z]+)+$",
+      "flags": "",
+      "note": "suance/rotation/revocation"
+    },
+    {
+      "id": "session-key-identifier",
+      "regex": "^(?:agent|hive):[a-z0-9_-]+:",
+      "flags": "i",
+      "note": "TC_SESSION_KEY=agent:main:tinker:<id>: a chat session identifier in a command, not a secret (472 of 516 env-assignment hits in a real transcript sample)"
+    }
+  ]
+}

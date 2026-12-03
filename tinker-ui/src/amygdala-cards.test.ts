@@ -346,6 +346,71 @@ describe("the plain sentence replaces the command (2026-11-01)", () => {
   });
 });
 
+describe("a hook row the reply never asked for (2026-11-24)", () => {
+  const hookItem = {
+    code: "AEGIS-TEST01",
+    ask: "Allow showing demo-config.json in the chat?",
+    what: "Checking which config line names the demo number.",
+    hook: true,
+  };
+  const button = (el: HTMLElement) => el.querySelector<HTMLButtonElement>(".amy-allow-row button")!;
+
+  it("draws grey with a note, and its button still sends the code", () => {
+    const el = dom(renderAllowBar([hookItem], new Set(), false));
+    const row = el.querySelector(".amy-allow-row")!;
+    expect(row.classList.contains("amy-allow-quiet")).toBe(true);
+    expect(row.querySelector(".amy-allow-note")!.textContent).toBe("Not asked for");
+    expect(button(el).classList.contains("amy-primary")).toBe(false);
+    expect(button(el).disabled).toBe(false);
+    expect(button(el).getAttribute("data-amy-act")).toBe("allow-grant");
+    expect(button(el).getAttribute("data-code")).toBe("AEGIS-TEST01");
+    expect(button(el).textContent).toBe("Allow");
+  });
+
+  it("draws as before when the reply asked, or when the caller does not say", () => {
+    for (const html of [
+      renderAllowBar([hookItem], new Set(), true),
+      renderAllowBar([hookItem], new Set()),
+    ]) {
+      const el = dom(html);
+      expect(el.querySelector(".amy-allow-quiet")).toBeNull();
+      expect(el.querySelector(".amy-allow-note")).toBeNull();
+      expect(button(el).classList.contains("amy-primary")).toBe(true);
+    }
+  });
+
+  it("leaves Jev's own rows alone: their question comes from his card, not from the reply", () => {
+    const el = dom(
+      renderAllowBar(
+        [{ code: "JEV-1", ask: "Allow deleting notes.txt?", what: "x" }],
+        new Set(),
+        false,
+      ),
+    );
+    expect(el.querySelector(".amy-allow-quiet")).toBeNull();
+    expect(button(el).classList.contains("amy-primary")).toBe(true);
+  });
+
+  it("a row already pressed stays 'Allowed ✓' with no note", () => {
+    const el = dom(renderAllowBar([hookItem], new Set(["AEGIS-TEST01"]), false));
+    expect(el.querySelector(".amy-allow-note")).toBeNull();
+    expect(button(el).disabled).toBe(true);
+    expect(button(el).textContent).toBe("Allowed ✓");
+  });
+
+  it("grey rows sit beside asked ones in one bar: only the hook's rows turn grey", () => {
+    const el = dom(
+      renderAllowBar(
+        [hookItem, { code: "JEV-2", ask: "Allow sending the demo note?", what: "y" }],
+        new Set(),
+        false,
+      ),
+    );
+    const rows = [...el.querySelectorAll(".amy-allow-row")];
+    expect(rows.map((r) => r.classList.contains("amy-allow-quiet"))).toEqual([true, false]);
+  });
+});
+
 describe("effect cards (2026-11-08)", () => {
   const e = (over: Partial<EffectView> = {}): EffectView => ({
     id: "eff-t#1-0",

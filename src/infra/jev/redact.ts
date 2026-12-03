@@ -40,6 +40,11 @@ const SECRET_PATTERNS: RegExp[] = [
   /\bgh[pousr]_[A-Za-z0-9]{20,}/g,
   /\bxox[abprs]-[A-Za-z0-9-]{10,}/g,
   /(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{16,}/g,
+  // 2026-11-24: keys pasted into a chat on 2026-11-23 reached the judges unmasked. Distinct prefixes only: a bare
+  // hex key cannot be told from a hash, so it stays a habit (keep keys out of the chat), not a pattern.
+  /(?<![A-Za-z0-9])(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}/g, // Stripe secret and restricted keys
+  /(?<![A-Za-z0-9])AIza[0-9A-Za-z_-]{35}(?![0-9A-Za-z_-])/g, // Google API keys
+  /(?<![A-Za-z0-9])cfut_[A-Za-z0-9]{20,}/g, // Cloudflare user API tokens
 ];
 
 const URL_RE =

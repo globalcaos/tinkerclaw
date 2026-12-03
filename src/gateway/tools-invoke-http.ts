@@ -368,7 +368,9 @@ export async function handleToolsInvokeHttpRequest(
     // FORK 2026-11-20 — a web_fetch failure is about the URL the caller named (too many redirects,
     // a refused host, a timeout), so its reason goes back. Masked, "Too many redirects (limit: 3)"
     // reached the agent as "tool execution failed" and cost a blind detour. 422, as for the browser.
-    if (toolName === "web_fetch") {
+    // FORK 2026-11-21 — web_search too: a burst of nine queries hit "DuckDuckGo returned a
+    // bot-detection challenge." six times and the agent saw only "tool execution failed".
+    if (toolName === "web_fetch" || toolName === "web_search") {
       sendJson(res, 422, {
         ok: false,
         error: { type: "tool_error", message: getErrorMessage(err) || "tool execution failed" },

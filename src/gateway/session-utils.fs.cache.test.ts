@@ -7,7 +7,11 @@ import {
   readSessionMessages,
   readSessionMessagesUncached,
 } from "./session-utils.fs.js";
-import { __setLegacyLoaderFallbackLogForTest, getTranscriptIndex } from "./transcript-index.js";
+import {
+  __setLegacyLoaderFallbackLogForTest,
+  getTranscriptIndex,
+  TRANSCRIPT_INDEX_REGISTRY_MAX_ENTRIES,
+} from "./transcript-index.js";
 
 // FORK 2026-09-23 (M20, chat.history rehaul task 2) — `readSessionMessages` now caches its parsed
 // result by the resolved transcript file's (ino, size, mtimeMs), so `chat.history` (polled ~22x/min
@@ -144,17 +148,20 @@ describe("readSessionMessages cache", () => {
     expect(readSessionMessages("sess-1", storePath).length).toBe(1);
   });
 
-  // Controller ruling: cap is 16 (not the brief snippet's 32), LRU by re-insertion. Write 17
-  // distinct transcripts, touching each once in order, then re-read the first: with a correct
-  // cap+LRU it must have been evicted (a cache miss re-reads the file); a cap that is too loose
-  // (e.g. 32) would still hold it and the re-read would never happen. Flat transcripts, so a miss
-  // is a readFileSync whatever the TranscriptIndex registry (also LRU 16) happens to hold.
-  it("evicts the least-recently-used entry once the cache holds more than 16 files", () => {
+  // LRU by re-insertion. Write cap+1 distinct transcripts, touching each once in order, then
+  // re-read the first: with a correct cap+LRU it must have been evicted (a cache miss re-reads the
+  // file); a cap that is too loose would still hold it and the re-read would never happen. Flat
+  // transcripts, so a miss is a readFileSync whatever the TranscriptIndex registry holds.
+  // FORK 2026-11-29: the cap is the registry's count cap (32, was 16 with 17 open tabs on the Pi).
+  it("evicts the least-recently-used entry once the cache holds more files than the count cap", () => {
     __resetTranscriptReadCacheForTest();
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rsm-cache-lru-"));
     tmpDirs.push(dir);
     const storePath = path.join(dir, "sessions.json");
-    const sessionIds = Array.from({ length: 17 }, (_, i) => `lru-${i}`);
+    const sessionIds = Array.from(
+      { length: TRANSCRIPT_INDEX_REGISTRY_MAX_ENTRIES + 1 },
+      (_, i) => `lru-${i}`,
+    );
     const paths: string[] = [];
     for (const sessionId of sessionIds) {
       paths.push(

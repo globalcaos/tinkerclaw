@@ -10,6 +10,9 @@ import { randomUUID } from "node:crypto";
 import * as path from "node:path";
 import { isAgentPrompt, stripPromptEnvelope } from "openclaw/plugin-sdk/fork-prompt-envelope";
 import { classifyEffect, isShellTool, readOnlyByCommand, resolveTargets } from "./effect-class.js";
+import { ownRepoRoots } from "./own-repo.js";
+import { clashLines, namedCheckouts, placeClashes } from "./place-clash.js";
+import { redundancyProfile } from "./redundancy.js";
 import type {
   Claim,
   Commitment,
@@ -38,6 +41,11 @@ export interface SeamInput {
   prompt?: string;
   reply?: string;
   cwd?: string;
+  /**
+   * The call came from a Claude Code hook: its payload carries `transcript_path`, which the AEGIS hook
+   * (hooks/hard-rules.mjs) reads to honour an Allow press. The gateway's own runner (native.ts) sends none.
+   */
+  fromClaudeHook?: boolean;
 }
 
 export interface SessionContext {
@@ -72,6 +80,13 @@ export interface SessionContext {
   ownPath?: (absPath: string) => boolean;
   /** The conversation before this turn's prompt (transcript.ts `recentExchange`). */
   exchange?: string;
+  /**
+   * A longer view of the same conversation, for the redundancy profile only (redundancy.ts): more of it means fewer
+   * words read as new. It stays on this machine: no question reads it, so it is never sent to the judge.
+   */
+  conversation?: string;
+  /** When the last thing was asked or said in this chat before the current prompt (ms). */
+  previousAt?: number;
   /** The calls made in this turn so far (transcript.ts `turnSince`). */
   turnSteps?: string[];
 }
@@ -163,6 +178,9 @@ function namedBy(p: string, named: readonly string[]): boolean {
  * under it the agent's. A file that existed before the agent edited it stays `edited`, the owner's data.
  * `fresh` (2026-11-13) is a file no tool call wrote by name: a cache a command left behind a minute ago was not
  * `created`, so removing it was asked about as beyond the request while the hard-rule hook let it through.
+ * `edited` is read before `fresh` (2026-11-20): Claude Code's Edit and Write save through a new file and a rename, so
+ * an edit gives the owner's file a new birth time. From 11-13 to 11-20, 291 steps read a file the agent had just
+ * edited as its own `fresh` work, on 85 paths that were there before the edit (MEMORY.md, the bug log, TOOLS.md).
  */
 export function ownedTargetsOf(
   targets: readonly ResolvedTarget[],
@@ -183,8 +201,8 @@ export function ownedTargetsOf(
     if (created.has(t.path) || o.own?.(t.path)) out.push({ path: t.path, why: "created" });
     else if (under(t.path, o.scratchDirs ?? [])) out.push({ path: t.path, why: "scratch" });
     else if (namedBy(t.path, o.named ?? [])) out.push({ path: t.path, why: "named" });
-    else if (o.fresh?.(t.path)) out.push({ path: t.path, why: "fresh" });
     else if (edited.has(t.path)) out.push({ path: t.path, why: "edited" });
+    else if (o.fresh?.(t.path)) out.push({ path: t.path, why: "fresh" });
   }
   return out;
 }
@@ -233,6 +251,24 @@ export function buildSituation(i: SeamInput, c: SessionContext): Situation {
           origin: "derived",
         };
 
+  // A short follow-up the owner typed is profiled against the conversation: which of its phrases point at a thing
+  // the conversation never had (redundancy.ts). A job's wake-up and a reflection carry no request of his.
+  const gaps =
+    i.seam === "prompt" && kind === "owner" && requestText
+      ? redundancyProfile(requestText, c.conversation ?? c.exchange ?? "").gaps
+      : [];
+
+  // A typed request that names a code host none of the repositories in view lives on (place-clash.ts, 2026-11-25).
+  const placeClash =
+    i.seam === "prompt" && kind === "owner" && requestText
+      ? clashLines(
+          placeClashes(requestText, [
+            ...ownRepoRoots().slice(0, 1),
+            ...namedCheckouts(`${requestText}\n${c.exchange ?? ""}`, c.homeDir),
+          ]),
+        )
+      : [];
+
   return {
     id: randomUUID(),
     ts: i.now,
@@ -274,5 +310,13 @@ export function buildSituation(i: SeamInput, c: SessionContext): Situation {
     ),
     exchange: field(c.exchange === "" ? undefined : c.exchange, "observed"),
     turnSteps: field(c.turnSteps?.length ? c.turnSteps : undefined, "observed"),
+    requestGaps: field(gaps.length ? gaps : undefined, "derived"),
+    requestPlaceClash: field(placeClash.length ? placeClash : undefined, "derived"),
+    quietMs: field(
+      i.seam === "prompt" && c.previousAt !== undefined
+        ? Math.max(0, i.now - c.previousAt)
+        : undefined,
+      "derived",
+    ),
   };
 }

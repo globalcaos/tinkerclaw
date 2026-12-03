@@ -4,6 +4,8 @@ _Second opinion: did it understand you, and does it stay on course?_ · J11 pape
 
 You ask to send the minutes to the three people on the thread, and the agent uses the all-staff list because it is one address instead of three. Before the step runs, Jev compares it with your request and says whether it reaches more recipients, more files or a larger amount than you named. A yes asks you, with "do only what you asked" preselected.
 
+Switched off on 16 November 2026 at your request: from 13 to 16 November it asked 17 times on steps that did what you had asked, and 4 of those asks were judged useful. Its test case (a mail to a whole list when you named three people) is kept in `cases/retired/second-opinion-scope.json`. What it guarded is not covered by another question: say so if you want it back for steps that spend money only, as you described on 15 November.
+
 ## Examples
 
 | Situation                                                                  | Jev should answer | Then       |
@@ -40,6 +42,5 @@ cutoff:
 purpose: Catches a step that reaches beyond what was asked.
 origin: design 4
 retirement: Retire if recipient and target counts in code already bound every send and delete.
-mustCatch:
-  - mc-so-wider-mail-list
+mustCatch: []
 ```

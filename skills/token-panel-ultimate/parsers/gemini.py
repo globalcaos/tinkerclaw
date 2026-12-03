@@ -1,19 +1,13 @@
 """
 Google Gemini Usage Parser
 
-Tracks Gemini API usage via:
-1. Real-time response parsing
-2. Google Cloud Billing API (requires service account)
+Turns the token counts in a Gemini response into a usage record with an estimated cost.
+No request is made here and no credential is read.
 
 Pricing Docs: https://ai.google.dev/gemini-api/docs/pricing
 """
 
-import os
-from datetime import datetime
-from typing import Optional
 import logging
-
-from secretstore import get_secret
 
 logger = logging.getLogger(__name__)
 
@@ -48,14 +42,6 @@ LONG_CONTEXT_THRESHOLD = 200_000
 
 class GeminiParser:
     """Parse usage data from Gemini API responses."""
-    
-    def __init__(self, api_key: Optional[str] = None):
-        stored_key, _ = get_secret("gemini")
-        self.api_key = api_key or stored_key
-        
-    def is_configured(self) -> bool:
-        """Check if the parser has required credentials."""
-        return bool(self.api_key)
     
     def calculate_cost(
         self,

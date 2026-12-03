@@ -36,6 +36,13 @@ export const GENERATED_REL = "tinker-ui/src/fractal-doctrine.generated.ts";
 export const APP_REL = "tinker-ui/src/app.ts";
 /** Trigger order of contract C1; the page appends chapters in this order. */
 export const CHAPTER_NAMES = ["correction", "friction", "delivery", "channel"];
+/**
+ * The core's size cap, as pinned by __tests__/doctrine-split.test.ts. FORK 2026-12-01: a doctrine
+ * edit runs this check and never that test, so the core passed the cap on 2026-11-28 and stayed over
+ * it, unseen, for three days. The check now names it (a notice, exit code unchanged): which rule
+ * leaves the core, or whether the cap moves, is the owner's decision.
+ */
+export const CORE_CAP = 9500;
 
 export const DEFAULT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -187,4 +194,11 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   const { core, chapters } = readDoctrineSources(root);
   const sizes = CHAPTER_NAMES.map((n) => `${n} ${chapters[n].length}`).join(", ");
   console.log(`OK: FRACTAL doctrine in sync (core ${core.length} chars; chapters: ${sizes})`);
+  if (core.length > CORE_CAP) {
+    console.error(
+      `NOTICE: the core is ${core.length} chars, over the ${CORE_CAP} cap that doctrine-split.test.ts pins ` +
+        `(that test is red). Add nothing to the core. Move a rule with one trigger into its chapter, ` +
+        `or ask the owner to move the cap.`,
+    );
+  }
 }

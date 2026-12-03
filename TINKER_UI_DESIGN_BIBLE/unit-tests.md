@@ -9,8 +9,8 @@ see_also: probes.md (the bible:invariants suite is the merge gate, this is the l
 verify:
   - name: vitest config exists in tinkerclaw
     cmd: python3 -c 'import os,glob; assert any(os.path.exists(p) for p in glob.glob(os.path.expanduser("~/src/tinkerclaw/test/vitest/vitest*.config.ts")))'
-  - name: pnpm test chains the bible:invariants runner (catches upstream-merge wipe of the chain)
-    cmd: python3 -c 'import json,os; p = json.load(open(os.path.expanduser("~/src/tinkerclaw/package.json"))); t = p["scripts"]["test"]; assert "test-invariants" in t or "bible:invariants" in t, f"upstream merge wiped the bible:invariants chain from the test script — current value: {t!r}. Restore it so every pnpm test run gates the bible contracts."'
+  - name: pnpm test chains the bible:invariants runner (catches upstream-merge wipe of the chain; since 2026-10-09 the chain lives in scripts/test-with-invariants.mjs, which runs test-invariants.mjs after a full run)
+    cmd: python3 -c 'import json,os; bd=os.path.abspath(os.environ.get("BIBLE_DIR") or os.path.expanduser("~/src/tinkerclaw/TINKER_UI_DESIGN_BIBLE")); r=os.path.dirname(bd); t=json.load(open(os.path.join(r,"package.json")))["scripts"]["test"]; w=os.path.join(r,"scripts/test-with-invariants.mjs"); ok="test-invariants" in t or "bible:invariants" in t or ("test-with-invariants" in t and os.path.isfile(w) and "run(\"test-invariants.mjs\"" in open(w).read()); assert ok, f"upstream merge wiped the bible:invariants chain from the test script (or its wrapper) — current value: {t!r}. Restore it so every pnpm test run gates the bible contracts."'
   - name: git-hooks/pre-push runs the bible:invariants gate (catches hook-removal regression)
     cmd: python3 -c 'import os; p = os.path.expanduser("~/src/tinkerclaw/git-hooks/pre-push"); assert os.path.isfile(p), "pre-push hook missing"; t = open(p).read(); assert "bible:invariants" in t, "pre-push hook no longer runs bible:invariants"'
   - name: no production module imports a relative path that does not exist (ratchet)

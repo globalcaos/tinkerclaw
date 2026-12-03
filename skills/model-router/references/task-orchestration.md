@@ -40,10 +40,10 @@ Supervisor decomposes, assigns, reviews. Workers execute in their domain. Each w
 ### The Pipeline Pattern
 
 ```
-Gather (gemini, large context) → Analyze (sonnet) → Synthesize (opus if complex)
+Gather (large-context model) → Analyze (sonnet) → Synthesize (opus if complex)
 ```
 
-Output of stage N feeds stage N+1. Each stage uses the model best suited to its task type.
+Output of stage N feeds stage N+1. Each stage uses the model best suited to its task type, among those that may have the material (`who_gets_the_text` in `SKILL.md`).
 
 ### The Parallel Fan-Out Pattern
 
@@ -115,20 +115,24 @@ Claude Code uses Read, Write, Execute, Connect — not 100 specialized plugins. 
    c. Spawn sub-agents (parallel where possible)
    d. Monitor via overseer (filesystem, not polling)
    e. Collect and merge results
-   f. Quality check (different model than producer)
+   f. Quality check (a second model of the same provider; another provider only with approval)
 ```
 
 ### Model Assignment Per Role
 
-| Role in orchestration     | Recommended tier                  |
-| ------------------------- | --------------------------------- |
-| Supervisor / decomposer   | strong (needs judgment)           |
-| Research / data gathering | mid + gemini (large context)      |
-| Implementation / coding   | mid (sonnet)                      |
-| Review / QA               | mid (gpt — different perspective) |
-| Formatting / output       | fast/flash                        |
-| Monitoring                | free/local (qwen3)                |
+| Role in orchestration     | Recommended tier                                    |
+| ------------------------- | --------------------------------------------------- |
+| Supervisor / decomposer   | strong (needs judgment)                             |
+| Research / data gathering | mid (a large-context model for long public sources) |
+| Implementation / coding   | mid (sonnet)                                        |
+| Review / QA               | mid (not the model that wrote it, same provider)    |
+| Formatting / output       | fast/flash                                          |
+| Monitoring                | free/local (qwen3)                                  |
 
-### The Cross-Model Review Pattern
+### The Second-Model Review Pattern
 
-Always review output with a DIFFERENT model than the one that produced it. Different models have different blind spots. GPT reviewing Claude's output (or vice versa) catches errors that self-review misses.
+A model misses its own mistakes, so give the review to another one. Start inside the provider that already has the text: Sonnet reviews Opus, or Opus reviews Sonnet. Nothing new leaves.
+
+A model from another provider has different blind spots and sometimes finds more. It also means sending the work to that company. Do it only when the user asked for it for this piece of work, or the operator has written down that this provider may receive this kind of material. Send the part under review, not the conversation, and take out credentials, personal data and customer names first.
+
+Without that approval, do the same-provider review and say which model did it. In a cron job or a background task there is nobody to ask, so the review stays with the same provider.

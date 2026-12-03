@@ -1,6 +1,7 @@
 import { emitAgentEvent, getAgentRunContext } from "../../../infra/agent-events.js";
 import { recordTurnSpan } from "../../../infra/events/turn-events.js";
 import { log } from "../logger.js";
+import { notePreflightSpanClose, notePreflightSpanOpen } from "./turn-preflight.js";
 
 /** Stream name for one pre-model runner stage. Mirrored in `tinker-ui/src/turn-phase.ts`. */
 export const TURN_STAGE_STREAM = "turn-stage";
@@ -82,9 +83,13 @@ export function markSpan(
   stage: string,
   ms: number,
   plugin?: string,
+  // FORK 2026-11-29 (perf/preflight): the span is the sum of caller-measured spans written just before it
+  // (`tools-wrap` over its `wrap-*` steps). The [turn-preflight] line then never ranks it beside them.
+  aggregate?: boolean,
 ): void {
   log.info(`[turn-span] runId=${runId ?? "-"} stage=${stage} ms=${ms}`);
   recordTurnSpan(runId, stage, ms);
+  notePreflightSpanClose(runId, stage, ms, false, Date.now(), aggregate === true);
   emitStage(runId, stage, ms, plugin);
 }
 
@@ -157,6 +162,7 @@ export async function turnSpan<T>(
   fn: () => Promise<T>,
 ): Promise<T> {
   const startedAt = Date.now();
+  notePreflightSpanOpen(runId);
   try {
     return await fn();
   } finally {
@@ -175,6 +181,7 @@ export async function turnSpan<T>(
     );
     // logging.md §4.6: the same span, and the unnamed gap before it, as `turn.span` rows.
     recordTurnSpan(runId, stage, ms, gapBefore);
+    notePreflightSpanClose(runId, stage, ms, true, endedAt);
     // The gap is emitted as its own stage so the UI breakdown tiles: an unnamed interval is
     // exactly what "not accounted for by any stage" was made of.
     if (gapBefore !== undefined && gapBefore > 0) {
@@ -187,6 +194,7 @@ export async function turnSpan<T>(
 /** Same contract for a synchronous stage (prompt assembly is not async but is not free). */
 export function turnSpanSync<T>(runId: string | undefined, stage: string, fn: () => T): T {
   const startedAt = Date.now();
+  notePreflightSpanOpen(runId);
   try {
     return fn();
   } finally {
@@ -201,6 +209,7 @@ export function turnSpanSync<T>(runId: string | undefined, stage: string, fn: ()
         (gapBefore === undefined ? "" : ` gapMs=${gapBefore}`),
     );
     recordTurnSpan(runId, stage, ms, gapBefore);
+    notePreflightSpanClose(runId, stage, ms, true, endedAt);
     // The gap is emitted as its own stage so the UI breakdown tiles: an unnamed interval is
     // exactly what "not accounted for by any stage" was made of.
     if (gapBefore !== undefined && gapBefore > 0) {

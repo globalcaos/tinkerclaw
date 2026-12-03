@@ -24,9 +24,20 @@
 .readerBtn.on { background-color: #f2c94c; }
 .readerBtn.on::before { background-color: #222; }
 .readerBtn.dim { opacity: 0.55; }
-/* While the AI applies comments the button is disabled: no clicks, its icon turns (2026-10-16). */
 .readerBtn:disabled { cursor: progress; }
-#redoDocument:disabled::before { animation: rbspin 1.2s linear infinite; }
+/* Apply comments is never locked (2026-11-22): while Applies are pending its icon turns and a badge counts them
+   (autoreload.js applyShow). */
+#redoDocument.applying::before { animation: rbspin 1.2s linear infinite; }
+/* While an Apply is worked on, every marked passage and picture pulses (2026-11-23): the drawn highlight fades in
+   and out, and the highlight's own area (clipped to its shape) glows. */
+@keyframes pdfThinkFade { 0%, 100% { opacity: 1; } 50% { opacity: 0.3; } }
+@keyframes pdfThinkGlow { 0%, 100% { background-color: rgba(242, 140, 40, 0); } 50% { background-color: rgba(242, 140, 40, 0.45); } }
+.pdfApplying .canvasWrapper svg.highlight { animation: pdfThinkFade 1.4s ease-in-out infinite; }
+.pdfApplying .annotationLayer .highlightAnnotation,
+.pdfApplying .highlightEditor .internal { animation: pdfThinkGlow 1.4s ease-in-out infinite; }
+#redoDocument[data-count]::after { content: attr(data-count); position: absolute; top: 0; right: 0; min-width: 14px; height: 14px;
+  padding: 0 3px; box-sizing: border-box; border-radius: 7px; background: #b3261e; color: #fff; font: 700 10px/14px sans-serif;
+  text-align: center; pointer-events: none; }
 body.tapComment .textLayer { cursor: text; }
 /* Reading settings pop-up (speed, voice): no save button, every pick applies at once. */
 #readerSettingsDialog .setRow { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 12px 14px; border-bottom: 1px solid #efe4cf; }
@@ -39,11 +50,13 @@ body.tapComment .textLayer { cursor: text; }
   overflow: hidden;
   text-overflow: ellipsis;
 }
+/* Above ✏️ Write's editor and moved page (.wrEd 22, .wrShift 21), which hid it while he typed (2026-11-22); it takes
+   no tap, and its tint multiplies, so the caret and the words under it show through. */
 .readerMark {
   position: absolute;
   inset: 0;
   pointer-events: none;
-  z-index: 3;
+  z-index: 23;
 }
 .readerMark > div {
   position: absolute;
@@ -109,6 +122,15 @@ body.tapComment .textLayer { cursor: text; }
 .recentTab { font: 13px Georgia, serif; padding: 5px 11px; border: 1px solid #c9b48a; border-radius: 14px; background: #fbf6ec; color: #7A3921; cursor: pointer; }
 .recentTab.on { background: #7A3921; border-color: #7A3921; color: #f6efe2; }
 .recentTab .n { margin-inline-start: 5px; font-size: 11px; opacity: .75; }
+/* The sort switch (2026-11-20): on, every tab by name; off, by the date each file was last opened. */
+.recentHead b { flex: 1 1 auto; }
+.recentSort { position: relative; display: inline-flex; align-items: center; gap: 7px; min-height: 32px; margin-inline: 6px; font: 13px Georgia, serif; color: #7A3921; cursor: pointer; user-select: none; white-space: nowrap; }
+.recentSort input { position: absolute; opacity: 0; width: 1px; height: 1px; margin: 0; pointer-events: none; }
+.recentSortKnob { position: relative; flex: none; width: 34px; height: 20px; border: 1px solid #c9b48a; border-radius: 11px; background: #e2d3b5; transition: background .15s; }
+.recentSortKnob::after { content: ""; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%; background: #fbf6ec; box-shadow: 0 1px 2px #0003; transition: transform .15s; }
+.recentSort input:checked + .recentSortKnob { background: #7A3921; border-color: #7A3921; }
+.recentSort input:checked + .recentSortKnob::after { transform: translateX(14px); }
+.recentSort input:focus-visible + .recentSortKnob { outline: 2px solid #1e90ff; outline-offset: 2px; }
 /* Phone layout (2026-10-21): this viewer's controls in a bottom bar on a narrow screen (phone.js). */
 #phoneBar { position: fixed; left: 0; right: 0; bottom: 0; z-index: 30; display: flex; align-items: center; gap: 6px; padding: 6px 8px calc(6px + env(safe-area-inset-bottom)); overflow-x: auto; background: var(--toolbar-bg-color, #f9f9fa); border-top: 1px solid var(--toolbar-border-color, #b8b8b8); scrollbar-width: none; }
 #phoneBar[hidden] { display: none; }
@@ -227,7 +249,6 @@ body.hlTools :is(.highlightEditor .editToolbar, #editorHighlightParamsToolbar) {
 #toolbarViewer .readerBtn[data-state="warn"] { --tb-img: url(images/tb-warn.svg); }
 #secondaryToolbarToggleButton { --tb-img: url(images/tb-more.svg); } #closeReader { --tb-img: url(images/tb-close.svg); }
 #toolbarViewer .toolbarButton:disabled::before { opacity: .35; }
-#toolbarViewer #redoDocument:disabled::before { opacity: 1; }
 /* A tool that is switched on: a clear frame in the bar's own accent, since the icon keeps its colours. */
 #toolbarViewer .toolbarButton.toggled:not(.labeled), #toolbarViewer .readerBtn.on { background-color: #fbe3a6; box-shadow: inset 0 0 0 2px #c98a16; border-radius: 8px; }
 

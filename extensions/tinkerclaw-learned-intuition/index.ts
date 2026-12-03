@@ -63,12 +63,16 @@ import {
   declareInstrument,
   noteInstrumentFired,
 } from "openclaw/plugin-sdk/fork-instrumentation";
+import { redactDeep, redactText } from "openclaw/plugin-sdk/fork-secret-redact";
+import { captureHookBroadcast, currentHookBroadcast } from "./src/broadcast.js";
 import { decodePersonalityNudge } from "./src/personality-decoder.js";
 import { generateTargetVector, DEFAULT_TARGET_DIMENSIONS } from "./src/personality-seed.js";
 import { writePolicySnapshot, policyPaths } from "./src/policy-snapshot.js";
 import { evaluateAegisEnforced } from "./src/rule-based-gate.js";
 import { AmygdalaHook, type AegisChecker } from "./src/runtime-hook.js";
 import type { AmygdalaConfig, PersonalityNudge } from "./src/types.js";
+
+export { resetHookBroadcastForTests } from "./src/broadcast.js";
 
 // -- Constants --
 
@@ -78,6 +82,13 @@ const PERSONALITY_NUDGE_PATH = join(COGNITIVE_DIR, "personality-nudge.json");
 const DATA_DIR = join(homedir(), ".openclaw", "data");
 const AMYGDALA_DATA_DIR = join(DATA_DIR, "amygdala");
 const AMYGDALA_DECISIONS_PATH = join(DATA_DIR, "amygdala-decisions.jsonl");
+
+/** Turn 20 (secret keeper): a decision's target is a command or a prompt, and it was written raw: an Amazon
+ *  authorization code pasted in a chat sat in clear in amygdala-decisions.jsonl. Redact BEFORE the 200-character cut,
+ *  or a key cut in half no longer matches its detector. */
+export function safeTarget(text: unknown): string {
+  return redactText(String(text ?? "")).slice(0, 200);
+}
 // v3.1: the pre-execution PreToolUse hook spools its decisions here; the gateway
 // ingests them so REAL enforced denials (the strongest feedback signal) appear
 // in the feed instead of being invisible.
@@ -110,6 +121,8 @@ export interface AmygdalaHookEvent {
   enforced: boolean;
   /** 2026-10-29: a hard-rule deny's owner grant code; the page's Allow button sends "allow <grant>". */
   grant?: string | null;
+  /** 2026-11-28: the words the hook handed the agent; the bubble shows them when opened. */
+  said?: string | null;
 }
 
 /** Spool `ts` is ISO (the hook writes `new Date().toISOString()`); the event carries ms. 0 when
@@ -146,17 +159,19 @@ export function hookEventFromRow(raw: unknown): AmygdalaHookEvent | null {
   const rule = optString(h.rule);
   const toolUseId = optString(h.toolUseId);
   const grant = optString(h.grant);
+  const said = optString(h.said);
   return {
     id: hookRowId(ts, toolUseId, rule),
     ts,
     tool: String(h.tool ?? "?"),
-    target: String(h.target ?? "").slice(0, 200),
+    target: safeTarget(h.target),
     decision,
     rule,
     toolUseId,
     sessionId: optString(h.sessionId),
     enforced: Boolean(h.enforced),
     ...(grant ? { grant } : {}),
+    ...(said ? { said } : {}),
   };
 }
 
@@ -173,6 +188,7 @@ export function hookFeedRow(h: Record<string, unknown>): Record<string, unknown>
   const rule = optString(h.rule);
   const toolUseId = optString(h.toolUseId);
   const grant = optString(h.grant);
+  const said = optString(h.said);
   return {
     id: hookRowId(hookRowTs(h.ts), toolUseId, rule),
     ts: h.ts,
@@ -189,6 +205,7 @@ export function hookFeedRow(h: Record<string, unknown>): Record<string, unknown>
     signal: "aegis",
     reason: h.rule ? `AEGIS [${h.rule}]` : undefined,
     ...(grant ? { grant } : {}),
+    ...(said ? { said } : {}),
   };
 }
 
@@ -815,7 +832,7 @@ export default definePluginEntry({
           const record: AmygdalaDecisionRecord = {
             ts: new Date().toISOString(),
             tool: event.toolName,
-            target: String(target).slice(0, 200),
+            target: safeTarget(target),
             decision: result.decision,
             blocked: result.blocked,
             enforced,
@@ -963,7 +980,7 @@ export default definePluginEntry({
         const record: AmygdalaDecisionRecord = {
           ts: new Date().toISOString(),
           tool: "user-prompt",
-          target: `${inc.head} ⇏ ${inc.tail}`.slice(0, 200),
+          target: safeTarget(`${inc.head} ⇏ ${inc.tail}`),
           decision: "soft_block",
           blocked: false,
           enforced: false,
@@ -976,7 +993,7 @@ export default definePluginEntry({
         if (recentDecisions.length > MAX_DECISIONS) recentDecisions.shift();
         try {
           mkdirSync(DATA_DIR, { recursive: true });
-          appendFileSync(AMYGDALA_DECISIONS_PATH, JSON.stringify(record) + "\n");
+          appendFileSync(AMYGDALA_DECISIONS_PATH, JSON.stringify(redactDeep(record)) + "\n");
         } catch {
           /* persistence is best-effort */
         }
@@ -1061,7 +1078,7 @@ export default definePluginEntry({
             const record: AmygdalaDecisionRecord = {
               ts: new Date().toISOString(),
               tool: toolName,
-              target: String(target).slice(0, 200),
+              target: safeTarget(target),
               decision: result.decision,
               blocked: result.blocked,
               enforced: false, // tinker-bridge observe path: the tool already ran (real enforcement is the PreToolUse hook)
@@ -1083,7 +1100,7 @@ export default definePluginEntry({
             if (recentDecisions.length > MAX_DECISIONS) recentDecisions.shift();
             try {
               mkdirSync(DATA_DIR, { recursive: true });
-              appendFileSync(AMYGDALA_DECISIONS_PATH, JSON.stringify(record) + "\n");
+              appendFileSync(AMYGDALA_DECISIONS_PATH, JSON.stringify(redactDeep(record)) + "\n");
             } catch {
               /* persistence is best-effort */
             }
@@ -1110,14 +1127,27 @@ export default definePluginEntry({
     // tail end, and rows from before this service started are history the UI already seeds
     // from `amygdala.feed`. Same data dir as the policy snapshot (HOME-aware), which is the
     // dir the hook spools into.
-    const broadcast = (name: string, payload: unknown): void => {
-      try {
-        (api as unknown as { broadcast?: (e: string, p: unknown) => void }).broadcast?.(
-          name,
-          payload,
+    // FORK 2026-11-22: sent through the broadcast a method call handed over (src/broadcast.ts). The `api.broadcast?.()`
+    // that stood here was undefined, so no held step ever reached an open page and its Allow button never appeared.
+    // Every outcome is one journal line, so "was the button sent, and to how many pages" has an answer.
+    const sendHookEvent = (ev: AmygdalaHookEvent): void => {
+      const what = `amygdala.hook ${ev.id} (${ev.rule ?? ev.decision})`;
+      const send = currentHookBroadcast(api);
+      if (!send) {
+        log.warn(
+          `[learned-intuition] ${what} not sent: no page has asked for amygdala.feed since the gateway started. A page gets the row from the feed when it loads.`,
         );
-      } catch {
-        /* broadcast is best-effort */
+        return;
+      }
+      try {
+        const counts = send("amygdala.hook", ev);
+        log.info(
+          counts
+            ? `[learned-intuition] ${what} sent to ${counts.sent ?? "?"} of ${counts.attempted ?? "?"} clients`
+            : `[learned-intuition] ${what} sent`,
+        );
+      } catch (err) {
+        log.warn(`[learned-intuition] ${what} not sent: ${(err as Error).message}`);
       }
     };
     const hookSpoolFile = join(dataDir, "hook-decisions.jsonl");
@@ -1137,7 +1167,7 @@ export default definePluginEntry({
           const oldest = seenHookIds.keys().next().value;
           if (oldest !== undefined) seenHookIds.delete(oldest);
         }
-        broadcast("amygdala.hook", ev);
+        sendHookEvent(ev);
       },
       onError: (message) => log.debug(`[learned-intuition] hook tail: ${message}`),
     });
@@ -1156,7 +1186,9 @@ export default definePluginEntry({
     // FORK 2026-06-07 (Amygdala feedback loop / M−1.A): expose the live feed to the
     // Tinker UI — recent gate decisions (most recent first), the current personality
     // nudge, mode/alphas, and rollup counts.
-    api.registerGatewayMethod("amygdala.feed", async ({ respond }) => {
+    api.registerGatewayMethod("amygdala.feed", async ({ respond, context }) => {
+      // FORK 2026-11-22: the only place this plugin is handed the gateway's broadcast (src/broadcast.ts).
+      captureHookBroadcast(context);
       let nudge: unknown = null;
       try {
         if (existsSync(PERSONALITY_NUDGE_PATH)) {
@@ -1232,9 +1264,14 @@ export default definePluginEntry({
       }
       const tms = (d: FeedDecision): number =>
         typeof d.ts === "number" ? d.ts : d.ts ? Date.parse(String(d.ts)) || 0 : 0;
+      // FORK 2026-11-22: what the hook acted on stays past the cut. The newest 300 rows were about 75 minutes of
+      // routine "allow" rows on a busy morning, so a reload dropped an older held step and its Allow code with it.
+      // The spool is trimmed to 1200 lines above, which bounds what this can add.
+      const hookActed = (d: FeedDecision): boolean =>
+        d.mode === "hook" && HOOK_BUBBLE_DECISIONS.has(String(d.hookDecision));
       const merged = [...persisted, ...hookRows, ...(recentDecisions as unknown as FeedDecision[])]
         .sort((a, b) => tms(b) - tms(a))
-        .slice(0, 300);
+        .filter((d, i) => i < 300 || hookActed(d));
       respond(true, {
         ready: hookReady,
         mode: hook.useRuleBasedFallback ? "rules" : "onnx",

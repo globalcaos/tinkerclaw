@@ -15,6 +15,23 @@ trail, or a nudge on work that should have been running. v4 chapters 3 (friction
       saving as "next time: N calls → 1".
 - [ ] A tool that failed with no detail ("tool execution failed", nothing else) is a defect to
       diagnose (log it, reproduce it), not a footnote.
+- [ ] A guard or hook that refused a step and says what it saw ("no pick named", "0 of 2 sources",
+      "no narration") is checked against what it COULD see, before anyone rewords its message or
+      blames where the agent wrote: replay its own read on the transcript at the refused call (the
+      same file, the same bytes, the same block types). (2026-11-30: a hold asked for lines "in a
+      text block before the tool call". Four turns wrote them as visible text and were refused at
+      least eleven times, because the runtime stores most text written before a tool call as
+      reasoning, which that guard does not read. The first fix, on 2026-11-27, read it as lines put
+      in hidden reasoning and reworded the message; the fourth turn was refused the same way.)
+- [ ] **A string of guesses is one search (2026-11-30).** When this turn, or the turns before it,
+      test one hypothesis at a time against a machine, an API or a page, each test picked from the
+      last result, the shortest path is not a cheaper single test: it is the search as one program.
+      It tries every combination, watches the effect itself, reads each write back to check that it
+      held, and ends with one log and one summary. Build it, or propose it with its search space.
+      (2026-11-30: a PLC cell was probed with seven hand-written scripts over an hour. Two
+      reflections turned them into one-call tools for a single test and for a recorder; the owner
+      then asked for a program that tries every combination. Its first run reported no reverse
+      from 180 tries, and 94 of those had written a byte the PLC program put back.)
 - [ ] A friction you saw and only described is the failure this chapter exists for. "Open" with no
       edit to the skill is a miss.
 
@@ -36,6 +53,11 @@ chat is idle. It shows up as the next prompt.
       "any news?", "segueix") and the turn before it ended with work running in the background (a
       long job, a fan-out, a waiter, a slave tab, a spawned agent). That prompt is a defect report:
       the work stopped and nothing told him.
+- [ ] **A second ask is the same trigger (2026-11-29).** He asks again for something an earlier reply
+      held for his answer or for a blocker (the feature is still missing, he already asked for it). The
+      dead time runs from that reply to this prompt. Find what would have restarted the work without
+      him. When the answer is "nothing", that is the defect: the delivery chapter's "A question that
+      holds work is a waiter on him".
 - [ ] **Measure the dead time.** When did the work's progress last move (its job log, its
       `state.json`, the files it writes), and when did he nudge? Count the nudges this task has
       needed in this chat; the second one is a recurrence: fix what produces it, not the instance.

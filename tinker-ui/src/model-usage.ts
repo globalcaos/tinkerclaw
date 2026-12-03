@@ -33,7 +33,7 @@ export interface ModelUsageInfo {
   resetIso?: string | null;
   /**
    * FORK 2026-11-14 (the architect): the OTHER Claude subscription, kept in reserve for a switch or a
-   * 5-hour limit. Drawn in the lower half of each bar; the fields above stay the account in use,
+   * 5-hour limit. Drawn as a line of its own under the account in use; the fields above stay that one,
    * so `exhausted` (the picker's cross) still answers "can this row serve now".
    * Absent when the gateway knows of no second account.
    */
@@ -43,6 +43,10 @@ export interface ModelUsageInfo {
     exhausted?: boolean;
     /** The instant the hover's SECOND `reset:` row counts down to. */
     resetIso?: string | null;
+    /** The same for every reserve on the hover, in its order (three subscriptions, 2026-12-02). */
+    resetIsos: (string | null)[];
+    /** One line per reserve, in the hover's order (the architect, 2026-12-02: a line per subscription). */
+    lines: { topPct: number; bottomPct: number }[];
   };
 }
 
@@ -584,24 +588,40 @@ export function getModelUsage(
     // would put the same noise on every row without disambiguating anything.
     const live = claudeAccountUsage(limits, name, nowMs, [matched ? profileKey : null]);
     // FORK 2026-11-14 (the architect, 00:18 and 00:19): the other subscription, kept in reserve for a
-    // switch or a 5-hour limit, rides in the LOWER half of each bar, and the hover names both.
+    // switch or a 5-hour limit, is drawn too, and the hover names both.
     // The gateway sends it only when it knows the account in use; a row bound to some other named
     // profile keeps its own bars. No reserve in the payload (one account, no seat keeper): as before.
-    const reserveRec = asRecord(budgetUsage.claudeReserve);
-    const reserveLimits = asRecord(reserveRec?.limits);
-    if (!reserveRec || !reserveLimits || (matched && !asString(claude?.account))) {
+    // FORK 2026-12-02 (the architect): one line per subscription, the account in use first, then every
+    // reserve in the gateway's order (soonest week reset first). The hover lists them the same way.
+    const reserveRecs = Array.isArray(budgetUsage.claudeReserves)
+      ? budgetUsage.claudeReserves
+      : [budgetUsage.claudeReserve];
+    const reserves = reserveRecs.map(asRecord).flatMap((rec) => {
+      const recLimits = asRecord(rec?.limits);
+      return rec && recLimits
+        ? [
+            {
+              name: asString(rec.label) ?? "other account",
+              usage: claudeAccountUsage(recLimits, name, nowMs, [], asRecord(rec.notes)),
+            },
+          ]
+        : [];
+    });
+    if (reserves.length === 0 || (matched && !asString(claude?.account))) {
       return live;
     }
-    const reserve = claudeAccountUsage(reserveLimits, name, nowMs, [], asRecord(reserveRec.notes));
+    const reserve = reserves[0].usage;
     const liveName = asString(claude?.accountLabel) ?? "this account";
-    const reserveName = asString(reserveRec.label) ?? "other account";
+    const reserveText = reserves.map((r) => `${r.name} · reserve\n${r.usage.tooltip}`).join("\n");
     return {
       ...live,
-      tooltip: `${liveName} · in use\n${live.tooltip}\n${reserveName} · reserve\n${reserve.tooltip}`,
+      tooltip: `${liveName} · in use\n${live.tooltip}\n${reserveText}`,
       reserve: {
         topPct: reserve.topPct,
         bottomPct: reserve.bottomPct,
         resetIso: reserve.resetIso ?? null,
+        resetIsos: reserves.map((r) => r.usage.resetIso ?? null),
+        lines: reserves.map(({ usage: u }) => ({ topPct: u.topPct, bottomPct: u.bottomPct })),
         ...(reserve.exhausted ? { exhausted: true } : {}),
       },
     };

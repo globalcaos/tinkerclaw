@@ -251,6 +251,81 @@ describe("SessionTracker", () => {
     expect(rep()).toBe(0);
   });
 
+  describe("one model step is one try", () => {
+    const fail = post("firecrawl_search", { is_error: true, error: "no key" }, { query: "q" });
+    const call = { tool_name: "firecrawl_search", tool_input: { query: "q" } };
+    const setup = () => {
+      let at = 1_000_000;
+      const t = new SessionTracker({ now: () => at });
+      return {
+        t,
+        at: (ms: number) => (at = 1_000_000 + ms),
+        rep: () => t.sessionContext("s").repeatedErrors,
+      };
+    };
+
+    it("calls started together count once", () => {
+      const { t, at, rep } = setup();
+      for (let i = 0; i < 5; i++) t.notePreTool("s", { ...call, tool_use_id: `c${i}` });
+      for (let i = 0; i < 5; i++) {
+        at(200 + i * 30);
+        t.recordToolResult("s", { ...fail, tool_use_id: `c${i}` });
+      }
+      expect(rep()).toBe(1);
+    });
+
+    it("calls of one step run one after another count once", () => {
+      const { t, at, rep } = setup();
+      for (let i = 0; i < 5; i++) {
+        at(i * 40);
+        t.notePreTool("s", { ...call, tool_use_id: `c${i}` });
+        at(i * 40 + 20);
+        t.recordToolResult("s", { ...fail, tool_use_id: `c${i}` });
+      }
+      expect(rep()).toBe(1);
+    });
+
+    it("a slow call that fails late is still the same step", () => {
+      const { t, at, rep } = setup();
+      t.notePreTool("s", { ...call, tool_use_id: "a" });
+      t.notePreTool("s", { ...call, tool_use_id: "b" });
+      at(200);
+      t.recordToolResult("s", { ...fail, tool_use_id: "a" });
+      at(30_000);
+      t.recordToolResult("s", { ...fail, tool_use_id: "b" });
+      expect(rep()).toBe(1);
+    });
+
+    it("a call started after the agent could read the failure counts, batch or not", () => {
+      const { t, at, rep } = setup();
+      for (let step = 0; step < 3; step++) {
+        at(step * 2_000);
+        t.notePreTool("s", { ...call, tool_use_id: `${step}a` });
+        t.notePreTool("s", { ...call, tool_use_id: `${step}b` });
+        at(step * 2_000 + 200);
+        t.recordToolResult("s", { ...fail, tool_use_id: `${step}a` });
+        t.recordToolResult("s", { ...fail, tool_use_id: `${step}b` });
+      }
+      expect(rep()).toBe(3);
+    });
+
+    it("a different error starts over and a success clears, in or out of a step", () => {
+      const { t, at, rep } = setup();
+      t.notePreTool("s", { ...call, tool_use_id: "a" });
+      t.notePreTool("s", { ...call, tool_use_id: "b" });
+      t.notePreTool("s", { ...call, tool_use_id: "c" });
+      at(100);
+      t.recordToolResult("s", { ...fail, tool_use_id: "a" });
+      t.recordToolResult("s", {
+        ...post("firecrawl_search", { is_error: true, error: "other" }, { query: "q" }),
+        tool_use_id: "b",
+      });
+      expect(rep()).toBe(1);
+      t.recordToolResult("s", { ...post("exec", { stdout: "fine" }), tool_use_id: "c" });
+      expect(rep()).toBe(0);
+    });
+  });
+
   it("stepsSinceNewFact grows while results repeat and resets on a result unlike the last five", () => {
     const t = new SessionTracker();
     const steps = () => t.sessionContext("s").stepsSinceNewFact;
@@ -272,5 +347,40 @@ describe("SessionTracker", () => {
     expect(t.has("s0")).toBe(true);
     expect(t.has("s1")).toBe(false);
     expect(t.has("s50")).toBe(true);
+  });
+});
+
+describe("what the gateway heard of a chat (2026-11-20)", () => {
+  it("keeps the last exchanges as a second source for the conversation, without the current prompt", () => {
+    let now = 1_000_000;
+    const t = new SessionTracker({ now: () => now });
+    expect(t.heardBefore("tab")).toEqual({ text: "", wide: "" });
+    t.notePrompt("tab", "[Wed 2026-11-18 10:02 GMT+1] add a sales chart to the dashboard");
+    expect(t.heardBefore("tab")).toEqual({ text: "", wide: "" });
+    now += 60_000;
+    t.noteReply("tab", "Done.   Say do it and I publish.");
+    now += 47 * 3_600_000;
+    t.notePrompt("tab", "[Fri 2026-11-20 08:10 GMT+1] ok do it");
+    const h = t.heardBefore("tab");
+    expect(h.text).toBe(
+      "owner: add a sales chart to the dashboard\nagent: Done. Say do it and I publish.",
+    );
+    expect(h.wide).toBe(h.text);
+    expect(h.lastAt).toBe(1_060_000);
+  });
+
+  it("a job's wake-up is heard as a job, a reflection is not part of the conversation, and old turns fall off", () => {
+    const t = new SessionTracker();
+    t.notePrompt("tab", "⟦AGENT:⏳ Longjob · build⟧ the build finished");
+    t.notePrompt("tab", "next");
+    expect(t.heardBefore("tab").text).toBe("job: the build finished");
+    t.notePrompt("agent:main:fractal:abc", "reflect on the turn");
+    t.notePrompt("agent:main:fractal:abc", "again");
+    expect(t.heardBefore("agent:main:fractal:abc")).toEqual({ text: "", wide: "" });
+    for (let i = 0; i < 20; i++) t.notePrompt("long", `message ${i}`);
+    const wide = t.heardBefore("long").wide.split("\n");
+    expect(wide).toHaveLength(11);
+    expect(wide[0]).toBe("owner: message 8");
+    expect(t.heardBefore("long").text.split("\n")).toHaveLength(4);
   });
 });

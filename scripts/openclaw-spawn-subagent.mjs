@@ -37,6 +37,11 @@
  * tab. Pass --parent only when you really mean to attribute the child to a
  * specific live session.
  *
+ * --chat (FORK 2026-11-25) is the chat the child is SHOWN under as a live row, with
+ * nothing announced into it. Default: $TC_SESSION_KEY, the chat (or subagent) this
+ * CLI runs in; the gateway walks a subagent's key up to the human chat at the top.
+ * The agent does not have to remember a watch row: every child of a chat draws one.
+ *
  * Environment:
  *   OPENCLAW_GATEWAY_URL     default: http://127.0.0.1:18789 (WS derived)
  *   OPENCLAW_GATEWAY_TOKEN   required (or present in ~/.openclaw/openclaw.json)
@@ -92,6 +97,8 @@ const THINKING = flag("thinking");
 // child hung off Main. Leaving PARENT undefined omits the field from the RPC
 // payload entirely and lets the gateway boundary apply the headless sink.
 const PARENT = flag("parent") ?? flag("parentSessionKey");
+// FORK 2026-11-25: display attribution, never the announce target (see --chat above).
+const CHAT = flag("chat") ?? process.env.TC_SESSION_KEY?.trim() ?? "";
 const TIMEOUT = flag("timeout");
 const ALLOW_TOOLS = flag("allow-tools");
 const MAX_TOKENS = flag("max-tokens") != null ? Number.parseInt(flag("max-tokens"), 10) : undefined;
@@ -110,7 +117,7 @@ function resolveToken() {
   const cfgPath = path.join(os.homedir(), ".openclaw", "openclaw.json");
   try {
     const cfg = JSON.parse(fs.readFileSync(cfgPath, "utf-8"));
-    const t = cfg?.gateway?.auth?.token ?? cfg?.gateway?.controlUi?.auth?.token;
+    const t = resolveConfigRef(cfg?.gateway?.auth?.token ?? cfg?.gateway?.controlUi?.auth?.token);
     if (typeof t === "string" && t) {
       return t;
     }
@@ -248,6 +255,7 @@ ws.on("message", (buf) => {
           // (`parentSessionKey ?? sessionKey`) then applies the headless sink
           // instead of inheriting the human Main tab.
           ...(PARENT ? { parentSessionKey: PARENT } : {}),
+          ...(CHAT ? { chatSessionKey: CHAT } : {}),
           runTimeoutSeconds: TIMEOUT ? Number(TIMEOUT) : undefined,
           ...(ALLOW_TOOLS
             ? {
@@ -334,3 +342,24 @@ setTimeout(() => {
     done(1, { ok: false, error: `no gateway handshake after ${ACK_TIMEOUT_MS / 1000}s` });
   }
 }, ACK_TIMEOUT_MS);
+
+// Secret Keeper (2026-11-28): openclaw.json may hold "${NAME}" instead of the gateway token; resolved like the
+// gateway does (process env, then ~/.openclaw/.env). Canonical copy: ~/src/tinkerclaw/scripts/lib/config-ref.mjs
+// --- resolveConfigRef: begin (keep identical in every copy) ---
+function resolveConfigRef(v) {
+  const m = typeof v === "string" ? /^\$\{([A-Z_][A-Z0-9_]*)\}$/.exec(v) : null;
+  if (!m) return v;
+  if (process.env[m[1]]) return process.env[m[1]];
+  try {
+    const fs = process.getBuiltinModule("node:fs");
+    const p = process
+      .getBuiltinModule("node:path")
+      .join(process.getBuiltinModule("node:os").homedir(), ".openclaw", ".env");
+    for (const line of fs.readFileSync(p, "utf8").split("\n")) {
+      const k = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/.exec(line);
+      if (k && k[1] === m[1] && k[2]) return k[2].replace(/^(['"])(.*)\1$/, "$2");
+    }
+  } catch {}
+  return undefined;
+}
+// --- resolveConfigRef: end ---

@@ -249,6 +249,7 @@ import { flushPendingToolResultsAfterIdle } from "../wait-for-idle-before-flush.
 import { createEmbeddedAgentSessionWithResourceLoader } from "./attempt-session.js";
 import { evaluateSpawnBudget } from "./spawn-budget.js";
 import { buildKeyedSteerMessage, steerPromptKey } from "./steer-message.js";
+import { notePreflightModelStart } from "./turn-preflight.js";
 import { markSpan, turnSpan, turnSpanSync } from "./turn-span.js";
 export { buildContextEnginePromptCacheInfo } from "./attempt.context-engine-helpers.js";
 import {
@@ -2094,6 +2095,15 @@ export async function runEmbeddedAttempt(
           nextCallId: () => `${params.runId}:model:${(diagnosticModelCallSeq += 1)}`,
         },
       );
+      // FORK 2026-11-29 (perf/preflight): the run's first model call closes its one-line pre-flight
+      // summary (turn-preflight.ts). Wraps once per attempt; the line is written once per run.
+      {
+        const innerStreamFn = activeSession.agent.streamFn;
+        activeSession.agent.streamFn = (model, context, options) => {
+          notePreflightModelStart(params.runId);
+          return innerStreamFn(model, context, options);
+        };
+      }
       // FORK 2026-09-17: every model call → the LLM ledger (full request, response, driver).
       activeSession.agent.streamFn = wrapStreamFnWithLedger(activeSession.agent.streamFn, {
         source: "agent",

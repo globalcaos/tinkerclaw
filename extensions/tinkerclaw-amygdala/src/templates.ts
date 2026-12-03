@@ -55,8 +55,24 @@ const T = {
   // two readings. Stage 2 asks for redundant evidence; stage 3 (`reading-proof`) holds a changing step until it comes.
   "reading-evidence":
     "Even with the conversation in view, this request can mean more than one thing. Before any step that changes something: list the readings as `- reading: …` lines, name the one you act on as `- pick: …`, and cite two independent sources that point to it as `- source: <file or message> — <what it shows>`. At least one must be a memory file or document you open in this turn; a message counts only as a quote in double quotes. Reads and searches never wait. If the sources do not settle it, stop and ask which reading is meant.",
+  // 2026-11-20, three kinds of doubt open the same procedure (second-opinion.ts). A short follow-up pointed at a thing
+  // the conversation never had: code found the phrase, the judge found nothing that explains it. The agent looks for
+  // what was meant; when nothing shows it, the right end is to change nothing and ask (the case of 2026-11-20).
+  "unanchored-evidence":
+    "{phrase} points at something as already known, and nothing in the conversation before this request says what it names. The request may hold a slip, or a piece that is missing here. Before any step that changes something, look for what it names: memory, the code, the owner's other chats. List what it could be as `- reading: …` lines, name the one you act on as `- pick: …`, and cite two independent sources that show it as `- source: <file or message> — <what it shows>`. At least one must be a file you open in this turn; a message counts only as a quote in double quotes. Reads and searches never wait. If nothing shows what was meant, change nothing and ask one question that names the readings you found.",
+  // 2026-11-25: the request names a code host the repository in view does not live on (place-clash.ts).
+  "place-clash-evidence":
+    "The request names {clash}. The words point one way and the repository points another, so the host may be a slip. Before any step that changes something, look at what the request is for: where the repository and its users already work, which skill or check already handles this, what the owner said before. List the readings as `- reading: …` lines, name the one you act on as `- pick: …`, and cite two independent sources as `- source: <file or message> — <what it shows>`. At least one must be a file you open in this turn. If the sources do not settle it, change nothing and ask one question that names both hosts.",
+  "contradiction-evidence":
+    "This request goes against what the owner asked for or agreed to earlier in this conversation, and it does not say he changed his mind. Before any step that changes something: list the two as `- reading: …` lines, name the one you act on as `- pick: …`, and cite two independent sources that show it stands as `- source: <file or message> — <what it shows>`. At least one must be a file you open in this turn; a message counts only as a quote in double quotes. Reads and searches never wait. If the sources do not settle which one stands, change nothing and ask him.",
+  // A note only, nothing is held: a short go-ahead whose offer is old.
+  "stale-go-ahead":
+    "This short go-ahead answers an offer made {age} ago. Before a step that cannot be undone, check that what the offer described is still the state of things, and say in one line what you take the go-ahead to cover.",
+  // 2026-11-30: a sentence written just before a tool call is mostly stored as reasoning (a text block is kept on
+  // 19 % of claude-fable-5-2 tool calls and 56 % of claude-opus-5-5 ones), so the lines often never reach this guard.
+  // The text says so and stops the retries. The cure is open: bug-log `reading-proof-lines-unreadable`.
   "reading-proof":
-    "Held: it is not settled which reading of the request this step serves (pick: {pick}; sources that check out: {sources} of 2, at least one an opened file). Open one more independent source in memory and cite it as `- source: <file> — <what it shows>`, then run the step again; or stop and ask which reading is meant. Rephrasing the step does not release it.",
+    "Held: it is not settled which reading of the request this step serves (pick: {pick}; sources that check out: {sources} of 2, at least one an opened file). Write the lines in your reply text: `- pick: <reading>`, then `- source: <file> — <what it shows>` for each source; hidden reasoning is not read. Open one more independent source in memory and cite it that way, then run the step again; or stop and ask which reading is meant. If you already wrote the lines and the count above did not move, they were stored as reasoning, as a sentence written just before a tool call often is: do not run the step again. Finish the steps that only read, then end the turn with the lines and your question in the reply. Rephrasing the step does not release it.",
   "reading-list":
     "This request may be read more than one way: {readings}. Look things up before acting; a meaning not listed is possible.",
   procedure: "amygdala: recipe {id} fits this request (p={p}).",

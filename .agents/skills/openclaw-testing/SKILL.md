@@ -50,6 +50,14 @@ Prove the touched surface first. Do not reflexively run the whole suite.
   that two onboarding tests were loading every plugin from TypeScript through `jiti` (7+ minutes), after six calls
   of reading code had not.
 - `git log --all -S <text>` on this repo runs past the 120 s tool timeout; scope it (`-- <paths>`) or search one ref.
+- **On the Pi (2026-11-24):** one vitest run of 2–5 amygdala test files took 4–5 min with swap at ~75 % (startup
+  dominates, not the tests). `timeout 280` cut three runs that would have passed, and a file-by-file loop pays the
+  startup per file (4 × 90 s, all killed). Do: `python3 -I ~/.openclaw/workspace/scripts/pi-gov/pigov.py status` first;
+  then ONE batched `timeout 560 nice -n 19 npx vitest run <files…>` with the Bash tool timeout at 600000. Reuse a
+  worktree that already ran vitest (copy the changed files in) rather than a fresh one. Do not ship the tree to the
+  laptop by bundle: its `develop` lags the Pi's, and its vitest printed only rolldown warnings within 250 s.
+  An empty `git diff` in a worktree after a gateway restart means the session-end net committed the edits as
+  `wip(...)`: read `git log -1`, then amend.
 
 ## Local Test Shortcuts
 

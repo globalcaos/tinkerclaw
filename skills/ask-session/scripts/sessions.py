@@ -63,6 +63,12 @@ INJECTED_TAIL_RE = re.compile(r"\n\s*(?:<!--|<<<|<turn_context>|<system-reminder
 # A stamped message that starts with one of these was written by an agent or the system.
 NOT_OWNER_PREFIXES = ("⟦AGENT:", "[System]", "<<<", "<turn_context>")
 
+# In a plain Claude Code terminal or editor there is no stamp. Claude Code marks what a person
+# typed on the record itself; anything else in those sessions (skill text, slash-command output,
+# task notifications) opens with one of these or is flagged as meta.
+HUMAN_SOURCES = ("typed", "queued", "suggestion_accepted")
+NOT_TYPED_PREFIXES = ("<", "Caveat:", "[Request interrupted", "This session is being continued")
+
 FRACTAL_MARK = "⟦AGENT:🌿 Fractal"
 LONGJOB_MARK = "⟦AGENT:⏳ Longjob"
 SUBAGENT_MARK = "[Subagent Context]"
@@ -189,8 +195,20 @@ CREATE VIRTUAL TABLE IF NOT EXISTS cards_fts USING fts5(
 LATE_COLUMNS = (("last_work_ts", "TEXT"), ("summary_size", "INTEGER"))
 
 
+def make_state_dir():
+    """The cards hold private prompts: only this user may open the folder."""
+    d = state_dir()
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    try:
+        if os.stat(d).st_mode & 0o077:
+            os.chmod(d, 0o700)
+    except OSError:
+        pass  # not ours to change; the files keep the mode they have
+    return d
+
+
 def connect():
-    os.makedirs(state_dir(), exist_ok=True)
+    make_state_dir()
     con = sqlite3.connect(db_path())
     con.row_factory = sqlite3.Row
     con.executescript(SCHEMA)
@@ -243,6 +261,30 @@ def owner_prompt(text):
     if not rest or rest.startswith(NOT_OWNER_PREFIXES):
         return None
     return rest
+
+
+def typed_prompt(rec, text):
+    """The words of a prompt a person typed in a terminal or an editor, else None.
+    Headless runs (`claude -p`, the SDK) are never counted here."""
+    entry = rec.get("entrypoint")
+    if not isinstance(entry, str) or not entry or entry.startswith("sdk"):
+        return None
+    if rec.get("isMeta") or rec.get("isCompactSummary") or rec.get("isSidechain"):
+        return None
+    origin = rec.get("origin")
+    if isinstance(origin, dict) and origin.get("kind") not in (None, "human"):
+        return None
+    source = rec.get("promptSource")
+    if source is not None and source not in HUMAN_SOURCES:
+        return None
+    words = (text or "").lstrip()
+    cut = INJECTED_TAIL_RE.search(words)
+    if cut:
+        words = words[:cut.start()]
+    words = words.strip()
+    if not words or words.startswith(NOT_OWNER_PREFIXES + NOT_TYPED_PREFIXES):
+        return None
+    return words
 
 
 def after_stamp(text):
@@ -348,7 +390,7 @@ def parse_session(path):
                     first_user = text
                 turn_text = []
                 if not in_wake:
-                    op = owner_prompt(text)
+                    op = owner_prompt(text) or typed_prompt(rec, text)
                     if op:
                         prompts.append(op)
             elif rtype == "assistant":
@@ -651,17 +693,53 @@ def child_env(env=None):
     return env
 
 
-def live_holders(sid, proc_dir=None):
-    """PIDs of running processes whose command line resumes or owns this session id."""
+def process_alive(pid, proc_start=None, proc_dir=None):
+    """Is this pid running, and (on Linux) still the process that wrote the registry entry?"""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        pass  # it exists and belongs to someone else
+    if not proc_start:
+        return True
+    try:
+        with open(os.path.join(proc_dir or PROC_DIR, str(pid), "stat"), "r", encoding="utf-8", errors="replace") as fh:
+            started = fh.read().rsplit(")", 1)[1].split()[19]  # field 22, counted after the name
+    except (OSError, IndexError):
+        return True
+    return started == str(proc_start)
+
+
+def registered_holders(sid, registry=None, proc_dir=None):
+    """PIDs that Claude Code's own registry (~/.claude/sessions/<pid>.json) says have this session
+    open. A terminal started with plain `claude` has no session id on its command line."""
+    registry = registry or os.path.join(os.path.expanduser("~"), ".claude", "sessions")
+    out = []
+    for path in glob.glob(os.path.join(registry, "*.json")):
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                rec = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(rec, dict) or rec.get("sessionId") != sid or not isinstance(rec.get("pid"), int):
+            continue
+        if rec["pid"] != os.getpid() and process_alive(rec["pid"], rec.get("procStart"), proc_dir):
+            out.append(rec["pid"])
+    return out
+
+
+def live_holders(sid, proc_dir=None, registry=None):
+    """PIDs of running processes that resumed or own this session id."""
     proc_dir = proc_dir or PROC_DIR
     me = os.getpid()
-    out = []
+    out = registered_holders(sid, registry, proc_dir)
     try:
         names = os.listdir(proc_dir)
     except OSError:
         return out
     for name in names:
-        if not name.isdigit() or int(name) == me:
+        if not name.isdigit() or int(name) == me or int(name) in out:
             continue
         try:
             with open(os.path.join(proc_dir, name, "cmdline"), "rb") as fh:
@@ -969,7 +1047,7 @@ def refusal(row, force, env=None):
 
 
 def append_ask_log(rec):
-    os.makedirs(state_dir(), exist_ok=True)
+    make_state_dir()
     with open(asks_log_path(), "a", encoding="utf-8") as fh:
         fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
 

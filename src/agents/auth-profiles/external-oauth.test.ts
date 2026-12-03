@@ -125,7 +125,7 @@ describe("auth external oauth helpers", () => {
     expect(shouldPersist).toBe(true);
   });
 
-  it("does not use Codex CLI OAuth as a runtime overlay source", () => {
+  it("uses the Codex CLI login as the runtime overlay over an expired local copy", () => {
     readCodexCliCredentialsCachedMock.mockReturnValue(
       createCredential({
         access: "fresh-cli-access-token",
@@ -147,13 +147,13 @@ describe("auth external oauth helpers", () => {
     );
 
     expect(overlaid.profiles["openai-codex:default"]).toMatchObject({
-      access: "stale-store-access-token",
-      refresh: "stale-store-refresh-token",
+      access: "fresh-cli-access-token",
+      refresh: "fresh-cli-refresh-token",
       accountId: "acct-cli",
     });
   });
 
-  it("keeps healthy local oauth even when external cli has a fresher token", () => {
+  it("uses the Codex CLI login over a healthy-looking local copy (one owner)", () => {
     readCodexCliCredentialsCachedMock.mockReturnValue(
       createCredential({
         access: "fresh-cli-access-token",
@@ -173,8 +173,8 @@ describe("auth external oauth helpers", () => {
     );
 
     expect(overlaid.profiles["openai-codex:default"]).toMatchObject({
-      access: "healthy-local-access-token",
-      refresh: "healthy-local-refresh-token",
+      access: "fresh-cli-access-token",
+      refresh: "fresh-cli-refresh-token",
     });
   });
 
@@ -204,7 +204,7 @@ describe("auth external oauth helpers", () => {
     });
   });
 
-  it("keeps expired local oauth when external cli belongs to a different account", () => {
+  it("follows the Codex CLI login when it is signed into another account", () => {
     readCodexCliCredentialsCachedMock.mockReturnValue(
       createCredential({
         access: "fresh-cli-access-token",
@@ -226,9 +226,9 @@ describe("auth external oauth helpers", () => {
     );
 
     expect(overlaid.profiles["openai-codex:default"]).toMatchObject({
-      access: "expired-local-access-token",
-      refresh: "expired-local-refresh-token",
-      accountId: "acct-local",
+      access: "fresh-cli-access-token",
+      refresh: "fresh-cli-refresh-token",
+      accountId: "acct-external",
     });
   });
 });

@@ -46,12 +46,14 @@ import { resolveStateDir } from "openclaw/plugin-sdk/state-paths";
 import {
   accountLabel,
   accountOfToken,
-  buildReserve,
+  buildReserves,
+  knownLimits,
   readCooling,
   readLiveAccount,
   readReports,
   readVault,
   rememberReport,
+  weekOwner,
 } from "./src/claude-accounts.js";
 
 /**
@@ -89,6 +91,9 @@ export function usageProfiles(): Record<string, string> {
   for (const id of ids) out[id.replace(/^anthropic:/, "")] = id;
   return out;
 }
+
+/** The gateway profile that mirrors Claude Code's own login file (src/agents/auth-profiles/constants.ts). */
+const CLAUDE_CLI_PROFILE_ID = "anthropic:claude-cli";
 
 /** Per-profile cache: profile → { data, ts }. null data = rate-limited / failed.
  *  FORK 2026-11-14: `email` is the Claude account the data belongs to, when the token that
@@ -176,8 +181,17 @@ async function fetchProfileUsage(
   // FORK 2026-11-14: once the seat keeper has moved Claude Code to another account, a report
   // fetched for the previous one is that account's, not the live one's: fetch again, and on an
   // error answer "unknown" rather than the other account's numbers.
+  // FORK 2026-11-27: a report filed without a name (its token was not the login file's) is named
+  // by when its week ends, so one left from before a switch is seen as the other account's too.
+  // Only for the profile that mirrors Claude Code's login: a profile with a token of its own
+  // rightly reports its own account, whichever one is live.
   const liveEmail = readLiveAccount();
-  const switched = !!(cached?.email && liveEmail && cached.email !== liveEmail);
+  const byWeek = (report: Record<string, any> | null | undefined): string | undefined =>
+    usageProfiles()[label] === CLAUDE_CLI_PROFILE_ID
+      ? weekOwner(report, readVault().readings)
+      : undefined;
+  const cachedOwner = cached?.email ?? byWeek(cached?.data);
+  const switched = !!(cachedOwner && liveEmail && cachedOwner !== liveEmail);
   const prior = switched ? null : (cached?.data ?? null);
   const priorEmail = switched ? undefined : cached?.email;
   const ttl = cached?.data ? CACHE_TTL_MS : CACHE_TTL_FAILED_MS;
@@ -221,7 +235,19 @@ async function fetchProfileUsage(
         return prior;
       }
       const data = (await res.json()) as Record<string, any>;
-      usageCache[label] = { data, ts: Date.now(), email: accountOfToken(token) };
+      // FORK 2026-11-27: the gateway re-reads Claude Code's login at most every 15 min, so just
+      // after a seat switch this token is still the previous account's and so is its report
+      // (src/claude-accounts.ts `weekOwner`). Do not file it as the live account's: answer
+      // unknown and ask again after the short TTL, by when the gateway holds the new login.
+      const owner = accountOfToken(token) ?? byWeek(data);
+      if (owner && liveEmail && owner !== liveEmail) {
+        log(
+          `[budget-panel] ${label}: usage report is ${accountLabel(owner)}'s week but the live account is ${accountLabel(liveEmail)} (the gateway still holds the login from before the switch); not shown as live, asking again in 2 min`,
+        );
+        usageCache[label] = { data: null, ts: Date.now() };
+        return null;
+      }
+      usageCache[label] = { data, ts: Date.now(), email: owner };
       return data;
     } catch (e) {
       log(`[budget-panel] ${label}: ${e}`);
@@ -1332,13 +1358,14 @@ export default function register(api: OpenClawPluginApi) {
       // FORK 2026-11-14 (the architect): name the Claude account the top half of each bar shows, keep its
       // report for when it moves to reserve, and add the account in reserve for the lower half
       // (src/claude-accounts.ts). A failure here only drops the reserve, never the reply.
-      let claudeReserve: ReturnType<typeof buildReserve> = undefined;
+      let claudeReserves: ReturnType<typeof buildReserves> = [];
       try {
         const live = readLiveAccount();
+        const vault = readVault();
         const firstLabel = Object.keys(liveProfiles).find((k) => liveProfiles[k]);
         const shown = firstLabel ? usageCache[firstLabel] : undefined;
         if (live && firstLive && firstLabel && shown?.email === live) {
-          const named = { account: live, accountLabel: accountLabel(live) };
+          const named = { account: live, accountLabel: accountLabel(live, vault.accounts) };
           Object.assign(claudeResult, named);
           if (claudeProfiles[firstLabel]) {
             Object.assign(claudeProfiles[firstLabel], named);
@@ -1350,16 +1377,24 @@ export default function register(api: OpenClawPluginApi) {
             shown.ts,
           );
         }
-        const vault = readVault();
-        claudeReserve = buildReserve({
-          live,
-          accounts: vault.accounts,
+        const known = {
           readings: vault.readings,
           reports: readReports(claudeReportsFile()),
           cooling: readCooling(),
           switchLog: vault.switchLog,
           now: Date.now(),
-        });
+        };
+        // FORK 2026-11-27: no usage report for the live account yet (just after a seat switch,
+        // see fetchProfileUsage): show what the keeper last read of it, not an empty 0 %.
+        const liveKnown = live && !firstLive ? knownLimits(live, known) : undefined;
+        if (live && liveKnown) {
+          Object.assign(claudeResult, {
+            account: live,
+            accountLabel: accountLabel(live, vault.accounts),
+            limits: liveKnown.limits,
+          });
+        }
+        claudeReserves = buildReserves({ live, accounts: vault.accounts, ...known });
       } catch (e) {
         log(`[budget-panel] claude reserve: ${e}`);
       }
@@ -1367,7 +1402,8 @@ export default function register(api: OpenClawPluginApi) {
       const result: Record<string, unknown> = {
         claude: claudeResult,
         claudeProfiles,
-        ...(claudeReserve ? { claudeReserve } : {}),
+        // `claudeReserve` (the next one) stays for a page built before 2026-12-02.
+        ...(claudeReserves.length > 0 ? { claudeReserve: claudeReserves[0], claudeReserves } : {}),
         gemini: geminiLive ?? { rpm_used: 0, rpm_limit: 0, rpd_used: 0, rpd_limit: 0 },
         manus: (() => {
           if (!manusData) {

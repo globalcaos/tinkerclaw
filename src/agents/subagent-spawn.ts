@@ -158,6 +158,8 @@ export type SpawnSubagentContext = {
   agentGroupSpace?: string | null;
   agentMemberRoleIds?: string[];
   requesterAgentIdOverride?: string;
+  /** FORK 2026-11-25 — the human chat the run shows under (display only); see SubagentRunRecord. */
+  chatSessionKey?: string;
   /** Explicit workspace directory for subagent to inherit (optional). */
   workspaceDir?: string;
 };
@@ -1201,6 +1203,7 @@ export async function spawnSubagentDirect(
       requesterSessionKey: requesterInternalKey,
       requesterOrigin,
       requesterDisplayKey,
+      chatSessionKey: ctx.chatSessionKey,
       task,
       cleanup,
       label: label || undefined,

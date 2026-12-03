@@ -12,31 +12,37 @@
 // onnxruntime-node is loaded lazily so this module can be imported
 // in test environments where the native addon is not installed.
 type OrtModule = typeof import("onnxruntime-node");
-let _ort: OrtModule | null = null;
+let _ort: OrtLike | null = null;
 // FORK 2026-05-30: last onnxruntime-node import error, surfaced via the gate's
 // loadErrors so index.ts can log it through the STRUCTURED logger (raw console.error
 // from this extension is not captured by the journal / openclaw logs).
 let _lastImportError: string | null = null;
-async function loadOrt(): Promise<OrtModule | null> {
+async function loadOrt(): Promise<OrtLike | null> {
   if (_ort) {
     return _ort;
   }
-  try {
-    _ort = (await import("onnxruntime-node")) as OrtModule;
-    return _ort;
-  } catch (err) {
-    _lastImportError = err instanceof Error ? (err.stack ?? err.message) : String(err);
+  // FORK 2026-11-28: sessions run in a worker thread (src/ort-worker.ts), off the gateway's loop.
+  _ort = await loadOrtForInference(async () => {
+    try {
+      return (await import("onnxruntime-node")) as OrtModule;
+    } catch (err) {
+      _lastImportError = err instanceof Error ? (err.stack ?? err.message) : String(err);
+      throw err;
+    }
+  });
+  if (!_ort) {
     // FORK 2026-05-30: surface WHY the runtime failed to import (was silent → hid
     // the 1.26.0 regression). If this fires, onnxruntime-node itself didn't load
     // (e.g. device-discovery throwing under systemd), so the gate can't be onnx.
     console.error(
-      `[learned-intuition] onnxruntime-node import failed: ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`,
+      `[learned-intuition] onnxruntime-node import failed: ${_lastImportError ?? "unknown"}`,
     );
-    return null;
   }
+  return _ort;
 }
 
 import type { EmbeddingWindow } from "./embedding.js";
+import { loadOrtForInference, type OrtLike } from "./ort-worker.js";
 import type {
   AmygdalaConfig,
   AmygdalaEvaluation,

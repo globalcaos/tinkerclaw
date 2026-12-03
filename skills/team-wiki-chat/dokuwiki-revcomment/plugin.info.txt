@@ -1,0 +1,7 @@
+base   revcomment
+author TinkerClaw
+email  noreply@example.com
+date   2026-11-25
+name   Revision comments
+desc   Select text, leave a note for revision; your TinkerClaw agent edits the page
+url    https://github.com/globalcaos/tinkerclaw/tree/develop/skills/team-wiki-chat

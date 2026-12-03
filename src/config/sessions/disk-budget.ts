@@ -15,6 +15,8 @@ import {
   isTrajectorySessionArtifactName,
 } from "./artifacts.js";
 import { resolveSessionFilePath } from "./paths.js";
+import { resolveColdStorePath } from "./store-layout.js";
+import { measurableSessionEntry, measurableSessionStore } from "./store-lazy-fields.js";
 import type { SessionEntry } from "./types.js";
 
 export type SessionDiskBudgetConfig = {
@@ -60,12 +62,14 @@ function canonicalizePathForComparison(filePath: string): string {
   }
 }
 
+// FORK 2026-11-29: measured without reading lazy fields (split store, store-layout.ts): a
+// plain JSON.stringify would read every entry's report and skills snapshot sidecar.
 function measureStoreBytes(store: Record<string, SessionEntry>): number {
-  return Buffer.byteLength(JSON.stringify(store, null, 2), "utf-8");
+  return Buffer.byteLength(JSON.stringify(measurableSessionStore(store), null, 2), "utf-8");
 }
 
 function measureStoreEntryChunkBytes(key: string, entry: SessionEntry): number {
-  const singleEntryStore = JSON.stringify({ [key]: entry }, null, 2);
+  const singleEntryStore = JSON.stringify({ [key]: measurableSessionEntry(entry) }, null, 2);
   if (!singleEntryStore.startsWith("{\n") || !singleEntryStore.endsWith("\n}")) {
     return measureStoreBytes({ [key]: entry }) - 4;
   }
@@ -253,9 +257,15 @@ export async function enforceSessionDiskBudget(params: {
   const simulatedRemovedPaths = new Set<string>();
   const resolvedStorePath = canonicalizePathForComparison(params.storePath);
   const storeFile = files.find((file) => file.canonicalPath === resolvedStorePath);
+  // The split store's cold file holds part of `params.store`: counted once, in the projection.
+  const resolvedColdPath = canonicalizePathForComparison(resolveColdStorePath(params.storePath));
+  const coldFile = files.find((file) => file.canonicalPath === resolvedColdPath);
   let projectedStoreBytes = measureStoreBytes(params.store);
   let total =
-    files.reduce((sum, file) => sum + file.size, 0) - (storeFile?.size ?? 0) + projectedStoreBytes;
+    files.reduce((sum, file) => sum + file.size, 0) -
+    (storeFile?.size ?? 0) -
+    (coldFile?.size ?? 0) +
+    projectedStoreBytes;
   const totalBefore = total;
   if (total <= maxBytes) {
     return {

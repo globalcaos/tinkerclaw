@@ -2,6 +2,7 @@ import {
   readClaudeCliCredentialsCached,
   readCodexCliCredentialsCached,
   readMiniMaxCliCredentialsCached,
+  writeCodexCliCredentials,
 } from "../cli-credentials.js";
 import {
   CLAUDE_CLI_PROFILE_ID,
@@ -44,6 +45,14 @@ type ExternalCliSyncProvider = {
   // CLI state must not replace or shadow it. Codex requires this to
   // avoid clobbering a locally refreshed token with stale CLI state.
   bootstrapOnly?: boolean;
+  // FORK 2026-11-28 (the architect): cliOwned providers keep ONE copy of the login,
+  // in the CLI's own file. The gateway always uses that copy, writes a
+  // refreshed key back into it, and never keeps or refreshes a copy of its
+  // own. Two refreshers on one refresh chain made OpenAI revoke the Codex
+  // login twice in November 2026; a stale local copy then shadowed the
+  // working CLI login for a week.
+  cliOwned?: boolean;
+  writeCredentials?: (credential: OAuthCredential) => boolean;
 };
 
 function normalizeAuthIdentityToken(value: string | undefined): string | undefined {
@@ -91,7 +100,8 @@ const EXTERNAL_CLI_SYNC_PROVIDERS: ExternalCliSyncProvider[] = [
     profileId: OPENAI_CODEX_DEFAULT_PROFILE_ID,
     provider: "openai-codex",
     readCredentials: () => readCodexCliCredentialsCached({ ttlMs: EXTERNAL_CLI_SYNC_TTL_MS }),
-    bootstrapOnly: true,
+    cliOwned: true,
+    writeCredentials: (credential) => writeCodexCliCredentials(credential),
   },
   {
     profileId: CLAUDE_CLI_PROFILE_ID,
@@ -145,6 +155,43 @@ export function readExternalCliBootstrapCredential(params: {
   return provider.readCredentials();
 }
 
+/** The CLI-owned login for this profile, or null when the profile is not CLI-owned. */
+export function readCliOwnedCredential(params: {
+  profileId: string;
+  provider: string;
+}): OAuthCredential | null {
+  const provider = EXTERNAL_CLI_SYNC_PROVIDERS.find(
+    (entry) => entry.profileId === params.profileId && entry.provider === params.provider,
+  );
+  if (!provider?.cliOwned) {
+    return null;
+  }
+  return provider.readCredentials();
+}
+
+export function isCliOwnedProfile(profileId: string, provider: string): boolean {
+  return EXTERNAL_CLI_SYNC_PROVIDERS.some(
+    (entry) => entry.cliOwned && entry.profileId === profileId && entry.provider === provider,
+  );
+}
+
+/** Write a refreshed CLI-owned login back into the CLI's file. False when not CLI-owned or the write failed. */
+export function writeCliOwnedCredential(params: {
+  profileId: string;
+  credential: OAuthCredential;
+}): boolean {
+  const provider = EXTERNAL_CLI_SYNC_PROVIDERS.find(
+    (entry) =>
+      entry.cliOwned &&
+      entry.profileId === params.profileId &&
+      entry.provider === params.credential.provider,
+  );
+  if (!provider?.writeCredentials) {
+    return false;
+  }
+  return provider.writeCredentials(params.credential);
+}
+
 export const readManagedExternalCliCredential = readExternalCliBootstrapCredential;
 
 export function resolveExternalCliAuthProfiles(
@@ -169,6 +216,12 @@ export function resolveExternalCliAuthProfiles(
         localType: existing.type,
         localProvider: existing.provider,
       });
+      continue;
+    }
+    if (providerConfig.cliOwned) {
+      // The CLI's file is the only copy: use it even over a usable-looking
+      // local entry (a revoked key keeps its expiry date).
+      profiles.push({ profileId: providerConfig.profileId, credential: creds });
       continue;
     }
     const localUsable = hasUsableOAuthCredential(existingOAuth, now);

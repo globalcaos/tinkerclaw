@@ -14,8 +14,11 @@ export function openExternalLinksInNewTab(md: MarkdownIt): void {
     md.renderer.rules.link_open ??
     ((tokens, idx, options, _env, self) => self.renderToken(tokens, idx, options));
   md.renderer.rules.link_open = (tokens, idx, options, env, self) => {
-    const href = tokens[idx].attrGet("href") ?? "";
-    if (/^https?:\/\//i.test(href)) {
+    const href = (tokens[idx].attrGet("href") ?? "").trim();
+    // FORK 2026-11-21: a site path (`/tinker/diagrams/x.jpg`, the chat's diagram links) replaced the page too;
+    // only http(s) was marked, so the leave guard caught it. Every link that loads a page is marked now; an
+    // in-page anchor ("#...") stays in the page (same rule as leave-guard.ts markLinkForNewTab).
+    if (href && !href.startsWith("#")) {
       tokens[idx].attrSet("target", "_blank");
       // noopener: external page can't reach window.opener; noreferrer: no leak.
       tokens[idx].attrSet("rel", "noopener noreferrer");

@@ -4,6 +4,7 @@
  */
 import { goalFingerprint } from "./context.js";
 import { proofGrantCode } from "./grant-code.js";
+import { hookActionText, toHookAction } from "./hook-action.js";
 import { plainAsk, plainStep } from "./plain.js";
 import type { QuestionBook } from "./question-book.js";
 import type { Decision, Response, Situation, Verdict } from "./types.js";
@@ -62,6 +63,8 @@ export interface InterventionEvent {
   expiresTs?: number;
   /** A proof hold's release code: the owner's prompt `allow <grant>` lets the step run (grant-code.ts). */
   grant?: string;
+  /** What the agent was told (2026-11-28): the chat bubble shows it when opened. Absent when nothing reached it. */
+  told?: string;
 }
 
 export function codeDidFor(kind: Response["kind"]): CodeDid {
@@ -113,6 +116,8 @@ export interface EventContext {
   interventionId?: string;
   /** The tool call these answers judged (from the hook payload), so a note can ride on that tool row. */
   toolUseId?: string;
+  /** The hard rule behind a hold, when one fired: the agent is told the rule, not asked to wait (hook-action.ts). */
+  hard?: { rule: string; explanation: string };
 }
 
 /** One event per answered question (skipped verdicts have no answer to show). */
@@ -195,5 +200,18 @@ export function buildInterventionEvent(
     // FORK 2026-10-29: what the owner's Allow button under the reply sends (`allow <grant>`) to release this step.
     // Holds and asks too since 2026-10-31: their wait runs out, the button under the reply does not.
     grant: waits ? proofGrantCode(goalFingerprint(s)) : undefined,
+    ...told(c),
   };
+}
+
+function told(c: EventContext): { told?: string } {
+  const t = hookActionText(
+    toHookAction(c.situation.seam, {
+      decision: c.decision,
+      interventionId: c.interventionId,
+      hard: c.hard,
+      subagent: /:subagent:/.test(c.situation.sessionKey),
+    }),
+  );
+  return t ? { told: t } : {};
 }

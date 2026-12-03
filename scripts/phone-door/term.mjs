@@ -20,6 +20,7 @@
  *
  * ONE SHELL PER DEVICE, kept 30 min after the phone disconnects (a lock screen or a tunnel must not
  * kill a running `claude`); a reconnect gets the last 200 kB of output replayed, then goes live.
+ * A hidden page closes its socket and opens a new one when it is visible again (2026-11-29, battery).
  * The shell is term-pty.py (a real pty) attached to the tmux session of pi-term.service, which runs
  * Claude Code in ~/src/jarvis-icu and outlives the door and the app until the Pi reboots (2026-10-22).
  */
@@ -283,9 +284,11 @@ const PAGE = `<!doctype html>
     cb(links.length ? links : undefined);
   }});
   var st = document.getElementById('st'), ws = null, ctrl = false, retry = 0;
+  var again = null, elsewhere = false, seen = false, replay = false, quiet = false;
   function send(o){ if (ws && ws.readyState === 1) ws.send(JSON.stringify(o)); }
   function size(){ try { fit.fit(); } catch(e){} send({t:'r',c:term.cols,r:term.rows}); }
   function input(d){
+    if (quiet) return;
     if (ctrl && d.length === 1) { var c = d.toUpperCase().charCodeAt(0); if (c >= 64 && c <= 95) d = String.fromCharCode(c - 64); ctrl = false; ctrlBtn.classList.remove('on'); }
     send({t:'i',d:d});
   }
@@ -307,16 +310,37 @@ const PAGE = `<!doctype html>
     term.focus();
   });
   function connect(){
+    clearTimeout(again);
+    if (document.hidden) return;
     st.textContent = 'connecting…';
-    ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/door/term/ws');
-    ws.onopen = function(){ retry = 0; st.textContent = ''; size(); term.focus(); };
-    ws.onmessage = function(e){ term.write(e.data); };
-    ws.onclose = function(e){
-      if (e.code === 4000) { st.textContent = 'opened on another screen'; return; }
+    var sock = ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/door/term/ws');
+    sock.onopen = function(){ retry = 0; st.textContent = ''; size(); term.focus(); };
+    sock.onmessage = function(e){
+      seen = true;
+      if (!replay) { term.write(e.data); return; }
+      // The first message after a hidden spell is output this screen already has, in part. A plain
+      // shell starts clean so nothing shows twice (tmux repaints in place). The terminal's answers
+      // to old queries in it are dropped: the shell would read them as typing.
+      replay = false; quiet = true;
+      if (term.buffer.active.type === 'normal') term.reset();
+      term.write(e.data, function(){ quiet = false; });
+    };
+    sock.onclose = function(e){
+      if (ws !== sock) return;
+      if (e.code === 4000) { elsewhere = true; st.textContent = 'opened on another screen'; return; }
       st.textContent = 'reconnecting…';
-      setTimeout(connect, Math.min(8000, 500 * Math.pow(2, retry++)));
+      again = setTimeout(connect, Math.min(8000, 500 * Math.pow(2, retry++)));
     };
   }
+  // 2026-11-29: no socket while the page is hidden (battery). The door keeps the shell meanwhile.
+  document.addEventListener('visibilitychange', function(){
+    if (elsewhere) return;
+    if (!document.hidden) { if (!ws) { retry = 0; connect(); } return; }
+    clearTimeout(again);
+    replay = seen;
+    var sock = ws; ws = null;
+    if (sock) sock.close();
+  });
   // Vertical swipe = scroll. A plain shell scrolls xterm's scrollback; a full-screen app (Claude
   // Code, tmux, less) has none, so it gets wheel events when it asked for the mouse, arrows otherwise.
   var el = document.getElementById('term'), ty = null, acc = 0, swiping = false;

@@ -4,12 +4,17 @@
 //   L2 a locked comment cannot change: a tap on its marking opens no tools (a note says why); its card opens without
 //      Edit and Delete, and its Edit opens no box; delete (bar, key), colour, the comment box, delete comment, ↶ all
 //      refuse; the saved file still holds both notes
-//   L3 a comment made after the press is not locked: plain icon, its tools open; the box's Apply is greyed meanwhile
-//   L4 when the rebuilt PDF arrives the lock and the robot go: plain icons, a tap opens the tools, Apply is enabled
+//   L3 a comment made after the press is not locked: plain icon, its tools open; the box's Apply stays pressable
+//   P1 Apply pressed again while the round runs (2026-11-22): a second wake, the file holds the newer comment then,
+//      that comment is locked with the others, the button counts 2 and was never disabled
+//   P2 a double tap with nothing new sends one wake
+//   L4 when a rebuilt PDF arrives the lock and the robot go: plain icons, a tap opens the tools; the count follows
+//      the server's (one round through: 2 left), and goes when the server has none pending
 //   L5 the comment box's Apply sits between Cancel and Done: it saves the comment typed (the file holds it when the
 //      chat is woken) and starts the round; that comment is locked with the others
 //   L6 a wake that fails releases the lock at once
-// Its own server and document (contract-lib.mjs), never the live viewer; the wake (/api/redo) is answered here.
+// Its own server and document (contract-lib.mjs), never the live viewer; the wake (/api/redo) is answered here, and
+// /api/origin answers the pending count as server.py does (pending: each wake adds one, each rebuild takes one).
 //   MODE=desktop|phone node test/apply-lock.mjs   (Pi: PW_CHROMIUM=/usr/bin/chromium; CONTRACT_DIR, PORT_OFFSET as for the contract)
 import { testServer, makeDoc, rebuild, count, comments, launch, context, open, comment, shown, check, finish, until, wait, PHONE } from "./contract-lib.mjs";
 
@@ -21,15 +26,17 @@ const browser = await launch();
 const errors = [];
 try {
   const ctx = await context(browser);
-  await ctx.route(/\/api\/origin/, (r) => r.fulfill({ status: 200, contentType: "application/json", body: '{"ok":true}' }));
+  let pending = 0;
+  await ctx.route(/\/api\/origin/, (r) => r.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ session: "t", applying: pending }) }));
   let page = await open(ctx, doc.url, errors);
   // The wake: counted, the file read at that moment, and failed on demand (L6).
   const wakes = [];
   let fail = false;
   await page.route(/\/api\/redo/, (r) => {
     wakes.push(comments(doc.pdf));
-    return fail ? r.fulfill({ status: 500, contentType: "application/json", body: '{"error":"test failure"}' })
-      : r.fulfill({ status: 200, contentType: "application/json", body: '{"ok":true}' });
+    if (fail) return r.fulfill({ status: 500, contentType: "application/json", body: '{"error":"test failure"}' });
+    pending++;
+    return r.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ok: true, applying: pending }) });
   });
   const ready = () => page.waitForFunction(() => window.PDFViewerApplication?.pdfViewer?.pagesCount > 0 && document.querySelector(".textLayer span"), null, { timeout: 60000 });
 
@@ -71,7 +78,7 @@ try {
       tools: vis(bar) && bar.classList.contains("forHighlight"), dialog: !!document.getElementById("commentManagerDialog")?.open,
       card: card ? card.textContent : null, cardButtons: card ? vis(card.querySelector(".commentPopupButtons")) : null,
       note: vis(document.getElementById("applyLockNote")), locked: document.querySelectorAll("#viewer .applyLocked").length,
-      applying: redo.disabled, label: redo.textContent,
+      disabled: redo.disabled, count: redo.dataset.count ?? null, label: redo.textContent,
     };
   });
   const press = async (p) => { if (PHONE) await page.touchscreen.tap(p.x, p.y); else await page.mouse.click(p.x, p.y); };
@@ -84,7 +91,8 @@ try {
 
   // ---- L1 ---------------------------------------------------------------------------------------------------
   await page.evaluate(() => document.getElementById("redoDocument").click());
-  check(await until(async () => wakes.length === 1 && (await state()).applying, 30000), "Apply woke the chat once and is thinking", `${wakes.length} wakes`);
+  check(await until(async () => wakes.length === 1 && (await state()).count === "1", 30000), "Apply woke the chat once and counts 1", `${wakes.length} wakes`);
+  check(!(await state()).disabled, "L1 the button stays pressable while the round runs", JSON.stringify(await state()));
   await wait(800);
   check(robotUrl.includes("tb-apply.svg"), "the toolbar's Apply icon is the robot", robotUrl);
   check(isRobot(await icon("Alpha")), "L1 the saved note's icon shows the robot", JSON.stringify(await icon("Alpha")));
@@ -148,8 +156,8 @@ try {
 
   // ---- L3 ---------------------------------------------------------------------------------------------------
   await comment(page, "Delta", N3, { close: false });
-  const greyed = await page.evaluate(() => { const b = document.getElementById("commentManagerApplyButton"); return !!b && !b.hidden && b.disabled; });
-  check(greyed, "L3 the comment box's Apply is greyed while a round runs");
+  const pressable = await page.evaluate(() => { const b = document.getElementById("commentManagerApplyButton"); return !!b && !b.hidden && !b.disabled; });
+  check(pressable, "L3 the comment box's Apply stays pressable while a round runs");
   await page.click("#commentManagerSaveButton");
   await wait(800);
   check(!isRobot(await icon("Delta")), "L3 a note made during the round keeps its plain icon", JSON.stringify(await icon("Delta")));
@@ -159,13 +167,31 @@ try {
   await closeAll();
   check(await until(() => count(doc.pdf, N3) === 1, 30000), "L3 it is saved");
 
+  // ---- P1 ---------------------------------------------------------------------------------------------------
+  await page.evaluate(() => document.getElementById("redoDocument").click());
+  check(await until(async () => wakes.length === 2 && (await state()).count === "2", 30000), "P1 a second press while the round runs woke the chat again, count 2",
+    `${wakes.length} wakes, ${JSON.stringify(await state())}`);
+  check((wakes[1] ?? "").includes(N3), "P1 the file held the comment made during the first round when the second wake left");
+  await wait(1000);
+  check(isRobot(await icon("Delta")) && isRobot(await icon("Alpha")), "P1 the comment made during the first round is now locked with the others",
+    JSON.stringify([await icon("Delta"), await icon("Alpha")]));
+
+  // ---- P2 ---------------------------------------------------------------------------------------------------
+  await page.evaluate(() => { const b = document.getElementById("redoDocument"); b.click(); b.click(); });
+  check(await until(async () => wakes.length === 3 && (await state()).count === "3", 30000), "P2 a double tap sent a wake", `${wakes.length} wakes`);
+  await wait(3000);
+  check(wakes.length === 3, "P2 and only one", `${wakes.length} wakes`);
+
   // ---- L4 ---------------------------------------------------------------------------------------------------
   check((await state()).locked > 0, "L4 still locked before the rebuild", JSON.stringify(await state()));
+  pending--; // the first round's clean rebuild takes its press off the flag (md2pdf.py release_flag)
   rebuild(doc, { from: "Echo closes", to: "Echo closes the page, rebuilt by the round." });
   check(await until(async () => {
     const s = await state();
-    return !s.applying && s.locked === 0 && (await page.evaluate(() => document.querySelector("#viewer").textContent.includes("rebuilt by the round")));
-  }, 60000), "L4 the rebuilt PDF arrives and the round ends", JSON.stringify(await state()));
+    return s.count === "2" && s.locked === 0 && (await page.evaluate(() => document.querySelector("#viewer").textContent.includes("rebuilt by the round")));
+  }, 60000), "L4 the rebuilt PDF arrives: the lock goes, 2 rounds still counted", JSON.stringify(await state()));
+  pending = 0; // the other two end on the server
+  check(await until(async () => (await state()).count === null, 40000), "L4 the count goes when the server has none pending", JSON.stringify(await state()));
   await wait(1500);
   for (const w of ["Alpha", "Charlie"]) check(!isRobot(await icon(w)), `L4 ${w}'s icon is plain again`, JSON.stringify(await icon(w)));
   await press(await box("Alpha"));
@@ -182,26 +208,27 @@ try {
   const inBox = await page.evaluate(() => { const r = document.getElementById("commentManagerApplyButton").getBoundingClientRect(); return r.left >= 0 && r.right <= innerWidth && r.width > 0; });
   check(inBox, "L5 Apply is on screen");
   if (PHONE) await page.tap("#commentManagerApplyButton"); else await page.click("#commentManagerApplyButton");
-  check(await until(async () => wakes.length === 2 && (await state()).applying, 40000), "L5 the box's Apply woke the chat and is thinking", `${wakes.length} wakes`);
+  check(await until(async () => wakes.length === 4 && (await state()).count === "1", 40000), "L5 the box's Apply woke the chat and counts 1", `${wakes.length} wakes`);
   check(!(await state()).dialog, "L5 the box closed");
-  check((wakes[1] ?? "").includes(N4), "L5 the file held the new note when the chat was woken");
+  check((wakes[3] ?? "").includes(N4), "L5 the file held the new note when the chat was woken");
   await wait(1000);
   check(isRobot(await icon("Bravo")) && isRobot(await icon("Alpha")), "L5 the new note is locked with the others",
     JSON.stringify([await icon("Bravo"), await icon("Alpha")]));
+  pending--;
   rebuild(doc, { from: "Echo closes", to: "Echo closes the page, rebuilt a second time." });
   check(await until(async () => {
     const s = await state();
-    return !s.applying && s.locked === 0 && (await page.evaluate(() => document.querySelector("#viewer").textContent.includes("rebuilt a second time")));
-  }, 60000), "L5 the second round ends with its rebuild", JSON.stringify(await state()));
+    return s.count === null && s.locked === 0 && (await page.evaluate(() => document.querySelector("#viewer").textContent.includes("rebuilt a second time")));
+  }, 60000), "L5 the round ends with its rebuild", JSON.stringify(await state()));
 
   // ---- L6 ---------------------------------------------------------------------------------------------------
   await wait(1500);
   fail = true;
   await page.evaluate(() => document.getElementById("redoDocument").click());
-  check(await until(() => wakes.length === 3, 30000), "L6 the third wake was tried");
+  check(await until(() => wakes.length === 5, 30000), "L6 the fifth wake was tried");
   await wait(1000);
   const s6 = await state();
-  check(s6.locked === 0 && !isRobot(await icon("Alpha")) && !s6.applying, "L6 a failed wake leaves nothing locked", JSON.stringify(s6));
+  check(s6.locked === 0 && !isRobot(await icon("Alpha")) && s6.count === null && !s6.disabled, "L6 a failed wake leaves nothing locked and nothing counted", JSON.stringify(s6));
   check(!errors.length, "no page errors", errors.join(" | "));
 } catch (err) {
   check(false, "the test ran", String(err.stack || err));

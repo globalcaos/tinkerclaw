@@ -121,6 +121,18 @@ test("no source file spawns a browser relay or a subagent CLI", () => {
   }
 });
 
+test("the only hosts in the code are amazon.es, Amazon's image servers and Apify", () => {
+  const allowed = /^(www\.)?amazon\.es$|^api\.apify\.com$|^github\.com$|^www\.w3\.org$/;
+  for (const f of FILES) {
+    for (const m of code(f).matchAll(/https?:\/\/([a-z0-9.-]+\.[a-z]{2,})/gi))
+      assert.match(m[1], allowed, `${relative(ROOT, f)} names ${m[1]}`);
+    assert.ok(
+      !/allowAnyPublicHost|[cC]ookie/.test(code(f)),
+      `${relative(ROOT, f)} opens hosts or keeps cookies`,
+    );
+  }
+});
+
 test("no source file spawns python", () => {
   for (const f of FILES) {
     const src = code(f);
@@ -176,15 +188,11 @@ test("SKILL.md offers no credential capture and no other stores", () => {
 test("SKILL.md declares the credentials it CAN touch, by name", () => {
   const md = readFileSync(join(ROOT, "SKILL.md"), "utf8");
   const fm = md.split(/^---$/m)[1] || "";
-  // Silence is not a declaration: the two optional API keys are real secrets and
+  // Silence is not a declaration: these are real secrets and
   // must be named in the credentials permission, not left to be discovered.
   const cred = fm.slice(fm.indexOf("credentials:"));
   assert.ok(cred.length > 100, "a credentials permission block must exist");
-  for (const key of [
-    "AMAZON_SHOPPER_APIFY_TOKEN",
-    "AMAZON_SHOPPER_CREATORS_ACCESS_KEY",
-    "AMAZON_SHOPPER_CREATORS_SECRET_KEY",
-  ]) {
+  for (const key of ["AMAZON_SHOPPER_APIFY_TOKEN", "KEEPER_CLIENT_TOKEN", "KEEPER_TOKEN_SHOPPER"]) {
     assert.ok(cred.includes(key), `the credentials permission must name ${key}`);
   }
 });
@@ -209,7 +217,8 @@ function declaredEnv() {
 function readEnv() {
   const names = new Set();
   for (const f of FILES) {
-    for (const m of code(f).matchAll(/process\.env\.([A-Z_0-9]+)/g)) names.add(m[1]);
+    // `env.X` too: apify.mjs takes the environment as an argument so a test can pass its own.
+    for (const m of code(f).matchAll(/\benv\.([A-Z_0-9]+)/g)) names.add(m[1]);
   }
   return names;
 }
@@ -227,13 +236,9 @@ test("no declared environment variable is stale", () => {
   assert.deepEqual(stale, [], `declared but never read: ${stale.join(", ")}`);
 });
 
-test("the three API keys are declared sensitive", () => {
+test("every secret is declared sensitive", () => {
   const md = readFileSync(join(ROOT, "SKILL.md"), "utf8");
-  for (const key of [
-    "AMAZON_SHOPPER_APIFY_TOKEN",
-    "AMAZON_SHOPPER_CREATORS_ACCESS_KEY",
-    "AMAZON_SHOPPER_CREATORS_SECRET_KEY",
-  ]) {
+  for (const key of ["AMAZON_SHOPPER_APIFY_TOKEN", "KEEPER_CLIENT_TOKEN", "KEEPER_TOKEN_SHOPPER"]) {
     const entry = md.slice(md.indexOf(`- name: ${key}`));
     assert.match(entry.slice(0, 200), /sensitive: true/, `${key} must be marked sensitive`);
   }

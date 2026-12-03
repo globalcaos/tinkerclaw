@@ -37,6 +37,67 @@ export interface ViewportAnchor {
   ocPart: string;
   /** That row's top edge minus the pane's top edge, px. */
   ocOffset: number;
+  /**
+   * FORK 2026-12-01 (need: the text being read must stay put when its turn ends) — the opening words of the
+   * first text block on screen (anchorText), and that block's top edge minus the pane's top edge, px. A row
+   * written live is keyed per page load (`unit`) and has no transcript identity until history serves it. When
+   * its turn ends, its transcript row replaces it under another key: `unit` misses it and `ocId` names a row far
+   * above, with the turn's folded rows in between (measured in a real browser: the paragraph at the pane's top
+   * came back 2,879 px away). The words do not change. In-session only, like `unit`.
+   */
+  text?: string | null;
+  textOffset?: number;
+  /**
+   * The same for the text block at the pane's middle. The row at the very top is often one of the turn's own
+   * thought or tool rows, which fold into a closed group when the turn ends; what he reads sits lower.
+   */
+  midText?: string | null;
+  midTextOffset?: number;
+  /**
+   * And for the block three quarters down the pane. The turn's narration can sit at the middle and fold too
+   * (measured); the answer he reads is below it. A restore uses the lowest of the three that is still shown.
+   */
+  lowText?: string | null;
+  lowTextOffset?: number;
+}
+
+/** How much of a block's text names it: enough to tell paragraphs apart, short to compare. */
+export const ANCHOR_TEXT_CHARS = 80;
+/** Fewer characters than this name nothing (a bullet, a number). */
+export const ANCHOR_TEXT_MIN = 12;
+
+/** A block's opening words as an anchor name: whitespace collapsed, cut at ANCHOR_TEXT_CHARS. */
+export function anchorText(text: string): string {
+  return text.replace(/\s+/g, " ").trim().slice(0, ANCHOR_TEXT_CHARS);
+}
+
+/**
+ * Does a block on the page carry the anchored words? A paragraph still being written when it was anchored has
+ * grown since, and one anchored whole may be found mid-rewrite, so either may be the other's beginning.
+ */
+export function anchorTextMatches(anchored: string, candidate: string): boolean {
+  if (anchored.length < ANCHOR_TEXT_MIN || candidate.length < ANCHOR_TEXT_MIN) {
+    return false;
+  }
+  return candidate.startsWith(anchored) || anchored.startsWith(candidate);
+}
+
+/**
+ * Several blocks can open with the same words (a repeated heading, a quoted line). The one meant is the one
+ * nearest to where the anchored block sat: a repaint moves it by the rows that folded above it, not past another
+ * block with the same opening. -1 for no candidate.
+ */
+export function nearestOffsetIndex(offsets: readonly number[], expected: number): number {
+  let best = -1;
+  let bestDistance = Infinity;
+  for (let i = 0; i < offsets.length; i++) {
+    const d = Math.abs(offsets[i] - expected);
+    if (d < bestDistance) {
+      bestDistance = d;
+      best = i;
+    }
+  }
+  return best;
 }
 
 export interface ViewportMemory {

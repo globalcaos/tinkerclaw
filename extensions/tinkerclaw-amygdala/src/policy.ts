@@ -23,6 +23,11 @@ export interface PolicyJson {
   generatedAt: number;
   mode: "shadow" | "enforce";
   floorActive: boolean;
+  /**
+   * True when hooks/hard-rules.mjs (the AEGIS layer) enforces the same rules. Then the v2 floor in hooks/lib.mjs
+   * steps aside: it denies with no code, so its deny hid the AEGIS Allow button the owner can press (2026-11-23).
+   */
+  aegisHookOn: boolean;
   failClosed: true;
   rules: SerializedRule[];
 }
@@ -33,14 +38,20 @@ export function computeFloorActive(mode: Mode, v31Enforcing: boolean): boolean {
   return mode === "enforce" || !v31Enforcing;
 }
 
-export function compilePolicy(o: { mode: Mode; v31Enforcing: boolean; now?: number }): PolicyJson {
+export function compilePolicy(o: {
+  mode: Mode;
+  v31Enforcing: boolean;
+  now?: number;
+  opened?: ReadonlySet<string>;
+}): PolicyJson {
   return {
     version: 1,
     generatedAt: o.now ?? Date.now(),
     mode: o.mode,
     floorActive: computeFloorActive(o.mode, o.v31Enforcing),
+    aegisHookOn: o.v31Enforcing,
     failClosed: true,
-    rules: serializeRules(),
+    rules: serializeRules(o.opened),
   };
 }
 

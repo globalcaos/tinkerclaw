@@ -13,7 +13,10 @@ Credential:
     Stored by you, in your OS keychain:  python3 secretstore.py --login manus
     Remove it with:                      python3 secretstore.py --logout manus
 
-What it records: per-task CREDIT COUNTS and timestamps. Task titles and prompts are not
+Every run sends one request with that key to the Manus task list. It costs no credits, and
+reading it is all this command does.
+
+What it records: per-task ids, CREDIT COUNTS and timestamps. Task titles and prompts are not
 read from the API response and never reach the output file.
 
 Credit structure (Pro plan):
@@ -65,8 +68,7 @@ def compute_usage(tasks: list, existing_data: dict) -> dict:
     if now < today_start:
         today_start -= timedelta(days=1)
 
-    # Get renewal date from existing data or default
-    renewal_date = existing_data.get("renewal_date", "2026-09-29")
+    renewal_date = existing_data.get("renewal_date")  # the API does not say; put yours in the JSON file
 
     # Addon credits from existing (can't be derived from API)
     addon = existing_data.get("credits", {}).get("breakdown", {}).get("addon", 0)
@@ -144,7 +146,7 @@ def compute_usage(tasks: list, existing_data: dict) -> dict:
         },
         "notes": {
             "cost_per_credit": "~$0.01",
-            "monthly_reset": f"On renewal date ({renewal_date})",
+            "monthly_reset": f"On renewal date ({renewal_date or 'not set'})",
             "daily_refresh": f"{DAILY_REFRESH_LIMIT} credits refresh at {DAILY_RESET_HOUR:02d}:00 each day",
             "total_tasks_fetched": len(tasks),
         },

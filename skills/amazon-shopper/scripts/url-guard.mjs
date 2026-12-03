@@ -5,12 +5,11 @@
 //   1. assertAmazonPageUrl() — a page URL handed to the amazon.es fetcher must
 //      be HTTPS and must be an amazon.es host. A URL that arrives from a listing,
 //      a search result, or a CLI flag is untrusted input.
-//   2. assertPublicHost() / publicOnlyLookup() — EVERY request this package
-//      makes through scripts/fetch.mjs (amazon.es pages, and the opt-in
-//      off-Amazon research rung) is refused unless the destination resolves to
-//      a public unicast address. publicOnlyLookup is handed to node:https as the
-//      connection's DNS resolver, so the address that was checked is the address
-//      that is connected to (no DNS-rebinding gap between check and use).
+//   2. assertPublicHost() / publicOnlyLookup() — every page and every image
+//      request is refused unless the destination resolves to a public unicast
+//      address. publicOnlyLookup is handed to node:https as the connection's DNS
+//      resolver, so the address that was checked is the address that is
+//      connected to (no DNS-rebinding gap between check and use).
 //   3. fetchImageSafely() — product image URLs come out of marketplace HTML or a
 //      third-party scraper, i.e. they are attacker-influenceable. Fetching one
 //      without checks is a server-side request forgery primitive pointed at
@@ -23,6 +22,8 @@
 
 import { lookup as lookupCb } from "node:dns";
 import { lookup } from "node:dns/promises";
+import https from "node:https";
+import { Readable } from "node:stream";
 
 // Hosts whose PAGES this skill may request at all. Requests are anonymous: since
 // 1.2.1 the package holds no credential to attach to one.
@@ -196,17 +197,34 @@ export function publicOnlyLookup(hostname, options, callback) {
   });
 }
 
+// imageGet — fetch-like GET on a connection that can only reach a checked address (see publicOnlyLookup).
+// node's own fetch resolves the name a second time, so the address it connects to is not the checked one.
+// A redirect is an error: it would lead past every check above.
+function imageGet(url, { signal }) {
+  return new Promise((resolve, reject) => {
+    const req = https.get(url, { agent: false, lookup: publicOnlyLookup, signal }, (res) => {
+      if (res.statusCode >= 300 && res.statusCode < 400) {
+        reject(new UrlNotAllowed(`refusing a redirect from ${new URL(url).hostname}`));
+        req.destroy();
+        return;
+      }
+      resolve({
+        ok: res.statusCode >= 200 && res.statusCode < 300,
+        status: res.statusCode,
+        headers: { get: (n) => res.headers[String(n).toLowerCase()] ?? null },
+        body: Readable.toWeb(res),
+      });
+    });
+    req.on("error", reject);
+  });
+}
+
 // fetchImageSafely — the ONLY way this skill downloads a product image.
 // Returns { buffer, contentType }. Throws UrlNotAllowed for a destination that
 // fails any check, and a plain Error for a transport/size failure.
 export async function fetchImageSafely(
   url,
-  {
-    _fetch = globalThis.fetch,
-    _lookup = lookup,
-    maxBytes = MAX_IMAGE_BYTES,
-    timeoutMs = 20000,
-  } = {},
+  { _fetch = imageGet, _lookup = lookup, maxBytes = MAX_IMAGE_BYTES, timeoutMs = 20000 } = {},
 ) {
   const u = assertHttpsUrl(url);
   if (!hostAllowedForImages(u.hostname)) {

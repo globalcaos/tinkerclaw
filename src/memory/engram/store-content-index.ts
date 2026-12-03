@@ -9,6 +9,7 @@
  */
 import { createHash } from "node:crypto";
 import { closeSync, fstatSync, openSync, readSync } from "node:fs";
+import { registerCache } from "../../infra/cache-accounting.js";
 import type { MemoryEvent } from "./event-types.js";
 
 export function eventContentKey(kind: string, content: string): string {
@@ -31,6 +32,25 @@ interface FileIndex {
 }
 
 const indexes = new Map<string, FileIndex>();
+
+// FORK 2026-11-29 (gateway-memory lane): diag.caches row. Not bounded: the compaction writer gets
+// back the stored event itself (its id names it in the manifest), so every distinct event of the
+// archive is held from the first compaction on. Bytes = the store bytes read into it.
+registerCache("engram.store-content-index", () => {
+  let events = 0;
+  let bytes = 0;
+  for (const index of indexes.values()) {
+    events += index.byKey.size;
+    bytes += index.offset;
+  }
+  return {
+    entries: indexes.size,
+    bytes,
+    bytesBasis: "file",
+    limitBytes: null,
+    note: `${events} distinct events held, keyed on kind + content hash`,
+  };
+});
 
 /**
  * Content key → the FIRST event in the store file with that key.

@@ -45,7 +45,7 @@ async function getKit(handler: Handler, file: string) {
     {
       url: `/tinker/api/kit-content?path=${encodeURIComponent(file)}`,
       method: "GET",
-      headers: { host: "localhost" },
+      headers: { host: "localhost", authorization: "Bearer t" },
     },
     res,
   );

@@ -15,6 +15,7 @@ import {
   parseCursors,
   projectSlug,
   readTranscript,
+  shownInChat,
 } from "./longjob-trail.mjs";
 
 let tmp;
@@ -331,5 +332,28 @@ describe("jobTrailBody", () => {
   it("refuses a bad id and answers 404 for an unknown job", async () => {
     assert.equal((await jobTrailBody(reader, root(), "../etc", "")).status, 400);
     assert.equal((await jobTrailBody(reader, root(), "nope", "")).status, 404);
+  });
+});
+
+describe("shownInChat (a job a subagent started shows in the human chat)", () => {
+  it("moves the row to the job's root chat and keeps the launcher", () => {
+    const job = {
+      id: "build",
+      status: "running",
+      session: "agent:main:subagent:abc",
+      chat: "agent:main:tinker:t1",
+    };
+    assert.deepEqual(shownInChat(job), {
+      ...job,
+      session: "agent:main:tinker:t1",
+      launcherSession: "agent:main:subagent:abc",
+    });
+  });
+  it("leaves a job started in the chat itself, or with no chat, as it is", () => {
+    const own = { id: "a", session: "agent:main:tinker:t1" };
+    assert.equal(shownInChat(own), own);
+    const same = { id: "b", session: "agent:main:tinker:t1", chat: "agent:main:tinker:t1" };
+    assert.equal(shownInChat(same), same);
+    assert.equal(shownInChat(null), null);
   });
 });

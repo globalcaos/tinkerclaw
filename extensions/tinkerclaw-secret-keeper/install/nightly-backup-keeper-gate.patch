@@ -1,0 +1,26 @@
+--- a/scripts/nightly-backup.sh
++++ b/scripts/nightly-backup.sh
+@@ -44,6 +44,8 @@
+ STATUS="$LOGDIR/last-backup.json"
+ MANIFEST_DIR="$OC/workspace/scripts/restore"; mkdir -p "$MANIFEST_DIR"
+ RETAIN_DAYS=14
++# Secret Keeper git gate (plan 4.7 last bullet): Stage A leaves out any staged file with an open D2 finding.
++KEEPER_GATE="${KEEPER_GATE:-$HOME_DIR/src/tinkerclaw/extensions/tinkerclaw-secret-keeper/scrubber/git-gate.py}"
+ ONLY="${ONLY:-A,B0,B1,B2,B3,B4,C,D}"
+ FAILS=(); UPLOADS=(); UNCOVERED=0
+ 
+@@ -120,6 +122,14 @@
+ for d in "$OC" "$HOME_DIR/src/jarvis-icu"; do
+   n="$(basename "$d")"
+   git -C "$d" add -A 2>>"$LOG"
++  if [ -f "$KEEPER_GATE" ]; then
++    # names, rules and line numbers only (git-gate.py prints nothing else); the hook runs it again at commit time
++    gate_out="$(python3 -I "$KEEPER_GATE" pre-commit --repo "$d" 2>&1)"; gate_rc=$?
++    printf '%s\n' "$gate_out" | grep '^git-gate: ' >>"$LOG"
++    held="$(printf '%s\n' "$gate_out" | grep -c '^git-gate: BLOCKED' || true)"
++    [ "$held" -gt 0 ] && log "⚠️ keeper gate: $held finding(s) held out of the $n commit (git-gate lines above)"
++    if [ "$gate_rc" -ge 2 ]; then fail "keeper gate $n (exit $gate_rc): nothing committed or pushed"; continue; fi
++  fi
+   if ! git -C "$d" diff --cached --quiet 2>/dev/null; then
+     git -C "$d" commit -q -m "nightly auto-backup $DATE" 2>>"$LOG" || fail "commit $n"
+   fi

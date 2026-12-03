@@ -173,6 +173,30 @@ class JarvisPackStoreTest {
     assertEquals(PackState(current = 5, previous = null, bad = listOf(6)), store.state())
   }
 
+  // 2026-11-29 (battery C8): an engine that cannot run the script is not the pack's fault.
+  @Test
+  fun anEngineFailureAtInstallSkipsWithoutMarkingThePackBad() {
+    install(5)
+    val out = install(6, start = { throw PackEngineUnavailable("bind timed out") })
+    assertTrue(out is PackOutcome.Skipped)
+    assertEquals(PackState(current = 5, previous = null, bad = emptyList()), store.state())
+    assertFalse(File(root, "6").exists())
+    assertEquals(PackOutcome.Activated(6, 5), install(6))
+  }
+
+  @Test
+  fun anEngineFailureAtStartRollsNothingBack() {
+    install(5)
+    install(6)
+    val thrown =
+      runCatching {
+        runBlocking { store.startCurrent { throw PackEngineUnavailable("sandbox gone") } }
+      }.exceptionOrNull()
+    assertTrue(thrown is PackEngineUnavailable)
+    assertEquals(PackState(current = 6, previous = 5), store.state())
+    assertTrue(File(root, "6").isDirectory)
+  }
+
   @Test
   fun pointerParsingIsStrict() {
     val sha = "a".repeat(64)

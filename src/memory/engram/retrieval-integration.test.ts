@@ -12,6 +12,7 @@ import type { MemoryEvent } from "./event-types.js";
 import {
   assembleRetrievalPack,
   DEFAULT_RETRIEVAL_MAX_TOKENS,
+  isProviderRefusal,
   mmrRerank,
   type ScoredEvent,
 } from "./retrieval-integration.js";
@@ -414,5 +415,21 @@ describe("taskId filtering", () => {
     expect(result).toContain("schema design");
     // Should NOT include task-beta content
     expect(result).not.toContain("optimization strategies");
+  });
+});
+
+describe("provider refusals never return through recall (2026-11-29)", () => {
+  it("recognises the raw API error and the Tinker envelope", () => {
+    expect(isProviderRefusal("API Error: Opus 5.5's safeguards flagged this session")).toBe(true);
+    expect(isProviderRefusal('  __ERR_ENV__:{"category":"safeguard"}')).toBe(true);
+    expect(isProviderRefusal("The safeguards flagged it earlier; here is the plan.")).toBe(false);
+  });
+
+  it("drops refusal rows from the pack but keeps the conveyor answer", () => {
+    appendAgentMsg("API Error: Opus 5.5's safeguards flagged this session conveyor belt", 2);
+    appendAgentMsg("The conveyor belt request byte is cleared by the event block.", 3);
+    const pack = assembleRetrievalPack("conveyor belt", store);
+    expect(pack).toContain("request byte is cleared");
+    expect(pack).not.toContain("API Error");
   });
 });

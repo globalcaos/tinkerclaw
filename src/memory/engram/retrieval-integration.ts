@@ -190,6 +190,17 @@ function rankCandidates(ftsResults: SearchResult[], taskId: string | undefined):
 }
 
 /** Stage 5: token-bounded assembly. Shared by both assemblers, for the same reason. */
+/**
+ * FORK 2026-11-29: a provider refusal row ("API Error: … safeguards flagged this session", or the
+ * Tinker `__ERR_ENV__` envelope) is never put back into a prompt. Replayed into a later turn it
+ * re-tips the same filter, so a chat stayed refused after every rewind (one worker tab, 11-29:
+ * a rewound, empty chat was refused on its first prompt because recall carried the 14:08 refusal).
+ */
+export function isProviderRefusal(content: string): boolean {
+  const t = content.trimStart();
+  return t.startsWith("API Error:") || t.startsWith("__ERR_ENV__");
+}
+
 function formatPack(reranked: ScoredEvent[], maxTokens: number): string {
   const headerTokens = estimateTokens(`${HEADER_TEXT}\n`);
   if (headerTokens >= maxTokens) {
@@ -200,6 +211,9 @@ function formatPack(reranked: ScoredEvent[], maxTokens: number): string {
   let tokensUsed = headerTokens;
 
   for (const { event } of reranked) {
+    if (isProviderRefusal(event.content)) {
+      continue;
+    }
     const line = formatEvent(event);
     const lineTokens = estimateTokens(`${line}\n`);
     if (tokensUsed + lineTokens > maxTokens) {

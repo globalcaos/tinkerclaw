@@ -40,7 +40,11 @@ CREATE TABLE IF NOT EXISTS metric_definition (
   alert_rule_json TEXT,
   retention_days INTEGER NOT NULL DEFAULT 90,
   created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL
+  updated_at INTEGER NOT NULL,
+  -- 2026-11-21: set when a metric is ended on purpose (its source is gone). An
+  -- ended metric is no longer polled and never counts as stale. Older stores
+  -- get the column from addRetiredAtColumn (db.ts).
+  retired_at INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS observation (
@@ -58,6 +62,17 @@ CREATE TABLE IF NOT EXISTS alert_state (
   last_changed_ts INTEGER NOT NULL,
   last_routed_ts INTEGER,
   last_value REAL
+);
+
+-- 2026-11-21: each polled metric's health, so a source that keeps failing is
+-- visible on its graph instead of only in a log nobody reads. last_error is the
+-- poller's own message, cut short and with anything token-shaped removed.
+CREATE TABLE IF NOT EXISTS metric_health (
+  metric_id TEXT PRIMARY KEY REFERENCES metric_definition(id) ON DELETE CASCADE,
+  last_success_ts INTEGER,
+  last_error TEXT,
+  last_error_ts INTEGER,
+  consecutive_failures INTEGER NOT NULL DEFAULT 0
 );
 
 ------------------------------------------------------------------------------

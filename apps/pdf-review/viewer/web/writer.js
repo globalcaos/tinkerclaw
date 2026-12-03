@@ -282,7 +282,12 @@ function frameOf(pv) {
   };
 }
 
+// After each layout the read-aloud mark is placed again on the words as they show now (reader.js, 2026-11-22).
 function relayout(n) {
+  layout(n);
+  window.dispatchEvent(new CustomEvent("pdfreview:writer-layout", { detail: { page: n } }));
+}
+function layout(n) {
   const pg = W.pages.get(n);
   const pv = pageView(n);
   if (!pg || !pv?.viewport || !pv.div) return;
@@ -607,6 +612,7 @@ function fail(E, why, typedText, retry = null) {
     window.dispatchEvent(new Event("pdfreview:writer-idle"));
   }
   console.error("[writer] edit not saved:", why);
+  window.dispatchEvent(new CustomEvent("pdfreview:edited", { detail: { page: E.page, was: E.base, now: E.base } })); // the voice reads the print again
   clog("write-failed", { index: E.index, why: String(why).slice(0, 200) });
   const words = typedText ?? textOf(E.el);
   note(`This change was not saved: ${why}. Your words:`, {
@@ -647,6 +653,8 @@ function commit(E) {
   E.savedRaw = t;
   E.changed = true;
   W.gen++;
+  // The voice reads the new words from now on, before the rebuilt PDF prints them (reader.js, 2026-11-20).
+  window.dispatchEvent(new CustomEvent("pdfreview:edited", { detail: { page: E.page, was: E.base, now: t } }));
   if (whole) { E.old = md; E.P = parse(md); }
   else if (E.open) setTimeout(() => finish(E), 0); // now several paragraphs (or none): this editor is done
   E.pending = (E.pending || 0) + 1;
@@ -949,6 +957,8 @@ function frame() {
   return {
     /** Remove the copy once page n of the new document is drawn (at most 3 s). */
     release(n = app.pdfViewer.currentPageNumber) {
+      const pv = pageView(n);
+      if (pv?.renderingState === 3 && pv.div?.isConnected && pv.canvas?.width) { requestAnimationFrame(release); return; } // drawn already
       const done = ({ pageNumber }) => { if (pageNumber === n) { app.eventBus.off("pagerendered", done); requestAnimationFrame(release); } };
       app.eventBus.on("pagerendered", done);
       setTimeout(() => { app.eventBus.off("pagerendered", done); release(); }, 3000);
@@ -982,6 +992,22 @@ export const writer = {
     }
   },
   frame,
+  /** For the read-aloud mark (reader.js, 2026-11-22): where a point printed at y on page n (CSS px of its viewport)
+   *  shows now. {y}: moved with the lines by the edits above it; {el}: inside an edited paragraph, whose words are
+   *  the editor's; null: no edit drawn on that page. */
+  shown(n, y) {
+    const pg = W.pages.get(n), pv = pageView(n);
+    if (!pg?.edits.length || !pv?.viewport) return null;
+    const fy = frameOf(pv).fy;
+    let D = 0;
+    for (const E of pg.edits) {
+      if (!(E.h >= 0)) return null; // not laid out yet
+      if (y * fy < E.origTop) break;
+      if (y * fy <= E.origTop + E.origH) return { el: E.el };
+      D += E.h - E.origH;
+    }
+    return { y: y + D / fy };
+  },
   /** The rebuilt PDF is in: it shows every edit, so the drawn ones go. */
   landed() {
     for (const [, pg] of W.pages) { for (const E of pg.edits) { E.el.remove(); E.md?.remove(); } pg.shift?.remove(); }

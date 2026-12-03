@@ -9,8 +9,11 @@
 //   - ↕ Scroll: one column of pages at the screen's width, a small gap between them;
 //   - ⇆ Pages: one page at a time, fitted to the screen; a swipe left or right turns it.
 // The − / + buttons and the zoom menu are hidden: pdf.js zooms on a pinch. The choice is kept.
+import { pref, setPref, prefsReady } from "./prefs.js";
+
 const app = window.PDFViewerApplication;
 await app.initializedPromise;
+await prefsReady;
 
 // A phone turned sideways is ~880 px wide but only ~410 tall: it is still a phone (the architect 2026-10-23,
 // the landscape toolbar ran past the screen in one line).
@@ -23,8 +26,7 @@ const narrow = matchMedia("(max-width: 700px), (pointer: coarse) and (max-height
 const landscape = matchMedia("(pointer: coarse) and (orientation: landscape) and (max-height: 500px)");
 const SCROLL = 0; // pdf.js ScrollMode.VERTICAL
 const PAGE = 3; // pdf.js ScrollMode.PAGE
-const MODE_KEY = "reader.phoneMode";
-const mode = () => (localStorage.getItem(MODE_KEY) === "page" ? "page" : "scroll");
+const mode = () => (pref("mode") === "page" ? "page" : "scroll"); // per device (prefs.js)
 
 const phoneBar = document.createElement("div");
 phoneBar.id = "phoneBar";
@@ -45,7 +47,13 @@ function applyMode(keepZoom = false) {
   modeBtn.textContent = m === "page" ? "⇆ Pages" : "↕ Scroll";
   modeBtn.dataset.mode = m;
   modeBtn.title = m === "page" ? "One page at a time; swipe to turn. Tap for continuous scrolling" : "Continuous scrolling. Tap for one page at a time";
-  if (!narrow.matches || !app.pdfDocument) return;
+  if (!app.pdfDocument) return;
+  if (!narrow.matches) {
+    // A wide screen uses pdf.js's own Scroll modes (⋙ menu): put back the last one chosen on this device (2026-11-21).
+    const kept = Number(pref("scrollMode", NaN));
+    if (Number.isInteger(kept) && app.pdfViewer.scrollMode !== kept) app.pdfViewer.scrollMode = kept;
+    return;
+  }
   const viewer = app.pdfViewer;
   const want = m === "page" ? PAGE : SCROLL;
   if (viewer.scrollMode !== want) viewer.scrollMode = want;
@@ -248,12 +256,15 @@ narrow.addEventListener("change", place);
 landscape.addEventListener("change", place);
 
 modeBtn.addEventListener("click", () => {
-  localStorage.setItem(MODE_KEY, mode() === "page" ? "scroll" : "page");
+  setPref("mode", mode() === "page" ? "scroll" : "page");
   applyMode();
 });
 
 const closeOutline = () => narrow.matches && app.viewsManager?.isOpen && app.viewsManager.close();
-app.eventBus.on("pagesinit", () => setTimeout(applyMode, 0));
+// A rebuilt PDF swapped in (autoreload.js) keeps the zoom it had, a pinch zoom too (2026-11-20).
+app.eventBus.on("pagesinit", () => setTimeout(() => applyMode(Boolean(window.__pdfSwapping)), 0));
+// A Scroll mode picked by hand on a wide screen is kept for this device; the phone's own ↕/⇆ is kept above.
+app.eventBus.on("scrollmodechanged", ({ mode: m }) => { if (!narrow.matches && app.pdfDocument) setPref("scrollMode", m); });
 for (const ev of ["pagesloaded", "outlineloaded"]) app.eventBus.on(ev, () => setTimeout(closeOutline, 0));
 
 // ---- swipe to turn the page (⇆ Pages only) ----------------------------------------------------

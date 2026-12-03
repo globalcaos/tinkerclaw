@@ -2,6 +2,7 @@ package ai.openclaw.app.jarvis
 
 import android.content.Context
 import android.net.Uri
+import android.os.SystemClock
 import android.webkit.CookieManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -24,6 +25,21 @@ import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
+/** 2026-11-29 (battery C9): the longest a retry loop waits for a door that does not answer. */
+const val DOOR_BACKOFF_MAX_MS = 15 * 60 * 1000L
+
+/**
+ * 2026-11-29 (battery C9): how long a retry loop waits after `failures` misses in a row: `firstMs`
+ * (its usual interval) after none or one, then doubling up to DOOR_BACKOFF_MAX_MS.
+ */
+internal fun doorBackoffMs(
+  firstMs: Long,
+  failures: Int,
+): Long {
+  if (firstMs >= DOOR_BACKOFF_MAX_MS) return firstMs
+  return minOf(firstMs shl (failures - 1).coerceIn(0, 30), DOOR_BACKOFF_MAX_MS)
+}
+
 // FORK 2026-10-19 (the architect: phone app) — finding the phone door and talking to it outside the WebView
 // (health probe, trip snapshot, update check). The WebView itself authenticates with the cookie.
 object JarvisDoor {
@@ -33,6 +49,25 @@ object JarvisDoor {
 
   /** The door that answered last, or null when none did. */
   val origin: StateFlow<String?> = _origin.asStateFlow()
+
+  // 2026-11-29 (battery C9): after a 401 or 429 with Retry-After, fetchText and postText stay quiet until then.
+  @Volatile private var quietUntilMs = 0L
+
+  /** Retry-After of a 401 or 429 in ms (the seconds form), at most DOOR_BACKOFF_MAX_MS; else null. */
+  internal fun retryAfterMs(
+    code: Int,
+    header: String?,
+  ): Long? {
+    if (code != 401 && code != 429) return null
+    val secs = header?.trim()?.toLongOrNull()?.takeIf { it >= 0 } ?: return null
+    return minOf(secs, DOOR_BACKOFF_MAX_MS / 1000) * 1000
+  }
+
+  private fun quiet(): Boolean = SystemClock.elapsedRealtime() < quietUntilMs
+
+  private fun noteRetryAfter(response: Response) {
+    retryAfterMs(response.code, response.header("Retry-After"))?.let { quietUntilMs = SystemClock.elapsedRealtime() + it }
+  }
 
   val http: OkHttpClient by lazy {
     OkHttpClient
@@ -106,6 +141,7 @@ object JarvisDoor {
     deviceToken: String,
   ): String? =
     withContext(Dispatchers.IO) {
+      if (quiet()) return@withContext null
       runCatching {
         val request =
           Request
@@ -116,6 +152,7 @@ object JarvisDoor {
             .get()
             .build()
         http.newCall(request).await().use { response ->
+          noteRetryAfter(response)
           if (!response.isSuccessful) null else response.body.string()
         }
       }.getOrNull()
@@ -129,6 +166,7 @@ object JarvisDoor {
     body: String,
   ): String? =
     withContext(Dispatchers.IO) {
+      if (quiet()) return@withContext null
       runCatching {
         val request =
           Request
@@ -138,6 +176,7 @@ object JarvisDoor {
             .post(body.toRequestBody("text/plain; charset=utf-8".toMediaType()))
             .build()
         http.newCall(request).await().use { response ->
+          noteRetryAfter(response)
           if (!response.isSuccessful) null else response.body.string()
         }
       }.getOrNull()

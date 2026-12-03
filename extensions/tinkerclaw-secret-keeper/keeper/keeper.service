@@ -1,0 +1,42 @@
+# Secret Keeper daemon v1 (turn 07). System unit, installed by install/keeper-daemon-install.sh (root).
+# The code runs from the root-owned copy in /opt/keeper; the user it serves (globalcaos) cannot change it.
+# Honest limit: root on this machine (and the docker group) can still read /var/lib/keeper.
+[Unit]
+Description=Secret Keeper daemon (vault, confirm, attach, http verb)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=keeper
+Group=keeper
+SupplementaryGroups=keeper-clients
+ExecStart=/usr/bin/python3 -I /opt/keeper/keeperd.py --config /etc/keeper/keeperd.json
+RuntimeDirectory=keeper
+RuntimeDirectoryMode=0755
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+# turn 16: program token files (keeper/programs.py); the installer creates the folder before the restart
+ReadWritePaths=/var/lib/keeper /var/lib/keeper-programs /run/keeper
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+MemoryMax=200M
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

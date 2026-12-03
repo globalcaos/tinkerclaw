@@ -213,11 +213,15 @@ const resolveSessionStoreLookup = (
   const agentId = resolveSessionAgentId({ sessionKey, config: cfg });
   const storePath = resolveStorePath(cfg.session?.store, { agentId });
   try {
-    const store = loadSessionStore(storePath);
+    // FORK 2026-11-29 (perf/preflight): borrow the cached store and copy out only the entry. The
+    // default load deep-cloned the whole store (13 MB on the Pi, ~45 ms of the Spark's pre:ack per
+    // prompt) to read this one entry. Same lookup, same private copy of the entry.
+    const store = loadSessionStore(storePath, { clone: false });
+    const existing = resolveSessionStoreEntry({ store, sessionKey }).existing;
     return {
       sessionKey,
       storePath,
-      entry: resolveSessionStoreEntry({ store, sessionKey }).existing,
+      entry: existing === undefined ? undefined : structuredClone(existing),
     };
   } catch {
     return {
@@ -1450,3 +1454,6 @@ export async function dispatchReplyFromConfig(
     throw err;
   }
 }
+
+/** Test-only: the per-prompt session lookup, for its borrowed-read parity test. */
+export const __testing = { resolveSessionStoreLookup };

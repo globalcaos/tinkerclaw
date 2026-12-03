@@ -1,8 +1,10 @@
 // Jarvis content pack, main script (plan 2026-10-23 "phone app self-update", layer 2).
 // Runs inside the app's sandboxed JavaScript engine: no network, no files, no page. The only way out
-// is the `jarvis` object, and it only queues the layer-1 verbs (buzz, say, play, notify, open,
-// keepAwake); the app runs them after the handler returns. A throw in "start" rolls this pack back.
-// Change this file and publish (scripts/phone-door/pack-publish.sh): no APK, no install prompt.
+// is the `jarvis` object, and it only queues the layer-1 verbs (buzz, vibrate, say, play, notify, open,
+// keepAwake, badge, setConfig); the app runs them after the handler returns. A throw in "start" rolls
+// this pack back. Each handler gets ctx.config (config.json here, then local overrides) and ctx.verbs
+// (the shell's verbs version; 2 = notify with every option, raw vibrate, setConfig).
+// Change this file or config.json and publish (scripts/phone-door/pack-publish.sh): no APK, no prompt.
 
 jarvis.on("start", function () {});
 

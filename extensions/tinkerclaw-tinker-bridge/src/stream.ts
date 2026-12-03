@@ -46,7 +46,7 @@ import {
 import { forkParentRunId, forkSourceFor, noteRunWorker, type ForkSource } from "./fork-parent.js";
 import type { FractalGuardMode } from "./fractal-guard.js";
 import { scheduleFractalLedger } from "./fractal-ledger.js";
-import { renderFreshStartRecap } from "./fresh-start-recap.js";
+import { renderFreshStartRecap, renderOtherModelTurns } from "./fresh-start-recap.js";
 import { registerInflightWorker, unregisterInflightWorker } from "./inflight-worker-registry.js";
 import { scheduleLimitResume } from "./limit-resume.js";
 import type {
@@ -2270,6 +2270,12 @@ export function createClaudeCodeStreamFn(opts: CreateStreamFnInput = {}): Stream
               freshRecap: (why) =>
                 renderFreshStartRecap(context.messages ?? [], why, {
                   currentUserText: rawUserText,
+                  ...(openclawSessionKey ? { sessionKey: openclawSessionKey } : {}),
+                }),
+              // FORK 2026-11-30 (bug-log.md `model-switch-context-lost`): turns another provider ran in this chat
+              // after this bridge's last reply reached the gateway transcript only; they go in front as text.
+              missedTurns: () =>
+                renderOtherModelTurns(context.messages ?? [], modelInfo.provider, {
                   ...(openclawSessionKey ? { sessionKey: openclawSessionKey } : {}),
                 }),
             });

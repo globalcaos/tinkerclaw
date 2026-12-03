@@ -23,6 +23,8 @@ export type MetricDefinition = {
   retention_days: number;
   created_at: number;
   updated_at: number;
+  /** Set when the metric was ended on purpose; see store/health.ts. */
+  retired_at: number | null;
 };
 
 export type ObservationInput = {
