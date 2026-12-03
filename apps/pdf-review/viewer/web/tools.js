@@ -1,3 +1,4 @@
+import { BASE } from "./base.js";
 // Left-hand tools and the Select tool (2026-11-10). Need: select with a drag, keep the selection visible
 // after release so it can be changed, and offer a comment icon and a highlight colour button beside it.
 // Replaces the 2026-10-23 tap-a-word Comment tool.
@@ -602,6 +603,75 @@ window.__pdfDictate = (text) => {
   return true;
 };
 
+// 🎤 in the comment box (2026-11-25): a voice note is transcribed and written into the comment. Tap to record, tap again to stop. The audio goes to
+// /api/transcribe (server.py, speech-to-text on the host) and the words land at the cursor through
+// __pdfDictate, as the side-key dictation does. The Jarvis app's WebView grants the mic to this origin.
+if (dialog && navigator.mediaDevices?.getUserMedia && window.MediaRecorder) {
+  const mic = document.createElement("button");
+  mic.type = "button";
+  mic.className = "secondaryButton pdfMic";
+  mic.title = "Record a voice note; it is written into the comment";
+  const show = (label, busy = false) => { mic.textContent = label; mic.disabled = busy; };
+  show("🎤");
+  const micRow = document.createElement("div");
+  micRow.className = "pdfMicRow";
+  micRow.append(mic);
+  commentText?.after(micRow);
+  let rec = null;
+  let tick = null;
+  mic.addEventListener("click", async () => {
+    if (rec) { rec.stop(); return; }
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    } catch (err) {
+      console.error("pdf comment mic", err);
+      window.__clientLog?.("comment-mic-denied", { msg: String(err?.message ?? err) });
+      show("🎤 no mic");
+      setTimeout(() => show("🎤"), 2500);
+      return;
+    }
+    const chunks = [];
+    const r = new MediaRecorder(stream);
+    rec = r;
+    r.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
+    const t0 = Date.now();
+    const clock = () => { const s = Math.floor((Date.now() - t0) / 1000); show(`⏹ ${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`); };
+    clock();
+    tick = setInterval(clock, 500);
+    mic.classList.add("recording");
+    r.onstop = async () => {
+      clearInterval(tick);
+      stream.getTracks().forEach((t) => t.stop());
+      mic.classList.remove("recording");
+      rec = null;
+      show("✍️ …", true);
+      const blob = new Blob(chunks, { type: r.mimeType || "audio/webm" });
+      try {
+        const res = await fetch(BASE + "/api/transcribe", { method: "POST", body: blob, headers: { "Content-Type": blob.type } });
+        const out = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(out.error || `HTTP ${res.status}`);
+        const text = String(out.text || "").trim();
+        if (text && !window.__pdfDictate?.(text)) {
+          commentText.value = (commentText.value ? commentText.value + " " : "") + text;
+          commentText.dispatchEvent(new Event("input", { bubbles: true }));
+        }
+        window.__clientLog?.("comment-mic", { ms: Date.now() - t0, bytes: blob.size, chars: text.length });
+        show(text ? "🎤" : "🎤 heard nothing");
+      } catch (err) {
+        console.error("pdf comment transcribe", err);
+        window.__clientLog?.("comment-mic-failed", { msg: String(err?.message ?? err) });
+        show("🎤 failed");
+      }
+      mic.disabled = false;
+      if (mic.textContent !== "🎤") setTimeout(() => show("🎤"), 2500);
+    };
+    r.start();
+  });
+  // Closing the box mid-recording stops it; the words still arrive if the box is opened again.
+  new MutationObserver(() => { if (!dialog.open && rec) rec.stop(); }).observe(dialog, { attributes: true, attributeFilter: ["open"] });
+}
+
 // ---- ↶ Undo / ↷ Redo (the architect 2026-10-23 15:00: "I mistook the drawing button for the highlight button,
 // and now I cannot undo it. We need an undo and redo button on the page.") pdf.js keeps an undo history
 // for every mark (ink, highlight, comment, note) but only Ctrl+Z / Ctrl+Y reach it; a phone has neither.
@@ -633,6 +703,8 @@ app.eventBus.on("editingstateschanged", ({ details }) => {
 // wake fails), every marking that had a comment at the press is locked: no edit of its comment, no delete, no colour,
 // and no ↶ / ↷ that reaches back past the press. Its comment icon shows the robot of the Apply button. Its card still
 // opens to be read, without Edit and Delete. A comment made after the press is not taken by this round and stays free.
+// Apply can be pressed again while a round runs (2026-11-22): each press locks again every comment on the page then,
+// so the free ones made since are locked with the rest; any rebuilt PDF that arrives frees them all.
 // A marking is known by pdf.js's uid: the saved annotation's id, which its editor keeps, or the new editor's own id.
 let lock = null; // while a round runs: { uids, undo: commands made since the press still undoable, redo: same for redo }
 const lockedUid = (uid) => !!lock && !!uid && lock.uids.has(uid);
@@ -783,6 +855,43 @@ const watchComments = (um) => {
 };
 app.eventBus.on("annotationeditoruimanager", ({ uiManager }) => watchComments(uiManager));
 watchComments(manager());
+
+// ---- A click on a picture opens the comment card (2026-11-23: pictures need comments as much as text does).
+// pdf.js places an invisible placeholder over each picture in the text layer (defaults.js turns that on).
+// The click makes a highlight over the picture's box, the same way a text selection does, and opens its comment;
+// `asked` is set as for a selection, so closing the card with no note takes the highlight off again (above).
+const imageBox = (ph, layer) => {
+  const { x, y, width: w, height: h } = ph.getBoundingClientRect();
+  const { x: lx, y: ly, width: pw, height: phh } = layer.getBoundingClientRect();
+  switch (layer.getAttribute("data-main-rotation")) {
+    case "90": return { x: (y - ly) / phh, y: 1 - (x + w - lx) / pw, width: h / phh, height: w / pw };
+    case "180": return { x: 1 - (x + w - lx) / pw, y: 1 - (y + h - ly) / phh, width: w / pw, height: h / phh };
+    case "270": return { x: 1 - (y + h - ly) / phh, y: (x - lx) / pw, width: h / phh, height: w / pw };
+    default: return { x: (x - lx) / pw, y: (y - ly) / phh, width: w / pw, height: h / phh };
+  }
+};
+document.getElementById("viewerContainer")?.addEventListener("click", (e) => {
+  const um = manager(), mode = app.pdfViewer.annotationEditorMode ?? 0;
+  if (!um || (mode !== 0 && mode !== 9) || !document.getSelection()?.isCollapsed) return;
+  if (e.target.closest?.(".highlightEditor, .annotationLayer section, .editToolbar, button, dialog, .popup")) return;
+  const page = e.target.closest?.(".page"), layer = page?.querySelector(".textLayer");
+  if (!layer) return;
+  const ph = [...layer.querySelectorAll(".textLayerImagePlaceholder")].find((el) => {
+    const r = el.getBoundingClientRect();
+    return e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
+  });
+  if (!ph) return;
+  const pageIndex = Number(page.dataset.pageNumber) - 1, box = imageBox(ph, layer);
+  window.__clientLog?.("image-comment", { page: pageIndex + 1, box });
+  const make = () => {
+    const editor = um.getLayer(pageIndex)?.createAndAddNewEditor({ x: 0, y: 0 }, false, { methodOfCreation: "image", boxes: [box], text: "[image]" });
+    if (mode === 0) um.showAllEditors("highlight", true, true);
+    asked = { an: null, ao: 0, fn: null, fo: 0, mode, t: Date.now() };
+    editor?.editComment();
+  };
+  if (mode === 0) um.switchToMode(9, make);
+  else make();
+});
 dialog?.addEventListener("close", async () => {
   const m = made, um = manager();
   made = null;

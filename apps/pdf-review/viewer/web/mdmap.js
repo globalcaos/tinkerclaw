@@ -317,23 +317,27 @@ export function parse(md) {
   if (bad.length) return { ok: false, why: bad[0] };
   while (out.length && out[out.length - 1].c === " ") out.pop();
   const toSrc = (s, e) => (e > s ? [B.cmap[s][0], B.cmap[e - 1][1]] : [B.cmap[Math.min(s, B.cmap.length - 1)]?.[0] ?? B.start, B.cmap[Math.min(s, B.cmap.length - 1)]?.[0] ?? B.start]);
-  const spans = out.map((o) => toSrc(o.s, o.e));
+  // One entry per UTF-16 unit of text, as text is indexed: an emoji (🕊️, 🩺) is two units, and lists kept per character
+  // fell one short per emoji, so the editor read an undefined style and died (2026-11-22).
+  const spans = out.flatMap((o) => Array(o.c.length).fill(toSrc(o.s, o.e)));
   // containers in source coordinates, with the visible characters each holds
   const C2 = conts.map((c) => ({ ...c, open: toSrc(c.open[0], c.open[1]), close: toSrc(c.close[0], c.close[1]), cs: c.open[1], ce: c.close[0] }));
   const keys = new Map(), styles = [], style = [];
   const cover = C2.map(() => [Infinity, -1]);
-  out.forEach((o, i) => {
+  let u0 = 0; // where this character starts in text (UTF-16 units)
+  out.forEach((o) => {
     const st = {};
     C2.forEach((c, k) => {
       if (o.s >= c.cs && o.e <= c.ce) {
         Object.assign(st, styleKey(c));
-        if (i < cover[k][0]) cover[k][0] = i;
-        cover[k][1] = i + 1;
+        if (u0 < cover[k][0]) cover[k][0] = u0;
+        cover[k][1] = u0 + o.c.length;
       }
     });
+    u0 += o.c.length;
     const key = JSON.stringify(st);
     if (!keys.has(key)) { keys.set(key, styles.length); styles.push(st); }
-    style.push(keys.get(key));
+    for (let u = 0; u < o.c.length; u++) style.push(keys.get(key));
   });
   C2.forEach((c, k) => { c.from = cover[k][1] < 0 ? -1 : cover[k][0]; c.to = cover[k][1]; });
   return { ok: true, text: out.map((o) => o.c).join(""), spans, style, styles, conts: C2, start: B.start, kind: B.kind, marker: B.marker };
@@ -486,6 +490,9 @@ const look = (st) => {
 
 /** Visible characters a..b of a parsed block as stretches of one look each: [{text, css}]. */
 export function runs(P, a = 0, b = P.text.length) {
+  // The printed lines can run past the source when it changed under an open page (a word made shorter): stop at
+  // its end, or look() read an undefined style and the editor died (2026-11-22).
+  b = Math.min(b, P.text.length);
   const out = [];
   let i = a;
   while (i < b) {

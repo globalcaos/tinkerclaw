@@ -7,6 +7,7 @@ import { normalizeAgentId } from "../../routing/session-key.js";
 import { getFileStatSnapshot } from "../cache-utils.js";
 import type { OpenClawConfig } from "../types.openclaw.js";
 import { resolveStorePath } from "./paths.js";
+import { assignSessionEntryFields } from "./store-lazy-fields.js";
 import { loadSessionStore } from "./store-load.js";
 import { resolveAllAgentSessionStoreTargetsSync } from "./targets.js";
 import type { SessionEntry } from "./types.js";
@@ -25,22 +26,28 @@ function mergeSessionEntryIntoCombined(params: {
   const { cfg, combined, entry, agentId, canonicalKey } = params;
   const existing = combined[canonicalKey];
 
+  // FORK 2026-11-29: the spreads keep lazy store fields lazy (store-lazy-fields.ts). A plain
+  // `{ ...entry }` here read every entry's report and skills snapshot on each sessions.list.
   if (existing && (existing.updatedAt ?? 0) > (entry.updatedAt ?? 0)) {
-    combined[canonicalKey] = {
-      ...entry,
-      ...existing,
-      spawnedBy: canonicalizeSpawnedByForAgent(cfg, agentId, existing.spawnedBy ?? entry.spawnedBy),
-    };
+    const merged = {} as SessionEntry;
+    assignSessionEntryFields(merged, entry);
+    assignSessionEntryFields(merged, existing);
+    merged.spawnedBy = canonicalizeSpawnedByForAgent(
+      cfg,
+      agentId,
+      existing.spawnedBy ?? entry.spawnedBy,
+    );
+    combined[canonicalKey] = merged;
   } else {
-    combined[canonicalKey] = {
-      ...existing,
-      ...entry,
-      spawnedBy: canonicalizeSpawnedByForAgent(
-        cfg,
-        agentId,
-        entry.spawnedBy ?? existing?.spawnedBy,
-      ),
-    };
+    const merged = {} as SessionEntry;
+    assignSessionEntryFields(merged, existing);
+    assignSessionEntryFields(merged, entry);
+    merged.spawnedBy = canonicalizeSpawnedByForAgent(
+      cfg,
+      agentId,
+      entry.spawnedBy ?? existing?.spawnedBy,
+    );
+    combined[canonicalKey] = merged;
   }
 }
 

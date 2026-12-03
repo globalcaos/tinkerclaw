@@ -62,3 +62,26 @@ test("trims to ≤2 questions even if LLM returns more", async (t) => {
   const r = await categorize([{ asin: "B0000001", title: "x" }]);
   assert.equal(r.qualifying_questions.length, 2);
 });
+
+test("a question that looks like injected text is cut to size or dropped", async (t) => {
+  withMock(t, {
+    categorize: {
+      qualifying_questions: [
+        { id: "../x y", text: "Form?", options: ["a"], why_load_bearing: "a good reason" },
+        {
+          id: "form",
+          text: "T".repeat(5000),
+          options: ["o".repeat(900)],
+          why_load_bearing: "a good reason",
+        },
+      ],
+    },
+  });
+  const { qualifying_questions: qs } = await categorize([{ asin: "B0000001", title: "x" }]);
+  assert.deepEqual(
+    qs.map((q) => q.id),
+    ["form"],
+  );
+  assert.ok(qs[0].text.length <= 200);
+  assert.ok(qs[0].options[0].length <= 60);
+});

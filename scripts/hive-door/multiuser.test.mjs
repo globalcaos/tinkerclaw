@@ -171,6 +171,7 @@ before(async () => {
     gatewayStoreFile: storeFile,
     legacyUsers: ["bob"],
     seatsFile: path.join(tmp, "operators.json"),
+    mainTitle: "Team chat",
   });
   await new Promise((r) => door.server.listen(0, "127.0.0.1", r));
   port = door.server.address().port;
@@ -398,6 +399,8 @@ describe("multi-user door", () => {
   it("admin API: regular users are refused; admins add, rotate, revoke and delete people", async () => {
     assert.equal((await api(bob.cookie, "GET", "users")).status, 403);
     assert.equal((await api(bob.cookie, "GET", "me")).json.admin, false);
+    // DOOR_MAIN_TITLE (2026-11-25): the page names the Main tab after it.
+    assert.equal((await api(bob.cookie, "GET", "me")).json.mainTitle, "Team chat");
     const list = await api(alice.cookie, "GET", "users");
     assert.equal(list.status, 200);
     assert.ok(!JSON.stringify(list.json).includes("hash"), "hashes never leave the door");

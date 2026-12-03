@@ -1,0 +1,24 @@
+{
+  "id": "tinkerclaw-diag",
+  "name": "Diagnostics",
+  "description": "Answers what the gateway's main thread spends its time on. Starts an event-loop delay histogram when the gateway starts and, on request, takes a CPU profile of the gateway process from inside it (node:inspector Session, no port, no flag), summarized by function, file and plugin. Memory numbers and a sampling heap profile, never a heap snapshot. Logs one line per event-loop stall over stallThresholdMs (default 500 ms). Lists the live file watchers by the code that opened them. On TinkerClaw it also names the RPC or plugin hook that held a stall, and every long-lived cache with its bytes and limit. GATEWAY METHODS: diag.eventLoop, diag.cpuProfile, diag.heap, diag.heapSample, diag.stalls, diag.caches, through `openclaw gateway call`.",
+  "activation": {
+    "onStartup": true
+  },
+  "enabledByDefault": false,
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "stallThresholdMs": {
+        "type": "number",
+        "minimum": 0,
+        "description": "Log a line for each event-loop stall at least this long (ms). 0 turns the watchdog off. Default 500."
+      },
+      "watchAccounting": {
+        "type": "boolean",
+        "description": "Count live fs.watch handles by the code that opened them, for diag.caches. Default true."
+      }
+    }
+  }
+}

@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   __claudeCliTranscriptCacheTesting as cache,
   CLAUDE_CLI_TRANSCRIPT_CACHE_MAX_FILES,
@@ -283,21 +283,66 @@ describe("claude-cli transcript cache", () => {
     expect(cache.stats()).toMatchObject({ fullReads: 2, resets: 1 });
   });
 
-  it("evicts the least recently used transcript beyond the cap", () => {
-    const ids: string[] = [];
-    for (let i = 0; i <= CLAUDE_CLI_TRANSCRIPT_CACHE_MAX_FILES; i += 1) {
-      const sid = `9999${String(i).padStart(4, "0")}-0000-4000-8000-000000000000`;
-      ids.push(sid);
-      writeTranscript(sid, [userLine(`u${i}`, `hi ${i}`)]);
+  it("evicts the least recently used re-read transcript beyond the cap", () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const ids: string[] = [];
+      for (let i = 0; i <= CLAUDE_CLI_TRANSCRIPT_CACHE_MAX_FILES; i += 1) {
+        const sid = `9999${String(i).padStart(4, "0")}-0000-4000-8000-000000000000`;
+        ids.push(sid);
+        writeTranscript(sid, [userLine(`u${i}`, `hi ${i}`)]);
+      }
+      const first = ids.slice(0, CLAUDE_CLI_TRANSCRIPT_CACHE_MAX_FILES);
+      for (const sid of first) {
+        readClaudeCliSessionMessages({ cliSessionId: sid, homeDir });
+      }
+      // Each is served again a second later, so each counts as re-read, in this order.
+      vi.setSystemTime(Date.now() + 1000);
+      for (const sid of first) {
+        readClaudeCliSessionMessages({ cliSessionId: sid, homeDir });
+        vi.setSystemTime(Date.now() + 1);
+      }
+      readClaudeCliSessionMessages({ cliSessionId: ids.at(-1)!, homeDir });
+      expect(cache.size()).toBe(CLAUDE_CLI_TRANSCRIPT_CACHE_MAX_FILES);
+      // The first one read is the one evicted: reading it again is a full read, not a hit.
+      const before = cache.stats().fullReads;
+      readClaudeCliSessionMessages({ cliSessionId: ids[0], homeDir });
+      expect(cache.stats().fullReads).toBe(before + 1);
+    } finally {
+      vi.useRealTimers();
     }
-    for (const sid of ids) {
-      readClaudeCliSessionMessages({ cliSessionId: sid, homeDir });
+  });
+
+  it("a newcomer read once displaces the previous newcomer, not a re-read transcript", () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const ids: string[] = [];
+      for (let i = 0; i < CLAUDE_CLI_TRANSCRIPT_CACHE_MAX_FILES + 2; i += 1) {
+        const sid = `7777${String(i).padStart(4, "0")}-0000-4000-8000-000000000000`;
+        ids.push(sid);
+        writeTranscript(sid, [userLine(`u${i}`, `hi ${i}`)]);
+      }
+      const held = ids.slice(0, CLAUDE_CLI_TRANSCRIPT_CACHE_MAX_FILES - 1);
+      for (const sid of held) {
+        readClaudeCliSessionMessages({ cliSessionId: sid, homeDir });
+      }
+      vi.setSystemTime(Date.now() + 1000);
+      for (const sid of held) {
+        readClaudeCliSessionMessages({ cliSessionId: sid, homeDir });
+      }
+      // Two newcomers for one free slot: the second displaces the first.
+      readClaudeCliSessionMessages({ cliSessionId: ids.at(-2)!, homeDir });
+      readClaudeCliSessionMessages({ cliSessionId: ids.at(-1)!, homeDir });
+      const before = cache.stats().fullReads;
+      for (const sid of held) {
+        readClaudeCliSessionMessages({ cliSessionId: sid, homeDir });
+      }
+      expect(cache.stats().fullReads).toBe(before);
+      readClaudeCliSessionMessages({ cliSessionId: ids.at(-2)!, homeDir });
+      expect(cache.stats().fullReads).toBe(before + 1);
+    } finally {
+      vi.useRealTimers();
     }
-    expect(cache.size()).toBe(CLAUDE_CLI_TRANSCRIPT_CACHE_MAX_FILES);
-    // The first one read is the one evicted: reading it again is a full read, not a hit.
-    const before = cache.stats().fullReads;
-    readClaudeCliSessionMessages({ cliSessionId: ids[0], homeDir });
-    expect(cache.stats().fullReads).toBe(before + 1);
   });
 
   it("a missing transcript still yields [] and caches nothing", () => {

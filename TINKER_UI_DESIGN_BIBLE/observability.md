@@ -479,9 +479,25 @@ instrument; never substitute it for one.
 ## 8. The ratchet
 
 `BLIND_CAP` in `scripts/bible/capability-coverage.mjs` is the measured structural status quo —
-**160 on 2026-10-27** — and the build stops when that measurement rises. The stop is intentionally
+**167 on 2026-12-02** — and the build stops when that measurement rises. The stop is intentionally
 cheap and binary; the diagnosis is neither. It asks whether a capability arrived with nothing
 watching it, or whether the scorer lost context about a signal that already exists.
+
+**2026-12-02: 164 → 167.** Found by the publish cut; the published base is red as well. Diffing the `--blind`
+ids of `bccd23656df` (where 164 was set) and develop, against the same config, names two rows:
+`tool:firecrawl_scrape` and `tool:firecrawl_search`. Neither tool is new. `88d24be0d5f` gave their registration
+a name, so R9 reads them for the first time; they were as unwatched before, because the only per-tool log line
+comes from one plugin's hook. The third is config, not code: `cron:b3bd4481` (amygdala-overseer) last ran on
+2026-11-30 and is now disabled. No forgotten signal; the tools wait for a per-tool signal at the core tool seam.
+
+**2026-11-23: 160 → 164.** The gate went red at 166. Diffing the `--blind` ids of `bbdfc1537ba` (where 160
+was set) and develop, against the same config, names seven changes. Two were a misread: `unroutable-models.generated`
+and `cn-provider-prices.generated` are data tables a nightly script rewrites, with no function in them; `isGeneratedFile`
+now excludes `*.generated.ts` and `scripts/bible/capability-coverage.test.mjs` pins it (the second row was inside
+the 160, so the exclusion takes one off the old base). Four are new `tinker-ui` modules, BLIND by R16:
+`ui.nav.token-burner`, `ui.panel.token-burner-tab`, `ui.panel.token-users` and `ui.panel.unroutable-models`.
+One is config, not code: `cron:71868ff8` (Enhancement alignment review) ran until 2026-11-05 and is now disabled.
+No forgotten signal; the UI rows still wait for a UI liveness signal.
 
 **2026-10-27: 157 → 160.** Found by the publish cut, where the gate went red against the published base.
 Three new rows, no forgotten signal: two `tinker-ui` modules BLIND by R16, the `aa-unrouted-models` panel and

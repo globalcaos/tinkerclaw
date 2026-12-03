@@ -196,6 +196,67 @@ describe("resolvePluginCapabilityProviders", () => {
     mocks.withBundledPluginVitestCompat.mockImplementation(({ config }) => config);
   });
 
+  it("the three media-generation keys share one plugin set, so one registry load serves them", () => {
+    mocks.loadPluginManifestRegistry.mockReturnValue({
+      plugins: [
+        { id: "fal", origin: "bundled", contracts: { videoGenerationProviders: ["fal"] } },
+        {
+          id: "google",
+          origin: "bundled",
+          contracts: {
+            imageGenerationProviders: ["google"],
+            videoGenerationProviders: ["google"],
+            musicGenerationProviders: ["google"],
+          },
+        },
+        { id: "openai", origin: "bundled", contracts: { imageGenerationProviders: ["openai"] } },
+        {
+          id: "deepgram",
+          origin: "bundled",
+          contracts: { mediaUnderstandingProviders: ["deepgram"] },
+        },
+      ] as never,
+      diagnostics: [],
+    });
+    // The registry those three plugins make: each registers only the keys its manifest declares.
+    const loaded = createEmptyPluginRegistry();
+    const add = (
+      key: "imageGenerationProviders" | "videoGenerationProviders" | "musicGenerationProviders",
+      id: string,
+    ) =>
+      loaded[key].push({ pluginId: id, pluginName: id, source: "test", provider: { id } } as never);
+    add("imageGenerationProviders", "google");
+    add("imageGenerationProviders", "openai");
+    add("videoGenerationProviders", "fal");
+    add("videoGenerationProviders", "google");
+    add("musicGenerationProviders", "google");
+    mocks.resolveRuntimePluginRegistry.mockImplementation((params) =>
+      params ? loaded : undefined,
+    );
+    const cfg = { plugins: {} } as OpenClawConfig;
+
+    const image = resolvePluginCapabilityProviders({ key: "imageGenerationProviders", cfg });
+    const video = resolvePluginCapabilityProviders({ key: "videoGenerationProviders", cfg });
+    const music = resolvePluginCapabilityProviders({ key: "musicGenerationProviders", cfg });
+
+    expectResolvedCapabilityProviderIds(image, ["google", "openai"]);
+    expectResolvedCapabilityProviderIds(video, ["fal", "google"]);
+    expectResolvedCapabilityProviderIds(music, ["google"]);
+    const loads = mocks.resolveRuntimePluginRegistry.mock.calls
+      .map(([params]) => params)
+      .filter((params) => params !== undefined);
+    expect(loads).toHaveLength(3);
+    expect(loads[1]).toEqual(loads[0]);
+    expect(loads[2]).toEqual(loads[0]);
+    expect(
+      mocks.withBundledPluginEnablementCompat.mock.calls.map(([arg]) => arg.pluginIds),
+    ).toEqual([
+      ["fal", "google", "openai"],
+      ["fal", "google", "openai"],
+      ["fal", "google", "openai"],
+    ]);
+  });
+
   it("uses the active registry when capability providers are already loaded", () => {
     const active = createEmptyPluginRegistry();
     active.speechProviders.push({

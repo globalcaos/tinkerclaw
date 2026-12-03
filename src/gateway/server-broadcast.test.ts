@@ -78,6 +78,46 @@ describe("gateway broadcaster", () => {
     expect(readSocket.send).toHaveBeenCalledTimes(0);
   });
 
+  // 2026-11-29 (phone battery): a node acts on commands and shows nothing. The phone's node socket still got the
+  // status frames meant for pages (`health` alone: 4.3 kB every few seconds), so a phone held awake for one command
+  // received about 0.7 kB a second it never read.
+  it("does not send a node the status frames meant for pages; its clock, shutdown and wake-word updates still arrive", () => {
+    const nodeSocket = makeRecordingSocket();
+    const pageSocket = makeRecordingSocket();
+    const clients = new Set<GatewayWsClient>([
+      {
+        socket: nodeSocket as unknown as GatewayWsClient["socket"],
+        connect: { role: "node", scopes: [] } as unknown as GatewayWsClient["connect"],
+        connId: "c-node",
+        usesSharedGatewayAuth: false,
+      },
+      makeReadClient("c-page", pageSocket),
+    ]);
+    const { broadcast } = createGatewayBroadcaster({ clients });
+
+    const events = [
+      "health",
+      "presence",
+      "heartbeat",
+      "tick",
+      "shutdown",
+      "update.available",
+      "voicewake.changed",
+    ];
+    const counts = events.map((event) => broadcast(event, {}));
+
+    expect(pageSocket.frames.map((f) => f.event)).toEqual(events);
+    expect(nodeSocket.frames.map((f) => f.event)).toEqual([
+      "tick",
+      "shutdown",
+      "update.available",
+      "voicewake.changed",
+    ]);
+    // A frame held back is counted, and the node's own sequence has no hole.
+    expect(counts.slice(0, 3).map((c) => c?.scopeSkipped)).toEqual([1, 1, 1]);
+    expect(nodeSocket.frames.map((f) => f.seq)).toEqual([1, 2, 3, 4]);
+  });
+
   // 2026-10-22: every amygdala2.* event fell through the scope gate, so an open page never drew a refusal's Rewind live.
   it("sends Amygdala's live events to an admin page, not to a read-only client; unknown events still go nowhere", () => {
     const admin = makeRecordingSocket();

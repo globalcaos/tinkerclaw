@@ -60,14 +60,25 @@ function isInsideAllowedRoots(resolvedPath: string): boolean {
  *
  * The kit endpoints used to take an ABSOLUTE path as given and test it with
  * `startsWith(root + sep)`. `<root>/../../.ssh/authorized_keys` starts with the root
- * string and escapes it — a read and a write primitive over HTTP, and these routes
- * answer without a token when `dangerouslyDisableDeviceAuth` is set.
+ * string and escapes it — a read and a write primitive over HTTP. (Until 2026-12-02 these
+ * routes also answered without a token when `dangerouslyDisableDeviceAuth` was set.)
  *
  * Both legs are needed: `path.resolve` collapses `..`, and realpath on the nearest
  * EXISTING ancestor (the file itself may not exist yet on a write) stops a symlink
  * inside a root from pointing out of it. Roots are realpath'd too, so the comparison
  * happens in one namespace.
  */
+/**
+ * The house token as text. `gateway.auth.token` may be a SecretRef object (what
+ * `onboard --gateway-token-ref-env` writes); comparing that object crashed every /tinker
+ * request with ERR_INVALID_ARG_TYPE (2026-11-26, hosted agents on Oyster). Only a string
+ * counts; otherwise the env var the gateway itself resolves the ref from.
+ */
+export function resolveHouseToken(configToken: unknown, envToken: string | undefined): string {
+  if (typeof configToken === "string" && configToken) return configToken;
+  return envToken ?? "";
+}
+
 export function resolveInsideRoots(rawPath: string, roots: string[]): string | null {
   const raw = rawPath.trim();
   if (!raw || raw.includes("\0")) {
@@ -341,8 +352,10 @@ const plugin = {
 
   register(api: OpenClawPluginApi) {
     // Read gateway auth token from config (same one used by control-ui and WebSocket)
-    const authToken =
-      (api.config as any).gateway?.auth?.token ?? process.env.OPENCLAW_GATEWAY_TOKEN ?? "";
+    const authToken = resolveHouseToken(
+      (api.config as any).gateway?.auth?.token,
+      process.env.OPENCLAW_GATEWAY_TOKEN,
+    );
 
     // If dangerouslyDisableDeviceAuth is enabled, serve Tinker without gateway auth
     // (same security posture as the Control UI — safe for loopback-only setups)
@@ -486,13 +499,20 @@ const plugin = {
           return true;
         }
 
+        // FORK 2026-12-02: one gate for every /tinker/api/* address, the ones below and any added
+        // later. With dangerouslyDisableDeviceAuth the gateway asks for nothing on this prefix, and
+        // six of these addresses did not ask either: recorded prompts, the mute switch and the file
+        // readers and writer answered anyone who reached the port. The page presents the login
+        // cookie or the token; tinker-prod-ui, the hive door and Vite add the token to what they
+        // forward. No address here sends a CORS header: the page is same-origin with all of them.
+        if (pathname.startsWith(`${PREFIX}/api/`) && !hasHouseToken(req)) {
+          res.statusCode = 401;
+          res.setHeader("Content-Type", "application/json");
+          res.end(JSON.stringify({ error: "unauthorized" }));
+          return true;
+        }
+
         if (pathname === `${PREFIX}/api/seat` && req.method === "GET") {
-          if (!hasHouseToken(req)) {
-            res.statusCode = 401;
-            res.setHeader("Content-Type", "application/json");
-            res.end(JSON.stringify({ error: "unauthorized" }));
-            return true;
-          }
           const seatId =
             readSeatHeader(req) ??
             sanitizeSeatId(
@@ -516,12 +536,6 @@ const plugin = {
         }
 
         if (pathname === `${PREFIX}/api/ui-state`) {
-          if (!hasHouseToken(req)) {
-            res.statusCode = 401;
-            res.setHeader("Content-Type", "application/json");
-            res.end(JSON.stringify({ error: "unauthorized" }));
-            return true;
-          }
           const seatId = readSeatHeader(req);
           // FORK 2026-09-10 — a seat-less request lands on the OWNER DESK (the single-operator
           // file) unless TINKER_REQUIRE_SEAT=1 (hive mode). Same rule as scripts/tinker-prod-ui.mjs
@@ -581,17 +595,7 @@ const plugin = {
           ".openclaw/data/jarvis-muted.json",
         );
         if (pathname === `${PREFIX}/api/jarvis-mute`) {
-          const jsonHeaders = {
-            "Content-Type": "application/json",
-            "Access-Control-Allow-Origin": "*",
-            "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-            "Access-Control-Allow-Headers": "Content-Type",
-          };
-          if (req.method === "OPTIONS") {
-            res.writeHead(204, jsonHeaders);
-            res.end();
-            return true;
-          }
+          const jsonHeaders = { "Content-Type": "application/json" };
           if (req.method === "GET") {
             let muted = false;
             try {
@@ -622,13 +626,8 @@ const plugin = {
         // --- Jarvis voice for a remote page (FORK 2026-10-15) ---
         // When the gateway runs on another machine (the Pi), its speaker is not where the architect is.
         // `jarvis` drops every spoken line into ~/.openclaw/data/jarvis-voice/<epoch-ms>.wav;
-        // a page opened from elsewhere polls `latest` and plays new lines. House token only.
+        // a page opened from elsewhere polls `latest` and plays new lines.
         if (pathname.startsWith(`${PREFIX}/api/jarvis-voice/`)) {
-          if (!hasHouseToken(req)) {
-            res.statusCode = 401;
-            res.end("unauthorized");
-            return true;
-          }
           const voiceDir = path.join(
             process.env.HOME ?? "/home/user",
             ".openclaw/data/jarvis-voice",
@@ -670,6 +669,76 @@ const plugin = {
             }
             res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
             res.end(JSON.stringify({ ok: true }));
+            return true;
+          }
+          // FORK 2026-11-21 (speak only on the focused tab that had the answer): the page holds
+          // each line until its chat tab is on screen. `recent` = the newest lines with their chat;
+          // `heard` = a page spoke one, so the other devices drop it. lines.jsonl is written by `jarvis`.
+          const heardFile = path.join(voiceDir, "heard.txt");
+          if (sub === "heard" && req.method === "POST") {
+            const chunks: Buffer[] = [];
+            for await (const chunk of req) {
+              chunks.push(chunk as Buffer);
+            }
+            let ids: unknown = [];
+            try {
+              ids = JSON.parse(Buffer.concat(chunks).toString()).ids;
+            } catch {
+              ids = [];
+            }
+            const ok = (Array.isArray(ids) ? ids : []).filter(
+              (id): id is string => typeof id === "string" && /^\d+\.wav$/.test(id),
+            );
+            let kept: string[] = [];
+            try {
+              kept = fs.readFileSync(heardFile, "utf8").split("\n").filter(Boolean);
+            } catch {
+              kept = [];
+            }
+            // 2026-12-01: the mark is a claim. `already` = ids another device marked first, so two
+            // devices that both speak while he is away never say the same line.
+            const before = new Set(kept);
+            const already = ok.filter((id) => before.has(id));
+            fs.writeFileSync(
+              heardFile,
+              [...kept, ...ok.filter((id) => !before.has(id))].slice(-100).join("\n") + "\n",
+            );
+            res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+            res.end(JSON.stringify({ ok: true, already }));
+            return true;
+          }
+          if (sub === "recent") {
+            let heard = new Set<string>();
+            try {
+              heard = new Set(fs.readFileSync(heardFile, "utf8").split("\n").filter(Boolean));
+            } catch {
+              heard = new Set();
+            }
+            const lines: { id: string; session: string; text: string; heard: boolean }[] = [];
+            try {
+              for (const raw of fs
+                .readFileSync(path.join(voiceDir, "lines.jsonl"), "utf8")
+                .split("\n")) {
+                if (!raw.trim()) continue;
+                try {
+                  const l = JSON.parse(raw) as { id?: unknown; session?: unknown; text?: unknown };
+                  if (typeof l.id !== "string" || !/^\d+\.wav$/.test(l.id)) continue;
+                  if (!fs.existsSync(path.join(voiceDir, l.id))) continue;
+                  lines.push({
+                    id: l.id,
+                    session: typeof l.session === "string" ? l.session : "",
+                    text: typeof l.text === "string" ? l.text : "",
+                    heard: heard.has(l.id),
+                  });
+                } catch {
+                  // a torn line from a write in progress
+                }
+              }
+            } catch {
+              // no line spoken yet
+            }
+            res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+            res.end(JSON.stringify({ lines }));
             return true;
           }
           if (sub === "latest") {
@@ -716,22 +785,8 @@ const plugin = {
 
         // --- Context Anatomy API (proxied through /tinker/api/context-anatomy/) ---
         if (pathname.startsWith(`${PREFIX}/api/context-anatomy/`)) {
-          // Handle CORS preflight
-          if (req.method === "OPTIONS") {
-            res.writeHead(204, {
-              "Access-Control-Allow-Origin": "*",
-              "Access-Control-Allow-Methods": "GET, OPTIONS",
-              "Access-Control-Allow-Headers": "Content-Type, Authorization",
-              "Access-Control-Max-Age": "86400",
-            });
-            res.end();
-            return true;
-          }
           const anatomyDb = getAnatomyDb();
-          const jsonHeaders = {
-            "Content-Type": "application/json",
-            "Access-Control-Allow-Origin": "*",
-          };
+          const jsonHeaders = { "Content-Type": "application/json" };
           if (!anatomyDb) {
             res.writeHead(200, jsonHeaders);
             res.end(JSON.stringify({ count: 0, events: [] }));

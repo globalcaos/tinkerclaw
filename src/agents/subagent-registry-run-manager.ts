@@ -87,6 +87,8 @@ export type RegisterSubagentRunParams = {
   requesterSessionKey: string;
   requesterOrigin?: DeliveryContext;
   requesterDisplayKey: string;
+  /** FORK 2026-11-25 — see SubagentRunRecord.chatSessionKey. */
+  chatSessionKey?: string;
   task: string;
   cleanup: "delete" | "keep";
   label?: string;
@@ -396,6 +398,7 @@ export function createSubagentRunManager(params: {
       requesterSessionKey,
       requesterOrigin,
       requesterDisplayKey: registerParams.requesterDisplayKey,
+      chatSessionKey: registerParams.chatSessionKey?.trim() || undefined,
       task: registerParams.task,
       cleanup: registerParams.cleanup,
       expectsCompletionMessage: registerParams.expectsCompletionMessage,

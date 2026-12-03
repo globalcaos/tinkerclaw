@@ -164,6 +164,19 @@ describe("plainAsk", () => {
     expect(plainAsk(step("other", [], "true"), hard("SECRET_UNREQUESTED"))).toBe(
       "Allow using a stored password?",
     );
+    // 2026-11-20: the secret stores name the file they would show
+    expect(
+      plainAsk(step("other", [], "cat ~/.config/gh/hosts.yml"), hard("SECRET_STORE_PRINTED")),
+    ).toBe("Allow showing gh/hosts.yml in the chat?");
+    expect(
+      plainAsk(
+        step("other", [], `python3 -c "print(open('/w/demo/api.token').read())"`),
+        hard("SECRET_READ_BY_PROGRAM"),
+      ),
+    ).toBe("Allow a one-off program to read api.token?");
+    expect(plainAsk(step("other", [], "gh auth token"), hard("CLI_TOKEN_PRINTED"))).toBe(
+      "Allow showing a login token in the chat?",
+    );
     expect(
       plainAsk(
         step("delete", [file("/home/x/a.log")], "rm /home/x/a.log"),

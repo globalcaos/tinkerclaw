@@ -5,7 +5,9 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   narrationBefore,
   readTranscriptTail,
+  conversationBefore,
   recentExchange,
+  refusedCallIds,
   runRecordOf,
   stepsAfter,
   turnSince,
@@ -470,6 +472,62 @@ describe("stepsAfter", () => {
   });
 });
 
+describe("refusedCallIds: a refused call however far back it sits (2026-11-22)", () => {
+  const failure = (id: string, content: string): string =>
+    JSON.stringify({
+      type: "user",
+      message: {
+        role: "user",
+        content: [{ type: "tool_result", tool_use_id: id, content, is_error: true }],
+      },
+    });
+  const bigResult = (id: string, bytes: number): string =>
+    JSON.stringify({
+      type: "user",
+      message: {
+        role: "user",
+        content: [{ type: "tool_result", tool_use_id: id, content: "x".repeat(bytes) }],
+      },
+    });
+  it("finds a refusal that sits before the last 256 KB, where stepsAfter cannot see it", () => {
+    const p = join(tmp(), "t.jsonl");
+    writeFileSync(
+      p,
+      [
+        prompt("go"),
+        toolUse("a", "Bash", { command: "bash ~/src/notes/tools/sync.sh" }),
+        failure("a", "PreToolUse:Bash hook error: AMYGDALA hard rule (AEGIS) [X]: Blocked."),
+        toolUse("b", "Read", { file_path: "/tmp/jarvis/sheet.png" }),
+        bigResult("b", 300_000),
+        toolUse("c", "Bash", { command: "ls /tmp/jarvis" }),
+        result("c"),
+      ].join("\n") + "\n",
+    );
+    expect(stepsAfter(p, 0, { max: 30 })).toEqual([{ ran: "Bash ls /tmp/jarvis", failed: false }]);
+    expect(refusedCallIds(p, ["a", "b", "c"])).toEqual(new Set(["a"]));
+  });
+  it("leaves out a call that ran and failed, and a refused call it was not asked about", () => {
+    const p = join(tmp(), "t.jsonl");
+    writeFileSync(
+      p,
+      [
+        prompt("go"),
+        toolUse("a", "Bash", { command: "grep -c 'hook error' gateway.log" }),
+        failure("a", "Exit code 1\nPreToolUse:Bash hook error: a line of the log it read"),
+        toolUse("b", "Bash", { command: "systemctl --user restart zen-mail.service" }),
+        failure("b", "PreToolUse:Bash hook error: Fractal guard: this call restarts a service."),
+      ].join("\n") + "\n",
+    );
+    expect(refusedCallIds(p, ["a"])).toEqual(new Set());
+    expect(refusedCallIds(p, ["a", "b"])).toEqual(new Set(["b"]));
+  });
+  it("answers an empty set for no ids and for a missing file", () => {
+    const p = join(tmp(), "none.jsonl");
+    expect(refusedCallIds(p, ["a"])).toEqual(new Set());
+    expect(refusedCallIds(p, [])).toEqual(new Set());
+  });
+});
+
 describe("recentExchange and turnSince (2026-11-13, ambiguity screen)", () => {
   const sayAt = (t: string, ts: string): string =>
     JSON.stringify({
@@ -553,5 +611,72 @@ describe("recentExchange and turnSince (2026-11-13, ambiguity screen)", () => {
     const t = turnSince(p, Date.parse("2026-11-13T10:04:00.000Z"));
     expect(t.said).toBe("- reading: A\n- pick: A");
     expect(t.ran).toEqual(["Read /m/people/sam.md"]);
+  });
+});
+
+describe("conversationBefore (2026-11-20, the conversation in three forms from one read)", () => {
+  const row = (o: Record<string, unknown>): string => JSON.stringify(o);
+  const ask = (text: string, timestamp: string): string =>
+    row({ type: "user", timestamp, message: { role: "user", content: text } });
+  const reply = (text: string, timestamp: string): string =>
+    row({
+      type: "assistant",
+      timestamp,
+      message: { role: "assistant", content: [{ type: "text", text }] },
+    });
+
+  it("gives the judge's four turns, a longer view for the profile, and when the last of it was said", () => {
+    const p = join(tmp(), "c.jsonl");
+    const long = `The dashboard shows one line per region. ${"More detail. ".repeat(80)}Say do it and I publish.`;
+    const lines: string[] = [];
+    for (let i = 1; i <= 6; i++) {
+      lines.push(ask(`request ${i}`, `2026-11-18T09:0${i}:00.000Z`));
+      lines.push(reply(i === 6 ? long : `answer ${i}`, `2026-11-18T09:0${i}:30.000Z`));
+    }
+    lines.push(ask("ok do it", "2026-11-20T07:10:00.000Z"));
+    writeFileSync(p, lines.join("\n"));
+    const c = conversationBefore(p, { skipLastAsk: "ok do it" });
+    // The judge's form is recentExchange's: four turns, each reply cut at 700 characters.
+    expect(c.text).toBe(recentExchange(p, { skipLastAsk: "ok do it" }));
+    expect(c.text.startsWith("owner: request 3")).toBe(true);
+    expect(c.text).not.toContain("Say do it and I publish.");
+    // The longer view keeps every turn in the read and the whole of a long reply.
+    expect(c.wide.startsWith("owner: request 1")).toBe(true);
+    expect(c.wide).toContain("Say do it and I publish.");
+    expect(c.lastAt).toBe(Date.parse("2026-11-18T09:06:30.000Z"));
+  });
+
+  it("a message that arrived while a turn ran is part of the conversation", () => {
+    const p = join(tmp(), "q.jsonl");
+    writeFileSync(
+      p,
+      [
+        ask("add a sales chart to the dashboard", "2026-11-20T07:00:00.000Z"),
+        reply("Working on it.", "2026-11-20T07:00:05.000Z"),
+        row({
+          type: "attachment",
+          timestamp: "2026-11-20T07:02:00.000Z",
+          attachment: {
+            type: "queued_command",
+            commandMode: "prompt",
+            prompt: "and add the east region too",
+          },
+        }),
+        reply("East is on the chart.", "2026-11-20T07:03:00.000Z"),
+        // A job's wake-up arrives the same way and is not a prompt of the owner's.
+        row({
+          type: "attachment",
+          attachment: { type: "queued_command", commandMode: "task-notification", prompt: "x" },
+        }),
+      ].join("\n"),
+    );
+    expect(recentExchange(p)).toBe(
+      "owner: add a sales chart to the dashboard\nagent: Working on it.\nowner: and add the east region too\nagent: East is on the chart.",
+    );
+    expect(conversationBefore(p).lastAt).toBe(Date.parse("2026-11-20T07:03:00.000Z"));
+  });
+
+  it("is empty, with no time, when there is nothing to read", () => {
+    expect(conversationBefore(join(tmp(), "missing.jsonl"))).toEqual({ text: "", wide: "" });
   });
 });

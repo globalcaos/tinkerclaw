@@ -1,10 +1,15 @@
 import fs from "node:fs";
 import path from "node:path";
-import { sanitizeDiagnosticPayload } from "../agents/payload-redaction.js";
+import {
+  finishDetectorPass,
+  sanitizeDiagnosticPayload,
+  sanitizeDiagnosticPayloadWithoutDetector,
+} from "../agents/payload-redaction.js";
 import { getQueuedFileWriter, type QueuedFileWriter } from "../agents/queued-file-writer.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { parseBooleanValue } from "../utils/boolean.js";
 import { safeJsonStringify } from "../utils/safe-json.js";
+import { drainDeferredJobs, enqueueDeferred } from "./deferred-queue.js";
 import {
   TRAJECTORY_RUNTIME_EVENT_MAX_BYTES,
   TRAJECTORY_RUNTIME_FILE_MAX_BYTES,
@@ -184,6 +189,9 @@ export function createTrajectoryRuntimeRecorder(
     enabled: true,
     filePath,
     recordEvent: (type, data) => {
+      // The caller pays only for the structural part (a fresh copy without credential fields, image data and
+      // Authorization/JWT/cookie values). The detector pass, the serialisation and the write run on a later tick,
+      // in order (deferred-queue.ts). Nothing is written before the detector pass has run over the event.
       const event: TrajectoryEvent = {
         traceSchema: "openclaw-trajectory",
         schemaVersion: 1,
@@ -200,19 +208,32 @@ export function createTrajectoryRuntimeRecorder(
         provider: params.provider,
         modelId: params.modelId,
         modelApi: params.modelApi,
-        data: data ? (sanitizeDiagnosticPayload(data) as Record<string, unknown>) : undefined,
+        data: data
+          ? (sanitizeDiagnosticPayloadWithoutDetector(data) as Record<string, unknown>)
+          : undefined,
       };
-      const line = safeJsonStringify(event);
-      if (!line) {
-        return;
-      }
-      const boundedLine = truncateOversizedTrajectoryEvent(event, line);
-      if (!boundedLine) {
-        return;
-      }
-      writer.write(`${boundedLine}\n`);
+      enqueueDeferred(() => {
+        if (event.data) {
+          try {
+            event.data = finishDetectorPass(event.data) as Record<string, unknown>;
+          } catch (err) {
+            console.error("trajectory: the secret-detector pass failed on an event", err);
+            event.data = { redacted: "<redacted:detector-failed>" };
+          }
+        }
+        const line = safeJsonStringify(event);
+        if (!line) {
+          return;
+        }
+        const boundedLine = truncateOversizedTrajectoryEvent(event, line);
+        if (!boundedLine) {
+          return;
+        }
+        writer.write(`${boundedLine}\n`);
+      });
     },
     flush: async () => {
+      drainDeferredJobs();
       await writer.flush();
       if (!params.writer) {
         writers.delete(filePath);

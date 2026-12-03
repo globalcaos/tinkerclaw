@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The side-key recorder on the Flip's cover screen (JarvisSideRecCoverWidget in JarvisSideRecUi.kt). -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@drawable/cover_reader_bg"
+    android:gravity="center"
+    android:orientation="vertical"
+    android:padding="18dp">
+
+    <TextView
+        android:id="@+id/side_rec_state"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="Not recording"
+        android:textColor="#FFB8A58C"
+        android:textSize="20sp"
+        android:textStyle="bold" />
+
+    <TextView
+        android:id="@+id/side_rec_time"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="6dp"
+        android:gravity="center"
+        android:text="Hold the side key to record"
+        android:textColor="#FFF6EFE2"
+        android:textSize="44sp" />
+
+    <LinearLayout
+        android:id="@+id/side_rec_buttons"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="16dp"
+        android:orientation="horizontal"
+        android:visibility="gone">
+
+        <ImageButton
+            android:id="@+id/side_rec_pause"
+            android:layout_width="72dp"
+            android:layout_height="72dp"
+            android:layout_marginEnd="24dp"
+            android:background="@drawable/cover_reader_btn"
+            android:contentDescription="Pause or resume"
+            android:src="@drawable/ic_reader_pause" />
+
+        <ImageButton
+            android:id="@+id/side_rec_stop"
+            android:layout_width="72dp"
+            android:layout_height="72dp"
+            android:background="@drawable/cover_reader_btn_main"
+            android:contentDescription="Stop"
+            android:src="@drawable/ic_side_rec_stop" />
+    </LinearLayout>
+</LinearLayout>

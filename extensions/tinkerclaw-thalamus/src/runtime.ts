@@ -200,6 +200,8 @@ const CATALOG_TICK_MS = 10 * 60_000;
 const CATALOG_FIRST_TICK_MS = 5 * 60_000;
 
 const CARD_REFRESH_MS = 10 * 60 * 1000;
+/** FORK 2026-11-28: how old the table totals in `status()` may be (see `ThalamusStore.countsCached`). */
+export const STATUS_COUNTS_MAX_AGE_MS = 5 * 60_000;
 
 /** A plan decision as a preview returns it: ids, routes and times, no task text. */
 export function planSummary(dec: PlanDecision) {
@@ -1305,7 +1307,7 @@ export function createRuntime(deps: RuntimeDeps) {
           sendRealSituations: cfg.jev.sendRealSituations,
           hasKey: jevHasKey(),
         },
-        ...(store ? { counts: store.counts() } : {}),
+        ...(store ? { counts: store.countsCached(STATUS_COUNTS_MAX_AGE_MS) } : {}),
         ...(running ? { shadow: shadowStats() } : {}),
         cache: { runs: feedRuns() },
         cards: cardMap.size,

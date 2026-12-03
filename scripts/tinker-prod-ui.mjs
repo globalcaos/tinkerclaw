@@ -17,7 +17,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
 import { checkoutDrift } from "./lib/checkout-drift.mjs";
-import { createTrailReader, jobTrailBody } from "./lib/longjob-trail.mjs";
+import { createTrailReader, jobTrailBody, shownInChat } from "./lib/longjob-trail.mjs";
 
 const PORT = Number(process.env.TINKER_PROD_PORT || 18793);
 const GW_HOST = process.env.TINKER_GATEWAY_HOST || "127.0.0.1";
@@ -58,7 +58,7 @@ const rebuildJobs = {
 function readGatewayToken() {
   try {
     const cfg = JSON.parse(fs.readFileSync(path.join(HOME, ".openclaw", "openclaw.json"), "utf8"));
-    return cfg?.gateway?.auth?.token ?? process.env.OPENCLAW_GATEWAY_TOKEN ?? "";
+    return resolveConfigRef(cfg?.gateway?.auth?.token) ?? process.env.OPENCLAW_GATEWAY_TOKEN ?? "";
   } catch {
     return process.env.OPENCLAW_GATEWAY_TOKEN ?? "";
   }
@@ -232,6 +232,40 @@ function logTabChange(req, before, sent, written) {
   );
 }
 
+// FORK 2026-11-29: chain-loss tracing. The master/slave chains are the ui-state choice
+// "loop:chains" (tinker-ui/src/tab-chains.ts), and a POST carries the page's WHOLE snapshot (last
+// writer wins, ui-state.ts header point 4). A page that holds an older list therefore drops a
+// chain another page drew, with any click. Two builds lost their chain between two turns
+// (2026-11-27, 2026-11-28) and nothing said which page had written the shorter list. One journal
+// line per POST that removes or adds a chain: the pairs, the bundle, and the device the phone door
+// named (none: a page on this machine). Tracing only: the list is written exactly as sent.
+// Read with: journalctl --user -u tinker-prod-ui | grep 'ui-state] chains'
+const LOOP_CHAINS_CHOICE = "loop:chains";
+function chainPairs(raw) {
+  try {
+    const list = JSON.parse(typeof raw === "string" && raw ? raw : "[]");
+    if (!Array.isArray(list)) return [];
+    return list
+      .filter((c) => c && typeof c.master === "string" && typeof c.slave === "string")
+      .map((c) => `${c.master}→${c.slave}`);
+  } catch {
+    return [];
+  }
+}
+function logChainChange(req, beforeRaw, afterRaw) {
+  const had = chainPairs(beforeRaw);
+  const now = chainPairs(afterRaw);
+  const removed = had.filter((pair) => !now.includes(pair));
+  const added = now.filter((pair) => !had.includes(pair));
+  if (removed.length === 0 && added.length === 0) return;
+  console.log(
+    `[ui-state] chains ${had.length}→${now.length} build=${req.headers["x-tinker-build"] ?? "?"}` +
+      ` device=${req.headers["x-jarvis-device"] ?? "local"} ` +
+      (removed.length ? `-[${removed.join(", ")}]` : "") +
+      (added.length ? ` +[${added.join(", ")}]` : ""),
+  );
+}
+
 function sanitize(src) {
   const tabs = pickTabs(src.tabs);
   return {
@@ -383,6 +417,11 @@ async function handleUiState(req, res) {
     if (snapshot.tabs !== undefined) snapshot.tabs = withoutClosedTabs(snapshot.tabs, closedTabs);
   }
   logTabChange(req, current.state.tabs, sentTabs, snapshot.tabs);
+  logChainChange(
+    req,
+    current.state.choices?.[LOOP_CHAINS_CHOICE],
+    snapshot.choices[LOOP_CHAINS_CHOICE],
+  );
   // FORK 2026-11-14 — seen stamps are merged, never replaced (TAB_SEEN_CHOICE above).
   const seenBefore = parseSeenMap(current.state.choices[TAB_SEEN_CHOICE]);
   const seenAfter = mergeSeenMaps(seenBefore, parseSeenMap(snapshot.choices[TAB_SEEN_CHOICE]));
@@ -543,6 +582,46 @@ const GANTT_EMPTY_PAGE = (msg, refreshSeconds = 0) =>
   `<!doctype html><meta charset="utf-8">${refreshSeconds ? `<meta http-equiv="refresh" content="${refreshSeconds}">` : ""}<body style="margin:0;padding:24px;background:#1a140e;color:#b8a888;font:13px ui-sans-serif,system-ui,sans-serif">${msg}</body>`;
 const ganttEscape = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 const ganttMissingMsg = (board) => `The plan file is missing: ${board.plan}`;
+
+// FORK 2026-12-01: an agent asks for a master-slave chain. Only the page draws a chain (the
+// ui-state file is last-writer-wins from the page, so a file write by an agent would be erased by the
+// next click), so `slave-chat.py create|release` files a request in ~/.openclaw/data/chain-requests.json;
+// the owner's open page reads /api/chain/requests every 5 s, opens both tabs, links or
+// releases them, and DELETEs the request, so a slave asked for in chat is created and chained in one step.
+const CHAIN_REQUESTS_FILE = path.join(HOME, ".openclaw", "data", "chain-requests.json");
+const CHAIN_REQUEST_TTL_MS = 24 * 3600 * 1000;
+
+function readChainRequests() {
+  let list;
+  try {
+    list = JSON.parse(fs.readFileSync(CHAIN_REQUESTS_FILE, "utf-8"))?.requests;
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(list)) return [];
+  const now = Date.now();
+  return list.filter(
+    (r) =>
+      isPlainObject(r) &&
+      typeof r.id === "string" &&
+      (r.op === "link" || r.op === "release") &&
+      typeof r.masterKey === "string" &&
+      (r.op === "release" || typeof r.slaveKey === "string") &&
+      now - Date.parse(r.at ?? "") < CHAIN_REQUEST_TTL_MS,
+  );
+}
+
+function handleChainRequests(url, req, res) {
+  if (req.method === "DELETE") {
+    const id = url.searchParams.get("id") || "";
+    if (!id) return json(res, 400, { error: "Missing id" });
+    const left = readChainRequests().filter((r) => r.id !== id);
+    fs.writeFileSync(CHAIN_REQUESTS_FILE, JSON.stringify({ requests: left }, null, 2) + "\n");
+    console.log(`[chain-requests] done id=${id} left=${left.length}`);
+    return json(res, 200, { ok: true, left: left.length });
+  }
+  return json(res, 200, { requests: readChainRequests() });
+}
 
 async function handleGantt(sub, url, req, res) {
   if (sub === "boards") {
@@ -1688,7 +1767,7 @@ async function handleLongjobList(url, res) {
       if (now - st.mtimeMs > LONGJOB_LIST_MAX_AGE_MS) {
         continue;
       }
-      const job = JSON.parse(await fs.promises.readFile(file, "utf8"));
+      const job = shownInChat(JSON.parse(await fs.promises.readFile(file, "utf8")));
       if (job?.status === "running" && (all || longjobSessionMatches(job.session, session))) {
         jobs.push(job);
       }
@@ -1716,6 +1795,91 @@ async function handleLongjobTrail(id, url, req, res) {
     return;
   }
   sendCompressed(req, res, 200, "application/json; charset=utf-8", JSON.stringify(r.body));
+}
+
+// FORK 2026-11-20 — "Tokens per person" on an agent with no hive door: the owner's own use next to
+// the people of his other hosts (scripts/own-usage.mjs has the why). The page asks /api/usage and
+// gets what that command prints. The command reads the whole call ledger (1.9 s on a 6 GB ledger,
+// measured on a Raspberry Pi 5) and may ask other hosts over ssh, so it runs as a child process,
+// never in this loop, and its answer is kept per time zone: a fresh one (5 minutes) is served as it
+// is; an older one is served at once while a new run replaces it; only the first request of a zone
+// waits for the run. Same-origin only: the report names people.
+const OWN_USAGE_SCRIPT = path.join(ROOT, "scripts", "own-usage.mjs");
+const OWN_USAGE_FRESH_MS = 5 * 60_000;
+// A report in which a peer host did not answer is kept only a minute, so its people appear soon after
+// the host comes back (2026-11-20: they stayed missing for minutes after the host was updated).
+const OWN_USAGE_PARTIAL_FRESH_MS = Number(process.env.TINKER_USAGE_PARTIAL_MS || 60_000);
+const OWN_USAGE_RUN_MS = 90_000;
+const OWN_USAGE_RETRY_MS = 60_000;
+const OWN_USAGE_MAX_ZONES = 8;
+const OWN_USAGE_ZONE_RE = /^[A-Za-z0-9_+\-/]{1,64}$/;
+/** zone -> { at, body, run }: the last report for that zone, and the run that is replacing it. */
+const ownUsage = new Map();
+
+function runOwnUsage(zone) {
+  const known = ownUsage.get(zone);
+  if (known?.run) {
+    return known.run;
+  }
+  const run = new Promise((resolve) => {
+    execFile(
+      process.execPath,
+      [OWN_USAGE_SCRIPT, "report", ...(zone ? ["--tz", zone] : [])],
+      { timeout: OWN_USAGE_RUN_MS, maxBuffer: 16 * 1024 * 1024 },
+      (err, stdout) => {
+        let body = null;
+        let partial = false;
+        if (!err) {
+          try {
+            const report = JSON.parse(String(stdout));
+            if (Array.isArray(report?.rows) && Array.isArray(report?.days)) {
+              body = JSON.stringify(report);
+              partial = (report.peers ?? []).some((p) => !p?.ok);
+            }
+          } catch {
+            // not JSON: no report, said below
+          }
+        }
+        const last = ownUsage.get(zone);
+        if (body) {
+          ownUsage.set(zone, { at: Date.now(), body, partial });
+        } else {
+          // The last good answer stays, and the next try waits a minute: a command that fails
+          // would otherwise run again on every request.
+          ownUsage.set(zone, { at: last?.at ?? 0, body: last?.body ?? null, failedAt: Date.now() });
+          const why = err ? String(err.message ?? err).split("\n")[0] : "not a usage report";
+          console.error(`[own-usage] no report (${zone || "local zone"}): ${why}`);
+        }
+        resolve(body);
+      },
+    );
+  });
+  ownUsage.set(zone, { at: known?.at ?? 0, body: known?.body ?? null, run });
+  return run;
+}
+
+async function handleOwnUsage(url, req, res) {
+  const asked = url.searchParams.get("tz") ?? "";
+  const zone = OWN_USAGE_ZONE_RE.test(asked) ? asked : "";
+  if (!ownUsage.has(zone) && ownUsage.size >= OWN_USAGE_MAX_ZONES) {
+    ownUsage.delete(ownUsage.keys().next().value);
+  }
+  const known = ownUsage.get(zone);
+  const freshMs = known?.partial ? OWN_USAGE_PARTIAL_FRESH_MS : OWN_USAGE_FRESH_MS;
+  const fresh = Boolean(known?.body) && Date.now() - known.at < freshMs;
+  const resting = Date.now() - (known?.failedAt ?? 0) < OWN_USAGE_RETRY_MS;
+  let body = known?.body ?? null;
+  if (!fresh && !resting) {
+    const run = runOwnUsage(zone);
+    if (!body) {
+      body = await run;
+    }
+  }
+  if (!body) {
+    json(res, 503, { error: "no usage report on this host" });
+    return;
+  }
+  sendCompressed(req, res, 200, "application/json; charset=utf-8", body);
 }
 
 const server = http.createServer((req, res) => {
@@ -1765,8 +1929,10 @@ const server = http.createServer((req, res) => {
     (pathname === "/api/ui-state" ||
       pathname === "/api/open-file" ||
       pathname.startsWith("/api/gantt/") ||
+      pathname === "/api/chain/requests" ||
       pathname === "/api/kit-content" ||
       pathname === "/api/save-file" ||
+      pathname === "/api/usage" ||
       pathname.startsWith("/zen/") ||
       pathname.startsWith("/tinker/api/") ||
       pathname === "/tinker/api") &&
@@ -1785,6 +1951,14 @@ const server = http.createServer((req, res) => {
   }
   if (pathname.startsWith("/api/gantt/")) {
     void handleGantt(pathname.slice("/api/gantt/".length), url, req, res);
+    return;
+  }
+  if (pathname === "/api/chain/requests") {
+    handleChainRequests(url, req, res);
+    return;
+  }
+  if (pathname === "/api/usage") {
+    void handleOwnUsage(url, req, res);
     return;
   }
   // FORK 2026-09-30: hot deploys: what this server
@@ -1938,3 +2112,24 @@ server.listen(PORT, "127.0.0.1", () => {
     `[tinker-prod-ui] desk=${REQUIRE_SEAT ? "per-seat only (TINKER_REQUIRE_SEAT=1)" : `${LEGACY_STATE_FILE} for seat-less requests, per-seat under data/seats/`}`,
   );
 });
+
+// Secret Keeper (2026-11-28): openclaw.json may hold "${NAME}" instead of the gateway token; resolved like the
+// gateway does (process env, then ~/.openclaw/.env). Canonical copy: ~/src/tinkerclaw/scripts/lib/config-ref.mjs
+// --- resolveConfigRef: begin (keep identical in every copy) ---
+function resolveConfigRef(v) {
+  const m = typeof v === "string" ? /^\$\{([A-Z_][A-Z0-9_]*)\}$/.exec(v) : null;
+  if (!m) return v;
+  if (process.env[m[1]]) return process.env[m[1]];
+  try {
+    const fs = process.getBuiltinModule("node:fs");
+    const p = process
+      .getBuiltinModule("node:path")
+      .join(process.getBuiltinModule("node:os").homedir(), ".openclaw", ".env");
+    for (const line of fs.readFileSync(p, "utf8").split("\n")) {
+      const k = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/.exec(line);
+      if (k && k[1] === m[1] && k[2]) return k[2].replace(/^(['"])(.*)\1$/, "$2");
+    }
+  } catch {}
+  return undefined;
+}
+// --- resolveConfigRef: end ---

@@ -28,6 +28,7 @@
     "README.md",
     "assets/",
     "dist/",
+    "tinker-ui/dist/",
     "!dist/.buildstamp",
     "!dist/.runtime-postbuildstamp",
     "!dist/**/*.map",
@@ -1284,6 +1285,10 @@
     "./plugin-sdk/fork-secret-refs": {
       "types": "./dist/plugin-sdk/fork-secret-refs.d.ts",
       "default": "./dist/plugin-sdk/fork-secret-refs.js"
+    },
+    "./plugin-sdk/fork-secret-redact": {
+      "types": "./dist/plugin-sdk/fork-secret-redact.d.ts",
+      "default": "./dist/plugin-sdk/fork-secret-redact.js"
     },
     "./plugin-sdk/fork-gateway-broadcast": {
       "types": "./dist/plugin-sdk/fork-gateway-broadcast.d.ts",

@@ -30,6 +30,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { resolveAgentWorkspaceDir, resolveDefaultAgentId } from "../../agents/agent-scope.js";
 import { getPluginProviderConfigOverlay } from "../../agents/plugin-provider-config-overlay.js";
+import { readSessionStoreReadOnly } from "../../config/sessions/store-read.js";
 import type { GatewayRequestHandlers } from "./types.js";
 
 function maskApiKey(key: unknown): string | undefined {
@@ -105,15 +106,11 @@ export const debugProbesHandlers: GatewayRequestHandlers = {
     const home = os.homedir();
     const sessionsPath = path.resolve(home, ".openclaw/agents", agentId, "sessions/sessions.json");
     let entry: Record<string, unknown> | null = null;
-    try {
-      const raw = await fs.readFile(sessionsPath, "utf8");
-      const store = JSON.parse(raw) as Record<string, unknown>;
-      const e = store[sessionKey];
-      if (e && typeof e === "object") {
-        entry = e as Record<string, unknown>;
-      }
-    } catch {
-      // missing or unparseable — entry stays null
+    // FORK 2026-11-29: the store's read-only reader also finds closed chats, which the split
+    // session store keeps in sessions.cold.json. Missing or unparseable: entry stays null.
+    const e = readSessionStoreReadOnly(sessionsPath)[sessionKey];
+    if (e && typeof e === "object") {
+      entry = e as unknown as Record<string, unknown>;
     }
     // Compute liveness fields from in-memory state (chatAbortControllers, registered runs)
     let activeRunIds: string[] = [];
@@ -160,15 +157,10 @@ export const debugProbesHandlers: GatewayRequestHandlers = {
         agentId,
         "sessions/sessions.json",
       );
-      try {
-        const raw = await fs.readFile(sessionsPath, "utf8");
-        const store = JSON.parse(raw) as Record<string, unknown>;
-        const entry = store[p.sessionKey.trim()] as { sessionFile?: string } | undefined;
-        if (entry?.sessionFile) {
-          sessionFile = entry.sessionFile;
-        }
-      } catch {
-        // fall through
+      // Closed chats too (split session store, see the probe above).
+      const entry = readSessionStoreReadOnly(sessionsPath)[p.sessionKey.trim()];
+      if (entry?.sessionFile) {
+        sessionFile = entry.sessionFile;
       }
     }
     if (!sessionFile) {

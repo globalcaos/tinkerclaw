@@ -3,7 +3,12 @@
 // Runtime flag required at the entry point: --experimental-sqlite.
 
 import { randomBytes } from "node:crypto";
+import { closeSync, lstatSync, openSync, rmSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
+
+// SQLite keeps a number in the file header for the program that owns the file (PRAGMA application_id).
+// This is ours. A file without it was not made here, so it is neither opened for writing nor deleted.
+const APPLICATION_ID = 1095979057;
 
 export const STATES = Object.freeze({
   SEARCHING: "searching",
@@ -89,8 +94,58 @@ export function generateTaskId() {
   return randomBytes(8).toString("base64url").slice(0, 12);
 }
 
-export function openTaskStore(dbPath) {
+/** A plain file, a link, something else, or nothing at that path. Links are not followed. */
+function kindOf(path) {
+  const st = lstatSync(path, { throwIfNoEntry: false });
+  if (!st) return "absent";
+  if (st.isSymbolicLink()) return "symlink";
+  return st.isFile() ? "file" : "not a regular file";
+}
+
+/** True when this tool made the file, and made it for this task. Reads only. */
+export function isTaskFile(dbPath, taskId) {
+  let db;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    if (db.prepare("PRAGMA application_id").get().application_id !== APPLICATION_ID) return false;
+    return (
+      taskId === undefined || Boolean(db.prepare("SELECT 1 FROM task WHERE id = ?").get(taskId))
+    );
+  } catch {
+    return false;
+  } finally {
+    db?.close();
+  }
+}
+
+/**
+ * Delete one task: its database and the two journals SQLite keeps beside it. Everything stays when the
+ * database is not ours, and journals with no database beside them stay, because nothing says whose they are.
+ */
+export function deleteTaskFile(dbPath, taskId) {
+  const kind = kindOf(dbPath);
+  if (kind === "absent") return { removed: [], refused: [] };
+  if (kind !== "file") return { removed: [], refused: [dbPath + ": refused: " + kind] };
+  if (!isTaskFile(dbPath, taskId))
+    return { removed: [], refused: [dbPath + ": refused: not a task file of this tool"] };
+  const removed = [dbPath, dbPath + "-wal", dbPath + "-shm"].filter((p) => kindOf(p) === "file");
+  for (const path of removed) rmSync(path);
+  return { removed, refused: [] };
+}
+
+/**
+ * Open a task database. With no file at the path a new one is made, readable by you only; `mustExist` makes
+ * that an error. An existing file is opened only when this tool made it.
+ */
+export function openTaskStore(dbPath, { mustExist = false } = {}) {
+  const kind = kindOf(dbPath);
+  const isNew = kind === "absent";
+  if (isNew && mustExist) throw new Error("no task file at " + dbPath);
+  if (isNew) closeSync(openSync(dbPath, "wx", 0o600));
+  else if (kind !== "file" || !isTaskFile(dbPath))
+    throw new Error(dbPath + " is not a task file of this tool");
   const db = new DatabaseSync(dbPath);
+  if (isNew) db.exec("PRAGMA application_id = " + APPLICATION_ID);
   db.exec("PRAGMA journal_mode = WAL;");
   db.exec("PRAGMA synchronous = NORMAL;");
   db.exec("PRAGMA foreign_keys = ON;");
@@ -121,7 +176,7 @@ export function openTaskStore(dbPath) {
       `UPDATE products SET
          detail_fetched_at = ?, active_ingredient = ?, concentration_pct = ?,
          package_size_kg = ?, package_size_l = ?, active_kg = ?, form = ?,
-         spec_status = ?, spec_source = ?, raw_detail_html = ?
+         spec_status = ?, spec_source = ?, raw_detail_html = ?, in_stock = COALESCE(?, in_stock)
        WHERE asin = ?`,
     ),
     getProductByAsin: db.prepare("SELECT * FROM products WHERE asin = ?"),
@@ -217,6 +272,7 @@ export function openTaskStore(dbPath) {
           detail.spec_status,
           detail.spec_source ?? null,
           detail.raw_detail_html ?? null,
+          detail.in_stock ?? null,
           asin,
         ),
       );

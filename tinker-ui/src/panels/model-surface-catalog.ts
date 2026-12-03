@@ -179,20 +179,32 @@ function routeRank(id: string): number {
   return 0;
 }
 
-/** Keeps one id per model name: the newest version, then the best route, then the newest snapshot. */
+// "preview" is a mode word, so Hy4 Preview and Hy4 are one name at one version. On 2026-11-26 the
+// tie went to list order and the preview, retiring the next day, hid the final on the same route.
+const PRE_RELEASE = /(?:^|-)(?:preview|beta|exp|experimental)(?:-|$)/;
+function isPreRelease(id: string): boolean {
+  return PRE_RELEASE.test(id.slice(id.lastIndexOf("/") + 1).toLowerCase());
+}
+
+/** Keeps one id per model name: the newest version, then the best route, then a final release over a preview, then the newest snapshot. */
 export function latestOfFamily(ids: string[]): string[] {
-  const best = new Map<string, { id: string; version: number[]; rank: number; date: number }>();
+  const best = new Map<
+    string,
+    { id: string; version: number[]; rank: number; pre: boolean; date: number }
+  >();
   for (const id of ids) {
     const { name, version, date } = modelNameAndVersion(id);
     const rank = routeRank(id);
+    const pre = isPreRelease(id);
     const cur = best.get(name);
     const byVersion = cur ? compareVersion(version, cur.version) : 1;
     const wins =
       byVersion > 0 ||
       (byVersion === 0 &&
         cur !== undefined &&
-        (rank < cur.rank || (rank === cur.rank && date > cur.date)));
-    if (wins) best.set(name, { id, version, rank, date });
+        (rank < cur.rank ||
+          (rank === cur.rank && (cur.pre && !pre ? true : cur.pre === pre && date > cur.date))));
+    if (wins) best.set(name, { id, version, rank, pre, date });
   }
   const keep = new Set([...best.values()].map((b) => b.id));
   return ids.filter((id) => keep.has(id));

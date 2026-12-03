@@ -1,6 +1,6 @@
 import type { EventEmitter } from "node:events";
 import os from "node:os";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // FORK 2026-10-25 (fractal-guard.ts): the spawn of a background Fractal's worker carries TC_FRACTAL_GUARD, which arms
 // the tinkerclaw-core PreToolUse hook; a chat worker's spawn carries nothing new. Same spawn harness as
@@ -53,10 +53,16 @@ vi.mock("./prompt-loader.js", async (importOriginal) => ({
   loadPromptFile: () => "",
 }));
 
+import { setSystemdUnitAnswerForTest } from "./systemd-run.js";
 import { ClaudeCodeWorker, type WorkerSpawnParams } from "./worker.js";
 
 beforeEach(() => {
+  setSystemdUnitAnswerForTest(true); // the systemd start, whatever machine runs the test
   harness.spawns.length = 0;
+});
+
+afterEach(() => {
+  setSystemdUnitAnswerForTest(null);
 });
 
 async function spawnArgs(extra: Partial<WorkerSpawnParams>): Promise<string[]> {

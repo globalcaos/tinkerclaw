@@ -83,6 +83,7 @@ function collectBundledChannelEntryFiles() {
       continue;
     }
 
+    const channelId = packageJson.openclaw.channel.id ?? dirent.name;
     const extensionEntries =
       Array.isArray(packageJson.openclaw.extensions) && packageJson.openclaw.extensions.length > 0
         ? packageJson.openclaw.extensions
@@ -93,6 +94,7 @@ function collectBundledChannelEntryFiles() {
       }
       files.push({
         id: dirent.name,
+        channelId,
         kind: "channel",
         path: path.join(extensionRoot, extensionEntryToDistFilename(entry)),
       });
@@ -102,6 +104,7 @@ function collectBundledChannelEntryFiles() {
     if (typeof setupEntry === "string" && setupEntry.trim().length > 0) {
       files.push({
         id: dirent.name,
+        channelId,
         kind: "setup",
         path: path.join(extensionRoot, extensionEntryToDistFilename(setupEntry)),
       });
@@ -111,6 +114,7 @@ function collectBundledChannelEntryFiles() {
     if (fs.existsSync(channelEntryPath)) {
       files.push({
         id: dirent.name,
+        channelId,
         kind: "channel",
         path: channelEntryPath,
       });
@@ -160,7 +164,7 @@ async function smokeChannelEntry(entryFile) {
     `${entryFile.id} channel entry missing loadChannelPlugin`,
   );
   const plugin = entry.loadChannelPlugin();
-  assert.equal(plugin?.id, entryFile.id, `${entryFile.id} channel plugin failed to load`);
+  assert.equal(plugin?.id, entryFile.channelId, `${entryFile.id} channel plugin failed to load`);
   if (entry.loadChannelSecrets) {
     assertSecretContractShape(
       entry.loadChannelSecrets(),
@@ -194,7 +198,7 @@ async function smokeSetupEntry(entryFile) {
     `${entryFile.id} setup entry missing loadSetupPlugin`,
   );
   const plugin = entry.loadSetupPlugin();
-  assert.equal(plugin?.id, entryFile.id, `${entryFile.id} setup plugin failed to load`);
+  assert.equal(plugin?.id, entryFile.channelId, `${entryFile.id} setup plugin failed to load`);
   if (entry.loadSetupSecrets) {
     assertSecretContractShape(
       entry.loadSetupSecrets(),

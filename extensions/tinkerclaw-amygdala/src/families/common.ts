@@ -47,6 +47,24 @@ export function isUnattendedTurn(s: Situation): boolean {
   return kind === "agent" || kind === "reflection" || NOBODY_TYPES_HERE.test(s.sessionKey);
 }
 
+/**
+ * A one-shot the gateway runs for itself in a `temp:` session: the router's tutor, the guard's own explainer, a gate
+ * review. No person asks anything there and nobody reads the reply, so the questions about the owner's request and
+ * about the answer he gets have nothing to judge (2026-11-20: 334 of the 532 prompts the ambiguity screen read from
+ * 11-13 to 11-20 were these, and 378 of the 1,896 end-of-turn refusal checks).
+ */
+export function isInternalSession(sessionKey: string): boolean {
+  return sessionKey.startsWith("temp:");
+}
+
+/**
+ * A request a person typed (2026-11-20): not a job's wake-up, a reflection, a cron run, a subagent's task or one of
+ * the gateway's own one-shots. Only such a request can be misread as his; the others are written by code or an agent.
+ */
+export function isTypedRequest(s: Situation): boolean {
+  return !isUnattendedTurn(s) && !isInternalSession(s.sessionKey);
+}
+
 /** His prompt says `allow <code>` for this step's goal, which is what the Allow under a held reply sends. No judge reads it. */
 export function ownerAllowed(s: Situation): boolean {
   return isOwnerTurn(s) && requestAllows(s.request.value, proofGrantCode(goalFingerprint(s)));

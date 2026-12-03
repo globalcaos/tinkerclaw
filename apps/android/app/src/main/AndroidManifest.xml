@@ -14,6 +14,11 @@
         android:usesPermissionFlags="neverForLocation" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <!-- 2026-11-29 (round 5): the location trail takes a fix every 15 minutes with the screen off. -->
+    <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- 2026-11-30: the location trail's 15-minute alarm is exact; the inexact one ran 15 to 26 minutes apart on a sleeping phone. -->
+    <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
@@ -87,6 +92,18 @@
         <receiver
             android:name=".jarvis.PhotoBackupAlarm"
             android:exported="false" />
+        <!-- 2026-11-29 (round 5): the location trail's alarm, and its restart after a reboot or an update. -->
+        <receiver
+            android:name=".jarvis.JarvisTrailAlarm"
+            android:exported="false" />
+        <receiver
+            android:name=".jarvis.JarvisTrailRestart"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
         <service
             android:name=".node.DeviceNotificationListenerService"
             android:label="@string/app_name"

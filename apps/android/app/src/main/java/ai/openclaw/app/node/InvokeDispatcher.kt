@@ -186,7 +186,7 @@ class InvokeDispatcher(
       // 2026-10-23 (plan "phone app self-update", layer 1): the six phone verbs, the same code the page
       // and pack scripts use (JarvisVerbs.kt). jarvis.say {text, voice?, buzz?}: buzz = the old
       // locked-phone flag, kept so a Pi script written for the build before still works.
-      "jarvis.say", "jarvis.buzz", "jarvis.play", "jarvis.notify", "jarvis.open", "jarvis.keepAwake", "jarvis.badge" ->
+      "jarvis.say", "jarvis.buzz", "jarvis.play", "jarvis.notify", "jarvis.open", "jarvis.keepAwake", "jarvis.badge", "jarvis.config" ->
         jarvisVerb(command.removePrefix("jarvis."), paramsJson)
       // Layer 2: the content pack (JarvisPack.kt).
       "jarvis.pack.status" -> GatewaySession.InvokeResult.ok(ai.openclaw.app.jarvis.JarvisPack.status(ai.openclaw.app.jarvis.JarvisLook.appContext()).toString())
@@ -218,10 +218,10 @@ class InvokeDispatcher(
         android.os.Handler(android.os.Looper.getMainLooper()).post { ai.openclaw.app.jarvis.JarvisRing.stop() }
         GatewaySession.InvokeResult.ok("""{"stopping":true}""")
       }
-      // Downloads folder, read-only (JarvisFiles.kt).
+      // Downloads or Recordings folder, read-only (JarvisFiles.kt).
       "jarvis.files.list" -> {
-        val limit = runCatching { org.json.JSONObject(paramsJson ?: "{}").optInt("limit", 10) }.getOrDefault(10)
-        runCatching { ai.openclaw.app.jarvis.JarvisFiles.listJson(ai.openclaw.app.jarvis.JarvisLook.appContext(), limit) }.fold(
+        val args = runCatching { org.json.JSONObject(paramsJson ?: "{}") }.getOrDefault(org.json.JSONObject())
+        runCatching { ai.openclaw.app.jarvis.JarvisFiles.listJson(ai.openclaw.app.jarvis.JarvisLook.appContext(), args.optInt("limit", 10), args.optString("folder")) }.fold(
           onSuccess = { GatewaySession.InvokeResult.ok(it) },
           onFailure = { GatewaySession.InvokeResult.error(code = "UNAVAILABLE", message = "UNAVAILABLE: ${it.message}") },
         )
@@ -237,8 +237,13 @@ class InvokeDispatcher(
         )
       }
       "jarvis.files.get" -> {
-        val name = runCatching { org.json.JSONObject(paramsJson ?: "{}").optString("name") }.getOrDefault("")
-        runCatching { ai.openclaw.app.jarvis.JarvisFiles.getJson(ai.openclaw.app.jarvis.JarvisLook.appContext(), name) }.fold(
+        val args = runCatching { org.json.JSONObject(paramsJson ?: "{}") }.getOrDefault(org.json.JSONObject())
+        runCatching {
+          ai.openclaw.app.jarvis.JarvisFiles.getJson(
+            ai.openclaw.app.jarvis.JarvisLook.appContext(), args.optString("name"), args.optString("folder"),
+            args.optLong("offset", 0), args.optInt("length", 0),
+          )
+        }.fold(
           onSuccess = { GatewaySession.InvokeResult.ok(it) },
           onFailure = { GatewaySession.InvokeResult.error(code = "UNAVAILABLE", message = "UNAVAILABLE: ${it.message}") },
         )

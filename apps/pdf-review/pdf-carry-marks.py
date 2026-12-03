@@ -289,7 +289,8 @@ ROUND_TTL = 30 * 60
 
 def round_copy(pdf):
     """This Apply round's marked copy of pdf: the newest <stem>-marques-oscar-N.pdf beside it made after Apply was
-    pressed (the time the server wrote inside state/applying/<name>.flag; its mtime when it holds none), or in the
+    pressed (the first time the server wrote inside state/applying/<name>.flag, the oldest press still pending; its
+    mtime when it holds none), or in the
     last 30 minutes when the flag is gone. None when there is none.
     Made = its inode change time: `cp -p` keeps the old modification time, never the change time."""
     pdf = Path(pdf).resolve()

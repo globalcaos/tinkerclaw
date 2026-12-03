@@ -3,3 +3,4 @@
 
 export * from "./agent-harness-runtime.js";
 export { createOpenClawCodingTools } from "../agents/pi-tools.js";
+export { redactSensitivePayloadString } from "../agents/payload-redaction.js";

@@ -620,8 +620,8 @@ async function reload() {
     }
     const copy = OFFLINE ? new Blob([data]) : null; // app.open hands `data` to the worker
     const restore = () => {
-      viewer.currentScaleValue = keep.scale;
-      viewer.currentPageNumber = Math.min(keep.page, viewer.pagesCount);
+      if (String(viewer.currentScaleValue) !== String(keep.scale)) viewer.currentScaleValue = keep.scale;
+      if (viewer.currentPageNumber !== Math.min(keep.page, viewer.pagesCount)) viewer.currentPageNumber = Math.min(keep.page, viewer.pagesCount);
       container.scrollTop = keep.top;
       container.scrollLeft = keep.left;
     };
@@ -632,11 +632,29 @@ async function reload() {
       st.sig = D.own || D.baseSig || st.sig0;
       return;
     }
-    app.eventBus.on("pagesloaded", restore, { once: true });
+    // 2026-11-20 (need: the swap is invisible: no flash, no jump of the scroll, no reset of the zoom). pdf.js opened
+    // the rebuilt file at its default zoom on page 1 (a new file to it) and the old place was put back only once every
+    // page was loaded, so the first drawing could be the wrong one; on a phone the fit also replaced a pinch zoom.
+    // Now pdf.js opens it at the kept zoom and place (its initialBookmark, in the page's own units), the phone keeps
+    // its zoom while a swap runs (window.__pdfSwapping, phone.js), the exact pixels are put back when the pages are
+    // loaded, and the still copy goes only once the page is drawn there.
+    try {
+      const pv = viewer.getPageView(keep.page - 1), cr = container.getBoundingClientRect(), r = pv.div.getBoundingClientRect();
+      // The page's own point at the view's top left, kept inside the page: above its top edge pdf.js put page n-1 first.
+      const [x, y] = pv.viewport.convertToPdfPoint(Math.max(0, cr.left - r.left - pv.div.clientLeft), Math.max(0, cr.top - r.top - pv.div.clientTop));
+      app.initialBookmark = `page=${keep.page}&zoom=${Math.round(viewer.currentScale * 10000) / 100},${Math.round(x)},${Math.round(y)}`;
+    } catch {}
+    window.__pdfSwapping = true;
+    const placed = new Promise((ok) => {
+      app.eventBus.on("pagesloaded", () => { restore(); ok(); }, { once: true });
+      setTimeout(ok, 4000);
+    });
     still = writer.frame();
     writer.landed();
     await app.open({ url: st.url, data });
-    still.release(keep.page);
+    await placed;
+    window.__pdfSwapping = false;
+    still.release(viewer.currentPageNumber);
     console.info("[autoreload] reopened", st.url);
     if (copy) keepCopy(decodeURIComponent(served(st.url)), copy, st.sig);
     applyDone(); // the AI's rebuild arrived: the thinking indicator ends
@@ -645,6 +663,7 @@ async function reload() {
     console.error("[autoreload] reopening the changed file failed", err);
     still?.drop();
   } finally {
+    window.__pdfSwapping = false;
     st.busy = false;
   }
 }
@@ -757,7 +776,7 @@ window.addEventListener("pdfreview:synced", (e) => {
   const { path, kind, sig, ok, carried } = e.detail || {};
   if (!st.url || path !== decodeURIComponent(served(st.url))) return;
   if (kind === "marks") st.sig = carried ? null : sig || null; // carried onto a newer file: the tick reloads it
-  if (kind === "redo" && ok) applyThinking();
+  if (kind === "redo" && ok) applyRefresh(applyN + 1);
   else if (kind === "redo") window.__pdfApplyLock?.off("not-woken");
   if (kind === "paragraph") offlineNote("✏️ Your edit reached the Pi; the page is being rebuilt");
 });
@@ -883,38 +902,78 @@ window.addEventListener("beforeunload", () => {
 document.addEventListener("visibilitychange", () => { if (document.hidden && st.url && dirty()) snap(); });
 addEventListener("pagehide", () => { if (st.url && dirty()) snap(); });
 
-// ↻ Redo: save first, then ask the server to wake the chat recorded for this file.
-// While the AI works: the button turns into a thinking indicator (animated dots) and stays disabled
-// until the rebuilt file arrives and the viewer reopens it (reload() calls applyDone), or 30 min pass.
+// ✎ Apply comments: save first, then ask the server to wake the chat recorded for this file.
+// 2026-11-22: never locked. Each press sends its own wake: the server starts one job per press and the agent works a
+// file's rounds one after the other. Marks made after a press stay on the page and go with the next press. A press
+// that comes while another is still saving and waking runs when that one is through, if a mark changed meanwhile (a
+// double tap sends one wake). The button counts the Applies sent and not rebuilt yet: a badge on its icon (data-count,
+// the server's count, server.py pending_applies), and the icon turns while one is pending.
 const REDO_LABEL = "✎ Apply comments";
 const REDO_TITLE = "Save, then have the chat that made this PDF apply your comments to this same file (the PDF only, nothing else)";
-let applyAnim = null, applyGiveUp = null;
-function applyDone() {
-  window.__pdfApplyLock?.off("done"); // the comments this round took are free again (tools.js)
-  if (!applyAnim) return;
-  clearInterval(applyAnim); clearTimeout(applyGiveUp);
-  applyAnim = applyGiveUp = null;
-  redoBtn.disabled = false;
-  redoBtn.textContent = REDO_LABEL;
-  redoBtn.title = REDO_TITLE;
+let applyN = 0, applyPoll = null, pressing = null, again = false;
+function applyShow(n) {
+  applyN = Math.max(0, n | 0);
+  redoBtn.classList.toggle("applying", applyN > 0);
+  // 2026-11-23: the marked passages and pictures pulse while an Apply is being worked on (reader.css pdfApplying).
+  document.documentElement.classList.toggle("pdfApplying", applyN > 0);
+  if (applyN) redoBtn.dataset.count = String(applyN);
+  else delete redoBtn.dataset.count;
+  if (!pressing && redoBtn.dataset.state !== "warn") {
+    redoBtn.textContent = applyN ? `${REDO_LABEL} (🤖 ${applyN})` : REDO_LABEL;
+    redoBtn.title = applyN
+      ? `${applyN} Apply ${applyN === 1 ? "round is" : "rounds are"} being worked on; the PDF reloads by itself after each. Press again to send the comments made since.`
+      : REDO_TITLE;
+  }
+  if (applyN && !applyPoll) applyPoll = setInterval(() => { if (!document.hidden) applyRefresh(); }, 20000);
+  if (!applyN && applyPoll) { clearInterval(applyPoll); applyPoll = null; }
 }
-function applyThinking() {
-  let n = 0;
-  redoBtn.disabled = true;
-  redoBtn.title = "The AI is applying your comments; the PDF reloads by itself when it is done";
-  const draw = () => { redoBtn.textContent = "🤖 Applying comments" + ".".repeat((n++ % 3) + 1); };
-  draw();
-  applyAnim = setInterval(draw, 500);
-  applyGiveUp = setTimeout(applyDone, 30 * 60 * 1000);
+// The count the server keeps; `fallback` when it gives none (an older server, or no answer).
+async function applyRefresh(fallback) {
+  if (!st.url) return;
+  try {
+    const r = await fetch(BASE + `/api/origin?path=${encodeURIComponent(decodeURIComponent(served(st.url)))}`, { cache: "no-store" });
+    const b = r.ok ? await r.json() : {};
+    if (typeof b.applying === "number") return applyShow(b.applying);
+  } catch (err) {
+    console.error("[redo] reading the Apply count failed", err);
+  }
+  if (fallback !== undefined) applyShow(fallback);
+}
+// A rebuilt PDF arrived (reload()): the comments the rounds took are free again (tools.js), and one round is through.
+function applyDone() {
+  window.__pdfApplyLock?.off("done");
+  if (applyN) applyRefresh(applyN - 1);
+}
+function applyWarn(err) {
+  redoBtn.dataset.state = "warn";
+  redoBtn.textContent = "⚠ Not woken";
+  redoBtn.title = String(err.message || err);
+  setTimeout(() => { delete redoBtn.dataset.state; applyShow(applyN); }, 3000);
 }
 
 async function redo() {
   // Log every press (2026-10-23: a 10:30 press left no /api/redo line and no error).
   const log = (e, d) => window.__clientLog?.(e, d);
-  log("redo-press", { url: !!st.url, locked: !!applyAnim });
-  if (!st.url || applyAnim) return;
-  // Every comment on the page now is what this round applies: locked, with the robot on its icon, until the round
-  // ends (tools.js). Held below for marks still on their way: unlocked. Queued offline: stays locked until it is sent.
+  log("redo-press", { url: !!st.url, pending: applyN, pressing: !!pressing });
+  if (!st.url) return;
+  if (pressing) { again = true; return; }
+  const edits0 = st.edits;
+  pressing = press(log);
+  try {
+    await pressing;
+  } finally {
+    pressing = null;
+    applyShow(applyN);
+  }
+  if (!again) return;
+  again = false;
+  if (st.edits !== edits0) redo();
+  else log("redo-press-merged", {});
+}
+
+async function press(log) {
+  // Every comment on the page now is what this round applies: locked, with the robot on its icon, until a rebuild
+  // arrives (tools.js). Held below for marks still on their way: unlocked. Queued offline: stays locked until it is sent.
   window.__pdfApplyLock?.on();
   clearTimeout(saveTimer);
   // A comment still open in its text box is not in the document until it loses focus, and a save
@@ -922,7 +981,6 @@ async function redo() {
   // marks (2026-10-23 11:05, a written comment lost). Commit the box, wait the running save out.
   // The wait was 10 s; a big file's save outlasted it and the wake left first (2026-11-10). Now up to 3 min.
   document.activeElement?.blur?.();
-  redoBtn.disabled = true;
   redoBtn.textContent = "Saving…";
   await new Promise((r) => setTimeout(r, 300));
   const waitedFrom = Date.now();
@@ -941,8 +999,6 @@ async function redo() {
       offlineNote("⚠ Your latest marks have not reached the Pi yet: Apply waits for them. Press it again in a moment.");
       window.__pdfApplyLock?.off("held");
     }
-    redoBtn.disabled = false;
-    redoBtn.textContent = REDO_LABEL;
     return;
   }
   redoBtn.textContent = "Waking…";
@@ -952,27 +1008,31 @@ async function redo() {
     const body = await r.json().catch(() => ({}));
     log("redo-answer", { status: r.status, body });
     if (!r.ok) throw new Error(body.error || `HTTP ${r.status}`);
-    applyThinking();
+    applyShow(typeof body.applying === "number" ? body.applying : applyN + 1);
   } catch (err) {
     if (OFFLINE && err instanceof TypeError) {
       queueRedo(decodeURIComponent(served(st.url)));
-      redoBtn.disabled = false;
-      redoBtn.textContent = REDO_LABEL;
       offlineNote("✎ Apply comments waits for the connection; it is sent once your marks reach the Pi");
       return;
     }
     console.error("[redo] waking the chat failed", err);
     window.__pdfApplyLock?.off("not-woken");
-    redoBtn.disabled = false;
-    redoBtn.textContent = "⚠ Not woken";
-    redoBtn.title = String(err.message || err);
-    setTimeout(() => { redoBtn.textContent = REDO_LABEL; redoBtn.title = REDO_TITLE; }, 3000);
+    applyWarn(err);
   }
 }
 redoBtn.addEventListener("click", redo);
+// 2026-11-23: the comment card has no separate save step. When a chat can apply this PDF, its button reads Apply:
+// pdf.js keeps the note, then the same press saves the file and starts the Apply (a press already running absorbs it).
+const cardBtn = document.getElementById("commentManagerSaveButton");
+if (cardBtn) {
+  const label = () => { const s = cardBtn.querySelector("span"); if (s) s.textContent = redoBtn.hidden ? "Done" : "Apply"; };
+  new MutationObserver(label).observe(redoBtn, { attributes: true, attributeFilter: ["hidden"] });
+  label();
+  cardBtn.addEventListener("click", () => { if (!redoBtn.hidden) setTimeout(redo, 400); });
+}
 
 // Apply in the comment box, beside Done (2026-11-15): saves this comment as Done does, then starts the same Apply as
-// the toolbar's button. Shown only where that button is, and greyed while a round runs.
+// the toolbar's button. Shown only where that button is; never greyed, as the toolbar's (2026-11-22).
 const commentDialog = document.getElementById("commentManagerDialog");
 const doneBtn = document.getElementById("commentManagerSaveButton");
 const applyHere = document.createElement("button");
@@ -991,7 +1051,6 @@ applyHere.addEventListener("click", () => {
 if (commentDialog) new MutationObserver(() => {
   if (!commentDialog.open) return;
   applyHere.hidden = redoBtn.hidden || !st.url;
-  applyHere.disabled = redoBtn.disabled;
 }).observe(commentDialog, { attributes: true, attributeFilter: ["open"] });
 
 // The button only shows for a file a chat registered (server.py /api/origin). Checked on load.
@@ -999,8 +1058,10 @@ async function showRedo() {
   if (!st.url) return;
   try {
     const where = served(st.url);
-    const r = await fetch(BASE + `/api/origin?path=${encodeURIComponent(decodeURIComponent(where))}`);
+    const r = await fetch(BASE + `/api/origin?path=${encodeURIComponent(decodeURIComponent(where))}`, { cache: "no-store" });
     redoBtn.hidden = !r.ok;
+    const b = r.ok ? await r.json().catch(() => ({})) : {};
+    if (typeof b.applying === "number") applyShow(b.applying); // Applies sent from here or another device, not rebuilt yet
   } catch {
     redoBtn.hidden = true;
   }
@@ -1212,12 +1273,40 @@ const TABS = [
   ["backups", "Backups", "The copies in the books' backup folders, by name, the newest backup first"],
 ];
 const TAB_KEY = "pdfreview.recentTab";
+// 2026-11-20 (need: one switch in the file dialog that sorts by name instead of by the date a file was last opened).
+// On: every tab by name, numbers by value (server.py by_name: ch2 before ch10, a file before its own copies). Off: by
+// the date each file was last opened here, newest first; files never opened go after them, by name. Never touched,
+// each tab keeps its own order (Recent by date, the book tabs by name). The choice is this device's.
+const SORT_KEY = "pdfreview.recentSort"; // "name" | "date"; absent: each tab's own order
+function nameKey(name) {
+  const s = String(name).toLowerCase(), dot = s.lastIndexOf(".");
+  const stem = dot >= 0 ? s.slice(0, dot) : "", ext = dot >= 0 ? s.slice(dot + 1) : s;
+  return [(stem || ext).split(/(\d+)/).map((p, i) => (i % 2 ? Number(p) : p)), ext];
+}
+function byName(a, b) {
+  const [pa, ea] = nameKey(a), [pb, eb] = nameKey(b);
+  for (let i = 0; i < Math.min(pa.length, pb.length); i++) if (pa[i] !== pb[i]) return pa[i] < pb[i] ? -1 : 1;
+  if (pa.length !== pb.length) return pa.length - pb.length;
+  return ea < eb ? -1 : ea > eb ? 1 : 0;
+}
+// When a file was last opened: a Recent row's own date; a book file's from the Pi (`opened`, none if never).
+const openedAt = (f, tab) => (tab === "recent" ? f.at : typeof f.opened === "number" ? f.opened : null);
+function sortFiles(files, how, tab) {
+  const rows = files.map((f, i) => ({ f, i, at: openedAt(f, tab) }));
+  const name = (x, y) => byName(x.f.name, y.f.name) || x.i - y.i; // ties keep the Pi's order (the newest backup first)
+  if (how === "name") rows.sort(name);
+  else rows.sort((x, y) => (x.at === null) - (y.at === null) || (y.at ?? 0) - (x.at ?? 0) || name(x, y));
+  return rows.map((x) => x.f);
+}
 
 async function showRecent() {
   document.getElementById("recentDialog")?.remove();
   const dlg = document.createElement("dialog");
   dlg.id = "recentDialog";
-  dlg.innerHTML = `<div class="recentHead"><b>Recent PDFs</b><button type="button" class="recentClose" aria-label="Close">✕</button></div>` +
+  dlg.innerHTML = `<div class="recentHead"><b>Recent PDFs</b>` +
+    `<label class="recentSort" title="On: every tab by name, ch2 before ch10. Off: by the date each file was last opened, newest first.">` +
+    `<input type="checkbox" role="switch"><span class="recentSortKnob" aria-hidden="true"></span>By name</label>` +
+    `<button type="button" class="recentClose" aria-label="Close">✕</button></div>` +
     `<div class="recentTabs" role="tablist" hidden></div><div class="recentList">Loading…</div>`;
   document.body.append(dlg);
   dlg.querySelector(".recentClose").onclick = () => dlg.close();
@@ -1229,6 +1318,12 @@ async function showRecent() {
   let tab = "recent";
   try { tab = localStorage.getItem(TAB_KEY) || "recent"; } catch {}
   const got = { recent: null, books: null }; // each answer as it comes: its files, or the Error
+  const sortSw = dlg.querySelector(".recentSort input");
+  const sortBy = () => {
+    let how = null;
+    try { how = localStorage.getItem(SORT_KEY); } catch {}
+    return how === "name" || how === "date" ? how : tab === "recent" ? "date" : "name";
+  };
   const drawTabs = () => {
     const books = Array.isArray(got.books) ? got.books : [];
     const shown = TABS.filter(([id]) => id === "recent" || books.some((f) => f.kind === id));
@@ -1244,9 +1339,17 @@ async function showRecent() {
     const files = tab === "recent" ? got.recent : got.books;
     if (files === null) list.textContent = "Loading…";
     else if (files instanceof Error) list.textContent = `The list could not be loaded: ${files.message}`;
-    else if (tab === "recent") drawRecent(list, files, open, dlg);
-    else drawBook(list, files.filter((f) => f.kind === tab), open, tab);
+    else if (tab === "recent") drawRecent(list, sortFiles(files, sortBy(), tab), open, dlg);
+    else drawBook(list, sortFiles(files.filter((f) => f.kind === tab), sortBy(), tab), open, tab);
+    sortSw.checked = sortBy() === "name";
   };
+  sortSw.checked = sortBy() === "name";
+  sortSw.addEventListener("change", () => {
+    try { localStorage.setItem(SORT_KEY, sortSw.checked ? "name" : "date"); } catch {}
+    window.__clientLog?.("recent-sort", { by: sortSw.checked ? "name" : "date", tab });
+    list.scrollTop = 0;
+    drawList();
+  });
   tabs.addEventListener("click", (e) => {
     const b = e.target.closest(".recentTab");
     if (!b || b.dataset.tab === tab) return;
@@ -1255,6 +1358,7 @@ async function showRecent() {
     list.scrollTop = 0;
     drawTabs();
     drawList();
+    sortSw.checked = sortBy() === "name";
   });
   drawTabs();
   const get = async (p) => {

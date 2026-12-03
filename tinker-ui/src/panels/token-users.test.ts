@@ -84,11 +84,11 @@ describe("tokenUsageGroup", () => {
     expect(g.series[0].points.map((p) => p.value)).toEqual([1, 3, 7, 15, 16]);
   });
 
-  it("puts the agent's own owner on the right-hand axis only next to other people", () => {
+  it("draws the agent's own owner on the same axis as everyone else", () => {
     const mixed = tokenUsageGroup(
       report([row("Dan", [9, 9, 9, 9, 9], { self: true }), row("Ana", [1, 1, 1, 1, 1])]),
     )!;
-    expect(mixed.series.map((s) => s.axis)).toEqual(["right", undefined]);
+    expect(mixed.series.map((s) => s.axis)).toEqual([undefined, undefined]);
     const alone = tokenUsageGroup(report([row("Dan", [9, 9, 9, 9, 9], { self: true })]))!;
     expect(alone.series[0].axis).toBeUndefined();
   });

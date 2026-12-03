@@ -37,8 +37,8 @@ export const AA_UNROUTED_MODELS: AaUnroutedModel[] = [
   {
     id: "openrouter/stepfun/step-5",
     name: "Step 5",
-    index: 28.5283,
-    why: "OpenRouter lists only Step 5 Preview ($1/$2.70); not matched to AA's step-5 without proof",
+    index: 40.3986,
+    why: "OpenRouter now lists Step 5 itself ($1/$2.70) but with no open weights, so it stays closed to us; the open-weight Step 5 Preview is a different row",
   },
   {
     id: "openrouter/qwen/qwen3.8-flash-next",
@@ -63,12 +63,6 @@ export const AA_UNROUTED_MODELS: AaUnroutedModel[] = [
     name: "JT-4.1 Flash 236B A21B",
     index: 18.9529,
     why: "no seller found; vendor reported as China Mobile by a third-party site only",
-  },
-  {
-    id: "unlisted/inkling-2-small",
-    name: "Inkling 2 Small",
-    index: 30.6287,
-    why: "AA scored it 2026-11-06 (rank 55); OpenRouter and DeepInfra list only Inkling Small; not matched without proof",
   },
 ];
 

@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import type { SearchConfigRecord } from "openclaw/plugin-sdk/provider-web-search";
 import {
   buildSearchCacheKey,
@@ -29,6 +30,42 @@ import {
 
 const BRAVE_SEARCH_ENDPOINT = "https://api.search.brave.com/res/v1/web/search";
 const BRAVE_LLM_CONTEXT_ENDPOINT = "https://api.search.brave.com/res/v1/llm/context";
+
+/**
+ * Secret Keeper `http` verb (turn 07): when KEEPER_PROXY and KEEPER_CLIENT_TOKEN_FILE are set and the token file has a
+ * line for this client (KEEPER_CLIENT_NAME, default "jarvis"), Brave calls go to <proxy>/brave/res/v1/..., carry only
+ * the X-Keeper-Client token, and the keeper adds the Brave key. This process then never needs or holds the key.
+ * Otherwise nothing changes.
+ */
+export function braveKeeperRoute(
+  env: NodeJS.ProcessEnv = process.env,
+): { base: string; token: string } | null {
+  const proxy = env.KEEPER_PROXY?.trim();
+  const file = env.KEEPER_CLIENT_TOKEN_FILE?.trim();
+  if (!proxy || !file) {
+    return null;
+  }
+  const want = env.KEEPER_CLIENT_NAME?.trim() || "jarvis";
+  try {
+    for (const line of fs.readFileSync(file, "utf8").split("\n")) {
+      const [name, token] = line.trim().split(/\s+/);
+      if (name === want && token && !line.trim().startsWith("#")) {
+        return { base: `${proxy.replace(/\/$/, "")}/brave`, token };
+      }
+    }
+  } catch {
+    // unreadable token file: the direct path stays in use
+  }
+  return null;
+}
+
+function braveEndpoint(direct: string, route: { base: string } | null): string {
+  return route ? route.base + new URL(direct).pathname : direct;
+}
+
+function braveAuthHeaders(apiKey: string, route: { token: string } | null): Record<string, string> {
+  return route ? { "X-Keeper-Client": route.token } : { "X-Subscription-Token": apiKey };
+}
 
 type BraveSearchResult = {
   title?: string;
@@ -74,7 +111,8 @@ async function runBraveLlmContextSearch(params: {
   }>;
   sources?: BraveLlmContextResponse["sources"];
 }> {
-  const url = new URL(BRAVE_LLM_CONTEXT_ENDPOINT);
+  const route = braveKeeperRoute();
+  const url = new URL(braveEndpoint(BRAVE_LLM_CONTEXT_ENDPOINT, route));
   url.searchParams.set("q", params.query);
   if (params.country) {
     url.searchParams.set("country", params.country);
@@ -94,7 +132,7 @@ async function runBraveLlmContextSearch(params: {
         method: "GET",
         headers: {
           Accept: "application/json",
-          "X-Subscription-Token": params.apiKey,
+          ...braveAuthHeaders(params.apiKey, route),
         },
       },
     },
@@ -124,7 +162,8 @@ async function runBraveWebSearch(params: {
   dateAfter?: string;
   dateBefore?: string;
 }): Promise<Array<Record<string, unknown>>> {
-  const url = new URL(BRAVE_SEARCH_ENDPOINT);
+  const route = braveKeeperRoute();
+  const url = new URL(braveEndpoint(BRAVE_SEARCH_ENDPOINT, route));
   url.searchParams.set("q", params.query);
   url.searchParams.set("count", String(params.count));
   if (params.country) {
@@ -157,7 +196,7 @@ async function runBraveWebSearch(params: {
         method: "GET",
         headers: {
           Accept: "application/json",
-          "X-Subscription-Token": params.apiKey,
+          ...braveAuthHeaders(params.apiKey, route),
         },
       },
     },
@@ -191,8 +230,8 @@ export async function executeBraveSearch(
   args: Record<string, unknown>,
   searchConfig?: SearchConfigRecord,
 ): Promise<Record<string, unknown>> {
-  const apiKey = resolveBraveApiKey(searchConfig);
-  if (!apiKey) {
+  const apiKey = resolveBraveApiKey(searchConfig) ?? (braveKeeperRoute() ? "" : undefined);
+  if (apiKey === undefined) {
     return missingBraveKeyPayload();
   }
 

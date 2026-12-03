@@ -1,5 +1,6 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import type { CliDeps } from "../cli/deps.types.js";
+import { resolveStateDir } from "../config/paths.js";
 import type { GatewayTailscaleMode } from "../config/types.gateway.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { hasConfiguredInternalHooks } from "../hooks/configured.js";
@@ -8,6 +9,7 @@ import type { scheduleGatewayUpdateCheck } from "../infra/update-startup.js";
 import type { getGlobalHookRunner } from "../plugins/hook-runner-global.js";
 import type { PluginHookGatewayCronService } from "../plugins/hook-types.js";
 import type { loadOpenClawPlugins } from "../plugins/loader.js";
+import { startPluginModulePrewarm } from "../plugins/plugin-module-prewarm.js";
 import type { PluginServicesHandle } from "../plugins/services.js";
 import {
   GATEWAY_EVENT_UPDATE_AVAILABLE,
@@ -547,6 +549,11 @@ export async function startGatewayPostAttachRuntime(
   },
   runtimeDeps: GatewayPostAttachRuntimeDeps = defaultGatewayPostAttachRuntimeDeps,
 ) {
+  // FORK 2026-11-29: the plugin modules the first agent run will require, imported in slices once
+  // the reconnect storm is over (src/plugins/plugin-module-prewarm.ts).
+  if (!params.minimalTestGateway) {
+    startPluginModulePrewarm({ log: params.log, stateDir: resolveStateDir() });
+  }
   await measureStartup(params.startupTrace, "post-attach.update-sentinel", async () => {
     try {
       await runtimeDeps.refreshLatestUpdateRestartSentinel();

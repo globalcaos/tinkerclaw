@@ -765,7 +765,8 @@ export function createOpenClawCodingTools(options?: {
     agentId,
   });
 
-  markSpan(options?.runId, "tools-wrap", Date.now() - wrapStartedAt);
+  // The sum of the `wrap-*` steps above: an aggregate, so the pre-flight summary ranks the steps, not it.
+  markSpan(options?.runId, "tools-wrap", Date.now() - wrapStartedAt, undefined, true);
 
   // NOTE: Keep canonical (lowercase) tool names here.
   // pi-ai's Anthropic OAuth transport remaps tool names to Claude Code-style names

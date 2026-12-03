@@ -124,7 +124,14 @@ class CameraCaptureManager(
       provider.unbindAll()
       provider.bindToLifecycle(owner, selector, capture)
 
-      val (bytes, orientation) = capture.takeJpegWithExif(context.mainExecutor(), context.cacheDir)
+      // 2026-11-29: unbind after the shot. A use case left on the activity reopens the camera at every
+      // app start. Only this one: another command may have bound its own by now.
+      val (bytes, orientation) =
+        try {
+          capture.takeJpegWithExif(context.mainExecutor(), context.cacheDir)
+        } finally {
+          provider.unbind(capture)
+        }
       val decoded =
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
           ?: throw IllegalStateException("UNAVAILABLE: failed to decode captured image")

@@ -37,15 +37,29 @@ object JarvisFiles {
     return Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
   }
 
-  fun listJson(context: Context, limit: Int): String {
+  // 2026-11-23: folder "recordings" = the public Recordings tree (Samsung Voice Recorder saves in
+  // Recordings/Voice Recorder). Names there are paths relative to that folder.
+  private fun root(context: Context, folder: String): File =
+    when (folder.ifBlank { "downloads" }) {
+      "downloads" -> downloads(context)
+      "recordings" -> {
+        downloads(context)
+        Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_RECORDINGS)
+      }
+      else -> throw IllegalArgumentException("folder must be downloads or recordings")
+    }
+
+  fun listJson(context: Context, limit: Int, folder: String = ""): String {
+    val base = root(context, folder)
     val files =
-      (downloads(context).listFiles() ?: emptyArray())
-        .filter { it.isFile }
+      base.walkTopDown().maxDepth(3)
+        .filter { it.isFile && !it.name.startsWith(".") }
         .sortedByDescending { it.lastModified() }
         .take(limit.coerceIn(1, 100))
+        .toList()
     val arr = JSONArray()
     for (f in files) {
-      arr.put(JSONObject().put("name", f.name).put("size", f.length()).put("modifiedMs", f.lastModified()))
+      arr.put(JSONObject().put("name", f.relativeTo(base).path).put("size", f.length()).put("modifiedMs", f.lastModified()))
     }
     return JSONObject().put("files", arr).toString()
   }
@@ -90,16 +104,30 @@ object JarvisFiles {
       }
     }
 
-  fun getJson(context: Context, name: String): String {
-    require(name.isNotBlank() && !name.contains('/') && name != "." && name != "..") { "plain file name required" }
-    val f = File(downloads(context), name)
+  /** One file, or one slice of it ([offset], [length] > 0) so a long recording comes in pieces. */
+  fun getJson(context: Context, name: String, folder: String = "", offset: Long = 0, length: Int = 0): String {
+    require(name.isNotBlank() && name.split('/').none { it.isEmpty() || it == "." || it == ".." }) { "plain file name required" }
+    val base = root(context, folder)
+    val f = File(base, name)
+    require(f.canonicalPath.startsWith(base.canonicalPath + "/")) { "outside the folder: $name" }
     require(f.isFile) { "not found: $name" }
-    require(f.length() <= MAX_BYTES) { "too large: ${f.length()} bytes (max $MAX_BYTES)" }
+    val bytes =
+      if (length > 0) {
+        require(length <= MAX_BYTES && offset >= 0) { "bad slice" }
+        java.io.RandomAccessFile(f, "r").use { raf ->
+          val n = minOf(length.toLong(), maxOf(0L, f.length() - offset)).toInt()
+          ByteArray(n).also { raf.seek(offset); raf.readFully(it) }
+        }
+      } else {
+        require(f.length() <= MAX_BYTES) { "too large: ${f.length()} bytes (max $MAX_BYTES), read it in slices" }
+        f.readBytes()
+      }
     return JSONObject()
-      .put("name", f.name)
+      .put("name", name)
       .put("size", f.length())
+      .put("offset", offset)
       .put("modifiedMs", f.lastModified())
-      .put("base64", Base64.encodeToString(f.readBytes(), Base64.NO_WRAP))
+      .put("base64", Base64.encodeToString(bytes, Base64.NO_WRAP))
       .toString()
   }
 }

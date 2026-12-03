@@ -2,6 +2,7 @@ import { replyRunRegistry } from "../auto-reply/reply/reply-run-registry.js";
 import type { HealthSummary } from "../commands/health.js";
 import { getSessionRunLiveness, sweepStaleRunContextsDetailed } from "../infra/agent-events.js";
 import { logInstrumentLivenessSummary } from "../infra/instrument-liveness.js";
+import { markMainThreadCallback } from "../infra/main-thread-scope.js";
 import { cleanOldMedia } from "../media/store.js";
 import { abortChatRunById, type ChatAbortControllerEntry } from "./chat-abort.js";
 import { pruneStaleControlPlaneBuckets } from "./control-plane-rate-limit.js";
@@ -17,6 +18,9 @@ import {
 import type { DedupeEntry } from "./server-shared.js";
 import { formatError } from "./server-utils.js";
 import { setBroadcastHealthUpdate } from "./server/health-state.js";
+
+// FORK 2026-11-28: the gateway's own intervals are timed for the stall watchdog like RPCs.
+const markTimer = (name: string, fn: () => void) => markMainThreadCallback("timer", name, fn);
 
 export function startGatewayMaintenanceTimers(params: {
   broadcast: (
@@ -82,14 +86,15 @@ export function startGatewayMaintenanceTimers(params: {
   });
 
   // periodic keepalive
-  const tickInterval = setInterval(() => {
+  const onTick = () => {
     const payload = { ts: Date.now() };
     params.broadcast("tick", payload);
     params.nodeSendToAllSubscribed("tick", payload);
-  }, TICK_INTERVAL_MS);
+  };
+  const tickInterval = setInterval(markTimer("gateway tick", onTick), TICK_INTERVAL_MS);
 
   // periodic health refresh to keep cached snapshot warm
-  const healthInterval = setInterval(() => {
+  const onHealthRefresh = () => {
     void params
       .refreshGatewayHealthSnapshot({ probe: true })
       .catch((err) => params.logHealth.error(`refresh failed: ${formatError(err)}`));
@@ -112,7 +117,11 @@ export function startGatewayMaintenanceTimers(params: {
     // read beats a new surface that is not.
     const rpcSummary = formatRpcObservabilitySummaryIfChanged();
     if (rpcSummary) params.logHealth.info(rpcSummary);
-  }, HEALTH_REFRESH_INTERVAL_MS);
+  };
+  const healthInterval = setInterval(
+    markTimer("gateway health refresh", onHealthRefresh),
+    HEALTH_REFRESH_INTERVAL_MS,
+  );
 
   // Prime cache so first client gets a snapshot without waiting.
   void params
@@ -120,7 +129,7 @@ export function startGatewayMaintenanceTimers(params: {
     .catch((err) => params.logHealth.error(`initial refresh failed: ${formatError(err)}`));
 
   // dedupe cache cleanup
-  const dedupeCleanup = setInterval(() => {
+  const onDedupeCleanup = () => {
     const AGENT_RUN_SEQ_MAX = 10_000;
     const now = Date.now();
     for (const [k, v] of params.dedupe) {
@@ -202,7 +211,8 @@ export function startGatewayMaintenanceTimers(params: {
     // Sweep stale agent run contexts (orphaned when lifecycle end/error is missed). Never
     // silently: every removal is announced (prompt-queue.md §6.2 "Sweep (C9)").
     sweepAndAnnounceStaleRunContexts(params, now);
-  }, 60_000);
+  };
+  const dedupeCleanup = setInterval(markTimer("gateway dedupe cleanup", onDedupeCleanup), 60_000);
 
   if (typeof params.mediaCleanupTtlMs !== "number") {
     return { tickInterval, healthInterval, dedupeCleanup, mediaCleanup: null };
@@ -226,9 +236,12 @@ export function startGatewayMaintenanceTimers(params: {
     return mediaCleanupInFlight;
   };
 
-  const mediaCleanup = setInterval(() => {
-    void runMediaCleanup();
-  }, 60 * 60_000);
+  const mediaCleanup = setInterval(
+    markTimer("gateway media cleanup", () => {
+      void runMediaCleanup();
+    }),
+    60 * 60_000,
+  );
 
   void runMediaCleanup();
 

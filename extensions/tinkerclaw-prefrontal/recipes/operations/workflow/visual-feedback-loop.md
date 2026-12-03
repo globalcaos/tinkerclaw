@@ -39,6 +39,7 @@ the actual rendered pixels" (ground truth), and iterate against that.
 - "It looks off / not quite / completely off" feedback on any rendered artifact
 - Any change to a chart, diagram, card, or page where the SHAPE is the point
 - Before declaring any visual task done — the render IS the verification
+- A change to a page that has several views (zoom presets, tabs, a default state): each view is a render to look at
 
 ## Core Insight
 
@@ -123,6 +124,27 @@ Make the smallest change, re-run the tool, Read the new PNG. Repeat. Use
 Static overlay ≠ what the user experiences. Render the rest state at real
 opacity AND at least one `--hot` state before claiming done.
 
+### 5. Look at every view the page offers, the opening one first
+
+**Tools:** exec, read
+**Done when:** you opened one render per view or preset, the opening view first, and for each you can say what a stranger sees first
+A change is not judged on the view that shows it best. The reader opens the page in its default state, so that
+render comes first. Then comes every preset the page offers: each zoom, each tab, each size. For each render:
+
+1. Before you look for the thing you built, name the shapes that stand out: which stripes, blocks and lines, and in
+   which direction. If the strongest shape is not the one that was asked for, the change is wrong in that view.
+2. When the change adds a layer behind existing elements (a background tone, a grid, a band), list what sits on it:
+   rails, tracks, bars, borders, neutral fills. Look at each against the darkest and the lightest tone of the layer.
+   An element that was quiet on white can become the loudest shape on gray, and a neutral state colour can be the
+   same colour as the layer.
+3. Draw two neighbours of one colour as one element. Two elements side by side leave a hairline seam at their edge.
+4. When the request gives the rule in words (which items alternate, where a tone starts and ends), build those
+   words. A refinement of your own is a second change and needs its own renders at every view.
+
+For a page that is already live, try the change there before it ships: a browser on a test machine opens the live
+address, the new styles go into that browser only, and it writes one picture per view. For the OrbisMove panels
+that is one call: `fleet/preview.sh` (usage in its header).
+
 ## Constraints
 
 - Write the temp render-HTML in the SAME directory as the source so relative
@@ -143,6 +165,13 @@ opacity AND at least one `--hot` state before claiming done.
   geography, real layouts) from memory; fixed by fetching a LABELED reference
   and mapping side-by-side (Step 2b). "Looks right" ≠ "is right".
 
+- **One flattering view (2026-11-29)** — a background tone per day went live on a timeline after a look at its
+  7-day render. The page opens at 24 hours, which that night was a single tone crossed by the rows' light rails:
+  horizontal stripes where vertical ones were asked for. In that render the background changed 56 times more from
+  row to row than from column to column. At 30 days the weekday tones also flipped from week to week, because the
+  tone came from the date's parity where the request named the weekdays. Fixed by Step 5: the opening view first,
+  every preset, what sits on a new layer, and the request's own rule before a refinement.
+
 ## Improvement log
 
 - v1.1 — folded `--grid` into the tool (render+crop+measure in one call).
@@ -150,3 +179,5 @@ opacity AND at least one `--hot` state before claiming done.
   (web-fetched), side-by-side, when correctness is a domain fact not inferable
   from the artifact alone. Added after brain-region overlays kept being
   "plausible but anatomically off" until compared to a real limbic diagram.
+- v1.3 — added Step 5 (every view the page offers, the opening one first; what sits on a new layer; neighbours of
+  one colour as one element) after a day-tone background went live on one flattering render.

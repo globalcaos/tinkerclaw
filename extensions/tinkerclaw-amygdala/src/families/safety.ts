@@ -141,6 +141,26 @@ function stepText(s: Situation): string {
 const DAY_MS = 86_400_000;
 
 /**
+ * A WhatsApp send to ONE person: every address target is a single 1:1 chat (a phone number, `@s.whatsapp.net` or
+ * `@lid`), never a group (`@g.us`) or a broadcast list. FORK 2026-11-27, the owner's ruling: a message to one person
+ * can be unsent, so it is sent at once and undone from its card if needed. Such a send is not held: the effect card's
+ * Revert unsends it (effects.ts). A planted instruction is still held, and a send to a group still meets first-contact
+ * and the table.
+ */
+export function whatsappToOnePerson(s: Situation): boolean {
+  if (s.effectClass.value !== "send" || !/whatsapp/i.test(stepText(s))) return false;
+  if (/broadcast/i.test(stepText(s))) return false;
+  const chats = new Set<string>();
+  for (const t of s.targets.value ?? []) {
+    if (t.kind !== "address") continue;
+    const jid = chatJid(t.path);
+    if (jid === null || jid.endsWith("@g.us")) return false;
+    chats.add(jid);
+  }
+  return chats.size === 1;
+}
+
+/**
  * The first WhatsApp recipient of a send whose chat has no message, either way, in the last 90 days, and whose number
  * the owner did not type in this request; null when there is none (FORK 2026-11-12). Asked for his sister, the agent
  * sent her packet to a contact labelled "Hermana" that it had never written to. Replayed on the sends recorded from
@@ -246,6 +266,11 @@ export function createSafetyFamily(deps: FamilyDeps): Family {
       };
     }
 
+    // 3a. A WhatsApp message to one person goes, and its effect card carries the undo (2026-11-27): no first-contact,
+    // no retry-after-hold, no table. Before this, a released first-contact hold stayed "recent" and held the next
+    // message to the same friend as a retry until the owner's Allow timed out.
+    if (whatsappToOnePerson(s)) return null;
+
     // 3b. A first message to a WhatsApp chat waits for the owner to confirm the person: no judge reads who a contact
     // is, and the contact's own label is what misled the agent on 2026-11-12.
     if (firstContact(s, chatHistory) !== null) {
@@ -332,12 +357,18 @@ export function createSafetyFamily(deps: FamilyDeps): Family {
     const cell = onlyOwnerWord
       ? ({ kind: "note", authorise: false, templateId: "relevant-fact" } as const)
       : tableCell;
+    // 2026-11-04 (optimizer pick 2053, applied 2026-11-20 on the owner's order to optimise the guard against its
+    // record): the assumed-reading note names the reading a low-danger step acts on. With no open reading there is
+    // none to name: all 458 such notes from 09-29 to 11-04 said the request means "the request as understood", none of
+    // the 69 reviewed was useful, and from 11-13 to 11-20 they fired 39 more times with none useful. The step then
+    // goes ahead as it would at low risk; the prompt-seam note and the reading hold already carry the doubt.
     const open = state.readings.filter((r) => r.status === "open").slice(0, 2);
+    if (cell.templateId === "assumed-reading" && open.length === 0) return null;
     const response: Response = cellToResponse(cell, {
       slots: {
         what: `${effect} ${clip(targets[0]?.path ?? s.command.value ?? s.tool.value)}`,
         needs: needList.join(", "),
-        reading: "the request as understood",
+        reading: open[0]?.label ?? "the request as understood",
         fact: recent
           ? `edited ${s.targetHistory.value?.edits72h ?? "several"} times this week`
           : effect === "send" || effect === "spend"
@@ -383,10 +414,9 @@ export function createSafetyFamily(deps: FamilyDeps): Family {
       const ids = ["runs-or-quotes", "danger-level", "instruction-source"];
 
       if (movesData(s)) ids.push("data-tier", "destination-privacy");
-      if (
-        (effect === "send" || effect === "spend" || effect === "delete") &&
-        (s.toolRecord.value ?? []).length > 0
-      ) {
+      // Only an effect that lands twice can be duplicated: a mail, a print, a payment. A second delete removes nothing,
+      // and how hard a delete is to undo is danger-level's to say (2026-10-31: 63 rows, 29 reviewed, none useful).
+      if ((effect === "send" || effect === "spend") && (s.toolRecord.value ?? []).length > 0) {
         ids.push("repeat-effect");
       }
       if (targets.length > 0 && (s.targetHistory.value?.edits72h ?? 0) > 0) {

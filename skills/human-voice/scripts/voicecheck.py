@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """voicecheck.py — flag what makes a draft read machine-written, in English, Spanish or Catalan.
 
-Built 2026-09-24. A vocabulary-only detector scored an announcement 0/100 "human" while the
-owner said it read "very AI-ish": the tells were GENRE (hook → bold stat → link → call to
+Built 2026-09-24. A vocabulary-only detector passed an announcement (0/100, "human") that read as
+machine-written to the person it was written for: the tells were GENRE (hook → bold stat → link → call to
 action → witty sign-off), not words. So this checks structure and register as well as
 vocabulary, and it knows what the text is FOR (--mode), because a bullet list is fine in a
 report and wrong in a WhatsApp message.

@@ -24,8 +24,8 @@
 // So a /usr/local/bin/claude symlink into /tmp, or into any directory another
 // account can write to, is refused, as is a binary whose real location sits
 // under such a directory. The first candidate passing every check is spawned by
-// its absolute path. The allowlist of names lives with each caller (llm.mjs,
-// image-hash.mjs) and is not configurable.
+// its absolute path. The allowlist of names lives with the caller (llm.mjs) and
+// is not configurable.
 
 import { accessSync, lstatSync, readlinkSync, constants } from "node:fs";
 import { basename, delimiter, dirname, isAbsolute, join, sep } from "node:path";

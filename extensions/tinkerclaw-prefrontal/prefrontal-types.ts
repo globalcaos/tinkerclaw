@@ -71,7 +71,7 @@ export const DEFAULT_PREFRONTAL_CONFIG: PrefrontalConfig = {
   maxConcurrentWorkers: 8,
   autoRoute: true,
   effortRouting: {
-    minimal: ["claude-code/claude-haiku-4-5", "ollama/qwen3:14b"],
+    minimal: ["claude-code/claude-haiku-5-5", "ollama/qwen3:14b"],
     standard: ["claude-code/claude-sonnet-5-5", "google/gemini-2.5-pro"],
     maximum: ["claude-code/claude-opus-5-5"],
   },

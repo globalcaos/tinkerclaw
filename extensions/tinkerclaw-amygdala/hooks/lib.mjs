@@ -158,6 +158,9 @@ function rmOnlyUnderTmp(text) {
 export function evalFloor(policy, toolName, toolInput) {
   try {
     if (!policy || policy.floorActive === false || !Array.isArray(policy.rules)) return null;
+    // hooks/hard-rules.mjs enforces the same rules and gives the owner an Allow code; a deny here, with no code,
+    // would stop the step before he could press it (2026-11-23).
+    if (policy.aegisHookOn === true) return null;
     const name = String(toolName || "");
     let execText = "";
     if (/^bash$/i.test(name) && typeof toolInput?.command === "string") {

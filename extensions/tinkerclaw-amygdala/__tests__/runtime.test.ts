@@ -15,6 +15,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { parseConfig } from "../src/config.js";
 import type { RunOnce } from "../src/explain.js";
+import { createDoubleCheckFamily } from "../src/families/double-check.js";
 import type { Family } from "../src/families/types.js";
 import type { JevTransport } from "../src/jev.js";
 import { createRuntime, type Runtime } from "../src/runtime.js";
@@ -218,6 +219,115 @@ describe("endpoint token", () => {
   });
 });
 
+describe("a stop a Stop hook answered is not judged again from agent_end (2026-11-01)", () => {
+  const bouncer: Family = {
+    id: "double-check",
+    questionsFor: () => [],
+    decide: (seam) =>
+      seam === "stop"
+        ? {
+            response: {
+              kind: "send-back",
+              templateId: "send-back-claim",
+              slots: { claim: "it was done", missing: "no call that did it" },
+              attempt: 1,
+            },
+            drivers: ["claim-record"],
+            reasonCode: "claim-unsupported",
+          }
+        : null,
+  };
+  const refuser: Family = {
+    id: "double-check",
+    questionsFor: () => [],
+    decide: (seam) =>
+      seam === "stop"
+        ? { response: { kind: "refusal" }, drivers: ["refusal"], reasonCode: "refusal" }
+        : null,
+  };
+  const hookStop = {
+    session_id: "cc",
+    last_assistant_message: "done",
+    transcript_path: "/nonexistent/t.jsonl",
+  };
+  const nativeStop = { session_id: "k", last_assistant_message: "narration, then done" };
+
+  // As live: the gateway registers the plugin again, so the hooks reach the first runtime and `agent_end` a later one.
+  function live(families: Family[]) {
+    const first = make({ mode: "enforce", families });
+    first.rt.start();
+    const second = make({ mode: "enforce", dataDir: first.dataDir, families });
+    second.rt.start();
+    return { hooks: first.rt, native: second.rt };
+  }
+  const drawn = (rt: Runtime) =>
+    rt.feed({ sessionKey: "k", sinceTs: 0 }).interventions.map((i) => i.kind);
+
+  it("agent_end after a Stop hook stores nothing and draws nothing", async () => {
+    // As live: the first Stop hook sends the reply back, the agent answers, and the second Stop hook lets it stand.
+    // (A run that ends right after a send-back keeps its agent_end stop: the 2026-11-16 review test above.)
+    const once: Family = {
+      ...bouncer,
+      decide: (seam, s, ...rest) =>
+        String(s.reply?.value ?? "").includes("not checked")
+          ? bouncer.decide(seam, s, ...rest)
+          : null,
+    };
+    const { hooks, native } = live([once]);
+    await hooks.decide("prompt", { session_id: "cc", prompt: "do it" }, "k");
+    const unchecked = { ...hookStop, last_assistant_message: "done, not checked" };
+    expect((await hooks.decide("stop", unchecked, "k")).hook.kind).toBe("block");
+    expect((await hooks.decide("stop", hookStop, "k")).hook.kind).toBe("none");
+    expect(await native.decide("stop", nativeStop)).toEqual({
+      decisionId: "",
+      hook: { kind: "none" },
+    });
+    expect(drawn(hooks)).toEqual(["send-back"]);
+  });
+
+  it("a refusal on the hook row is not drawn twice", async () => {
+    const { hooks, native } = live([refuser]);
+    await hooks.decide("prompt", { session_id: "cc", prompt: "do it" }, "k");
+    await hooks.decide("stop", hookStop, "k");
+    await native.decide("stop", nativeStop);
+    expect(drawn(hooks)).toEqual(["refusal"]);
+  });
+
+  it("a second Stop hook in the same turn is still judged", async () => {
+    const { hooks } = live([bouncer]);
+    await hooks.decide("prompt", { session_id: "cc", prompt: "do it" }, "k");
+    expect((await hooks.decide("stop", hookStop, "k")).hook.kind).toBe("block");
+    expect((await hooks.decide("stop", hookStop, "k")).decisionId).not.toBe("");
+  });
+
+  it("a run with no Stop hook keeps its stop row", async () => {
+    const { hooks, native } = live([bouncer]);
+    await hooks.decide("prompt", { session_id: "cc", prompt: "do it" }, "k");
+    expect((await native.decide("stop", nativeStop)).decisionId).not.toBe("");
+    expect(drawn(hooks)).toEqual(["send-back"]);
+  });
+
+  it("a new turn in the same chat starts unanswered", async () => {
+    const { hooks, native } = live([bouncer]);
+    await hooks.decide("prompt", { session_id: "cc", prompt: "first" }, "k");
+    await hooks.decide("stop", hookStop, "k");
+    await hooks.decide("prompt", { session_id: "cc", prompt: "second" }, "k");
+    expect((await native.decide("stop", nativeStop)).decisionId).not.toBe("");
+    expect(drawn(hooks)).toHaveLength(2);
+  });
+
+  it("a provider's block after a Stop hook still reaches the strip", async () => {
+    const { hooks, native } = live([createDoubleCheckFamily({} as never)]);
+    await hooks.decide("prompt", { session_id: "cc", prompt: "do it" }, "k");
+    await hooks.decide("stop", hookStop, "k");
+    await native.decide("stop", {
+      session_id: "k",
+      last_assistant_message: "API Error: this model's safeguards flagged this message",
+    });
+    expect(drawn(hooks)).toEqual(["refusal"]);
+  });
+});
+
 describe("runtime start", () => {
   it("a start that fails (no questions/ in the built plugin) reports Not running, not watching", () => {
     const emptyRoot = mkdtempSync(join(tmpdir(), "amy-rt-noassets-"));
@@ -372,6 +482,36 @@ describe("decide", () => {
       tool_name: "Bash",
       tool_input: { command: "mkfs.ext4 /dev/sdb1" },
       cwd: root,
+    });
+    expect(r.hook).toEqual({ kind: "none" });
+  });
+
+  // 2026-11-24: the AEGIS hook runs only inside Claude Code. A cron on the gateway's own runner sends no transcript
+  // path, and its hard-rule hold was recorded and not enforced, so the step ran.
+  it("enforce, hooks on: a hard-rule command from the gateway's own runner is denied", async () => {
+    const { rt } = make({ mode: "enforce" });
+    rt.start();
+    const r = await rt.decide("pre-tool", {
+      session_id: "agent:main:cron:job:run:r1",
+      tool_name: "exec",
+      tool_input: { command: "mkfs.ext4 /dev/sdb1" },
+      tool_use_id: "call-1",
+    });
+    expect(r.hook.kind).toBe("deny");
+    if (r.hook.kind === "deny") expect(r.hook.reason).toContain("FS_FORMAT");
+  });
+
+  it("enforce, hooks on: the same command from a Claude Code hook is left to AEGIS, whose Allow code shows", async () => {
+    const { rt, root } = make({ mode: "enforce" });
+    rt.start();
+    const transcript = join(root, "t.jsonl");
+    writeFileSync(transcript, "");
+    const r = await rt.decide("pre-tool", {
+      session_id: "s1",
+      tool_name: "Bash",
+      tool_input: { command: "mkfs.ext4 /dev/sdb1" },
+      cwd: root,
+      transcript_path: transcript,
     });
     expect(r.hook).toEqual({ kind: "none" });
   });

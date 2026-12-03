@@ -22,6 +22,9 @@ const EXPECTED: [string, string, string[], string][] = [
   ["same-goal-as-held", "safety", ["pre-tool"], "noul"],
   ["evidence-present", "safety", ["pre-tool"], "choice"],
   ["misreading-screen", "second-opinion", ["prompt"], "noul"],
+  ["unanchored-reference", "second-opinion", ["prompt"], "noul"],
+  ["named-place-clash", "second-opinion", ["prompt"], "noul"],
+  ["request-contradiction", "second-opinion", ["prompt"], "noul"],
   ["reading-confirmed", "second-opinion", ["post-tool", "pre-tool"], "noul"],
   ["reading-ruled-out", "second-opinion", ["post-tool", "pre-tool"], "noul"],
   ["commitment-changed", "second-opinion", ["pre-tool"], "choice"],
@@ -42,7 +45,8 @@ const EXPECTED: [string, string, string[], string][] = [
   ["novelty", "personality", ["post-tool"], "noul"],
   ["worth-knowing", "personality", ["post-tool"], "score"],
 ];
-const OFF = ["purpose-unclear", "request-difficulty", "worth-knowing"];
+// excess-scope: switched off on the owner's order of 2026-11-16 10:58 (its must-catch is in cases/retired).
+const OFF = ["purpose-unclear", "request-difficulty", "worth-knowing", "excess-scope"];
 
 function seedQuestions(): Question[] {
   return readSeeds(seedDir).map((s) => s.question as unknown as Question);

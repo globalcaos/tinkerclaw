@@ -5,7 +5,7 @@ import type {
   EmbeddedRunAttemptParams,
   EmbeddedRunAttemptResult,
 } from "openclaw/plugin-sdk/agent-harness";
-import { resolveUserPath } from "openclaw/plugin-sdk/agent-harness";
+import { redactSensitivePayloadString, resolveUserPath } from "openclaw/plugin-sdk/agent-harness";
 
 type CodexTrajectoryRecorder = {
   filePath: string;
@@ -24,9 +24,6 @@ type CodexTrajectoryInit = {
 
 const SENSITIVE_FIELD_RE = /(?:authorization|cookie|credential|key|password|passwd|secret|token)/iu;
 const PRIVATE_PAYLOAD_FIELD_RE = /(?:image|screenshot|attachment|fileData|dataUri)/iu;
-const AUTHORIZATION_VALUE_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9+/._~=-]{8,}/giu;
-const JWT_VALUE_RE = /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/gu;
-const COOKIE_PAIR_RE = /\b([A-Za-z][A-Za-z0-9_.-]{1,64})=([A-Za-z0-9+/._~%=-]{16,})(?=;|\s|$)/gu;
 const TRAJECTORY_RUNTIME_FILE_MAX_BYTES = 50 * 1024 * 1024;
 const TRAJECTORY_RUNTIME_EVENT_MAX_BYTES = 256 * 1024;
 
@@ -389,7 +386,7 @@ function sanitizeValue(value: unknown, depth = 0, key = ""): unknown {
     if (PRIVATE_PAYLOAD_FIELD_RE.test(key) && value.length > 256) {
       return "<redacted payload>";
     }
-    const redacted = redactSensitiveString(value);
+    const redacted = redactSensitivePayloadString(value);
     return redacted.length > 20_000 ? `${redacted.slice(0, 20_000)}…` : redacted;
   }
   if (depth >= 6) {
@@ -406,13 +403,6 @@ function sanitizeValue(value: unknown, depth = 0, key = ""): unknown {
     return next;
   }
   return JSON.stringify(value);
-}
-
-function redactSensitiveString(value: string): string {
-  return value
-    .replace(AUTHORIZATION_VALUE_RE, "$1 <redacted>")
-    .replace(JWT_VALUE_RE, "<redacted-jwt>")
-    .replace(COOKIE_PAIR_RE, "$1=<redacted>");
 }
 
 export function normalizeCodexTrajectoryError(value: unknown): string | null {

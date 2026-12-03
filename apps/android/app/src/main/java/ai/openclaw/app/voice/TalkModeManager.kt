@@ -733,7 +733,7 @@ class TalkModeManager(
     _isSpeaking.value = true
     lastSpokenText = cleaned
     ensureInterruptListener()
-    requestAudioFocusForTts()
+    val focusRequest = requestAudioFocusForTts()
 
     try {
       val started = SystemClock.elapsedRealtime()
@@ -762,6 +762,8 @@ class TalkModeManager(
       Log.w(tag, "talk playback failed: ${err.message ?: err::class.simpleName}")
     } finally {
       _isSpeaking.value = false
+      // 2026-11-29: give the focus back, or other apps stay ducked after the reply.
+      abandonAudioFocus(focusRequest)
     }
   }
 
@@ -933,8 +935,9 @@ class TalkModeManager(
     listenWatchdogJob = null
   }
 
-  private fun requestAudioFocusForTts(): Boolean {
-    val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return true
+  @Synchronized
+  private fun requestAudioFocusForTts(): AudioFocusRequest? {
+    val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return null
     val req =
       AudioFocusRequest
         .Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
@@ -949,10 +952,16 @@ class TalkModeManager(
     audioFocusRequest = req
     val result = am.requestAudioFocus(req)
     Log.d(tag, "audio focus request result=$result")
-    return result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED || result == AudioManager.AUDIOFOCUS_REQUEST_DELAYED
+    return req
   }
 
-  private fun abandonAudioFocus() {
+  /**
+   * [only] limits the call to that request. A reply that was cut off must not drop the focus of the
+   * newer one: both share one listener, so Android treats their requests as the same focus holder.
+   */
+  @Synchronized
+  private fun abandonAudioFocus(only: AudioFocusRequest? = audioFocusRequest) {
+    if (only !== audioFocusRequest) return
     val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
     audioFocusRequest?.let {
       am.abandonAudioFocusRequest(it)

@@ -106,19 +106,32 @@ object JarvisCrash {
 
   private suspend fun reportLoop(context: Context) {
     runCatching { collectExits(context) }
+    // 2026-11-29 (battery C9): while no door takes a report, the wait doubles from 10 s up to 15 min;
+    // a report that goes through starts it again at 10 s.
+    var misses = 0
     while (true) {
       val files = dir(context).listFiles()?.sortedBy { it.name }.orEmpty()
       if (files.isEmpty()) return
-      delay(10_000L)
+      delay(doorBackoffMs(10_000L, misses))
       val prefs = (context as? NodeApp)?.prefs ?: return
-      val token = prefs.loadJarvisDeviceToken() ?: continue
-      val origin =
-        JarvisDoor.origin.value ?: JarvisDoor.resolve(prefs.jarvisDoorCandidates.value) ?: continue
+      val token = prefs.loadJarvisDeviceToken()
+      val origin = token?.let { JarvisDoor.origin.value ?: JarvisDoor.resolve(prefs.jarvisDoorCandidates.value) }
+      if (token == null || origin == null) {
+        misses++
+        continue
+      }
+      var sent = 0
       for (f in files) {
         val ok = JarvisDoor.postText(origin, "/door/app/crash", token, f.readText())
-        if (ok != null) f.delete() else break
+        if (ok != null) {
+          f.delete()
+          sent++
+        } else {
+          break
+        }
       }
       if (dir(context).listFiles().isNullOrEmpty()) return
+      misses = if (sent > 0) 0 else misses + 1
       delay(60_000L)
     }
   }

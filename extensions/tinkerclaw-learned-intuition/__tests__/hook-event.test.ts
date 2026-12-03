@@ -196,3 +196,130 @@ describe("createHookSpoolTail", () => {
     tail.stop();
   });
 });
+
+/**
+ * The registered plugin, end to end (2026-11-22): a held step drew no Allow button on an open page. The gateway
+ * gives a plugin no `broadcast` of its own, so the fake API below has none either; the function comes with a
+ * method call, in `context.broadcast`.
+ */
+type Method = (o: Record<string, unknown>) => unknown;
+type Service = { id: string; start: () => void; stop?: () => void };
+
+function fakeApi() {
+  const methods = new Map<string, Method>();
+  const services: Service[] = [];
+  const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
+  const api = {
+    logger,
+    pluginConfig: { phase: 1, observeOnly: true },
+    rootDir: __dirname,
+    registerTool: vi.fn(),
+    registerGatewayMethod: (name: string, handler: Method) => void methods.set(name, handler),
+    registerHook: vi.fn(),
+    registerHttpRoute: vi.fn(),
+    registerChannel: vi.fn(),
+    registerCli: vi.fn(),
+    registerService: (s: Service) => void services.push(s),
+    registerProvider: vi.fn(),
+    registerCommand: vi.fn(),
+    registerContextEngine: vi.fn(),
+    resolvePath: (p: string) => p,
+    on: vi.fn(),
+    config: {},
+    id: "tinkerclaw-learned-intuition",
+    name: "Learned Intuition",
+    source: "local" as const,
+    runtime: {},
+  };
+  return { api, methods, services, logger };
+}
+
+async function registered() {
+  const mod = await load();
+  const f = fakeApi();
+  mod.default.register(f.api as never);
+  const tail = f.services.find((s) => s.id === "tinkerclaw-learned-intuition-hook-tail")!;
+  const feed = f.methods.get("amygdala.feed")!;
+  return { ...f, mod, tail, feed };
+}
+
+const nowRow = (over: Record<string, unknown> = {}) =>
+  row({ ts: new Date().toISOString(), ...over });
+
+describe("the hook tail reaches the open pages", () => {
+  afterEach(async () => {
+    (await load()).resetHookBroadcastForTests();
+  });
+
+  it("sends a spooled deny as amygdala.hook through the broadcast a page's method call handed over", async () => {
+    const { tail, feed, logger } = await registered();
+    const sent: Array<[string, Record<string, unknown>]> = [];
+    const broadcast = (event: string, payload: Record<string, unknown>) => {
+      sent.push([event, payload]);
+      return { attempted: 2, sent: 2, scopeSkipped: 0, droppedSlow: 0, sendThrew: 0 };
+    };
+    // A page asks for the feed as it connects; that call is where the plugin gets the broadcast.
+    await feed({ respond: () => undefined, context: { broadcast } });
+    tail.start();
+    try {
+      appendFileSync(
+        join(dir, "hook-decisions.jsonl"),
+        JSON.stringify(nowRow({ grant: "AEGIS-0A1B2C" })) + "\n",
+      );
+      await until(() => sent.length >= 1, 5000);
+    } finally {
+      tail.stop?.();
+    }
+    expect(sent[0][0]).toBe("amygdala.hook");
+    expect(sent[0][1]).toMatchObject({
+      decision: "deny",
+      grant: "AEGIS-0A1B2C",
+      toolUseId: "toolu_01",
+      enforced: true,
+    });
+    // The journal says how many pages got it, so "was the button sent" has an answer.
+    const said = logger.info.mock.calls.map((c) => String(c[0])).join("\n");
+    expect(said).toMatch(/amygdala\.hook .*sent to 2 of 2/);
+  });
+
+  it("says so when a held step cannot be sent because no page has handed over a broadcast", async () => {
+    const { tail, logger } = await registered();
+    tail.start();
+    try {
+      appendFileSync(
+        join(dir, "hook-decisions.jsonl"),
+        JSON.stringify(nowRow({ grant: "AEGIS-0A1B2C" })) + "\n",
+      );
+      await until(
+        () => logger.warn.mock.calls.some((c) => /amygdala\.hook/.test(String(c[0]))),
+        5000,
+      );
+    } finally {
+      tail.stop?.();
+    }
+    const warned = logger.warn.mock.calls.map((c) => String(c[0])).join("\n");
+    expect(warned).toMatch(/amygdala\.hook .*not sent/);
+  });
+});
+
+describe("amygdala.feed keeps what the hook acted on", () => {
+  it("serves a held step and its Allow code when newer routine rows fill the feed", async () => {
+    const { feed } = await registered();
+    const t0 = Date.parse("2026-10-15T10:00:00.000Z");
+    const at = (i: number) => new Date(t0 + i * 1000).toISOString();
+    const lines = [JSON.stringify(row({ ts: at(0), grant: "AEGIS-0A1B2C" }))];
+    for (let i = 1; i <= 320; i++) {
+      lines.push(
+        JSON.stringify(row({ ts: at(i), decision: "allow", rule: null, toolUseId: `toolu_a${i}` })),
+      );
+    }
+    writeFileSync(join(dir, "hook-decisions.jsonl"), lines.join("\n") + "\n");
+    let payload: { decisions: Array<Record<string, unknown>> } | undefined;
+    await feed({ respond: (_ok: boolean, p: typeof payload) => void (payload = p) });
+    const held = payload!.decisions.filter((d) => d.hookDecision === "deny");
+    expect(held).toHaveLength(1);
+    expect(held[0]).toMatchObject({ grant: "AEGIS-0A1B2C", toolUseId: "toolu_01" });
+    // The routine rows still stop at the newest 300.
+    expect(payload!.decisions.filter((d) => d.hookDecision === "allow")).toHaveLength(300);
+  });
+});

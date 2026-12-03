@@ -106,7 +106,7 @@ Every path, URL, or file reference you put in chat MUST be one-click openable. T
 
 **Internet URLs** → `[descriptive label](https://...)` markdown. The label is what the user reads — make it meaningful, not the raw URL. (`http`/`https` pass `validateLink`; `file:` does not — that's why local files take the backtick form above.) Bare URLs work for chat-only surfaces (WhatsApp, SMS) but in Tinker UI they look like you forgot.
 
-**Shell commands** that the user is meant to RUN (not click) stay in code fences. The test: if clicking it accomplishes the user's goal, it's a link/backtick-path. If it has to be executed in a terminal, it's a code block. `xdg-open ~/foo.html` is a code block; `` `~/foo.html` `` itself is a clickable backtick path.
+**Shell commands and any text the user copies** (a command to run, a message to send) go in a markdown blockquote, one item per quote, the command in backticks inside it: `> \`cmd\``. The Tinker UI draws a Copy button on every blockquote and on no code fence (tinker-ui app.ts, `.bq-copy`), so a code fence leaves the user selecting by hand. The test: if clicking it accomplishes the user's goal, it's a link/backtick-path; if it has to be pasted somewhere, it's a blockquote. (2026-11-26: six SSH setup commands were given in a fenced block with no Copy button; the copy-in-a-quote convention dated from 2026-10-15 and was missing from this contract.)
 </rule>
 
 <examples>

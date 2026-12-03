@@ -49,6 +49,7 @@ import {
   serializeStdinLine,
 } from "./protocol.js";
 import { forgetResumeSessionId, isRewoundAllSessionId, setResumeSessionId } from "./session-map.js";
+import { canStartSystemdUnit, warnDirectStartOnce } from "./systemd-run.js";
 import {
   thalamusSpawnExtras,
   leafModelOwnerText,
@@ -668,6 +669,12 @@ export type WorkerTurnParams = {
    * of that session, and only then: a session that resumed holds its conversation already.
    */
   freshRecap?: (why: FreshStartWhy) => string | null;
+  /**
+   * FORK 2026-11-30 (bug-log.md `model-switch-context-lost`): builds, from the chat's history, the turns another model
+   * ran after this bridge's last reply (fresh-start-recap.ts renderOtherModelTurns). Asked on every prose turn that
+   * takes no fresh-start recap; null when there are none. The history decides, so it needs no state here.
+   */
+  missedTurns?: () => string | null;
 };
 
 /**
@@ -1166,9 +1173,16 @@ export class ClaudeCodeWorker extends EventEmitter {
     // with only the user@1000.service's default env. Building the --setenv
     // list here keeps the wrapper call self-contained.
     const wrapperBinary = "systemd-run";
+    // FORK 2026-12-02 (bug-log `bridge-no-systemd`): a machine without systemd-run (a container)
+    // starts claude as a direct child, always on pipes: the file transport is a unit that owns its
+    // stdio, and here no unit exists. `unitId` is then only the worker's id in the logs and rows.
+    const asUnit = canStartSystemdUnit();
+    if (!asUnit) {
+      warnDirectStartOnce();
+    }
     // FORK 2026-09-30 (lifecycles.md L4b): on the FILE transport the unit owns its stdio (a FIFO
     // and two files in its worker dir), so it outlives a gateway restart. See worker-transport.ts.
-    const workerDir = getBridgeTransport() === "file" ? prepareWorkerDir(unitId) : null;
+    const workerDir = asUnit && getBridgeTransport() === "file" ? prepareWorkerDir(unitId) : null;
     // FORK 2026-10-19: both transports also start the unit with OOMScoreAdjust=500, so the kernel
     // OOM killer takes a (resumable) worker before the gateway. See worker-unit-args.ts.
     // FORK 2026-10-29: a one-shot worker (a `temp:*` run, a Fractal turn) also starts at the
@@ -1181,8 +1195,11 @@ export class ClaudeCodeWorker extends EventEmitter {
     });
     const wrapperBaseArgs = workerUnitBaseArgs({ unitId, workerDir, background });
 
+    const startedAs = asUnit
+      ? `reparented to systemd, ${workerDir ? "file transport" : "--pipe"}, unit=${unitId}${background ? `, one-shot CPUWeight=${WORKER_BACKGROUND_CPU_WEIGHT}` : ""}`
+      : `direct child, no systemd here, pipes, id=${unitId}`;
     log.info(
-      `spawning claude (reparented to systemd, ${workerDir ? "file transport" : "--pipe"}, unit=${unitId}${background ? `, one-shot CPUWeight=${WORKER_BACKGROUND_CPU_WEIGHT}` : ""}): sessionKey=${this.sessionKey} cwd=${cwd} args=[${args.map((a) => (a.length > 80 ? a.slice(0, 80) + "..." : a)).join(" | ")}]`,
+      `spawning claude (${startedAs}): sessionKey=${this.sessionKey} cwd=${cwd} args=[${args.map((a) => (a.length > 80 ? a.slice(0, 80) + "..." : a)).join(" | ")}]`,
     );
 
     // The child runs on a minimal, constructed env (allowlist below) for two
@@ -1438,18 +1455,32 @@ export class ClaudeCodeWorker extends EventEmitter {
         setenvArgs.push(`--setenv=${k}=${v}`);
       }
     }
-    const rawWrapperArgs = [
-      ...wrapperBaseArgs,
-      ...setenvArgs,
-      ...(workerDir ? ["/bin/sh", "-c", WORKER_SHELL, "tc-worker"] : []),
-      binary,
-      ...args,
-    ];
+    const rawWrapperArgs = asUnit
+      ? [
+          ...wrapperBaseArgs,
+          ...setenvArgs,
+          ...(workerDir ? ["/bin/sh", "-c", WORKER_SHELL, "tc-worker"] : []),
+          binary,
+          ...args,
+        ]
+      : [binary, ...args];
 
     // One stray NUL anywhere on this argv — the appended system prompt or any
     // --setenv value — makes Node refuse to start the child at all. See
     // stripNulBytesFromArgv for why the byte gets there and why dropping it is safe.
-    const { argv: wrapperArgs, stripped: nulHits } = stripNulBytesFromArgv(rawWrapperArgs);
+    const { argv: wrapperArgs, stripped: argvNulHits } = stripNulBytesFromArgv(rawWrapperArgs);
+    let nulHits = argvNulHits;
+    // A direct child takes the whole clean env itself; a unit gets it as the --setenv entries above.
+    const directEnv: NodeJS.ProcessEnv = {};
+    if (!asUnit) {
+      for (const [k, v] of Object.entries(cleanEnv)) {
+        if (typeof v === "string") {
+          const value = stripNulBytesFromArgv([v]);
+          directEnv[k] = value.argv[0];
+          nulHits += value.stripped;
+        }
+      }
+    }
     if (nulHits > 0) {
       log.warn(
         `stripped ${nulHits} NUL byte(s) from spawn argv — Node would have refused to start the child. ` +
@@ -1496,14 +1527,21 @@ export class ClaudeCodeWorker extends EventEmitter {
       writeWorkerMeta(workerDir, this.meta);
       ownedUnits().add(unitId);
       this.proc = channel as unknown as ChildProcessWithoutNullStreams;
-    } else {
+    } else if (asUnit) {
       this.proc = spawn(wrapperBinary, wrapperArgs, {
         cwd,
         stdio: ["pipe", "pipe", "pipe"],
         env: spawnEnv,
       });
+    } else {
+      // The child IS claude, so kill() reaches it with nothing in between.
+      this.proc = spawn(wrapperArgs[0], wrapperArgs.slice(1), {
+        cwd,
+        stdio: ["pipe", "pipe", "pipe"],
+        env: directEnv,
+      });
     }
-    this.wireChild(this.proc, unitId, { resumed: args.includes("--resume") });
+    this.wireChild(this.proc, unitId, { resumed: args.includes("--resume"), hasUnit: asUnit });
   }
 
   /**
@@ -1513,7 +1551,7 @@ export class ClaudeCodeWorker extends EventEmitter {
   private wireChild(
     child: ChildProcessWithoutNullStreams,
     unitId: string,
-    spawned: { resumed: boolean } | null,
+    spawned: { resumed: boolean; hasUnit: boolean } | null,
   ): void {
     this.proc = child;
     this.running = true;
@@ -1531,6 +1569,8 @@ export class ClaudeCodeWorker extends EventEmitter {
         workerType: "tinker_bridge",
         workerId: unitId,
         resumed: spawned.resumed,
+        // No unit, no cgroup to chart: the sampler must not ask systemd about this worker.
+        ...(spawned.hasUnit ? {} : { hasUnit: false }),
       });
     }
     this.proc.on("error", (err) => {
@@ -2018,6 +2058,29 @@ export class ClaudeCodeWorker extends EventEmitter {
     }
   }
 
+  /**
+   * FORK 2026-11-30 (bug-log.md `model-switch-context-lost`): the block for the front of this turn's prompt when turns
+   * of this chat ran on another model since this session's last reply; null otherwise. Never throws, as above.
+   */
+  private takeMissedTurns(params: WorkerTurnParams): string | null {
+    if (!params.missedTurns) {
+      return null;
+    }
+    try {
+      const built = params.missedTurns();
+      const block = built && built.trim() ? built : null;
+      if (block) {
+        log.info(`[other-model-turns] sessionKey=${this.sessionKey} recap.len=${block.length}`);
+      }
+      return block;
+    } catch (err) {
+      log.warn(
+        `[other-model-turns] sessionKey=${this.sessionKey} could not build the turns, the prompt goes without them: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return null;
+    }
+  }
+
   send(params: WorkerTurnParams): Promise<CcStreamStdoutResult> {
     return new Promise((resolve, reject) => {
       const task = async () => {
@@ -2118,7 +2181,9 @@ export class ClaudeCodeWorker extends EventEmitter {
           this.pendingMoralCodePrefix = null;
           // FORK 2026-11-13 (bug-log.md `fresh-session-no-recap`): a session the resume guard started new holds
           // none of the chat, so this prompt carries the chat's last turns in front. Null on every other turn.
-          const recap = this.takeFreshStartRecap(params);
+          // FORK 2026-11-30 (bug-log.md `model-switch-context-lost`): otherwise, the turns another model ran in this
+          // chat since this session's last reply. A fresh-start recap already quotes the chat's last turns.
+          const recap = this.takeFreshStartRecap(params) ?? this.takeMissedTurns(params);
           const prompt = recap ? `${recap}\n\n${params.userText}` : params.userText;
           content = moralCodePrefix ? `${moralCodePrefix}\n\n${prompt}` : prompt;
         } else {

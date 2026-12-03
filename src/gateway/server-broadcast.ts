@@ -1,4 +1,5 @@
 import { recordChatDeliver } from "../infra/events/turn-events.js";
+import { markMainThreadCallback } from "../infra/main-thread-scope.js";
 import { logRejectedLargePayload } from "../logging/diagnostic-payload.js";
 import {
   ADMIN_SCOPE,
@@ -47,6 +48,9 @@ const EVENT_SCOPE_GUARDS: Record<string, string[]> = {
   "node.pair.resolved": [PAIRING_SCOPE],
   "sessions.changed": [READ_SCOPE],
   "session.message": [READ_SCOPE],
+  // FORK 2026-11-29 (secret keeper turn 21): the scrubber rewrote this session's transcript in place
+  // (transcript-rewrite-watch.ts). It names a session and nothing else. Unlisted, it reached no client.
+  "session.redacted": [READ_SCOPE],
   "session.tool": [READ_SCOPE],
   // FORK 2026-10-22: Amygdala's live events (Jev decisions, the refusal strip with its Rewind, the hook bubbles, the
   // retry pick). Unlisted, they reached no client at all, so an open page drew a refusal only after a reload. ADMIN,
@@ -64,6 +68,13 @@ const EVENT_PREFIX_SCOPE_GUARDS: Array<[prefix: string, scopes: string[]]> = [
 // scope would otherwise reject non-operator roles. Nodes act on these updates
 // (e.g. reconfiguring wake-word triggers).
 const NODE_ALLOWED_EVENTS = new Set<string>(["voicewake.changed", "voicewake.routing.changed"]);
+
+// FORK 2026-11-29 (phone battery): status frames a node never reads. A node acts on commands and shows
+// nothing, yet every event with no scope guard went to every client whatever its role. On the phone's node
+// socket `health` alone was 4.3 kB every few seconds: about 0.7 kB a second for as long as a push wake
+// held the link, so the radio never rested (door log: a 45 s wake received 30 to 50 kB, a 273 s one
+// 230 kB). Nodes keep `tick` (the link's clock), `shutdown` and `update.available`.
+const NODE_SKIPPED_OPEN_EVENTS = new Set<string>(["health", "presence", "heartbeat"]);
 
 export type {
   GatewayBroadcastCounts,
@@ -91,7 +102,7 @@ function hasEventScope(client: GatewayWsClient, event: string): boolean {
     return false;
   }
   if (required.length === 0) {
-    return true;
+    return !(NODE_SKIPPED_OPEN_EVENTS.has(event) && client.connect.role === "node");
   }
   const role = client.connect.role ?? "operator";
   if (role !== "operator") {
@@ -311,17 +322,20 @@ export function createGatewayBroadcaster(params: { clients: Set<GatewayWsClient>
   // counters right where they are produced. This stays exactly
   // `=> GatewayBroadcastCounts`, and remains assignable to `GatewayBroadcastFn`
   // for every consumer that takes one.
+  // FORK 2026-11-28: each broadcast's synchronous part (serialize once, send to every client) is
+  // timed for the stall watchdog like an RPC (main-thread-scope.ts).
+  const timedBroadcast = markMainThreadCallback("event", "ws broadcast", broadcastInternal);
   const broadcast = (
     event: string,
     payload: unknown,
     opts?: GatewayBroadcastOpts,
-  ): GatewayBroadcastCounts => broadcastInternal(event, payload, opts);
+  ): GatewayBroadcastCounts => timedBroadcast(event, payload, opts);
 
   const broadcastToConnIds: GatewayBroadcastToConnIdsFn = (event, payload, connIds, opts) => {
     if (connIds.size === 0) {
       return;
     }
-    broadcastInternal(event, payload, opts, connIds);
+    timedBroadcast(event, payload, opts, connIds);
   };
 
   return { broadcast, broadcastToConnIds };

@@ -1,24 +1,7 @@
 // extract-detail.mjs — parse a /dp/<ASIN>/ detail page into a spec-hint blob.
 
-function decodeHtml(s) {
-  return s
-    .replace(/&amp;/g, "&")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/&nbsp;/g, " ")
-    .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)));
-}
-
-function stripTags(s) {
-  return decodeHtml(
-    s
-      .replace(/<[^>]+>/g, " ")
-      .replace(/\s+/g, " ")
-      .trim(),
-  );
-}
+import { stockFromDetailHtml } from "./availability.mjs";
+import { htmlToText as stripTags } from "./html-text.mjs";
 
 function extractBullets(html) {
   const m = html.match(/<div[^>]*id="feature-bullets"[\s\S]*?<\/div>/);
@@ -89,6 +72,7 @@ export function extractDetailSpec(html) {
     title,
     brand,
     weight_kg,
+    in_stock: stockFromDetailHtml(html),
     bullets,
     detail_rows: rows,
     combined_text: [

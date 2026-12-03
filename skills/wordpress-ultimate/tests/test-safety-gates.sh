@@ -87,7 +87,13 @@ run "POST comments gated"                            block "changes what visitor
 run "POST media gated"                               block "changes what visitors" -- POST "media" '{}'
 run "PUT categories/3 gated"                         block "changes what visitors" -- PUT "categories/3" '{"name":"x"}'
 run "POST templates/x gated as admin (unknown route)" block "site-administration"  -- POST "templates/x" '{}'
-run "POST categories free"                           allow ""                      -- POST "categories" '{"name":"x"}'
+run "POST categories gated (a term is public at once)" block "changes what visitors" -- POST "categories" '{"name":"x"}'
+run "POST tags gated (a term is public at once)"     block "changes what visitors" -- POST "tags" '{"name":"x"}'
+for r in categories tags; do
+  out=$(WP_DRY_RUN=1 WP_ALLOW_PUBLISH=1 "$WP" POST "$r" '{"name":"x"}' 2>&1)
+  if [[ $? -eq 0 ]]; then ok "POST $r allowed with WP_ALLOW_PUBLISH=1"; else no "POST $r allowed with flag" "$out"; fi
+done
+run "POST posts and pages stay free"                 allow ""                      -- POST "pages" '{"title":"x"}'
 out=$(WP_DRY_RUN=1 "$WP" POST posts '{"title":"x","status":"pending"}' 2>&1)
 if [[ $? -eq 0 ]]; then ok "POST posts status=pending allowed (forced to draft)"; else no "POST posts pending allowed" "$out"; fi
 out=$(WP_DRY_RUN=1 WP_ALLOW_PUBLISH=1 "$WP" PUT "posts/42?status=draft&context=edit" '{"title":"x"}' 2>&1)
@@ -104,6 +110,30 @@ out=$(WP_DRY_RUN=1 WP_ALLOW_PUBLISH=1 "$WP" DELETE "posts/42" '{"force":true}' 2
 if [[ $rc -ne 0 && "$out" == *"Permanent DELETE"* ]]; then ok "JSON force:true blocked"; else no "JSON force:true blocked" "$out"; fi
 out=$(WP_DRY_RUN=1 WP_ALLOW_PUBLISH=1 "$WP" DELETE "posts/42?force=false" 2>&1); rc=$?
 if [[ $rc -eq 0 ]]; then ok "force=false (trash) allowed with flag"; else no "force=false allowed" "$out"; fi
+
+echo "== a line break inside a body field cannot hide another field from the gates =="
+for body in '{"status":"draft\nfalse","force":true}' '{"status":"draft\r\nfalse","force":true}' '{"status":"draft\u0000","force":true}'; do
+  out=$(WP_DRY_RUN=1 WP_ALLOW_PUBLISH=1 "$WP" DELETE posts/42 "$body" 2>&1); rc=$?
+  if [[ $rc -ne 0 ]]; then ok "DELETE posts/42 $body refused"; else no "DELETE posts/42 $body refused" "$out"; fi
+done
+run "POST posts with a line break in status REFUSED"  block "control character" -- POST posts '{"title":"x","status":"draft\npublish"}'
+run "POST posts with line breaks in the content is fine" allow ""               -- POST posts '{"title":"x","content":"a\nb"}'
+
+echo "== the password comes from the environment, then the keychain, then the file =="
+# A stand-in keychain: prints the content of $KC when it exists, and is the only secret-tool on PATH.
+mkdir -p "$T/bin"
+printf '#!/usr/bin/env bash\n[[ "$1" == lookup && -f "$KC" ]] && cat "$KC"\nexit 0\n' > "$T/bin/secret-tool"; chmod +x "$T/bin/secret-tool"
+source_of(){ # source_of <keychain password or ""> <environment password or "">
+  if [[ -n "$1" ]]; then printf '%s' "$1" > "$T/kc"; else rm -f "$T/kc"; fi
+  ( export PATH="$T/bin:$PATH" KC="$T/kc"; unset WP_APP_PASSWORD; [[ -n "$2" ]] && export WP_APP_PASSWORD="$2"
+    . "$T/scripts/wp-credentials.sh"; wp_bootstrap "$T" 2>"$T/err"; printf '%s|%s' "$WP_SECRET_SOURCE" "$WP_APP_PASSWORD" )
+}
+is(){ if [[ "$2" == "$3" ]]; then ok "$1"; else no "$1" "wanted $3, got $2"; fi; }
+is "environment beats keychain and file"   "$(source_of from-keychain from-env)" "env|from-env"
+is "keychain beats the file (was reversed)" "$(source_of from-keychain '')"      "keychain|from-keychain"
+if grep -q "still in" "$T/err"; then ok "the leftover password in the file is named"; else no "leftover named" "$(cat "$T/err")"; fi
+is "the file is the last resort"           "$(source_of '' '')"                  "file|aaaa bbbb cccc dddd"
+is "an environment password equal to nothing in the file is reported as env" "$(source_of '' from-env)" "env|from-env"
 
 echo "== consent flags in the env file are ignored (per call only) =="
 out=$(WP_DRY_RUN=1 "$WP" POST plugins '{"slug":"x"}' 2>&1); rc=$?
@@ -135,6 +165,11 @@ if [[ $rc -ne 0 && "$out" == *"Media upload is gated"* ]]; then ok "wp-upload.sh
 echo "== query strings survive normalisation =="
 out=$(WP_DRY_RUN=1 "$WP" GET 'posts?search=a//b&per_page=5' 2>&1)
 if [[ "$out" == *'search=a//b&per_page=5'* ]]; then ok "query value 'a//b' not mangled"; else no "query value 'a//b' not mangled" "$out"; fi
+
+echo "== an argument the script does not know stops the call, it is never dropped =="
+run "POST posts --dry REFUSED (was sent live)"       block "nothing was sent" -- POST posts --dry
+run "POST posts '{...}' --dry REFUSED"               block "nothing was sent" -- POST posts '{"title":"x"}' --dry
+run "GET posts extra argument REFUSED"               block "nothing was sent" -- GET posts "" extra
 
 echo "== off switch =="
 out=$(WP_DRY_RUN=1 WP_READONLY=1 "$WP" POST posts '{"t":1}' 2>&1); rc=$?

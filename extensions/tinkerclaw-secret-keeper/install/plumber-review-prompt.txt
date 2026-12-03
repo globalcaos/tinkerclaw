@@ -1,0 +1,36 @@
+Secret Keeper plumber review (plan 4.8 part 2; cron `secret-plumber-review`, daily 08:30, Sonnet, medium, 15 min cap).
+
+FOR: turning last night's plumber report into fixes at the source and a short report. DERIVED: 2026-11-28, Secret
+Keeper build turn 05. CHANGE: the files you may read are the list below; anything else is out of scope for this turn.
+
+## What you may read (and nothing else)
+1. The newest ~/.local/state/keeper/reports/plumber-report-YYYY-MM-DD.md (counts only).
+2. ~/.local/state/keeper/tickets/*.json (file, line, rule, proposed verb, dates; no value).
+3. ~/.local/state/keeper/reports/l3-YYYY-MM-DD.json and l4-YYYY-MM-DD.json of the same date (places and rules; no value).
+4. ~/.local/state/keeper/last-pass.json (the scrubber's last counters).
+
+## Hard rules
+- NEVER open a file a ticket names, a store, a ledger line's location, the spool, the vault, ~/.openclaw/.env,
+  openclaw.json or any credential file. You see handles and places, never a value. If a fix needs to see the value,
+  write that in the report and stop on that ticket.
+- NEVER run the scrubber, the plumber, the canary drill, keeper-undo.sh, a git push, a rotation, or any command as root.
+- NEVER put a value, a 12-hex digest, or a guess at a value in the report or in a message.
+- Do not edit a file a ticket names. You may draft the code fix for a ticket's consumer in a worktree branch under
+  /tmp/jarvis/keeper-review-<date>/ and name the branch in the report; the master merges.
+
+## Steps
+1. Read the report. Note: L1 redacted, L1 still found, open tickets, tickets older than 7 days, L3, L4, canaries.
+2. Repeat leak sources: a writer listed with 2 or more L1 redactions is a code defect. Name the writer and, from the
+   writer name alone, the code that writes it. One line per source with the fix you propose.
+3. Tickets: for each open L2 ticket, one line: file, line, rule, proposed verb, age in days.
+4. Canaries: if the report says CANARY MISSED, that is priority one.
+5. Write the cron report as ~/.openclaw/workspace/CRON-REPORT-CONTRACT.md asks (read it whole first), to
+   ~/.openclaw/cron/reports/<YYYY-MM-DD>/secret-plumber-review.md, delta only.
+
+## When to write to the architect (otherwise: report file only, no message)
+- a canary was missed;
+- a ticket is older than 7 days;
+- a NEW leak source (a writer not in yesterday's report) with 2 or more redactions;
+- L3 grew (a key reached the remote since the last run). Say which rule and which repository; rotation is the architect's
+  call and is out of scope of this job (his order of 2026-11-28): list it, do not ask for it.
+One short message, plain words, no value.

@@ -7,7 +7,12 @@
  * only its name.
  */
 import { esc, fmtClock } from "./amygdala-html.js";
-import type { ChangeView, InterventionView, MarkerView } from "./amygdala-types.js";
+import type {
+  AllowReviewView,
+  ChangeView,
+  InterventionView,
+  MarkerView,
+} from "./amygdala-types.js";
 
 /** What a closed card says happened to its question. */
 const SETTLED_WORD: Record<string, string> = {
@@ -109,6 +114,8 @@ export interface AllowItem {
   ask: string;
   /** The held step in plain words, shown on hover: the tool row's sentence or the gateway's, never a command. */
   what: string;
+  /** The hook's own hold (an AEGIS deny's grant), not one of Jev's cards: the agent is told to ask for it in words. */
+  hook?: boolean;
 }
 
 const ALLOW_WHAT_MAX = 200;
@@ -117,22 +124,69 @@ const ALLOW_WHAT_MAX = 200;
  * FORK 2026-10-29: confirming a held step by copying a code into the chat was slow; a button at the end of the
  * response replaces it, and sends "allow <code>" as his own prompt. FORK 2026-11-03: each step is one line, the hand, a
  * specific question and the button; the explanation lines went. "" when nothing waits.
+ *
+ * FORK 2026-11-24: `replyAsked` false means the run's reply never named the Allow button. The hook's message tells the
+ * agent to stop and ask in words when it needs the press, so a hook row under such a reply is a step the agent left
+ * behind: it draws grey with "Not asked for", and its button still works. Measured from 2026-11-23 10:33 to 2026-11-24
+ * 16:31: 16 of 21 presses went to such rows, and 1 of those 16 let a step run.
  */
-export function renderAllowBar(items: readonly AllowItem[], sent: ReadonlySet<string>): string {
+export function renderAllowBar(
+  items: readonly AllowItem[],
+  sent: ReadonlySet<string>,
+  replyAsked = true,
+  review?: (code: string) => (AllowReviewView & { judge?: string }) | undefined,
+): string {
   if (!items.length) return "";
   const rows = items
     .map((it) => {
       const done = sent.has(it.code);
+      const quiet = !done && it.hook === true && !replyAsked;
       const what =
         it.what.length > ALLOW_WHAT_MAX ? `${it.what.slice(0, ALLOW_WHAT_MAX - 1)}…` : it.what;
       return (
-        `<div class="amy-allow-row" title="${esc(what)}"><span class="amy-allow-icon">✋</span>` +
+        `<div class="amy-allow-row${quiet ? " amy-allow-quiet" : ""}" title="${esc(what)}"><span class="amy-allow-icon">✋</span>` +
         `<span class="amy-allow-what">${esc(it.ask)}</span>` +
-        `<button class="amy-btn amy-small ${done ? "" : "amy-primary"}" data-amy-act="allow-grant" data-code="${esc(it.code)}"${done ? " disabled" : ""}>${done ? "Allowed ✓" : "Allow"}</button></div>`
+        (quiet ? `<span class="amy-allow-note">Not asked for</span>` : "") +
+        `<button class="amy-btn amy-small ${done || quiet ? "" : "amy-primary"}" data-amy-act="allow-grant" data-code="${esc(it.code)}"${done ? " disabled" : ""}>${done ? "Allowed ✓" : "Allow"}</button>` +
+        (review ? guardVotes(it.code, review(it.code)?.vote) : "") +
+        `</div>` +
+        (review ? renderAllowReview(review(it.code)) : "")
       );
     })
     .join("");
   return `<div class="amy-allow">${rows}</div>`;
+}
+
+/**
+ * FORK 2026-11-28: the owner's word on the guard behind an Allow button, next to it: 👍 well done, 👎 not welcome.
+ * A second click on the same thumb takes the vote back.
+ */
+function guardVotes(code: string, vote: number | undefined): string {
+  const b = (v: 1 | -1, glyph: string, title: string): string =>
+    `<button class="amy-guard-vote${vote === v ? " amy-voted" : ""}" data-amy-act="guard-vote" data-code="${esc(code)}" ` +
+    `data-value="${vote === v ? 0 : v}" title="${esc(title)}" aria-label="${esc(title)}">${glyph}</button>`;
+  return b(1, "👍", "This guard is well done") + b(-1, "👎", "This guard is not welcome");
+}
+
+/**
+ * FORK 2026-11-28: the judges' review of the guard that asked for this Allow, under its row: did it block the owner's
+ * work, is it too much for what it protects, did the agent get around it. Before the reply ends it says it will come.
+ */
+export function renderAllowReview(r: (AllowReviewView & { judge?: string }) | undefined): string {
+  if (!r || r.status === "pending")
+    return `<div class="amy-allow-review amy-ar-wait">The judge reviews this guard when the reply ends.</div>`;
+  if (r.status === "failed")
+    return `<div class="amy-allow-review amy-ar-wait">The review of this guard did not come back.</div>`;
+  const chip = (bad: boolean | undefined, yes: string, no: string): string =>
+    `<span class="amy-jverdict ${bad ? "amy-jv-bad" : "amy-jv-ok"}">${esc(bad ? yes : no)}</span>`;
+  return (
+    `<div class="amy-allow-review"><span class="amy-mt">${esc(r.judge ?? "Judge")}</span>` +
+    chip(r.blockedWork, "blocked your work", "no work blocked") +
+    chip(r.tooMuch, "too much", "fair guard") +
+    chip(r.dodged, "agent dodged it", "no dodge") +
+    (r.reason ? `<span class="amy-ar-reason">${esc(r.reason)}</span>` : "") +
+    `</div>`
+  );
 }
 
 /** Block 3. `selected` null means the first option (the likeliest reading). */

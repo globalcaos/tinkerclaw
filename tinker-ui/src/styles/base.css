@@ -445,6 +445,8 @@ body {
   position: absolute;
   inset: 0;
   background: url("./earth-chat-bg.jpg") repeat;
+  /* fixed to the window, like the active tab's copy of it, so the two line up */
+  background-attachment: fixed;
   opacity: 0.15;
   pointer-events: none;
   z-index: 0;
@@ -1520,6 +1522,30 @@ body {
   opacity: 1;
 }
 
+/* FORK 2026-11-29: a redacted secret. The Secret Keeper's scrubber leaves a handle in the
+   transcript (`[[SECRET:xxxxxxxx]]`) and md-secret-chip.ts draws it as this chip, so a redaction is
+   seen at a glance and is not taken for one more random value. Border and fill are mixed from the
+   bubble's own text colour, so the chip reads on the moss user bubble and on the marble assistant
+   bubble alike. The text stays selectable: a copy carries the lock and dots, never a handle. */
+.secret-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3em;
+  margin: 0 0.1em;
+  padding: 0 0.5em;
+  border: 1px solid color-mix(in srgb, currentColor 45%, transparent);
+  border-radius: 0.7em;
+  background: color-mix(in srgb, currentColor 14%, transparent);
+  font-size: 0.92em;
+  line-height: 1.5;
+  white-space: nowrap;
+  vertical-align: baseline;
+  cursor: help;
+}
+.secret-chip-dots {
+  letter-spacing: 0.14em;
+}
+
 /* FORK 2026-04-18: filesystem link — any inline <code> path that looks like
    an absolute or ~/ file in a recognized extension becomes clickable and
    opens in the system's default viewer via config.openExternalFile RPC. */
@@ -1714,6 +1740,53 @@ code.fs-link.fs-link-error {
 .msg .jarvis-voice {
   color: var(--purple);
   font-style: italic;
+}
+/* 2026-11-28: the purple line being read aloud right now (markVoiceReading in app.ts).
+   19:04 the architect: the 18 % purple wash was invisible; bright yellow, dark text so it stays legible. */
+.msg .jarvis-voice.voice-reading {
+  background: #ffe600;
+  color: #2a1640;
+  box-shadow: 0 0 0 3px #ffe600;
+  border-radius: 3px;
+  transition: background 0.2s;
+}
+/* 2026-12-01: the paragraph of an answer being read from a selection (voice-reader.ts), same yellow. */
+.msg .voice-reading-para {
+  background: #ffe600;
+  color: #2a1640;
+  box-shadow: 0 0 0 3px #ffe600;
+  border-radius: 3px;
+  transition: background 0.2s;
+}
+.msg .voice-reading-para * {
+  color: inherit;
+}
+/* The ▶ that appears under words selected in an answer. */
+#sel-read {
+  position: fixed;
+  z-index: 9000;
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  border: 2px solid #2a1640;
+  background: #ffe600;
+  color: #2a1640;
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+}
+#sel-read[hidden],
+.voice-ctl[hidden],
+.voice-ctl [hidden] {
+  display: none;
+}
+.voice-ctl {
+  display: inline-flex;
+  gap: 2px;
+  padding: 0 4px;
+  border-radius: 6px;
+  background: rgba(255, 230, 0, 0.18);
 }
 .msg pre {
   background: var(--surface);
@@ -4075,9 +4148,10 @@ blockquote:has(> .bq-copy) {
 /* FORK 2026-09-02: make it stand out more, darker, like the active tab title's
    colour, so it looks integrated into the chat window. Was rgba(37,99,235,.08/.15) — upstream BLUE at 8%/15% over a brown
    wood texture, which is why it read as "a very subtle outline". It now borrows
-   the active tab's own recipe (.tab.tab-active): --surface fill so the row sits
-   on the same plane as the chat, --text label, and the accent edge the tab wears
-   as its underline — here on the left, the side facing the chat window. */
+   the active tab's recipe as it was then: --surface fill so the row sits on the
+   same plane as the chat, --text label, and the accent edge the tab wore as its
+   underline, here on the left, the side facing the chat window. (2026-11-28: the
+   tab itself now copies the chat's textured background and has no underline.) */
 .session-row.session-active,
 .session-row.session-active:hover {
   /* background-COLOR, never the shorthand: the shorthand resets background-image
@@ -4557,9 +4631,9 @@ blockquote:has(> .bq-copy) {
     width 0.3s ease,
     background-color 0.3s ease;
 }
-/* FORK 2026-11-14 (the architect): a Claude row with a second subscription splits each bar in two
-   halves, the account in use on top and the one in reserve below, lighter. Halves of 2 px stay
-   sharp on a 1x screen, so a split bar is 4 px tall instead of 3. */
+/* FORK 2026-12-02 (the architect): a Claude row draws one line per subscription, the account in use
+   first, the ones in reserve lighter. Each line holds two windows, 5 h over week; halves of 2 px
+   stay sharp on a 1x screen, so a line is 4 px tall instead of 3. */
 .usage-bar.usage-bar-split {
   height: 4px;
 }
@@ -4567,8 +4641,11 @@ blockquote:has(> .bq-copy) {
   height: 50%;
   border-radius: 0;
 }
-.usage-bar-split > .usage-bar-reserve {
+.usage-bar-split.usage-bar-reserve > .usage-bar-fill {
   opacity: 0.55;
+}
+.usage-bars-wrap:has(> .usage-bar-split) {
+  gap: 2px;
 }
 /* FORK 2026-07-27 (the architect): the right-most column is now the EEG cost stroke
    (thickness = real €/Mtok), not a text price. Fixed width so every row's bars
@@ -4602,6 +4679,10 @@ blockquote:has(> .bq-copy) {
   min-width: 0;
   overflow: hidden;
   position: relative;
+  /* FORK 2026-11-28: hang 1px into the topbar's border-bottom so the active tab covers
+     that line (see .tab.tab-active). The tab's own -1px margin was clipped by the
+     overflow:hidden here and on .tab-bar-scroll, so the line always showed. */
+  margin-bottom: -1px;
 }
 .tab-bar-scroll {
   display: flex;
@@ -4650,19 +4731,25 @@ blockquote:has(> .bq-copy) {
   min-width: 64px;
   max-width: max-content;
   position: relative;
-  margin-bottom: -1px;
 }
 .tab:hover {
   background: rgba(0, 0, 0, 0.25);
   color: var(--text);
 }
-.tab.tab-active {
-  background: var(--surface);
-  color: var(--text);
-  border-bottom: 2px solid var(--accent);
-}
+/* FORK 2026-11-28 (the architect): the selected tab is the top of the chat, not a separate box.
+   "Its background should be exactly the same as the background of the chat ... with no
+   division line, it needs to look like its continuation." The chat is --bg with
+   earth-chat-bg.jpg at 15% (.chat-area::before); an 85% --bg veil over the texture is the
+   same mix. Both are fixed to the window so the grain runs on across the seam. No
+   underline; .tab-bar's -1px bottom margin lets the tab paint over the topbar's border. */
+.tab.tab-active,
 .tab.tab-active:hover {
-  background: var(--surface);
+  background-color: var(--bg);
+  background-image:
+    linear-gradient(rgba(26, 21, 16, 0.85), rgba(26, 21, 16, 0.85)),
+    url("./earth-chat-bg.jpg");
+  background-attachment: fixed;
+  color: var(--text);
 }
 /* FORK 2026-10-05: a narrow icon-only graph tab between master and slave — the
    Gantt tab, right after a chain master that has a build plan (gantt-tab.ts). Icon only, tinted in
@@ -4890,6 +4977,8 @@ blockquote:has(> .bq-copy) {
 .tab.tab-thinking:hover,
 .tab.tab-active.tab-thinking,
 .tab.tab-active.tab-thinking:hover {
+  /* the active tab fixes its texture to the window; the glow layers must scroll with the box */
+  background-attachment: scroll;
   background-image:
     linear-gradient(
       90deg,
@@ -9490,6 +9579,23 @@ body.tab-chain-picking #tab-bar-scroll .tab:not(.tab-chain-master-picking):hover
   font-weight: 600;
   color: #a8a5a0;
   opacity: 1;
+}
+/* FORK 2026-11-21 — a graph line that stopped says so in the header; an ended one is muted. */
+.pg-health {
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  flex: 0 1 auto;
+}
+.pg-health-stale {
+  color: #f4a261;
+}
+.pg-health-ended {
+  color: #a8a5a0;
+  font-style: italic;
 }
 
 /* ---- BROCA program rendering ---- */

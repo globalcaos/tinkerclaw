@@ -1,0 +1,122 @@
+// FORK 2026-11-29: a page that (re)connects asks the gateway for its visible chat first and spreads
+// the rest of its heavy reads over a few seconds, and never has the same read in flight twice.
+//
+// After a gateway restart every open page connected at the same moment and sent its history, the
+// session list, the usage panels and the amygdala feeds together, into a gateway still starting.
+// Pages already ask for the visible chat before the list on a reconnect (the catch-up path in
+// app.ts); this adds the two missing pieces: a random delay per page for everything after the
+// visible chat, so N pages do not arrive in the same second, and one shared answer for a read that
+// is asked again while the first request is still out (a panel refresh racing a reconnect, the
+// background hydrate meeting a tab switch).
+
+/** Read-only methods whose answer two callers may share. Never a method that changes state. */
+export const JOINABLE_READ_METHODS: ReadonlySet<string> = new Set([
+  "chat.history",
+  "sessions.list",
+  "sessions.usage",
+  "usage.cost",
+  "budget.usage",
+  "budget.status",
+  "config.models",
+  "prefrontal.status",
+  "prefrontal.routes",
+  "prefrontal.thalamusDefaults",
+  "amygdala.feed",
+  "amygdala2.feed",
+  "amygdala2.status",
+  "anatomy.session",
+  "forensic.getLive",
+  "fractal.feed",
+  "fractal.ledger",
+]);
+
+function stableJson(value: unknown): string {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value) ?? "undefined";
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map(stableJson).join(",")}]`;
+  }
+  const keys = Object.keys(value as Record<string, unknown>).toSorted();
+  return `{${keys
+    .map((k) => `${JSON.stringify(k)}:${stableJson((value as Record<string, unknown>)[k])}`)
+    .join(",")}}`;
+}
+
+export type InflightJoin = {
+  /** Send through `send`, unless an equal joinable read is in flight: then share its answer. */
+  run<T>(method: string, params: unknown, send: () => Promise<T>): Promise<T>;
+  /** Requests answered by another one's run, since the page loaded. */
+  joined(): number;
+};
+
+export function createInflightJoin(opts?: {
+  methods?: ReadonlySet<string>;
+  /** Each joiner gets its own copy: page code may mutate what it is handed. */
+  copy?: <T>(value: T) => T;
+}): InflightJoin {
+  const methods = opts?.methods ?? JOINABLE_READ_METHODS;
+  const copy = opts?.copy ?? (<T>(value: T): T => structuredClone(value));
+  const inflight = new Map<string, Promise<unknown>>();
+  let joinedCount = 0;
+  return {
+    run<T>(method: string, params: unknown, send: () => Promise<T>): Promise<T> {
+      if (!methods.has(method)) {
+        return send();
+      }
+      const key = `${method}\u0000${stableJson(params ?? {})}`;
+      const running = inflight.get(key) as Promise<T> | undefined;
+      if (running) {
+        joinedCount += 1;
+        return running.then((value) => copy(value));
+      }
+      const p = send();
+      inflight.set(key, p);
+      const clear = () => {
+        if (inflight.get(key) === p) {
+          inflight.delete(key);
+        }
+      };
+      p.then(clear, clear);
+      return p;
+    },
+    joined: () => joinedCount,
+  };
+}
+
+/** The page's one instance. Created here, not in app.ts: req() is hoisted and may run before a
+ *  `const` declared beside it is initialised; an imported binding is ready before app.ts runs. */
+export const pageReadJoin: InflightJoin = createInflightJoin();
+
+/** The random delay one page waits, after its visible chat, before its other heavy reads. */
+export function reconnectSpreadMs(
+  random: () => number = Math.random,
+  minMs = 500,
+  maxMs = 4000,
+): number {
+  return Math.round(minMs + random() * (maxMs - minMs));
+}
+
+/**
+ * A gate the rest of a connect waits on: opens `spreadMs` after `foreground` settles (whatever its
+ * outcome), or after `ceilingMs` if it never does, so a hung history read cannot hold the panels.
+ */
+export function afterForeground(
+  foreground: Promise<unknown>,
+  spreadMs: number,
+  ceilingMs = 15_000,
+  timers: { setTimeout: (fn: () => void, ms: number) => unknown } = globalThis,
+): Promise<void> {
+  return new Promise<void>((resolve) => {
+    let opened = false;
+    const open = () => {
+      if (!opened) {
+        opened = true;
+        resolve();
+      }
+    };
+    timers.setTimeout(open, ceilingMs);
+    const settled = () => timers.setTimeout(open, spreadMs);
+    foreground.then(settled, settled);
+  });
+}

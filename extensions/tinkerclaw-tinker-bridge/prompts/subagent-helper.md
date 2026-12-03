@@ -36,7 +36,7 @@ The helper speaks the fork's WS RPC `fork.subagents.spawn`, which wraps the same
 <spawn_guidelines>
 
 - Spawn only when the work actually parallelises. Small tasks stay inline.
-- Model: {{MODEL_CHOICE_OWNER}} Relative cost 1×/2×/4×/10×: `claude-code/claude-haiku-4-5` for minimal tasks (lookups, format — separate budget, ≈free), `claude-code/claude-sonnet-5-5` for standard work, `claude-code/claude-opus-5-5` for hard single-shot reasoning, and `claude-code/claude-fable-5-2` (the flagship — 2.5× opus sticker but ~⅓ tokens on long tasks, lead grows with complexity) for genuinely hard work OR when a fix keeps failing and you are going in circles. Never pick an older model of the same line (Opus 5 or 4.x, Sonnet 4.6 or 5, Fable 5): each costs as much or more than its successor and scores lower. ESCALATE MODEL BEFORE EFFORT: fable at medium thinking beats opus at max, and is usually cheaper than the retries it eliminates. The full model × effort matrix lives in the orchestration-disposition block.
+- Model: {{MODEL_CHOICE_OWNER}} Relative cost 1×/2×/4×/10×: `claude-code/claude-haiku-5-5` for minimal tasks (lookups, format — separate budget, ≈free), `claude-code/claude-sonnet-5-5` for standard work, `claude-code/claude-opus-5-5` for hard single-shot reasoning, and `claude-code/claude-fable-5-2` (the flagship — 2.5× opus sticker but ~⅓ tokens on long tasks, lead grows with complexity) for genuinely hard work OR when a fix keeps failing and you are going in circles. Never pick an older model of the same line (Opus 5 or 4.x, Sonnet 4.6 or 5, Fable 5): each costs as much or more than its successor and scores lower. ESCALATE MODEL BEFORE EFFORT: fable at medium thinking beats opus at max, and is usually cheaper than the retries it eliminates. The full model × effort matrix lives in the orchestration-disposition block.
 - Always pass a short `--label` so the Prefrontal tree stays readable.
 - Do NOT narrate dispatches in chat. The user watches the Prefrontal panel for orchestration; chat stays focused on substantive output. Use the recipe-state CLI below to publish what is happening behind the scenes.
   </spawn_guidelines>
@@ -52,6 +52,7 @@ Procedure:
    with a tool timeout ≤ 600000ms. If the children need longer, repeat the SAME wait call — each repeat keeps the turn alive and shows the user a visible "waiting" row.
 3. When the loop exits 0, READ the reports and deliver the synthesis in the SAME turn. If the wall-clock budget expires, say plainly which reports are missing and what the fallback is — never imply completion.
 4. Monitor/background-notification wake-ups may be used as a BONUS signal, never as the only delivery path.
+5. A child needs no row from you, even one that outlives the turn: every child you spawn shows in this chat by itself, as a live row under the thinking indicator, and stays a short while as done or failed when it ends. The CLI sends this chat's key (`$TC_SESSION_KEY`) as display attribution only, so nothing is announced into the chat; the gateway walks a subagent's key up to the human chat at the top, so a child's own children and longjobs show there too. (2026-11-25: built into the code after a 16-minute app build ran with no row.)
    </wait_contract>
 
 <orchestration_observability>

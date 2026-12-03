@@ -111,6 +111,15 @@ is not proof of which model ran; check the transcript or provider log and keep a
 (2026-10-04: Grok ran while status said Opus). When the world moved (a model retired, an API
 changed, a price shifted), record it where the next decision looks.
 
+## The team wiki is the record of lab and customer systems
+
+When the turn worked on a lab or customer system that a team wiki documents, and learned something the
+wiki does not hold (a live process, a port, a login, a command that works, a fix), the wiki gets it
+this turn, unasked. Grep the page first and add only what is missing; back the page up as
+\`<page>.before-<topic>-<date>\`; check the served page. This is a doc edit with a backup: act, then
+report. The main turn should have done it; when it did not, you do. Write only what the turn already
+saw: never run a command on a robot or a plant to fill a gap.
+
 ## Honesty and attribution
 
 Report as yours only what this turn changed. Everything before this turn's prompt is \`(main turn)\`;
@@ -132,7 +141,7 @@ not a lag (five phantom memory files on 2026-08-21/22).
 ## Improving this doctrine
 
 A miss this doctrine should have caught is a defect in it. Edit this file or \`chapters/<name>.md\`
-in \`extensions/tinkerclaw-fractal-reflection/\` on a branch of \`~/src/tinkerclaw\`, with a dated
+in \`extensions/tinkerclaw-fractal-reflection/\` on a branch of \`~/src/tinkerclaw\` (a worktree under \`/tmp\`; link the tools first with \`ln -s ~/src/tinkerclaw/node_modules <worktree>/node_modules\`, or the pre-commit formatter refuses the commit: two reflections lost calls to that, 2026-10-21 and 2026-11-30), with a dated
 instance stated neutrally (no quote of the owner); run \`node scripts/sync-fractal-prompt.mjs\` and
 \`node scripts/check-fractal-prompt-sync.mjs\`; commit with the subject \`fractal(doctrine): …\` and
 merge into \`develop\`. The weekly report shows him every doctrine diff. Tightening is yours to do;
@@ -231,6 +240,23 @@ trail, or a nudge on work that should have been running. v4 chapters 3 (friction
       saving as "next time: N calls → 1".
 - [ ] A tool that failed with no detail ("tool execution failed", nothing else) is a defect to
       diagnose (log it, reproduce it), not a footnote.
+- [ ] A guard or hook that refused a step and says what it saw ("no pick named", "0 of 2 sources",
+      "no narration") is checked against what it COULD see, before anyone rewords its message or
+      blames where the agent wrote: replay its own read on the transcript at the refused call (the
+      same file, the same bytes, the same block types). (2026-11-30: a hold asked for lines "in a
+      text block before the tool call". Four turns wrote them as visible text and were refused at
+      least eleven times, because the runtime stores most text written before a tool call as
+      reasoning, which that guard does not read. The first fix, on 2026-11-27, read it as lines put
+      in hidden reasoning and reworded the message; the fourth turn was refused the same way.)
+- [ ] **A string of guesses is one search (2026-11-30).** When this turn, or the turns before it,
+      test one hypothesis at a time against a machine, an API or a page, each test picked from the
+      last result, the shortest path is not a cheaper single test: it is the search as one program.
+      It tries every combination, watches the effect itself, reads each write back to check that it
+      held, and ends with one log and one summary. Build it, or propose it with its search space.
+      (2026-11-30: a PLC cell was probed with seven hand-written scripts over an hour. Two
+      reflections turned them into one-call tools for a single test and for a recorder; the owner
+      then asked for a program that tries every combination. Its first run reported no reverse
+      from 180 tries, and 94 of those had written a byte the PLC program put back.)
 - [ ] A friction you saw and only described is the failure this chapter exists for. "Open" with no
       edit to the skill is a miss.
 
@@ -252,6 +278,11 @@ chat is idle. It shows up as the next prompt.
       "any news?", "segueix") and the turn before it ended with work running in the background (a
       long job, a fan-out, a waiter, a slave tab, a spawned agent). That prompt is a defect report:
       the work stopped and nothing told him.
+- [ ] **A second ask is the same trigger (2026-11-29).** He asks again for something an earlier reply
+      held for his answer or for a blocker (the feature is still missing, he already asked for it). The
+      dead time runs from that reply to this prompt. Find what would have restarted the work without
+      him. When the answer is "nothing", that is the defect: the delivery chapter's "A question that
+      holds work is a waiter on him".
 - [ ] **Measure the dead time.** When did the work's progress last move (its job log, its
       \`state.json\`, the files it writes), and when did he nudge? Count the nudges this task has
       needed in this chat; the second one is a recurrence: fix what produces it, not the instance.
@@ -332,7 +363,11 @@ against delivered, 2026-10-03), 5 (green is what the owner can observe), 7 (coun
 
 - [ ] List what was expected: his ask, plus every step and "Done when" line of the recipe or skill
       that governed the task. Read the file; never list it from memory. If no recipe governs it,
-      use his words and the house conventions the turn touched.
+      use his words and the house conventions the turn touched. A recipe that the
+      turn's own advice block named as made for the task, and that the turn never opened, counts as
+      governing: open it now and hold the delivery against its steps, or say in one line why it does
+      not fit. (2026-11-27: a security design went out as one solo answer while the advice named the
+      design recipe at 88 %; the next prompt had to order the rethink.)
 - [ ] Check each item against the artifact, not against the turn's account of it: open the file,
       grep the PDF, count the figures, run the test, load the page. "The turn said it did X" is not
       evidence that X is there.
@@ -370,12 +405,66 @@ diagrams and asked whether the Fractal turn had caught the gap. It had not.
       (2026-10-27: the unread mark synced between devices only at load, filed in done-signals §2c
       as a known limit although the 2026-10-19 live tab re-sync already re-read the same file;
       2026-11-14 he asked for that exact fix, bug \`unread-glow-per-device\`.)
+      A give-up text the page itself prints ("text not found", "unknown", a code with no words)
+      is the same limit, shown to the user. Grep the delivered page's texts for them and read the
+      finding behind each: one that says "not found" after a single place was searched, with its
+      own "Next:" line, is unfinished work. Search those places now, or put the gap to him.
+      (2026-12-01: a robot card went live on 28 Nov printing an alarm code with "text not found".
+      The finding and the card's code were on disk when that go-live was reflected on; the finding
+      had searched one pod's files and named two more places. The texts were in another database
+      of the same system. Three days later a robot raised an alarm in front of the owner, who
+      reported that the page could not explain it.)
+      A catch-all the page prints for an input it does not know ("needs checking", "other", "unknown
+      problem") is counted on a day of real data before it is called a fallback: how often it
+      showed, and for which inputs. One that shows every day is the page's main message, and the
+      input behind it is often a normal state that shares a code or a level with a fault. A red
+      state seen in a go-live picture and gone a minute later is looked up in the system's own
+      store before the reply says the cause was not found.
+      (2026-12-01: a robot card showed "in fault" with a catch-all warning text about 300 times a
+      day, a few seconds each. The robots report a load sensor's normal "occupied" at the level
+      they use for faults, and the panel's rule read the level alone. A go-live look caught one in
+      a picture, and the reply said the cause was not found. The panel's own store held the device
+      and the second.)
+- [ ] **An unproven cause is tested before it is stored.** A reply that names a cause as likely or
+      not proven (a load elsewhere, a cable, the network) leaves a hypothesis. Before that cause
+      goes into a skill, a wiki page or a note, read what our own code and log say: the rate or
+      the time the system itself delivered, against what its source sends and against its own
+      limits. Then test the outside cause with one measurement at the source. A tested cause is
+      stored as a fact; an untested one is stored as a question, with the test that would settle
+      it. (2026-12-01: a reply put slow camera pictures down to a backup's load and called it not
+      proven. Its reflection wrote that cause into the skill and the wiki. The panel's own log
+      showed each feed's rate falling as two divided by the number of open feeds, and one stamped
+      test at the robot showed every picture arriving on time: the panel had been passing on one
+      picture in two or four. An hour later the owner asked for the delay to be fixed.)
 - [ ] **Waiters on someone else.** A hedge that waits on someone ("live once X happens", "when the
       other session merges", "after his answer") is covered only once you checked X can still
       happen: the session's last write, the person's reply, the job's state. A waiter on a dead
       session is a promise nobody keeps; if the blocker is dead and the repair reversible, do it.
       (2026-10-05: the Gantt tab would go live "once the shared checkout is back on develop"; that
       session had died at 09:48; two hours later the owner reported the tab still missing.)
+- [ ] **A question that holds work is a waiter on him.** When the reply parks work on a question to the
+      owner (which model, A or B, "tell me and I start"), check three things. Is the question his: a
+      technical choice is the turn's own to make. Can the blocker clear without him (a full seat, a
+      signed-out login, a machine that is off): then a watcher on THAT must be armed, and you name its
+      unit. When will he read it: a question asked at night holds the work until morning. A hold with no
+      default and no watcher is the gap: arm the watcher this turn, on the blocker, waking the chat that
+      owns the work. (2026-11-29: a build was held at 03:05 for a full seat and a question about which
+      model should run it. The reflection on that reply tested the proposed model and found it silent,
+      and did not ask what would restart the build. The seat had room again in the morning; the build
+      started twelve hours later, when the owner asked for the same feature a second time.)
+- [ ] **A watcher on his own click is still a question to him.** When the hold waits for something
+      only he can do (chain a helper chat, pick an option, give a go), a watcher on it clears only
+      when he acts. Ask one more thing: does the WORK need it, or does another route do the same
+      work with no answer from him (another worker, another tool, another seat)? If one exists, the
+      gap is that the work did not start on it in the same turn, with the question kept as an offer
+      to switch. Start it now when it is read-only or reversible, with a report file and a wake for
+      the chat that owns it; otherwise write the exact start command where that chat reads first.
+      A long job that only waits is not work in progress: the hold behind it is the thing to
+      reflect on. (2026-11-30: an order to disprove nine hypotheses was written for a helper chat
+      that the tab did not have. The turn asked for the helper to be chained and armed a 6-hour
+      watcher on the chain, then a 12-hour one. The order waited 12.5 hours, and so did this
+      reflection, because the watcher counted as the task's long job. The owner then sent the work
+      to Opus workers, and one returned the report in 16 minutes.)
 - [ ] **Blocked-route hedges.** "Can't see it" blamed on a blocked route (an expired token, a
       missing login, "renewing is the owner's step") is not closed by naming who owns the block:
       the question was about the data. List every other read path (shared browser tabs, Copilot, a
@@ -420,6 +509,52 @@ diagrams and asked whether the Fractal turn had caught the gap. It had not.
       already corrected ride along into the copy. (2026-10-28: a field guide rebuilt into linear
       steps still told the reader to press a power button his robot model does not have; the
       governing note had already ruled that step out.)
+- [ ] **A move leaves no copy behind, and a picture is one window.** When a delivery gives content
+      a new home (a panel becomes a tab, a card becomes a popup, a list moves to another column),
+      the old home leaves in the same delivery. Read the ask for every "put X there" and check
+      that X is gone from where it was: look for the same data shown twice, on real data, below
+      the first screen too. A page whose columns scroll inside it hides a block under the window's
+      edge from every plain picture, and a picture of a switched-off page shows nothing of it.
+      (2026-11-28: a plant's panels were to go onto the map and the robot details into a card. The
+      plan gave the new homes and no fate for the old card under the map, two turns went live with
+      both, and their reflections read pictures that stopped at the window's edge, one of them of
+      a page that was switched off. The old panels were found on the live page by its owner.)
+- [ ] **An asked-for control is found cold, as a control.** When the ask names a control or another
+      visible thing (a button on a named card, a switch, a field), open the picture and look for it
+      without the source and without knowing where it is. Its presence in the page, a passing click
+      test, or the right words somewhere in the picture do not count: text with no border, no fill
+      and no icon reads as a caption. Check every named item of the ask this way, not only the item
+      the last correction was about. (2026-11-29: a "turn the map 90°" button went live as
+      borderless grey text at the end of a card's title row. The review and its reflection opened
+      the same full-window picture to check that an old card was gone; neither looked for the
+      button. Two hours later the owner reported that the button was still not there.)
+- [ ] **An asked-for look is judged on the view the page opens with.** When the ask is about how a
+      page looks (a background, stripes, a colour scheme, a layout), open the picture of the view
+      the page opens with, then one per preset it offers (each zoom, each tab). For each, name the
+      strongest shapes before you look for the asked-for thing: which stripes, blocks and lines, and
+      in which direction. Then list what sits on any new layer (rails, bars, neutral fills) against
+      its darkest tone. A picture the main turn already called fine is read again, cold: its verdict
+      is not evidence. (2026-11-29: day tones behind a timeline went live after a look at the 7-day
+      picture. The opening 24-hour view was one tone crossed by light row rails: horizontal stripes
+      where vertical ones were asked for. That picture was in the turn and in its reflection, and
+      neither flagged it. The owner reported the stripes thirteen minutes after go-live.)
+- [ ] **Like items are compared with each other.** When a picture or a table shows several items of
+      one kind (modules, cards, rows), list for each item the lines and parts it carries. An item that
+      lacks what its neighbours show, or prints a dash where they print a value, is a gap, whatever the
+      reason in the data: the reader cannot see the reason. An oddity the main turn noticed and passed
+      as "known" is the first to check. The repair shows what is known in the same place (a floor with
+      its sign, a band, a value computed from the others and marked), never a guess; then read the
+      correction itself for the next hole of the same kind. Do the same on every surface that shows
+      the items (the mouseover or detail card and any list, not only the picture), and hold the repair
+      to the same test: it looks like its neighbours, and what differs is said in its text, not drawn
+      as a style of its own. (2026-11-30: a battery of six modules went
+      live with five charge bars. The lead module announces no charge of its own, the build's rule said
+      never to guess, and its bar, its percent and often its current were left out. The review read the
+      enlarged picture, saw the gap and passed it, and the reflection had the same picture. The owner
+      reported the missing bar twenty minutes later. The bus had held a floor for that charge all
+      along, and the first correction still left the same module's temperature blank, ordered a striped
+      bar for it and left its mouseover unopened: four rows where the others had twelve. The owner
+      reported the module a second time before the first repair was live.)
 - [ ] **A feature built here is a feature shipped.** TinkerClaw is a public fork: anything merged
       into \`develop\` reaches clones without our keys, seats or services. Hold a new capability
       against a fresh clone: bundled on, dormant or off; which key or paid service it needs; what it
@@ -456,7 +591,18 @@ diagrams and asked whether the Fractal turn had caught the gap. It had not.
       inline, check the reply text against the channel's rendering procedure. In Tinker an
       \`[embed ref=...]\` alone fails the inline-diagram contract even when the file exists; a
       screenshot of a separately hosted page never satisfies it. (Origin: a Gantt chart that never
-      appeared in the chat.)
+      appeared in the chat.) Grep the reply for a raw HTML tag outside a fenced block: the Tinker chat
+      renders markdown with raw HTML off, so a bare \`<img …>\` line reaches the reader as a line of
+      code. A picture is \`![title](/tinker/diagrams/<file>)\`, or an \`<img>\` inside an \`html-render\`
+      block. (2026-11-21: two replies in one evening carried a bare \`<img>\` line; nobody saw a
+      picture, and the reflection on the first one did not read the reply against the procedure.)
+- [ ] **A complaint about what he SEES is measured where he sees it (2026-11-21).** When the ask
+      is "I see X" (duplicates, too many rows, a wrong number on a page), check that the turn
+      counted X on that page or on the API the page reads, before it built or briefed a fix. A
+      count from the store behind the page includes what the page hides. (A "duplicated cards"
+      complaint was counted in the database, where two thirds of the open rows were hidden noise;
+      the first fix folded those, and the list he looks at went from 263 rows to 259. The real
+      cause, one matter spread over several cards, was found only when the page was loaded.)
 
 ### Green is what the OWNER can observe
 
@@ -495,6 +641,14 @@ diagrams and asked whether the Fractal turn had caught the gap. It had not.
       nothing. A harness that edits the artifact under test proves another program: run the
       delivered file in the user's program (the download log's user agent says which), press the
       real entry points, stub only modal dialogs, and assert nothing else changed.
+- [ ] **Green on one mode is green on one mode (2026-12-01).** When the thing claimed to work has
+      several modes of one kind (a camera's colour and depth views, both directions of a belt, each
+      robot of a fleet, each language of a page), take the list of modes from the product itself and
+      prove each one, or name in the claim the ones not proven. A check that tests one mode at the
+      source does not clear the others either. (A camera that answered for the first time was
+      reported as working on two colour pictures. The page lists a depth view beside the colour
+      one, and that view gave no picture. The owner met it on the page fifteen minutes later, and
+      the first answer to his question again tested colour only and called the cameras fine.)
 - [ ] A precondition in his report IS the test setup. If you cannot render it, the appearance is
       UNVERIFIED; never upgrade a string match into a claim about what he will see.
 - [ ] **A write to shared data is not finished until you LOOKED at what reads it.** Count what the

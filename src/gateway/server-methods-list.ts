@@ -29,6 +29,9 @@ const BASE_METHODS = [
   "fractal.clientLog",
   // FORK 2026-10-25: the chat's live background tasks from the tinker-bridge seam, classified READ in method-scopes.ts.
   "ccBridge.backgroundTasks",
+  // FORK 2026-11-25: child runs per chat and a session's root chat, classified READ in method-scopes.ts.
+  "fork.subagents.children",
+  "fork.subagents.resolveChat",
   // FORK 2026-10-21: the ask-session card's transcript slice, classified READ in method-scopes.ts.
   "askSession.slice",
   "channels.status",
@@ -187,6 +190,7 @@ export const GATEWAY_EVENTS = [
   "chat",
   "chat.notice",
   "session.message",
+  "session.redacted",
   "session.tool",
   "sessions.changed",
   "presence",

@@ -6,9 +6,10 @@
 //
 // The server finds the paragraphs that print blue (GET /api/approve: the PDF's span colours, each paragraph's .md
 // block, its printed lines and where the last one ends) and approves one (POST /api/approve: into the approved text
-// its build paints by, or its nw marker off). The button goes the moment it is pressed; once the Pi has the approval,
-// the paragraph's blue on the page as drawn is painted in the body's grey (blacken), and painted again after every
-// redraw, until the rebuilt PDF prints it so. autoreload.js asks ready() before it swaps a changed file in, so a run
+// its build paints by, or its nw marker off). The button goes the moment it is pressed and the paragraph's blue on
+// the page as drawn is painted in the body's grey (blacken) at once, without waiting for the Pi (2026-11-20, need: an
+// approval shows on the page the instant it is pressed), and painted again after every redraw, until the rebuilt PDF
+// prints it so. If the Pi refuses or does not answer, the page is drawn again from the PDF: blue, with its button. autoreload.js asks ready() before it swaps a changed file in, so a run
 // of approvals made close together is one swap: a swap reloads the whole document, seconds on a phone.
 import { BASE, served } from "./base.js";
 
@@ -20,7 +21,7 @@ const QUIET_MS = 8000; // the rebuilt PDF comes in once no approval came for thi
 const A = {
   path: "", // the PDF the items belong to
   items: [], // [{index, old, page, x, y0, y1, W, H, lines: [[page, x0, y0, x1, y1]]}]: PDF points from the page's top left
-  pending: new Set(), // .md blocks whose approval is on its way to the Pi: no button, still blue
+  pending: new Set(), // .md blocks whose approval is on its way to the Pi: no button, painted black already
   done: new Set(), // .md blocks the Pi has approved that the PDF on screen still prints blue: no button, painted black
   last: 0, // when he last approved one
   gen: 0,
@@ -123,7 +124,8 @@ async function approveAll() {
   const todo = waiting();
   if (!todo.length) return;
   for (const it of todo) A.pending.add(it.old);
-  drawAll(); // every button goes at once
+  A.last = Date.now();
+  drawAll(); // every button goes and every paragraph turns black at once (draw paints the pending ones)
   clog("approve-all-sent", { n: todo.length });
   let r, body;
   try {
@@ -136,22 +138,16 @@ async function approveAll() {
     console.error("[approve] the Pi did not answer", err);
     clog("approve-all-failed", { n: todo.length, why: "no answer" });
     for (const it of todo) A.pending.delete(it.old);
-    drawAll(); // the buttons come back
+    unpaint(); // blue again, and the buttons come back
     return say("Not approved: the Pi did not answer. The paragraphs stay blue; press ✓ Approve all again when the connection is back.");
   }
   for (const it of todo) A.pending.delete(it.old);
   const ok = new Set(r.ok && Array.isArray(body.approved) ? body.approved : []);
-  const pages = new Set();
-  for (const it of todo) {
-    if (!ok.has(it.old)) continue;
-    A.done.add(it.old);
-    for (const l of it.lines || []) pages.add(l[0]);
-  }
-  let px = 0;
-  for (const n of pages) px += blacken(n);
+  for (const it of todo) if (ok.has(it.old)) A.done.add(it.old);
   const missed = todo.length - ok.size;
-  clog(ok.size ? "approve-all-ok" : "approve-all-failed", { n: ok.size, missed, status: r.status, px });
-  drawAll();
+  clog(ok.size ? "approve-all-ok" : "approve-all-failed", { n: ok.size, missed, status: r.status });
+  if (missed) unpaint(); // those stay blue
+  else drawAll();
   if (missed) {
     console.error("[approve] approve all: some changed meanwhile", r.status, body);
     load(); // read the blue paragraphs again: the changed ones get their buttons back
@@ -209,6 +205,13 @@ async function undoAll(items, token) {
 
 const label = (b) => { b.textContent = b.classList.contains("apIcon") ? "✓" : "✓ Approve"; };
 
+// Painted black at the press and then refused (or no answer): the pages drawn again from the PDF on screen, as Undo
+// does, so the blue and the button come back.
+function unpaint() {
+  app.pdfViewer.refresh();
+  drawAll();
+}
+
 // Right after the paragraph's last word, its top on the top of that last line, so it hangs into the space under the
 // paragraph and never over the line above (a phone page shows a line about 10 px tall: a button centred on it
 // covered the words above, 2026-11-15). Its size follows the printed line. A line that runs to the margin gets only
@@ -242,7 +245,7 @@ function blacken(n) {
   const div = app.pdfViewer.getPageView(n - 1)?.div;
   if (!div?.isConnected) return 0;
   const boxes = [];
-  for (const it of A.items) if (A.done.has(it.old)) for (const l of it.lines || []) if (l[0] === n) boxes.push([it.W, it.H, l[1], l[2], l[3], l[4]]);
+  for (const it of A.items) if (A.done.has(it.old) || A.pending.has(it.old)) for (const l of it.lines || []) if (l[0] === n) boxes.push([it.W, it.H, l[1], l[2], l[3], l[4]]);
   if (!boxes.length) return 0;
   const pr = div.getBoundingClientRect();
   const ox = pr.left + div.clientLeft, oy = pr.top + div.clientTop, pw = div.clientWidth, ph = div.clientHeight;
@@ -291,7 +294,11 @@ async function approve(it, b) {
   if (A.pending.has(it.old) || A.done.has(it.old)) return;
   A.pending.add(it.old);
   b.remove(); // pressed: the button goes at once
-  clog("approve-sent", { index: it.index, page: it.page });
+  A.last = Date.now(); // the swap waits from the press, not from the Pi's answer
+  let px0 = 0;
+  for (const n of new Set((it.lines || []).map((l) => l[0]))) px0 += blacken(n); // and the paragraph turns black now
+  draw(1); // Approve all counts one fewer, or goes
+  clog("approve-sent", { index: it.index, page: it.page, px: px0 });
   let r, body;
   try {
     r = await fetch(`${BASE}/api/approve?path=${encodeURIComponent(A.path)}`, {
@@ -303,23 +310,20 @@ async function approve(it, b) {
     console.error("[approve] the Pi did not answer", err);
     clog("approve-failed", { index: it.index, why: "no answer" });
     A.pending.delete(it.old);
-    draw(it.page); // the button comes back
+    unpaint(); // blue again, and the button comes back
     return say("Not approved: the Pi did not answer. The paragraph stays blue; press ✓ Approve again when the connection is back.");
   }
   A.pending.delete(it.old);
   if (!r.ok) {
     console.error("[approve] refused", r.status, body);
     clog("approve-failed", { index: it.index, status: r.status, why: String(body.error || "").slice(0, 160) });
-    draw(it.page);
+    unpaint();
     if (r.status === 409) load(); // the paragraph changed in the source: read the blue paragraphs again
     return say(`Not approved: ${body.error || `HTTP ${r.status}`}.`);
   }
   A.done.add(it.old);
   A.last = Date.now();
-  draw(1); // Approve all counts one fewer, or goes
-  let px = 0;
-  for (const n of new Set((it.lines || []).map((l) => l[0]))) px += blacken(n);
-  clog("approve-ok", { index: it.index, how: body.how, px });
+  clog("approve-ok", { index: it.index, how: body.how, px: px0 });
   // Once he stops approving for a while, autoreload.js swaps in the rebuilt PDF (it asks ready() first).
   clearTimeout(A.quietT);
   A.quietT = setTimeout(() => window.dispatchEvent(new Event("pdfreview:writer-idle")), QUIET_MS + 200);

@@ -10,9 +10,11 @@ import {
 } from "../chat/tool-content.js";
 import type { SessionEntry } from "../config/sessions.js";
 import { classifyErrorText, type TurnOutcome, type TurnOutcomeKind } from "../fork/turn-outcome.js";
+import { registerCache } from "../infra/cache-accounting.js";
 import { normalizeOptionalString } from "../shared/string-coerce.js";
 import { isLongUsageWindow } from "../shared/usage-window.js";
 import { attachOpenClawTranscriptMeta } from "./session-utils.fs.js";
+import { releaseTranscriptRows } from "./transcript-index-release.js";
 
 export const CLAUDE_CLI_PROVIDER = "claude-cli";
 const CLAUDE_PROJECTS_RELATIVE_DIR = path.join(".claude", "projects");
@@ -220,9 +222,13 @@ function coalesceClaudeCliToolMessages(messages: TranscriptLikeMessage[]): Trans
       continue;
     }
 
+    // FORK 2026-11-29: the pair's blocks are shared with the two messages it merges, not cloned.
+    // Every caller hands this freshly parsed messages it never writes to (the transcript cache
+    // copies on a non-shared serve), and the clone held every tool call and result of a cached
+    // transcript twice: about half of the cache's heap on a tool-heavy transcript.
     coalesced.push({
       ...current,
-      content: [...callBlocks.map(cloneJsonValue), ...resultBlocks.map(cloneJsonValue)],
+      content: [...callBlocks, ...resultBlocks],
     });
     index += 1;
   }
@@ -489,6 +495,15 @@ function parseClaudeCliHistoryEntry(
   ) as TranscriptLikeMessage;
 }
 
+/**
+ * FORK 2026-11-29 (secret keeper turn 20): the scrubber rewrote this Claude Code transcript in place. Its cached
+ * parse may hold the old text of a middle line (an append in the same window takes the tail-only path), so the
+ * next serve must read the file whole.
+ */
+export function forgetClaudeCliTranscript(filePath: string): boolean {
+  return claudeCliTranscriptCache.delete(filePath);
+}
+
 export function resolveClaudeCliSessionFilePath(params: {
   cliSessionId: string;
   homeDir?: string;
@@ -556,13 +571,55 @@ type CachedClaudeCliTranscript = {
   lastUsedAt: number;
   /** Last full read. Append-only is a contract we trust but re-verify on a slow clock. */
   verifiedAt: number;
+  /** FORK 2026-11-28: new on every full read and every tail parse; names what a serve would hand out. */
+  generation: number;
+  /**
+   * FORK 2026-11-29: served again at least CLAUDE_CLI_PROTECT_AFTER_MS after it entered the cache
+   * (or the transcript it replaced was). Evicted after the entries that were not (see evict).
+   */
+  protected?: boolean;
+  admittedAt?: number;
 };
+const CLAUDE_CLI_PROTECT_AFTER_MS = 1000;
 
 export const CLAUDE_CLI_TRANSCRIPT_CACHE_MAX_FILES = 24;
+/**
+ * FORK 2026-11-29 (gateway-memory lane): the cache also caps the summed size of the transcripts it
+ * holds parsed. Claude Code transcripts reach 128 MB on the Pi, and 24 of them had no byte cap at
+ * all: measured with 17 tabs (531 MB of transcripts) the cache held 1.09 GB of heap, 660 MB once
+ * coalescing stopped cloning the tool blocks (1.24x the file bytes). Over the cap the least recently
+ * used transcript is evicted, never the one being served, which alone may exceed it. Overridable in
+ * bytes by OPENCLAW_CLAUDE_CLI_CACHE_MAX_BYTES. 128 MiB: at 256 MiB the same bench retained 180 MB
+ * more heap for the same hit count (transcript-index.ts, the note on its byte cap).
+ */
+export const CLAUDE_CLI_TRANSCRIPT_CACHE_MAX_BYTES = 128 * 1024 * 1024;
+export const CLAUDE_CLI_CACHE_MAX_BYTES_ENV = "OPENCLAW_CLAUDE_CLI_CACHE_MAX_BYTES";
 const CLAUDE_CLI_TRANSCRIPT_REVERIFY_MS = 15 * 60_000;
+
+/** The byte cap from the environment; an unset, non-numeric or non-positive value → the default. */
+export function resolveClaudeCliCacheMaxBytes(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env[CLAUDE_CLI_CACHE_MAX_BYTES_ENV]?.trim();
+  const parsed = raw ? Number(raw) : Number.NaN;
+  return Number.isFinite(parsed) && parsed > 0
+    ? Math.floor(parsed)
+    : CLAUDE_CLI_TRANSCRIPT_CACHE_MAX_BYTES;
+}
+let claudeCliCacheMaxBytes = resolveClaudeCliCacheMaxBytes();
+
+/** Test hook: the byte cap, or the environment's again when undefined. */
+export function __setClaudeCliCacheMaxBytesForTest(maxBytes: number | undefined): void {
+  claudeCliCacheMaxBytes = maxBytes ?? resolveClaudeCliCacheMaxBytes();
+}
 const NEWLINE_BYTE = 0x0a;
 const claudeCliTranscriptCache = new Map<string, CachedClaudeCliTranscript>();
-const claudeCliTranscriptCacheStats = { hits: 0, tailReads: 0, fullReads: 0, resets: 0 };
+const claudeCliTranscriptCacheStats = {
+  hits: 0,
+  tailReads: 0,
+  fullReads: 0,
+  resets: 0,
+  evictions: 0,
+};
+let claudeCliTranscriptGeneration = 0;
 
 function readFileByteRange(filePath: string, start: number, end: number): Buffer {
   const length = Math.max(0, end - start);
@@ -643,32 +700,89 @@ function cloneTranscriptTree<T>(value: T): T {
 
 function serveCachedClaudeCliTranscript(
   cached: CachedClaudeCliTranscript,
+  shared = false,
 ): TranscriptLikeMessage[] {
   cached.lastUsedAt = Date.now();
+  cached.admittedAt ??= cached.lastUsedAt;
+  if (!cached.protected && cached.lastUsedAt - cached.admittedAt >= CLAUDE_CLI_PROTECT_AFTER_MS) {
+    cached.protected = true;
+  }
   if (!cached.coalesced) {
     cached.coalesced = coalesceClaudeCliToolMessages(
       cached.partialTail.length > 0 ? [...cached.messages, ...cached.partialTail] : cached.messages,
     );
   }
-  return cached.coalesced.map((message) => cloneTranscriptTree(message));
+  // FORK 2026-11-28: a shared serve hands out the cached messages themselves (READ-ONLY), so the
+  // import merge's per-message memos (comparable text, role) hit on every poll instead of being
+  // recomputed over freshly cloned copies.
+  return shared
+    ? cached.coalesced.slice()
+    : cached.coalesced.map((message) => cloneTranscriptTree(message));
 }
 
-function evictClaudeCliTranscriptCache(): void {
-  while (claudeCliTranscriptCache.size > CLAUDE_CLI_TRANSCRIPT_CACHE_MAX_FILES) {
+function claudeCliCacheBytes(): number {
+  let bytes = 0;
+  for (const entry of claudeCliTranscriptCache.values()) {
+    bytes += entry.size;
+  }
+  return bytes;
+}
+
+/**
+ * Least recently used first while over the file cap or the byte cap; never `keep` (the entry
+ * being served). FORK 2026-11-29: what an evicted transcript served is released to the memos above
+ * (transcript-index-release.ts), which would otherwise keep it alive.
+ */
+function evictClaudeCliTranscriptCache(keep?: string): void {
+  let bytes = claudeCliCacheBytes();
+  while (
+    claudeCliTranscriptCache.size > CLAUDE_CLI_TRANSCRIPT_CACHE_MAX_FILES ||
+    bytes > claudeCliCacheMaxBytes
+  ) {
+    // Unprotected entries first (never served again since they entered), most recently used
+    // first, then protected ones, least recently used first: the read cache's rule
+    // (session-utils.fs.ts enforceTranscriptReadCacheLimits), for the same reason.
     let oldestKey: string | undefined;
-    let oldestAt = Number.POSITIVE_INFINITY;
+    let oldestRank = Number.POSITIVE_INFINITY;
     for (const [key, entry] of claudeCliTranscriptCache) {
-      if (entry.lastUsedAt < oldestAt) {
-        oldestAt = entry.lastUsedAt;
+      const rank = entry.protected ? 1e15 + entry.lastUsedAt : -entry.lastUsedAt;
+      if (key !== keep && rank < oldestRank) {
+        oldestRank = rank;
         oldestKey = key;
       }
     }
     if (oldestKey === undefined) {
       break;
     }
+    const evicted = claudeCliTranscriptCache.get(oldestKey);
     claudeCliTranscriptCache.delete(oldestKey);
+    claudeCliTranscriptCacheStats.evictions += 1;
+    if (evicted) {
+      bytes -= evicted.size;
+      if (evicted.coalesced) {
+        releaseTranscriptRows(evicted.coalesced);
+      }
+    }
   }
 }
+
+registerCache("gateway.claude-cli-transcripts", () => {
+  let rows = 0;
+  for (const entry of claudeCliTranscriptCache.values()) {
+    rows += entry.messages.length + entry.partialTail.length;
+  }
+  return {
+    entries: claudeCliTranscriptCache.size,
+    bytes: claudeCliCacheBytes(),
+    bytesBasis: "file",
+    limitBytes: claudeCliCacheMaxBytes,
+    limitEntries: CLAUDE_CLI_TRANSCRIPT_CACHE_MAX_FILES,
+    hits: claudeCliTranscriptCacheStats.hits + claudeCliTranscriptCacheStats.tailReads,
+    misses: claudeCliTranscriptCacheStats.fullReads,
+    evictions: claudeCliTranscriptCacheStats.evictions,
+    note: `${rows} parsed messages; ${claudeCliTranscriptCacheStats.resets} re-reads after a rewrite or the 15-minute re-verify`,
+  };
+});
 
 function fullReadClaudeCliTranscript(
   filePath: string,
@@ -711,6 +825,7 @@ function fullReadClaudeCliTranscript(
     coalesced: null,
     lastUsedAt: now,
     verifiedAt: now,
+    generation: ++claudeCliTranscriptGeneration,
   };
 }
 
@@ -748,12 +863,19 @@ function appendClaudeCliTranscriptTail(
   cached.size = stat.size;
   cached.mtimeMs = stat.mtimeMs;
   cached.coalesced = null;
+  cached.generation = ++claudeCliTranscriptGeneration;
   return true;
 }
 
 export function readClaudeCliSessionMessages(params: {
   cliSessionId: string;
   homeDir?: string;
+  /**
+   * FORK 2026-11-28: return the cached message objects instead of private copies. Only for a
+   * caller that never writes to them (chat.history's import merge, whose downstream projection is
+   * copy-on-write, as it already is for the transcript cache's shared local rows).
+   */
+  shared?: boolean;
 }): TranscriptLikeMessage[] {
   const filePath = resolveClaudeCliSessionFilePath(params);
   if (!filePath) {
@@ -779,7 +901,9 @@ export function readClaudeCliSessionMessages(params: {
       cached.mtimeMs === stat.mtimeMs
     ) {
       claudeCliTranscriptCacheStats.hits += 1;
-      return serveCachedClaudeCliTranscript(cached);
+      // The sliced prewarm grows entries in place; the cap is checked where they are served.
+      evictClaudeCliTranscriptCache(filePath);
+      return serveCachedClaudeCliTranscript(cached, params.shared === true);
     }
     const appendOnly =
       sameInode &&
@@ -789,7 +913,8 @@ export function readClaudeCliSessionMessages(params: {
       byteBeforeIsNewline(filePath, cached.offset);
     if (appendOnly && appendClaudeCliTranscriptTail(cached, filePath, stat, params.cliSessionId)) {
       claudeCliTranscriptCacheStats.tailReads += 1;
-      return serveCachedClaudeCliTranscript(cached);
+      evictClaudeCliTranscriptCache(filePath);
+      return serveCachedClaudeCliTranscript(cached, params.shared === true);
     }
     claudeCliTranscriptCacheStats.resets += 1;
     claudeCliTranscriptCache.delete(filePath);
@@ -799,10 +924,283 @@ export function readClaudeCliSessionMessages(params: {
   if (!fresh) {
     return [];
   }
+  if (cached) {
+    fresh.admittedAt = cached.admittedAt;
+    fresh.protected = cached.protected;
+  }
   claudeCliTranscriptCacheStats.fullReads += 1;
   claudeCliTranscriptCache.set(filePath, fresh);
-  evictClaudeCliTranscriptCache();
-  return serveCachedClaudeCliTranscript(fresh);
+  evictClaudeCliTranscriptCache(filePath);
+  return serveCachedClaudeCliTranscript(fresh, params.shared === true);
+}
+
+// ── FORK 2026-11-28: the expensive reads above, in slices ─────────────────────────────────────
+//
+// A full read (no cache entry, a new inode, a shrink, or the 15-minute re-verify) parsed the whole
+// transcript in one synchronous block on chat.history's thread: Claude Code transcripts on the Pi
+// reach 50 to 128 MB, so one read was several seconds, and every cached transcript came due for
+// re-verify every 15 minutes. `prewarmClaudeCliSessionTranscript` does that same read, or a long
+// tail, before the synchronous call, in ~1 MiB slices cut after a newline with a pause between
+// them, and installs the result where the synchronous read finds it. The lines, their order and the
+// tool-name registry they share are those of the one-piece read, so what is served is unchanged.
+
+export const CLAUDE_CLI_PREWARM_MIN_BYTES = 2 * 1024 * 1024;
+export const CLAUDE_CLI_PREWARM_SLICE_BYTES = 1024 * 1024;
+const claudeCliPrewarms = new Map<string, Promise<void>>();
+
+type PrewarmOptions = {
+  minBytes?: number;
+  sliceBytes?: number;
+  pause?: () => Promise<void>;
+  runSlice?: <T>(fn: () => T) => T;
+};
+
+/** Parse [start, end) of `filePath` into `into`, slice by slice; returns the committed offset. */
+async function parseRangeInSlices(params: {
+  filePath: string;
+  start: number;
+  end: number;
+  cliSessionId: string;
+  toolNameRegistry: ToolNameRegistry;
+  into: TranscriptLikeMessage[];
+  opts: PrewarmOptions;
+}): Promise<{ offset: number; partial: Buffer }> {
+  const slice = Math.max(1, params.opts.sliceBytes ?? CLAUDE_CLI_PREWARM_SLICE_BYTES);
+  const pause = params.opts.pause ?? (() => new Promise<void>((r) => setImmediate(r)));
+  const runSlice = params.opts.runSlice ?? (<T>(fn: () => T): T => fn());
+  let offset = params.start;
+  let want = slice;
+  for (;;) {
+    const end = Math.min(params.end, offset + want);
+    const chunk = readFileByteRange(params.filePath, offset, end);
+    const { complete, partial } = splitCompleteLines(chunk);
+    if (end >= params.end) {
+      runSlice(() =>
+        parseClaudeCliTranscriptLines(
+          complete.toString("utf-8"),
+          params.cliSessionId,
+          params.toolNameRegistry,
+          params.into,
+        ),
+      );
+      return { offset: offset + complete.length, partial };
+    }
+    if (complete.length === 0) {
+      want *= 2; // one line longer than the slice: read it whole
+      continue;
+    }
+    runSlice(() =>
+      parseClaudeCliTranscriptLines(
+        complete.toString("utf-8"),
+        params.cliSessionId,
+        params.toolNameRegistry,
+        params.into,
+      ),
+    );
+    offset += complete.length;
+    want = slice;
+    await pause();
+  }
+}
+
+async function prewarmClaudeCliTranscriptFile(
+  filePath: string,
+  stat: fs.Stats,
+  cliSessionId: string,
+  opts: PrewarmOptions,
+): Promise<void> {
+  const cached = claudeCliTranscriptCache.get(filePath);
+  const minBytes = opts.minBytes ?? CLAUDE_CLI_PREWARM_MIN_BYTES;
+  let mode: "full" | "tail" | "none" = "full";
+  if (cached) {
+    const sameInode = cached.ino === stat.ino;
+    const dueForReverify = Date.now() - cached.verifiedAt >= CLAUDE_CLI_TRANSCRIPT_REVERIFY_MS;
+    if (
+      sameInode &&
+      !dueForReverify &&
+      cached.size === stat.size &&
+      cached.mtimeMs === stat.mtimeMs
+    ) {
+      mode = "none";
+    } else if (
+      sameInode &&
+      !dueForReverify &&
+      stat.size >= cached.offset &&
+      stat.mtimeMs >= cached.mtimeMs &&
+      byteBeforeIsNewline(filePath, cached.offset)
+    ) {
+      mode = stat.size - cached.offset >= minBytes ? "tail" : "none";
+    }
+  }
+  if (mode === "none" || (mode === "full" && stat.size < minBytes)) {
+    return;
+  }
+  const snapshot = cached
+    ? {
+        offset: cached.offset,
+        size: cached.size,
+        mtimeMs: cached.mtimeMs,
+        generation: cached.generation,
+      }
+    : undefined;
+  const sameAsSnapshot = (entry: CachedClaudeCliTranscript | undefined): boolean =>
+    snapshot === undefined
+      ? entry === undefined
+      : entry !== undefined &&
+        entry === cached &&
+        entry.offset === snapshot.offset &&
+        entry.size === snapshot.size &&
+        entry.mtimeMs === snapshot.mtimeMs &&
+        entry.generation === snapshot.generation;
+  try {
+    if (mode === "full") {
+      const toolNameRegistry: ToolNameRegistry = new Map();
+      const messages: TranscriptLikeMessage[] = [];
+      const { offset, partial } = await parseRangeInSlices({
+        filePath,
+        start: 0,
+        end: stat.size,
+        cliSessionId,
+        toolNameRegistry,
+        into: messages,
+        opts,
+      });
+      const partialTail: TranscriptLikeMessage[] = [];
+      if (partial.length > 0) {
+        parseClaudeCliTranscriptLines(
+          partial.toString("utf-8"),
+          cliSessionId,
+          new Map(toolNameRegistry),
+          partialTail,
+        );
+      }
+      if (!sameAsSnapshot(claudeCliTranscriptCache.get(filePath))) {
+        return; // a synchronous read got there first; its entry stands
+      }
+      const now = Date.now();
+      claudeCliTranscriptCacheStats.fullReads += 1;
+      if (cached) {
+        claudeCliTranscriptCacheStats.resets += 1;
+      }
+      claudeCliTranscriptCache.set(filePath, {
+        ino: stat.ino,
+        size: stat.size,
+        mtimeMs: stat.mtimeMs,
+        offset,
+        messages,
+        partialTail,
+        toolNameRegistry,
+        coalesced: null,
+        lastUsedAt: now,
+        verifiedAt: now,
+        generation: ++claudeCliTranscriptGeneration,
+      });
+      evictClaudeCliTranscriptCache(filePath);
+      return;
+    }
+    if (!cached) {
+      return;
+    }
+    // A long tail: parse it onto copies, then swap them in if nothing moved meanwhile.
+    const messages = cached.messages.slice();
+    const toolNameRegistry: ToolNameRegistry = new Map(cached.toolNameRegistry);
+    const { offset, partial } = await parseRangeInSlices({
+      filePath,
+      start: cached.offset,
+      end: stat.size,
+      cliSessionId,
+      toolNameRegistry,
+      into: messages,
+      opts,
+    });
+    const partialTail: TranscriptLikeMessage[] = [];
+    if (partial.length > 0) {
+      parseClaudeCliTranscriptLines(
+        partial.toString("utf-8"),
+        cliSessionId,
+        new Map(toolNameRegistry),
+        partialTail,
+      );
+    }
+    if (!sameAsSnapshot(claudeCliTranscriptCache.get(filePath))) {
+      return;
+    }
+    claudeCliTranscriptCacheStats.tailReads += 1;
+    cached.messages = messages;
+    cached.toolNameRegistry = toolNameRegistry;
+    cached.partialTail = partialTail;
+    cached.offset = offset;
+    cached.size = stat.size;
+    cached.mtimeMs = stat.mtimeMs;
+    cached.coalesced = null;
+    cached.generation = ++claudeCliTranscriptGeneration;
+  } catch {
+    // Unreadable mid-way: the synchronous read meets the same error and answers as before.
+  }
+}
+
+/**
+ * Before a synchronous `readClaudeCliSessionMessages` of the same session: do its full read or long
+ * tail now, in slices (see above). Small files, cache hits and short tails are left to it. One
+ * prewarm per file at a time; never throws.
+ */
+export async function prewarmClaudeCliSessionTranscript(
+  params: { cliSessionId: string; homeDir?: string },
+  opts: PrewarmOptions = {},
+): Promise<void> {
+  const filePath = resolveClaudeCliSessionFilePath(params);
+  if (!filePath) {
+    return;
+  }
+  const running = claudeCliPrewarms.get(filePath);
+  if (running) {
+    return await running;
+  }
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(filePath);
+  } catch {
+    return;
+  }
+  const work = prewarmClaudeCliTranscriptFile(filePath, stat, params.cliSessionId, opts);
+  claudeCliPrewarms.set(filePath, work);
+  try {
+    await work;
+  } finally {
+    claudeCliPrewarms.delete(filePath);
+  }
+}
+
+/**
+ * FORK 2026-11-28 — what `readClaudeCliSessionMessages` would serve right now, as a token, when it
+ * would serve it from the cache unchanged (a hit); undefined when that call would read the file.
+ * Equal tokens mean the same messages: the generation changes on every read that changes them.
+ */
+export function peekClaudeCliTranscriptVersion(params: {
+  cliSessionId: string;
+  homeDir?: string;
+}): string | undefined {
+  const filePath = resolveClaudeCliSessionFilePath(params);
+  if (!filePath) {
+    return "none";
+  }
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(filePath);
+  } catch {
+    return "none";
+  }
+  const cached = claudeCliTranscriptCache.get(filePath);
+  if (
+    !cached ||
+    cached.ino !== stat.ino ||
+    cached.size !== stat.size ||
+    cached.mtimeMs !== stat.mtimeMs ||
+    Date.now() - cached.verifiedAt >= CLAUDE_CLI_TRANSCRIPT_REVERIFY_MS
+  ) {
+    return undefined;
+  }
+  return `${filePath}#${cached.generation}`;
 }
 
 // ── FORK 2026-10-21: one byte range of a transcript (the ask-session card) ───────────────────
@@ -890,6 +1288,7 @@ export function readClaudeCliTranscriptSlice(params: {
 export const __claudeCliTranscriptCacheTesting = {
   reset(): void {
     claudeCliTranscriptCache.clear();
+    claudeCliPrewarms.clear();
     claudeCliTranscriptCacheStats.hits = 0;
     claudeCliTranscriptCacheStats.tailReads = 0;
     claudeCliTranscriptCacheStats.fullReads = 0;

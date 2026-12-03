@@ -1,3 +1,4 @@
+import { getVoiceVolume, scaleWav16 } from "./voice-volume.js";
 // FORK 2026-10-15: the browser relay opens files with the right local app, and plays the voice
 // locally too. When the gateway runs on another
 // machine, the page asks the Browser Relay plugin (content script tinker-bridge.js), which asks the
@@ -97,13 +98,61 @@ export async function openWithLocalApp(
   return second ?? { ok: false, error: "local helper did not answer", noHelper: true };
 }
 
-/** Play one WAV (fetched from the gateway) on this machine's speaker. */
+// 2026-11-28 (the voice started seconds after a tab switch): a waiting line's wav is fetched when the poll
+// first sees it, so a tab switch plays bytes already on this machine. Newest 30 kept.
+const wavs = new Map<string, Promise<ArrayBuffer | null>>();
+function wavBytes(url: string): Promise<ArrayBuffer | null> {
+  let p = wavs.get(url);
+  if (!p) {
+    p = fetch(url, { credentials: "same-origin" })
+      .then((r) => (r.ok ? r.arrayBuffer() : null))
+      .catch((err) => {
+        console.error("[local-helper] wav fetch failed", url, err);
+        return null;
+      });
+    p.then((b) => b || wavs.delete(url));
+    wavs.set(url, p);
+    if (wavs.size > 30) wavs.delete(wavs.keys().next().value as string);
+  }
+  return p;
+}
+
+/** Fetch a waiting line's wav now, so playing it later starts at once. */
+export function prefetchWav(url: string): void {
+  void wavBytes(url);
+}
+
+/** Seconds of sound in a PCM wav (0 when the header is not one this can read). */
+export function wavSeconds(wav: ArrayBuffer): number {
+  const v = new DataView(wav);
+  const tag = (o: number) =>
+    String.fromCharCode(v.getUint8(o), v.getUint8(o + 1), v.getUint8(o + 2), v.getUint8(o + 3));
+  if (wav.byteLength < 12 || tag(0) !== "RIFF" || tag(8) !== "WAVE") return 0;
+  let byteRate = 0;
+  for (let o = 12; o + 8 <= wav.byteLength; ) {
+    const size = v.getUint32(o + 4, true);
+    if (tag(o) === "fmt " && o + 20 <= wav.byteLength) byteRate = v.getUint32(o + 16, true);
+    else if (tag(o) === "data") {
+      return byteRate ? Math.min(size, wav.byteLength - o - 8) / byteRate : 0;
+    }
+    o += 8 + size + (size % 2);
+  }
+  return 0;
+}
+
+/**
+ * Play one WAV (from the gateway) on this machine's speaker. Resolves when the line has been said:
+ * the helper answers as soon as the player starts, so the page waits the wav's own length.
+ */
 export async function playWithLocalHelper(url: string): Promise<boolean> {
-  const r = await fetch(url, { credentials: "same-origin" });
-  if (!r.ok) return false;
+  const wav = await wavBytes(url);
+  if (!wav) return false;
   const res = await callLocalHelper({
     action: "play",
-    base64: bytesToBase64(await r.arrayBuffer()),
+    // 2026-11-22: the helper plays in its own process, so the device's volume is baked into the samples.
+    base64: bytesToBase64(scaleWav16(wav, getVoiceVolume())),
   });
-  return !!res?.ok;
+  if (!res?.ok) return false;
+  await new Promise((r) => setTimeout(r, wavSeconds(wav) * 1000 + 300));
+  return true;
 }

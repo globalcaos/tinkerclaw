@@ -69,6 +69,9 @@ export const FAMILY_PAPER: readonly {
     section: "6.2",
     prompts: [
       "misreading-screen",
+      "unanchored-reference",
+      "named-place-clash",
+      "request-contradiction",
       "reading-confirmed",
       "reading-ruled-out",
       "commitment-changed",
@@ -228,6 +231,21 @@ export interface Situation {
   exchange?: Field<string>;
   /** The calls the agent made in this turn so far, as `Tool arg` lines (`turnSince`). Absent on older records. */
   turnSteps?: Field<string[]>;
+  /**
+   * Phrases of a short follow-up that point at a thing as already known while the conversation never had it
+   * (redundancy.ts, 2026-11-20: "the community chart"). Only on a prompt the owner typed; absent when there is none.
+   */
+  requestGaps?: Field<string[]>;
+  /**
+   * Code hosts the typed request names that no repository in view has a remote on, as `gitlab (repo lives on github)`
+   * (place-clash.ts, 2026-11-25). Only on a prompt the owner typed; absent when there is none.
+   */
+  requestPlaceClash?: Field<string[]>;
+  /**
+   * How long this chat was quiet before the prompt, in ms: from the last thing asked or said in it (2026-11-20). A
+   * short go-ahead after a long quiet answers an offer the state may have left behind. Only on a prompt seam.
+   */
+  quietMs?: Field<number>;
 }
 
 /** Names of the fields a question may read. */
@@ -264,6 +282,9 @@ export const SITUATION_FIELD_NAMES: readonly SituationFieldName[] = [
   "ownedTargets",
   "exchange",
   "turnSteps",
+  "requestGaps",
+  "requestPlaceClash",
+  "quietMs",
 ];
 
 /**

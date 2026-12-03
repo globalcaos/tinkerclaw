@@ -15,6 +15,10 @@
 // pattern is the owner's, kept on the phone: app settings), then the turn's spoken line. Before, the `jarvis` speaker did this hand-off at whatever moment
 // it was called in mid-turn, not at all when the voice was muted, and the page buzzed only once it was reopened
 // and had replayed the whole turn. Muted voice = the buzz alone. Pure parts: answersDue, spokenLine.
+// 2026-11-21: the wake is the buzz ALONE. Jarvis speaks only on the focused page with the
+// answering chat open; the line waits there until he opens that chat.
+// 2026-12-01: unless the phone's "speak new answers while I am away" switch is on (tinker-ui Config): then
+// the buzz is followed by the answer's line, the Pi's own wav (awayLine).
 //
 //   node scripts/phone-door/phone-badge.mjs          (unit phone-badge.service)
 //   PHONE_BADGE_DRY=1 node …                         print the count, send nothing, exit
@@ -32,7 +36,6 @@ const TICK_MS = 10_000;
 const VOICE_DIR =
   process.env.PHONE_VOICE_DIR || path.join(HOME, ".openclaw", "data", "jarvis-voice");
 const AWAY_DIR = path.join(VOICE_DIR, "phone-away");
-const MUTE_FILE = path.join(HOME, ".openclaw", "data", "jarvis-muted.json");
 const AWAY_TICK_MS = 3_000; // while a phone prompt waits for its answer
 const PAGE_ALIVE_MS = 8_000; // the page's heartbeat is 3 s; quieter than this = off screen
 const FULL_EVERY_MS = 5 * 60_000;
@@ -73,6 +76,23 @@ export function spokenLine(text) {
 }
 
 /**
+ * 2026-12-01 (the architect: a phone left on a tab may speak its new answers, by a switch of its own): the line to
+ * play on a locked phone, or null. `lines` = lines.jsonl rows, `heard` = ids already said on some screen.
+ * The newest line of that chat made during the turn (id = its epoch ms, at or after `since`), not yet heard.
+ */
+export function awayLine(lines, heard, tail, since) {
+  let best = null;
+  for (const l of lines) {
+    if (!l || typeof l.id !== "string" || !/^\d+\.wav$/.test(l.id) || heard.has(l.id)) continue;
+    if (typeof l.session !== "string" || !keyMatches(l.session, tail)) continue;
+    const at = Number.parseInt(l.id, 10);
+    if (at < since || (best && at <= Number.parseInt(best.id, 10))) continue;
+    best = l;
+  }
+  return best;
+}
+
+/**
  * The waiting phone prompts whose turn has ended: [{tail, key, startedAt, away}].
  * `markers` = [{tail, lastSeen}] (lastSeen = the marker's content: when the page was last seen alive, or the
  * send). `rows` = the gateway's session rows. A turn counts as ended when the row is not running and ended
@@ -110,7 +130,9 @@ function log(...a) {
 
 async function main() {
   const { WebSocket } = createRequire(path.join(HOME, "src", "tinkerclaw", "package.json"))("ws");
-  const TOKEN = readJson(path.join(HOME, ".openclaw", "openclaw.json"), {})?.gateway?.auth?.token;
+  const TOKEN = resolveConfigRef(
+    readJson(path.join(HOME, ".openclaw", "openclaw.json"), {})?.gateway?.auth?.token,
+  );
   if (!TOKEN) throw new Error("no gateway token in ~/.openclaw/openclaw.json");
   const ws = new WebSocket("ws://127.0.0.1:18789", {
     headers: { Origin: "http://127.0.0.1:18790", Authorization: `Bearer ${TOKEN}` },
@@ -211,28 +233,6 @@ async function main() {
     return out;
   }
 
-  /** What to say: the line the `jarvis` speaker rendered during this turn, else the reply's own spoken line. */
-  async function lineFor(due) {
-    if (readJson(MUTE_FILE, {})?.muted === true) return {};
-    try {
-      const latest = path.join(VOICE_DIR, "latest.txt");
-      if (fs.statSync(latest).mtimeMs >= due.startedAt && due.startedAt > 0) {
-        const [wav, text] = fs.readFileSync(latest, "utf8").split("\t");
-        if (text?.trim()) return { text: text.trim().slice(0, 500) };
-        if (/^\d+\.wav$/.test(wav || "")) return { wav: `/tinker/api/jarvis-voice/${wav}` }; // not English: its own voice
-      }
-    } catch {
-      // no line was rendered this turn
-    }
-    const res = await req("chat.history", { sessionKey: due.key, limit: 6 }, 20_000);
-    const last = (res?.messages || []).filter((m) => m?.role === "assistant").pop();
-    const text = Array.isArray(last?.content)
-      ? last.content.map((b) => (typeof b?.text === "string" ? b.text : "")).join("\n")
-      : String(last?.content ?? "");
-    const line = spokenLine(text);
-    return line ? { text: line } : {};
-  }
-
   const voiceLog = (file, line) => {
     try {
       fs.appendFileSync(path.join(VOICE_DIR, file), line + "\n");
@@ -253,10 +253,45 @@ async function main() {
         );
         continue; // the page is on screen: it buzzes itself as the answer lands
       }
-      let said = {};
+      const said = {};
+      // 2026-12-01: the phone's "speak new answers while I am away" switch (tinker-ui Config, shared page
+      // state). On, and the voice not muted: the answer's line is played as the Pi's own wav, the same voice
+      // the PC speaks, and marked heard so no other screen says it again.
+      try {
+        const ui = readJson(STATE_FILE, {});
+        const muted =
+          readJson(path.join(HOME, ".openclaw", "data", "jarvis-muted.json"), {}).muted === true;
+        if (ui?.choices?.["voice:away:phone"] === "on" && !muted) {
+          const heardFile = path.join(VOICE_DIR, "heard.txt");
+          let heard = [];
+          try {
+            heard = fs.readFileSync(heardFile, "utf8").split("\n").filter(Boolean);
+          } catch {
+            heard = [];
+          }
+          const rows = fs
+            .readFileSync(path.join(VOICE_DIR, "lines.jsonl"), "utf8")
+            .split("\n")
+            .flatMap((raw) => {
+              try {
+                return raw.trim() ? [JSON.parse(raw)] : [];
+              } catch {
+                return [];
+              }
+            });
+          const line = awayLine(rows, new Set(heard), d.tail, d.startedAt);
+          if (line) {
+            said.wav = `/tinker/api/jarvis-voice/${line.id}`;
+            fs.writeFileSync(heardFile, [...heard, line.id].slice(-100).join("\n") + "\n");
+          }
+        }
+      } catch (err) {
+        log(`away line for ${d.tail} not found: ${String(err?.message ?? err).slice(0, 160)}`);
+      }
       let status = "no phone";
       try {
-        said = await lineFor(d);
+        // 2026-11-21: no voice off screen. The locked phone buzzes; the line waits for its
+        // chat tab on the page (tinker-ui voice-in-browser.ts), which says it when he opens that chat.
         const nodeId = await phoneNode();
         if (nodeId) {
           const invoke = (command, params) =>
@@ -279,7 +314,8 @@ async function main() {
           else {
             // an app with no content pack: the two verbs themselves
             await invoke("jarvis.buzz", {});
-            if (said.text) await invoke("jarvis.say", { text: said.text });
+            if (said.wav) await invoke("jarvis.play", { url: said.wav });
+            else if (said.text) await invoke("jarvis.say", { text: said.text });
             status = "ok";
           }
         }
@@ -361,3 +397,24 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.a
     process.exit(1);
   });
 }
+
+// Secret Keeper (2026-11-28): openclaw.json may hold "${NAME}" instead of the gateway token; resolved like the
+// gateway does (process env, then ~/.openclaw/.env). Canonical copy: ~/src/tinkerclaw/scripts/lib/config-ref.mjs
+// --- resolveConfigRef: begin (keep identical in every copy) ---
+function resolveConfigRef(v) {
+  const m = typeof v === "string" ? /^\$\{([A-Z_][A-Z0-9_]*)\}$/.exec(v) : null;
+  if (!m) return v;
+  if (process.env[m[1]]) return process.env[m[1]];
+  try {
+    const fs = process.getBuiltinModule("node:fs");
+    const p = process
+      .getBuiltinModule("node:path")
+      .join(process.getBuiltinModule("node:os").homedir(), ".openclaw", ".env");
+    for (const line of fs.readFileSync(p, "utf8").split("\n")) {
+      const k = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/.exec(line);
+      if (k && k[1] === m[1] && k[2]) return k[2].replace(/^(['"])(.*)\1$/, "$2");
+    }
+  } catch {}
+  return undefined;
+}
+// --- resolveConfigRef: end ---

@@ -35,10 +35,11 @@ import { pathToFileURL } from "node:url";
 import { Worker, type WorkerOptions } from "node:worker_threads";
 import { emitEvent } from "../../infra/events/emit.js";
 import { createSubsystemLogger } from "../../logging/subsystem.js";
-import type { EventStore } from "./event-store.js";
+import type { EventSnapshot, EventStore } from "./event-store.js";
 import type { MemoryEvent } from "./event-types.js";
 import {
-  fingerprintEvents,
+  extendFingerprintParts,
+  FNV_OFFSET_BASIS,
   type FtsWorkerHit,
   type FtsWorkerRequest,
   type FtsWorkerResponse,
@@ -462,9 +463,9 @@ export function createFtsWorkerClient(
     });
   }
 
-  function toResults(snapshot: readonly MemoryEvent[], hits: FtsWorkerHit[]): SearchResult[] {
+  function toResults(snapshot: EventSnapshot, hits: FtsWorkerHit[]): SearchResult[] {
     return hits.map((hit) => {
-      const event = snapshot[hit.pos];
+      const event = snapshot.at(hit.pos);
       if (event === undefined || event.id !== hit.id) {
         throw new FtsWorkerError("view", `worker hit #${hit.pos} is not the snapshot's event`);
       }
@@ -526,7 +527,9 @@ export function createFtsWorkerClient(
       if (!ftsQueryHasTerms(query)) {
         return []; // what ftsSearch returns, without reading the store
       }
-      const snapshot = store.readAll();
+      // FORK 2026-11-29: a store that offers a snapshot is fingerprinted from its index and
+      // reads only the hits; an indexed store (the experience log) no longer holds its events.
+      const snapshot = store.snapshot?.() ?? arraySnapshot(store.readAll());
       const response = await post({
         id: nextRequestId++,
         filePath: store.filePath,
@@ -534,7 +537,7 @@ export function createFtsWorkerClient(
         topN,
         filters,
         count: snapshot.length,
-        fingerprint: fingerprintEvents(snapshot),
+        fingerprint: snapshot.fold(FNV_OFFSET_BASIS, extendFingerprintParts),
       });
       return toResults(snapshot, response.hits);
     },
@@ -546,6 +549,25 @@ export function createFtsWorkerClient(
     },
 
     threadStats,
+  };
+}
+
+/** A store without `snapshot` (a test double, a worker view): its readAll() copy as a snapshot. */
+function arraySnapshot(events: readonly MemoryEvent[]): EventSnapshot {
+  return {
+    length: events.length,
+    fold: (h, step) => {
+      let out = h;
+      for (const event of events) {
+        out = step(
+          out,
+          String(event.id),
+          typeof event.content === "string" ? event.content.length : -1,
+        );
+      }
+      return out;
+    },
+    at: (pos) => events[pos],
   };
 }
 

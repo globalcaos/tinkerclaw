@@ -12,12 +12,14 @@ Storage order, best first:
      pointer, never in argv). The `security` CLI is NOT used to write: its
      `add-generic-password -w <secret>` form puts the credential in this process's
      command line, where any local process enumerating processes can read it.
-  3. Fallback — a 0600 file inside a 0700 directory, WITH A WARNING PRINTED EVERY RUN.
+  3. A 0600 file inside a 0700 directory, ONLY if you pass --allow-plaintext-file to
+     --login. Without that flag, a missing or failing keychain means the credential is not
+     stored and --login says why. A file you allowed is named in a warning on every run.
      Neither the file nor its directory may be a symlink; the file is opened with
      O_NOFOLLOW and replaced atomically (temp file + rename), never written in place.
 
 Lookup order when a collector asks for a secret:
-  1. This store (keychain, or the warned 0600 fallback file).
+  1. This store (keychain, or the 0600 file you allowed earlier).
   2. This tool's OWN namespaced variable, TOKEN_PANEL_<PROVIDER>_*, for CI and one-shot use.
   3. The generic provider variable (OPENAI_API_KEY, ANTHROPIC_ADMIN_API_KEY, ...) ONLY when
      you set TOKEN_PANEL_ALLOW_PROVIDER_ENV=1. Those variables belong to other tools; taking
@@ -31,6 +33,7 @@ CLI:
     python3 secretstore.py --login anthropic        # Claude usage token, read from stdin
     python3 secretstore.py --login anthropic-admin  # Anthropic Admin API key (collector)
     python3 secretstore.py --logout anthropic
+    python3 secretstore.py --login openai --allow-plaintext-file   # machine without a keychain
 """
 
 import os
@@ -40,7 +43,7 @@ from pathlib import Path
 
 SERVICE = "token-panel-ultimate"
 
-# Where the fallback lives when the machine has no keychain at all.
+# The plain file used only when you pass --allow-plaintext-file.
 FALLBACK_DIR = Path.home() / ".openclaw" / "data" / "token-panel"
 FALLBACK_FILE = FALLBACK_DIR / "credentials"
 
@@ -97,12 +100,20 @@ PROVIDERS = {
 }
 
 FALLBACK_WARNING = (
-    "WARNING: no OS keychain was found (neither `secret-tool` nor macOS `security`), so this\n"
-    "         credential is stored in a plain 0600 file at:\n"
+    "WARNING: this credential is in a plain 0600 file, because you allowed it:\n"
     "           {path}\n"
-    "         Any process running as your user can read it. Install libsecret to use the\n"
-    "         keychain instead (Debian/Ubuntu: `sudo apt install libsecret-tools`), then\n"
-    "         re-run the --login command."
+    "         Any process running as your user can read it. Once the machine has a keychain\n"
+    "         (package libsecret-tools on Debian/Ubuntu), run --login again: it moves the\n"
+    "         credential and removes it from the file."
+)
+
+PLAINTEXT_REFUSED = (
+    "Nothing was stored: {reason}.\n"
+    "This tool does not put a credential in a plain file on its own. Either\n"
+    "  - install or unlock a keychain (package libsecret-tools on Debian/Ubuntu) and repeat --login,\n"
+    "  - or pass the credential per run in {env}, which stores nothing,\n"
+    "  - or accept a 0600 file that anything running as you can read:\n"
+    "      python3 secretstore.py --login {provider} --allow-plaintext-file"
 )
 
 
@@ -150,7 +161,7 @@ def _warn_fallback() -> None:
 # ---------------------------------------------------------------------------
 
 def _macos_keychain_store(account: str, value: str) -> bool:
-    """Store `value` in the login keychain. True if it landed, False to fall through."""
+    """Store `value` in the login keychain. True if it was stored."""
     import ctypes
     import ctypes.util
 
@@ -319,12 +330,30 @@ def _assert_safe_to_delete(path: Path) -> None:
         )
 
 
+def _forget_file_copy(provider: str) -> bool:
+    """Remove `provider` from the plain file, and the file itself when it is empty."""
+    entries = _read_fallback()
+    if provider not in entries:
+        return False
+    del entries[provider]
+    if entries:
+        _write_fallback(entries)
+    else:
+        _assert_safe_to_delete(FALLBACK_FILE)
+        FALLBACK_FILE.unlink()
+    return True
+
+
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
 
-def set_secret(provider: str, value: str) -> str:
-    """Store a secret for `provider`. Returns the backend actually used."""
+def set_secret(provider: str, value: str, allow_plaintext: bool = False) -> str:
+    """Store a secret for `provider`. Returns the backend actually used.
+
+    The keychain, or nothing: a missing keychain or a refused write raises PermissionError
+    unless the caller passes allow_plaintext=True, which is the user's --allow-plaintext-file.
+    """
     if provider not in PROVIDERS:
         raise KeyError(f"unknown provider: {provider}")
 
@@ -336,14 +365,20 @@ def set_secret(provider: str, value: str) -> str:
             input=value, text=True,
         )
         if r.returncode == 0:
+            _forget_file_copy(provider)
             return "keychain:libsecret"
     elif kind == "macos":
         # Security.framework, not `security -w`: the secret is passed by pointer and
-        # never appears in this process's argv. If the framework call fails we fall
-        # through to the WARNED 0600 file rather than reaching for the CLI form.
+        # never appears in this process's argv.
         if _macos_keychain_store(provider, value):
+            _forget_file_copy(provider)
             return "keychain:macos"
 
+    if not allow_plaintext:
+        raise PermissionError(PLAINTEXT_REFUSED.format(
+            reason="no OS keychain was found" if kind == "file" else "the OS keychain refused the write",
+            env=PROVIDERS[provider]["env"], provider=provider,
+        ))
     entries = _read_fallback()
     entries[provider] = value
     _write_fallback(entries)
@@ -435,19 +470,15 @@ def clear_secret(provider: str) -> list[str]:
         if r.returncode == 0:
             cleared.append("keychain:macos")
 
-    entries = _read_fallback()
-    if provider in entries:
-        del entries[provider]
-        if entries:
-            _write_fallback(entries)
-        else:
-            _assert_safe_to_delete(FALLBACK_FILE)
-            FALLBACK_FILE.unlink()
+    if _forget_file_copy(provider):
         cleared.append(f"file:{FALLBACK_FILE}")
 
     spec = PROVIDERS[provider]
     print(f"Local copies removed: {', '.join(cleared) if cleared else 'none were stored'}")
-    for env_name in (spec["env"], spec["also_env"]):
+    read_here = [spec["env"]]
+    if os.environ.get(PROVIDER_ENV_OPT_IN) == "1":
+        read_here.append(spec["also_env"])
+    for env_name in read_here:
         if env_name and os.environ.get(env_name):
             print(f"NOTE: {env_name} is still set in this environment — unset it too.")
     print(
@@ -461,7 +492,7 @@ def clear_secret(provider: str) -> list[str]:
 def status() -> None:
     print(f"backend: {backend()}")
     if backend() == "file":
-        print(f"         (no OS keychain; fallback file is {FALLBACK_FILE})")
+        print("         (no OS keychain; --login needs --allow-plaintext-file here)")
     for provider in sorted(PROVIDERS):
         value, source = get_secret(provider)
         print(f"  {provider:<10} {'set   via ' + source if value else 'not set'}")
@@ -474,6 +505,8 @@ def main() -> int:
     ap.add_argument("--status", action="store_true", help="Show which providers have a stored credential")
     ap.add_argument("--login", metavar="PROVIDER", help="Store a credential (read from stdin)")
     ap.add_argument("--logout", metavar="PROVIDER", help="Remove a credential from every local store")
+    ap.add_argument("--allow-plaintext-file", action="store_true",
+                    help="With --login: if the keychain is missing or refuses, store the credential in a 0600 file")
     args = ap.parse_args()
 
     if args.login:
@@ -486,7 +519,11 @@ def main() -> int:
         if not value:
             print("Nothing read from stdin; aborted.", file=sys.stderr)
             return 1
-        where = set_secret(args.login, value)
+        try:
+            where = set_secret(args.login, value, allow_plaintext=args.allow_plaintext_file)
+        except PermissionError as e:
+            print(e, file=sys.stderr)
+            return 1
         print(f"Stored {args.login} credential in: {where}")
         return 0
 

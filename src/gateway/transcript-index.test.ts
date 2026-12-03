@@ -172,10 +172,12 @@ describe("TranscriptIndex", () => {
     const ix = new TranscriptIndex(tmp([H, m("a", null)]));
     ix.refresh();
     expect(Object.keys(ix.allEntries()[0]).toSorted()).toEqual([
+      "end",
       "hasParentKey",
       "id",
       "parentId",
       "raw",
+      "start",
       "type",
     ]);
   });
@@ -427,12 +429,16 @@ describe("epoch uniqueness (R19)", () => {
   });
 });
 
-describe("getTranscriptIndex registry (R16: LRU cap 16)", () => {
-  it("returns the same instance for the same path and evicts the LRU past 16 entries", () => {
-    const paths = Array.from({ length: 17 }, (_, i) => tmp([H, m(`e${i}`, null)]));
+// FORK 2026-11-29: the count cap is 32 (it was 16 with 17 open tabs on the Pi).
+describe("getTranscriptIndex registry (R16: LRU count cap)", () => {
+  it("returns the same instance for the same path and evicts the LRU past the count cap", () => {
+    const cap = TRANSCRIPT_INDEX_REGISTRY_MAX_ENTRIES;
+    const paths = Array.from({ length: cap + 1 }, (_, i) => tmp([H, m(`e${i}`, null)]));
     const first = getTranscriptIndex(paths[0]);
     expect(getTranscriptIndex(paths[0])).toBe(first);
-    for (let i = 1; i < 17; i++) getTranscriptIndex(paths[i]);
+    for (let i = 1; i < cap; i++) getTranscriptIndex(paths[i]);
+    expect(getTranscriptIndex(paths[0])).toBe(first);
+    for (let i = 1; i <= cap; i++) getTranscriptIndex(paths[i]);
     expect(getTranscriptIndex(paths[0])).not.toBe(first);
   });
 
@@ -452,9 +458,9 @@ describe("getTranscriptIndex registry byte bound (R20)", () => {
   const files = (count: number) =>
     Array.from({ length: count }, (_, i) => tmp([H, m(`x${i}`, null)]));
 
-  it("exports the ruled limits (R31: 512 MiB)", () => {
-    expect(TRANSCRIPT_INDEX_REGISTRY_MAX_ENTRIES).toBe(16);
-    expect(TRANSCRIPT_INDEX_REGISTRY_MAX_BYTES).toBe(512 * 1024 * 1024);
+  it("exports the limits (count 32, 256 MiB since 2026-11-29)", () => {
+    expect(TRANSCRIPT_INDEX_REGISTRY_MAX_ENTRIES).toBe(32);
+    expect(TRANSCRIPT_INDEX_REGISTRY_MAX_BYTES).toBe(256 * 1024 * 1024);
   });
 
   it("indexedBytes is the file size as of the last refresh", () => {
@@ -469,16 +475,23 @@ describe("getTranscriptIndex registry byte bound (R20)", () => {
     expect(ix.indexedBytes).toBe(fs.statSync(p).size);
   });
 
-  it("evicts LRU indexes while the summed size exceeds the byte cap, far below the count cap", () => {
+  // FORK 2026-11-29: over the byte cap the LRU index is demoted (rows dropped, structure kept).
+  it("demotes LRU indexes while the summed parsed size exceeds the byte cap, far below the count cap", () => {
     const [pa, pb, pc] = files(3);
     const n = fs.statSync(pa).size;
     __setTranscriptIndexRegistryLimitsForTest({ maxBytes: Math.floor(2.5 * n) });
-    getTranscriptIndex(pa).refresh();
-    getTranscriptIndex(pb).refresh();
-    getTranscriptIndex(pc).refresh(); // counted from the next call: 2n held at this one
+    const a = getTranscriptIndex(pa);
+    a.refresh();
+    const b = getTranscriptIndex(pb);
+    b.refresh();
+    const c = getTranscriptIndex(pc);
+    c.refresh(); // counted from the next call: 2n held at this one
     expect(keys()).toEqual([pa, pb, pc]);
-    getTranscriptIndex(pa); // 3n > 2.5n: the LRU (pb) goes, 2n remains
-    expect(keys()).toEqual([pc, pa]);
+    expect(getTranscriptIndex(pa)).toBe(a); // 3n > 2.5n: the LRU (pb) is demoted, 2n remains
+    expect(keys()).toEqual([pb, pc, pa]);
+    expect([a.isMaterialized, b.isMaterialized, c.isMaterialized]).toEqual([true, false, true]);
+    expect(b.materializedBytes).toBe(0);
+    expect(b.indexedBytes).toBe(n);
   });
 
   it("control: with only the count cap, the same sequence keeps all three", () => {
@@ -499,10 +512,11 @@ describe("getTranscriptIndex registry byte bound (R20)", () => {
     expect(getTranscriptIndex(pa)).toBe(a);
     expect(keys()).toEqual([pa]);
     const b = getTranscriptIndex(pb); // a alone is over the cap and is not the one returned
-    expect(keys()).toEqual([pb]);
+    expect(keys()).toEqual([pa, pb]);
+    expect(a.isMaterialized).toBe(false); // demoted, not evicted (FORK 2026-11-29)
     b.refresh();
     expect(getTranscriptIndex(pb)).toBe(b);
-    expect(keys()).toEqual([pb]);
+    expect(b.isMaterialized).toBe(true);
   });
 
   it("the count cap still evicts LRU on its own", () => {
@@ -553,10 +567,12 @@ describe("getTranscriptIndex registry byte cap override and thrash warning (R31)
     vi.stubEnv(ENV, String(Math.floor(2.5 * n)));
     __resetTranscriptIndexRegistryForTest(); // re-reads the env
     getTranscriptIndex(pa).refresh();
-    getTranscriptIndex(pb).refresh();
+    const b = getTranscriptIndex(pb);
+    b.refresh();
     getTranscriptIndex(pc).refresh();
-    getTranscriptIndex(pa); // 3n > 2.5n: the LRU (pb) goes
-    expect(keys()).toEqual([pc, pa]);
+    getTranscriptIndex(pa); // 3n > 2.5n: the LRU (pb) is demoted
+    expect(keys()).toEqual([pb, pc, pa]);
+    expect(b.isMaterialized).toBe(false);
   });
 
   it("warns once a minute when it evicts an index read within the last 60 s, naming the basename only", () => {
@@ -593,8 +609,9 @@ describe("getTranscriptIndex registry byte cap override and thrash warning (R31)
     const [pa, pb] = Array.from({ length: 2 }, (_, i) => tmp([H, m(`w${i}`, null)]));
     getTranscriptIndex(pa).refresh();
     vi.setSystemTime(2_060_000);
-    getTranscriptIndex(pb).refresh(); // evicts pa, idle exactly 60 s
-    expect(keys()).toEqual([pb]);
+    const a = getTranscriptIndex(pa);
+    getTranscriptIndex(pb).refresh(); // demotes pa, idle exactly 60 s
+    expect(a.isMaterialized).toBe(false);
     expect(warnings).toEqual([]);
   });
 });

@@ -139,3 +139,50 @@ export function refreshAnchorInstruction(currentTitle: string): string {
     `Propose a different name ONLY if the subject of my recent messages has genuinely shifted to something the current name no longer describes.`,
   ].join(" ");
 }
+
+/** A user prompt as the tab namer should read it: no attachment lines, no time stamp, no recording
+ *  marks. "" for a voice-only prompt, whose words are in the audio, not in the text. */
+export function promptWordsForTitle(text: string): string {
+  return text
+    .replace(/^\[media attached[^\]]*\]\s*$/gimu, "")
+    .replace(/^\s*\[(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) \d{4}-\d{2}-\d{2} [^\]]*\]\s*/gmu, "")
+    .replace(/🎙️ Voice prompt \([^)]*\)\. The recording is my whole prompt\.\s*$/u, "")
+    .replace(/\s*🎙️ Recording attached \([^)]*\)\.\s*$/u, "")
+    .trim();
+}
+
+/**
+ * What the tab namer reads, one entry per user turn, oldest first (2026-11-25: a tab is named by
+ * what was said, never by its form). A voice-only prompt is read through the LAST assistant text of
+ * its turn, the summary that restates the spoken ask; the first ones are narration ("transcribing
+ * the recording first") and say nothing about the subject.
+ */
+export function titleSourceTexts(
+  messages: readonly { role?: string }[],
+  textOf: (m: unknown) => string,
+): string[] {
+  const out: string[] = [];
+  const role = (m: { role?: string } | undefined) => (m?.role || "").toLowerCase();
+  for (let i = 0; i < messages.length; i++) {
+    if (role(messages[i]) !== "user") {
+      continue;
+    }
+    const raw = textOf(messages[i]);
+    let text = promptWordsForTitle(raw);
+    if (!text && raw) {
+      let said = "";
+      for (let j = i + 1; j < messages.length && role(messages[j]) !== "user"; j++) {
+        if (role(messages[j]) === "assistant") {
+          said = textOf(messages[j]).trim() || said;
+        }
+      }
+      if (said) {
+        text = `(spoken; my assistant's reading of it:) ${said.slice(0, 600)}`;
+      }
+    }
+    if (text) {
+      out.push(text);
+    }
+  }
+  return out;
+}

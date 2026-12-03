@@ -111,15 +111,15 @@ Last updated: 2026-03-05
 ### Cross-Model Review (Draft → Critic)
 
 ```
-Draft (Sonnet) → Review (GPT-5.2) → Final (incorporate feedback)
+Draft (Sonnet) → Review (Opus) → Final (incorporate feedback)
 ```
 
-Different models catch different errors. Using GPT to review Claude output (or vice versa) finds blind spots.
+Different models catch different errors, so the reviewer is never the model that wrote the draft. Stay with the provider that already has the text. A reviewer from another provider needs the user's approval for this piece of work (`who_gets_the_text` in `SKILL.md`).
 
 ### Research Pipeline
 
 ```
-Gather (Gemini, large context) → Analyze (Sonnet) → Synthesize (Opus if complex, Sonnet if straightforward)
+Gather (a large-context model, for public sources) → Analyze (Sonnet) → Synthesize (Opus if complex, Sonnet if straightforward)
 ```
 
 ### Cost-Optimized Coding

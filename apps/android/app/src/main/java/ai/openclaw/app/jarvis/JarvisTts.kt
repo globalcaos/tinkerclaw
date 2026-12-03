@@ -18,6 +18,7 @@ class JarvisTts(
   /** (utterance id, "done" | "error", message) */
   private val onEvent: (String, String, String) -> Unit,
 ) {
+  private val appContext = context.applicationContext
   private var engine: TextToSpeech? = null
   private var ready = false
   private var failed = false
@@ -35,6 +36,7 @@ class JarvisTts(
               override fun onStart(utteranceId: String?) {}
 
               override fun onDone(utteranceId: String?) {
+                if (utteranceId.orEmpty().startsWith(LEAD)) return
                 val file = synthFiles.remove(utteranceId.orEmpty())
                 if (file != null) {
                   val bytes = runCatching { file.readBytes() }.getOrNull()
@@ -47,6 +49,7 @@ class JarvisTts(
 
               @Deprecated("Deprecated in Java")
               override fun onError(utteranceId: String?) {
+                if (utteranceId.orEmpty().startsWith(LEAD)) return
                 if (synthFiles.remove(utteranceId.orEmpty()) != null) return onAudio?.invoke(utteranceId.orEmpty(), null) ?: Unit
                 onEvent(utteranceId.orEmpty(), "error", "the phone's speech engine failed")
               }
@@ -55,6 +58,7 @@ class JarvisTts(
                 utteranceId: String?,
                 errorCode: Int,
               ) {
+                if (utteranceId.orEmpty().startsWith(LEAD)) return
                 if (synthFiles.remove(utteranceId.orEmpty()) != null) return onAudio?.invoke(utteranceId.orEmpty(), null) ?: Unit
                 onEvent(utteranceId.orEmpty(), "error", "the phone's speech engine failed (code $errorCode)")
               }
@@ -121,7 +125,11 @@ class JarvisTts(
         if (named != null) tts.voice = named else pickVoice(tts, Locale.forLanguageTag(language.ifBlank { "en-GB" }))
       }
       tts.setSpeechRate(rate.coerceIn(0.5f, 2.5f))
-      val r = tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, id)
+      // 2026-11-25: an optional silence first (reader.leadSilenceMs in the pack's config, 0 = none), so the
+      // audio output is open before the first word; it was a fixed 150 ms on 2026-11-08, then reverted.
+      val lead = JarvisConfig.long(appContext, "reader.leadSilenceMs", 0, 1_000)
+      if (lead > 0) tts.playSilentUtterance(lead, TextToSpeech.QUEUE_FLUSH, LEAD + id)
+      val r = tts.speak(text, if (lead > 0) TextToSpeech.QUEUE_ADD else TextToSpeech.QUEUE_FLUSH, null, id)
       if (r != TextToSpeech.SUCCESS) onEvent(id, "error", "the phone's speech engine refused the sentence")
     }
   }
@@ -153,6 +161,8 @@ class JarvisTts(
 
   // 2026-11-12: internal, so the locked-screen reader (JarvisReader.kt) picks its voice the same way.
   internal companion object {
+    const val LEAD = "lead-"
+
     private val MALE_GB = listOf("x-gbb", "x-gbd", "x-rjs")
 
     /** The best installed voice for the language: highest quality, one that works offline first. */

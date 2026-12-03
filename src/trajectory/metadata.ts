@@ -12,7 +12,22 @@ import {
 } from "../logging/diagnostic-support-redaction.js";
 import { loadPluginManifestRegistryForPluginRegistry } from "../plugins/plugin-registry.js";
 import { getActivePluginRegistry, listImportedRuntimePluginIds } from "../plugins/runtime.js";
+import { redactDeep } from "../secret-keeper/api.js";
 import { VERSION } from "../version.js";
+import { TRAJECTORY_RUNTIME_EVENT_MAX_BYTES } from "./paths.js";
+
+// redactConfigObject decides by config PATH, so a secret under a name it has never seen passes (the claude.ai
+// session cookie sat in 5,541 trajectory files under env.CLAUDE_AI_SESSION_KEY until 2026-11-21). This second pass
+// looks at the VALUE through the Secret Keeper detector. It never drops the field silently: a failure leaves an
+// explicit marker and a logged error.
+function redactConfigForTrajectory(config: OpenClawConfig): unknown {
+  try {
+    return redactDeep(redactConfigObject(config));
+  } catch (err) {
+    console.error("trajectory: the secret-detector pass over the config snapshot failed", err);
+    return { "<redacted:detector-failed>": true };
+  }
+}
 
 type BuildTrajectoryRunMetadataParams = {
   env?: NodeJS.ProcessEnv;
@@ -178,17 +193,24 @@ function buildSkillsCapture(
   }
   const entries =
     skillsSnapshot.resolvedSkills && skillsSnapshot.resolvedSkills.length > 0
-      ? skillsSnapshot.resolvedSkills.map((skill) => ({
-          id: skill.name,
-          name: skill.name,
-          description: skill.description,
-          filePath: redactPathForSupport(skill.filePath, redaction),
-          baseDir: redactPathForSupport(skill.baseDir, redaction),
-          source: skill.source,
-          sourceInfo: sanitizeSupportSnapshotValue(skill.sourceInfo, redaction),
-          disableModelInvocation: skill.disableModelInvocation,
-          available: true,
-        }))
+      ? skillsSnapshot.resolvedSkills.map((skill) => {
+          const filePath = redactPathForSupport(skill.filePath, redaction);
+          const baseDir = redactPathForSupport(skill.baseDir, redaction);
+          const sourceInfo = sanitizeSupportSnapshotValue(skill.sourceInfo, redaction);
+          return {
+            id: skill.name,
+            name: skill.name,
+            description: skill.description,
+            filePath,
+            // The directory is written once per skill (live records held it four times, 274 bytes of 922): it
+            // is the folder of filePath unless a skill says otherwise, and sourceInfo drops what repeats.
+            baseDir: baseDir === pathDirectory(filePath) ? undefined : baseDir,
+            source: skill.source,
+            sourceInfo: dropRepeatedSourcePaths(sourceInfo, filePath, baseDir),
+            disableModelInvocation: skill.disableModelInvocation,
+            available: true,
+          };
+        })
       : skillsSnapshot.skills.map((skill) => ({
           id: skill.name,
           name: skill.name,
@@ -199,7 +221,25 @@ function buildSkillsCapture(
   return {
     snapshotVersion: skillsSnapshot.version,
     skillFilter: toSortedUniqueStrings(skillsSnapshot.skillFilter),
+    pathsOnce: true,
     entries: entries.toSorted((left, right) => left.name.localeCompare(right.name)),
+  };
+}
+
+function pathDirectory(filePath: string): string {
+  const cut = filePath.lastIndexOf("/");
+  return cut > 0 ? filePath.slice(0, cut) : filePath;
+}
+
+function dropRepeatedSourcePaths(sourceInfo: unknown, filePath: string, baseDir: string): unknown {
+  if (!sourceInfo || typeof sourceInfo !== "object" || Array.isArray(sourceInfo)) {
+    return sourceInfo;
+  }
+  const { path: infoPath, baseDir: infoBaseDir, ...rest } = sourceInfo as Record<string, unknown>;
+  return {
+    ...rest,
+    ...(infoPath === filePath ? {} : { path: infoPath }),
+    ...(infoBaseDir === baseDir ? {} : { baseDir: infoBaseDir }),
   };
 }
 
@@ -208,6 +248,110 @@ function buildTrajectorySupportRedaction(env: NodeJS.ProcessEnv): SupportRedacti
     env,
     stateDir: resolveStateDir(env),
   };
+}
+
+// The record must fit one trajectory event. Until 2026-11-27 an oversized record was replaced by a stub that held
+// nothing (5,685 of the live records, 1.04 GB for 152 distinct inventories). This sheds parts in a fixed order, the
+// cheapest to lose first, stops as soon as the record fits, and lists what it shed. The redacted config snapshot,
+// the harness, the model and the redaction notes are never shed.
+export const TRAJECTORY_METADATA_RESERVE_BYTES = 8 * 1024; // event envelope (~700 B) and markers longer than the text they replace
+
+type MetadataRecord = Record<string, unknown>;
+type MetadataShed = { label: string; apply: (record: MetadataRecord) => boolean };
+
+function recordPart<T>(record: MetadataRecord, key: string): T | undefined {
+  const part = record[key];
+  return part && typeof part === "object" ? (part as T) : undefined;
+}
+
+const METADATA_SHED_ORDER: MetadataShed[] = [
+  {
+    label: "prompting.skillsPrompt",
+    apply: (record) => {
+      const prompting = recordPart<MetadataRecord>(record, "prompting");
+      if (!prompting || prompting.skillsPrompt === undefined) {
+        return false;
+      }
+      delete prompting.skillsPrompt;
+      return true;
+    },
+  },
+  {
+    label: "prompting.systemPromptReport",
+    apply: (record) => {
+      const prompting = recordPart<MetadataRecord>(record, "prompting");
+      if (!prompting || prompting.systemPromptReport === undefined) {
+        return false;
+      }
+      delete prompting.systemPromptReport;
+      return true;
+    },
+  },
+  {
+    label: "skills.entries[].description",
+    apply: (record) => {
+      const entries = recordPart<{ entries?: MetadataRecord[] }>(record, "skills")?.entries;
+      if (!entries?.some((entry) => entry.description !== undefined)) {
+        return false;
+      }
+      for (const entry of entries) {
+        delete entry.description;
+      }
+      return true;
+    },
+  },
+  {
+    label: "plugins.entries[] kept: id, version, origin",
+    apply: (record) => {
+      const plugins = recordPart<{ entries?: MetadataRecord[] }>(record, "plugins");
+      if (!plugins?.entries?.length) {
+        return false;
+      }
+      plugins.entries = plugins.entries.map((entry) => ({
+        id: entry.id,
+        version: entry.version,
+        origin: entry.origin,
+      }));
+      return true;
+    },
+  },
+  {
+    label: "skills.entries[] kept: id, name",
+    apply: (record) => {
+      const skills = recordPart<{ entries?: MetadataRecord[] }>(record, "skills");
+      if (!skills?.entries?.length) {
+        return false;
+      }
+      skills.entries = skills.entries.map((entry) => ({ id: entry.id, name: entry.name }));
+      return true;
+    },
+  },
+];
+
+function metadataBytes(record: MetadataRecord): number {
+  return Buffer.byteLength(JSON.stringify(record), "utf8");
+}
+
+export function fitTrajectoryMetadata(
+  record: MetadataRecord,
+  maxBytes: number = TRAJECTORY_RUNTIME_EVENT_MAX_BYTES - TRAJECTORY_METADATA_RESERVE_BYTES,
+): MetadataRecord {
+  const originalBytes = metadataBytes(record);
+  if (originalBytes <= maxBytes) {
+    return record;
+  }
+  const truncated: string[] = [];
+  for (const step of METADATA_SHED_ORDER) {
+    if (step.apply(record)) {
+      truncated.push(step.label);
+      record.truncated = truncated;
+      if (metadataBytes(record) <= maxBytes) {
+        break;
+      }
+    }
+  }
+  record.truncation = { limitBytes: maxBytes, originalBytes, finalBytes: metadataBytes(record) };
+  return record;
 }
 
 export function buildTrajectoryRunMetadata(
@@ -223,7 +367,7 @@ export function buildTrajectoryRunMetadata(
       workspaceDir: params.workspaceDir,
       env,
     });
-  return {
+  const record: Record<string, unknown> = {
     capturedAt: new Date().toISOString(),
     harness: {
       type: "openclaw",
@@ -252,7 +396,7 @@ export function buildTrajectoryRunMetadata(
       reasoningLevel: params.reasoningLevel ?? "off",
     },
     config: {
-      redacted: params.config ? redactConfigObject(params.config) : undefined,
+      redacted: params.config ? redactConfigForTrajectory(params.config) : undefined,
       runtime: {
         timeoutMs: params.timeoutMs,
         trigger: params.trigger,
@@ -270,11 +414,11 @@ export function buildTrajectoryRunMetadata(
     },
     redaction: {
       config: {
-        mode: "redactConfigObject",
+        mode: "redactConfigObject+secret-detector",
         secretsMasked: true,
       },
       payloads: {
-        mode: "sanitizeDiagnosticPayload",
+        mode: "sanitizeDiagnosticPayload+secret-detector",
         credentialsRemoved: true,
         imageDataRedacted: true,
       },
@@ -291,6 +435,7 @@ export function buildTrajectoryRunMetadata(
       messageChannel: params.messageChannel,
     },
   };
+  return fitTrajectoryMetadata(record);
 }
 
 export function buildTrajectoryArtifacts(

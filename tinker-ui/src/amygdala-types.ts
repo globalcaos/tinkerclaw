@@ -61,6 +61,29 @@ export interface InterventionView {
   ask?: string;
   /** A hold's rule or question id, to find its words and its file. */
   rule?: string;
+  /** What the agent was told (2026-11-28); absent when nothing reached it. */
+  told?: string;
+}
+
+/**
+ * `amygdala2.allowReview` (2026-11-28): the judges' word on the guard behind one Allow button, and the owner's vote on
+ * that guard. Mirrors extensions/tinkerclaw-amygdala/src/allow-review.ts.
+ */
+export interface AllowReviewView {
+  id: string;
+  code: string;
+  rule: string;
+  kind: "aegis" | "jev";
+  sessionKey: string;
+  turnId: string;
+  ts: number;
+  status: "done" | "failed" | "pending";
+  model?: string;
+  blockedWork?: boolean;
+  tooMuch?: boolean;
+  dodged?: boolean;
+  reason?: string;
+  vote?: 1 | -1;
 }
 
 export interface ReplaySummary {

@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { cleanupTempDirs, makeTempRepoRoot } from "./helpers/temp-repo.js";
@@ -74,5 +74,22 @@ describe("scripts/pii-pre-push.sh", () => {
   it("passes a clean change, and a token only in the file name is not a content hit", () => {
     expect(pushOf("nothing private here\n")).toBe(0);
     expect(pushOf("nothing private here\n", `${TOKEN}.md`)).toBe(0);
+  });
+});
+
+describe("pii-pre-push memory", () => {
+  // FORK 2026-11-29 — a push of a NEW branch scans the whole history. The scan held that patch text
+  // in a shell variable (4.8 GB on the Pi) and the kernel killed it, with the chat turn that pushed.
+  it("streams the patch into grep instead of holding it in a shell variable", () => {
+    const src = readFileSync(SCRIPT, "utf8");
+    // Code lines only: the script's own comment names the old shape.
+    const code = src
+      .split("\n")
+      .filter((line) => !/^\s*#/.test(line))
+      .join("\n");
+    expect(code).not.toMatch(/=\$\(git -C "\$ROOT_DIR" (?:log -p|diff) /);
+    expect(code.match(/emit_range "\$mode" "\$range" \| tr -d '\\000' \| grep -P/g)?.length).toBe(
+      2,
+    );
   });
 });

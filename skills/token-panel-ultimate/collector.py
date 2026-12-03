@@ -4,30 +4,36 @@ Budget Collector Daemon
 
 Periodically collects usage data from:
 1. OpenClaw transcript files (local) — ONLY when TOKEN_PANEL_READ_TRANSCRIPTS=1
-2. Anthropic Usage API (if configured)
-3. Manus task tracking (manual + polling)
+2. Anthropic Usage API — ONLY when you stored an `anthropic-admin` credential
 
 Transcripts hold your prompts and the replies in full. Reading them is opt-in and off by
 default: the collector checks TOKEN_PANEL_READ_TRANSCRIPTS at the call site before it
 constructs a scan, and the parser enforces the same variable independently. Only token
 counts are extracted either way — message text is never written to the database.
 
-Run with: python collector.py
-Or as service: systemctl start budget-collector
+Each thing is counted once: a transcript line is remembered by its file and line number,
+and a day read again from the Usage API replaces the earlier reading.
+
+Run with: python collector.py            (one pass)
+          python collector.py --daemon   (every 30 minutes, until you stop it)
 """
 
 import asyncio
 import argparse
+import json
 import logging
 import os
+import sys
 from datetime import datetime, timedelta
 from pathlib import Path
 
 import db
 from parsers.transcript import TranscriptParser
 from parsers.anthropic import AnthropicParser
-from parsers.manus import ManusParser
 from parsers.gemini import GeminiParser
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "scripts"))
+from _secure_write import write_private_json  # owner-only JSON writes
 
 logging.basicConfig(
     level=logging.INFO,
@@ -39,6 +45,9 @@ logger = logging.getLogger("budget-collector")
 # TranscriptParser: a reader that is gated in only one place is one refactor away from
 # being ungated.
 READ_TRANSCRIPTS_ENV = "TOKEN_PANEL_READ_TRANSCRIPTS"
+
+# Marks the rows that came from the Anthropic Usage API, so a day can be replaced.
+ADMIN_API_SOURCE = "anthropic-admin-api"
 
 
 class BudgetCollector:
@@ -52,13 +61,19 @@ class BudgetCollector:
         # reading your prompts. It is built inside scan_transcripts(), after the check.
         self.transcript_parser = None
         self.anthropic_parser = AnthropicParser()
-        self.manus_parser = ManusParser()
         self.gemini_parser = GeminiParser()
         
         # Track last scan time
         self.last_scan = None
         self.state_file = Path.home() / ".openclaw" / "data" / "collector-state.json"
     
+    def _lines_counted(self) -> dict:
+        """How many lines of each transcript file are already in the database."""
+        try:
+            return dict(json.loads(self.state_file.read_text()).get("transcript_lines", {}))
+        except FileNotFoundError:
+            return {}
+
     def scan_transcripts(self):
         """Scan OpenClaw transcripts for new usage data — only if you switched it on."""
         if os.environ.get(READ_TRANSCRIPTS_ENV) != "1":
@@ -75,9 +90,17 @@ class BudgetCollector:
 
         # Only scan files modified since last scan
         since = self.last_scan
+        started = datetime.now()  # local, like the file times it is compared with
         count = 0
+        counted = self._lines_counted()
+        seen = dict(counted)
 
         for usage in self.transcript_parser.scan_all_sessions(since=since):
+            where, line = usage["session_file"], usage["line_number"]
+            if line <= counted.get(where, 0):
+                continue
+            seen[where] = max(seen.get(where, 0), line)
+
             # Calculate cost if not present
             if usage.get("cost_usd", 0) == 0:
                 if usage["provider"] == "anthropic":
@@ -110,7 +133,9 @@ class BudgetCollector:
             count += 1
         
         logger.info(f"Recorded {count} usage events from transcripts")
-        self.last_scan = datetime.utcnow()
+        if seen != counted:
+            write_private_json(self.state_file, {"transcript_lines": seen})
+        self.last_scan = started
         return count
     
     async def fetch_anthropic_usage(self, days: int = 1):
@@ -125,7 +150,11 @@ class BudgetCollector:
         for i in range(days):
             date = datetime.utcnow() - timedelta(days=i)
             records = await self.anthropic_parser.fetch_daily_usage(date)
-            
+            # The answer is the total of the day so far, so it replaces the last reading.
+            # An empty answer is also what a failed request gives: keep what is there.
+            for day in {record["date"] for record in records}:
+                db.forget_day(self.conn, "anthropic", ADMIN_API_SOURCE, day)
+
             for record in records:
                 cost = self.anthropic_parser.calculate_cost(
                     record["model"],
@@ -139,6 +168,7 @@ class BudgetCollector:
                     self.conn,
                     provider="anthropic",
                     model=record["model"],
+                    session_key=ADMIN_API_SOURCE,
                     input_tokens=record["input_tokens"],
                     output_tokens=record["output_tokens"],
                     cost_usd=cost,

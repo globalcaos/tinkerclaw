@@ -2,6 +2,9 @@ import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+  ANCHOR_TEXT_CHARS,
+  anchorText,
+  anchorTextMatches,
   backgroundStubAllowed,
   decodeViewportMemory,
   encodeViewportMemory,
@@ -11,6 +14,7 @@ import {
   isProgrammaticEcho,
   lateGrowthAdjustment,
   middleFraction,
+  nearestOffsetIndex,
   PANE_SETTLE_MS,
   paneResizeSettles,
   paneResizeStep,
@@ -327,5 +331,30 @@ describe("htmlFrameHeight — a sandboxed card shows whole", () => {
   it("keeps the 40 px floor and a runaway ceiling", () => {
     expect(htmlFrameHeight(0)).toBe(40);
     expect(htmlFrameHeight(10_000_000)).toBe(HTML_FRAME_MAX_PX);
+  });
+});
+
+describe("the anchor's third name: the opening words on screen (2026-12-01)", () => {
+  it("names a block by its opening words, whitespace collapsed", () => {
+    expect(anchorText("  Stream   paragraph 9.\nThe bench run  ")).toBe(
+      "Stream paragraph 9. The bench run",
+    );
+    expect(anchorText("x".repeat(200))).toHaveLength(ANCHOR_TEXT_CHARS);
+  });
+
+  it("matches a block that grew since, or is found mid-rewrite, and nothing too short to name", () => {
+    expect(
+      anchorTextMatches("Stream paragraph 9. The", "Stream paragraph 9. The bench run finished"),
+    ).toBe(true);
+    expect(
+      anchorTextMatches("Stream paragraph 9. The bench run finished", "Stream paragraph 9. The"),
+    ).toBe(true);
+    expect(anchorTextMatches("Stream paragraph 9. The", "Stream paragraph 8. The")).toBe(false);
+    expect(anchorTextMatches("1.", "1. first")).toBe(false);
+  });
+
+  it("among blocks with the same opening, takes the one nearest to where the anchored block sat", () => {
+    expect(nearestOffsetIndex([-2900, 40, 1800], 51)).toBe(1);
+    expect(nearestOffsetIndex([], 51)).toBe(-1);
   });
 });

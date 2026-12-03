@@ -465,9 +465,7 @@ describe("stored passwords need the owner's own words (2026-10-13)", () => {
 
   it("does not block ssh keys or edits to docs that name the path", () => {
     writePolicy(true);
-    expect(verdict("Bash", { command: "ssh -i ~/.ssh/id_ed25519_orbisvision_lab mic true" })).toBe(
-      "allow",
-    );
+    expect(verdict("Bash", { command: "ssh -i ~/.ssh/id_ed25519_lab mic true" })).toBe("allow");
     expect(
       verdict("Edit", {
         file_path: "/home/u/notes.md",

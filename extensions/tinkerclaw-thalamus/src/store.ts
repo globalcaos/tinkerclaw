@@ -1372,7 +1372,7 @@ export class ThalamusStore {
     planUnits: number;
   } {
     const n = (sql: string): number => (this.db.prepare(sql).get() as { n: number }).n;
-    return {
+    const out = {
       decisions: n("SELECT COUNT(*) n FROM decisions"),
       wouldChange: n("SELECT COUNT(*) n FROM decisions WHERE would_change=1"),
       outcomes: n("SELECT COUNT(*) n FROM outcomes"),
@@ -1383,7 +1383,26 @@ export class ThalamusStore {
       subagentCalls: n("SELECT COUNT(*) n FROM subagent_calls"),
       planUnits: n("SELECT COUNT(*) n FROM units"),
     };
+    this.countsMemo = { at: Date.now(), value: { ...out } };
+    return out;
   }
+
+  /**
+   * FORK 2026-11-28: `counts()` from at most `maxAgeMs` ago. Nine COUNT(*) scans of a ~1 GB file
+   * took 1-2 s of the gateway's event loop on the Pi; the status heartbeat (every minute) and the
+   * panel only show these totals, so a few minutes old is fine for them. Prune forgets the memo.
+   */
+  countsCached(maxAgeMs: number, now: number = Date.now()): ReturnType<ThalamusStore["counts"]> {
+    const memo = this.countsMemo;
+    if (memo && now - memo.at >= 0 && now - memo.at < maxAgeMs) {
+      return { ...memo.value };
+    }
+    const value = this.counts();
+    this.countsMemo = { at: now, value: { ...value } };
+    return value;
+  }
+
+  private countsMemo: { at: number; value: ReturnType<ThalamusStore["counts"]> } | undefined;
 
   /** Drop decisions, fresh-point records and sub-agent counts (and outcomes) older than the cutoff. Cards and uses are the loop's history and stay; raw results are pruned by the raw store, which owns the files. */
   pruneDecisions(olderThanTs: number): number {
@@ -1400,6 +1419,7 @@ export class ThalamusStore {
       this.db.prepare("DELETE FROM corrections WHERE ts < ?").run(ts);
       return this.db.prepare("DELETE FROM decisions WHERE ts < ?").run(ts).changes;
     });
+    this.countsMemo = undefined;
     return tx(olderThanTs);
   }
 }

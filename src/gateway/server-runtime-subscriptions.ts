@@ -10,6 +10,7 @@ import type {
   SessionMessageSubscriberRegistry,
   ToolEventRecipientRegistry,
 } from "./server-chat-state.js";
+import { startTranscriptRewriteWatch } from "./transcript-rewrite-watch.js";
 
 export function startGatewayEventSubscriptions(params: {
   broadcast: (event: string, payload: unknown, opts?: GatewayBroadcastOpts) => void;
@@ -90,9 +91,18 @@ export function startGatewayEventSubscriptions(params: {
     params.broadcast("heartbeat", evt, { dropIfSlow: true });
   });
 
-  const transcriptUnsub = onSessionTranscriptUpdate((evt) => {
+  const transcriptListenerUnsub = onSessionTranscriptUpdate((evt) => {
     void getTranscriptUpdateHandler().then((handler) => handler(evt));
   });
+  // FORK 2026-11-29 (secret keeper turn 20): the scrubber's in-place rewrites reach open pages
+  // (transcript-rewrite-watch.ts). Its stop rides on transcriptUnsub, so shutdown needs no new handle.
+  const rewriteWatchStop = startTranscriptRewriteWatch({
+    broadcast: (event, payload) => params.broadcast(event, payload, { dropIfSlow: true }),
+  });
+  const transcriptUnsub = () => {
+    transcriptListenerUnsub();
+    rewriteWatchStop();
+  };
 
   const lifecycleUnsub = onSessionLifecycleEvent((evt) => {
     void getLifecycleEventHandler().then((handler) => handler(evt));

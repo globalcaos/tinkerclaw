@@ -1,7 +1,7 @@
 {
   "id": "tinkerclaw-pulse-panel",
   "name": "Pulse Panel",
-  "description": "Exec-mode Pulse tab: KPI pollers + metric graphs (sparklines) served over pulsepanel.* RPCs. Split from tinkerclaw-control-panel 2026-07-24. RECURRING NETWORK ACTIVITY: while the gateway runs, a background timer ticks every `polling.tickSeconds` (default 60s) and re-fetches every configured metric whose own cadence is due. It ships with NO metrics configured, so a fresh install makes no third-party request until you add one via `seedMetrics` or the pulsepanel.add-metric RPC; the hosts contacted then follow from the sources you choose (api.github.com, api.npmjs.org, oauth2.googleapis.com and analyticsdata.googleapis.com for GA4, www.googleapis.com, www.moltbook.com). Set `polling.enabled: false` to serve the RPCs with the timer stopped. CREDENTIALS: every credential is supplied by you under `credentials` in plugin config; the plugin reads no environment variables and no credential store on its own initiative, runs no external programs, and a poller with nothing configured is skipped. LOCAL FILES: the `localstate` source reads a numeric value from a `.json` file inside ~/.openclaw/workspace/memory/online-presence/ only; absolute paths, `..` segments and symlinks that resolve outside that directory are rejected. STORAGE: it creates and writes only its own metric tables (metric_definition, observation, alert_state, panel_pin) in the shared SQLite store; the task/briefing/calendar tables belong to tinkerclaw-task-panel and are left untouched unless you set `manageTaskSchema`. RPCs: pulsepanel.{ping,list,add-metric,record,query,metrics.poll} plus their legacy control-panel.* aliases.",
+  "description": "Exec-mode Pulse tab: KPI pollers + metric graphs (sparklines) served over pulsepanel.* RPCs. Split from tinkerclaw-control-panel 2026-07-24. RECURRING NETWORK ACTIVITY: while the gateway runs, a background timer ticks every `polling.tickSeconds` (default 60s) and re-fetches every configured metric whose own cadence is due. It ships with NO metrics configured, so a fresh install makes no third-party request until you add one via `seedMetrics` or the pulsepanel.add-metric RPC; the hosts contacted then follow from the sources you choose (api.github.com, api.npmjs.org, oauth2.googleapis.com and analyticsdata.googleapis.com for GA4, www.googleapis.com, www.moltbook.com). Set `polling.enabled: false` to serve the RPCs with the timer stopped. CREDENTIALS: every credential is supplied by you under `credentials` in plugin config (`credentials.githubToken` also accepts a SecretRef, resolved by the gateway); the plugin reads no environment variables and no credential store on its own initiative, runs no external programs, and a poller with nothing configured is skipped. LOCAL FILES: the `localstate` source reads a numeric value from a `.json` file inside ~/.openclaw/workspace/memory/online-presence/ only; absolute paths, `..` segments and symlinks that resolve outside that directory are rejected. STORAGE: it creates and writes only its own metric tables (metric_definition, observation, alert_state, metric_health, panel_pin) in the shared SQLite store; the task/briefing/calendar tables belong to tinkerclaw-task-panel and are never created or migrated unless you set `manageTaskSchema`. One exception, off with `staleness.raiseTask: false`: when a graph stops getting data, it keeps ONE task (id pulse-stale-metrics) on the task list, if that table exists, and resolves it when the data returns. RPCs: pulsepanel.{ping,list,add-metric,record,query,metrics.poll,metrics.retire} plus their legacy control-panel.* aliases.",
   "activation": {
     "onStartup": true
   },
@@ -43,8 +43,8 @@
         "description": "Credentials you supply for the optional pollers. Nothing here has a default path: a poller with no credential configured is skipped rather than reading another application's credential store.",
         "properties": {
           "githubToken": {
-            "type": "string",
-            "description": "OPTIONAL GitHub token. The github.stargazers/forks/open_issues pollers call public endpoints anonymously without it (60 req/h per IP); a token raises that to 5000/h. REQUIRED for github.traffic.daily, whose views/clones endpoints need push access on the repository. Also REQUIRED for github.activity (GraphQL)."
+            "type": ["string", "object"],
+            "description": "OPTIONAL GitHub token: a string, or a SecretRef {source: \"env\"|\"file\"|\"exec\", provider, id} that the gateway resolves into memory at startup so the token never sits in openclaw.json. A ref that does not resolve makes the github pollers fail with an error naming the ref instead of falling back to anonymous calls. The github.stargazers/forks/open_issues pollers call public endpoints anonymously without it (60 req/h per IP); a token raises that to 5000/h. REQUIRED for github.traffic.daily, whose views/clones endpoints need push access on the repository. Also REQUIRED for github.activity (GraphQL)."
           },
           "moltbookApiKeyFile": {
             "type": "string",
@@ -84,7 +84,28 @@
               "enum": ["sparkline", "single-stat"],
               "default": "sparkline",
               "description": "sparkline → Graphs section; single-stat → KPIs section."
+            },
+            "retiredAt": {
+              "type": "string",
+              "description": "ISO date this metric was ended on purpose (its source is gone). It is no longer polled, never counts as stale, and its graph says \"ended <date>\"."
             }
+          }
+        }
+      },
+      "staleness": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "When a graph counts as stopped. A polled metric is stale when its newest point is older than 3× its cadence (or defaultDays without one); its graph header then says so.",
+        "properties": {
+          "defaultDays": {
+            "type": "number",
+            "default": 3,
+            "description": "Threshold in days for a metric without a cadence."
+          },
+          "raiseTask": {
+            "type": "boolean",
+            "default": true,
+            "description": "Keep one task on the task list while any graph is stopped (raised when one stops, resolved when all have data again)."
           }
         }
       }
@@ -104,9 +125,20 @@
       "label": "Credentials",
       "help": "Optional, per-poller. Unset means that poller is skipped."
     },
+    "credentials.githubToken": {
+      "label": "GitHub token",
+      "help": "A token string, or a SecretRef so the token stays out of openclaw.json.",
+      "sensitive": true
+    },
     "seedMetrics": {
       "label": "Metrics",
       "help": "Which sources to graph. Empty means nothing is polled."
+    }
+  },
+  "configContracts": {
+    "secretInputs": {
+      "bundledDefaultEnabled": true,
+      "paths": [{ "path": "credentials.githubToken", "expected": "string" }]
     }
   }
 }

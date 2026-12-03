@@ -13,6 +13,7 @@ import {
 } from "./openclaw-tools.registration.js";
 import type { SandboxFsBridge } from "./sandbox/fs-bridge.js";
 import type { SpawnedToolContext } from "./spawned-context.js";
+import { withToolBuildReadScope } from "./tool-build-read-scope.js";
 import type { ToolFsPolicy } from "./tool-fs-policy.js";
 import { createAgentsListTool } from "./tools/agents-list-tool.js";
 import { createCanvasTool } from "./tools/canvas-tool.js";
@@ -55,7 +56,7 @@ const defaultOpenClawToolsDeps: OpenClawToolsDeps = {
 
 let openClawToolsDeps: OpenClawToolsDeps = defaultOpenClawToolsDeps;
 
-export function createOpenClawTools(
+function createOpenClawToolsInScope(
   options?: {
     sandboxBrowserBridgeUrl?: string;
     allowHostBrowserControl?: boolean;
@@ -351,7 +352,20 @@ export function createOpenClawTools(
   return [...tools, ...wrappedPluginTools];
 }
 
+/**
+ * FORK 2026-11-29 (perf/preflight): the build runs inside a read scope, so its ~100 provider
+ * credential checks share one auth store overlay and one env-var candidate map instead of rebuilding
+ * both per check (tool-build-read-scope.ts). Same tools, same order.
+ */
+export function createOpenClawTools(
+  options?: Parameters<typeof createOpenClawToolsInScope>[0],
+): AnyAgentTool[] {
+  return withToolBuildReadScope(() => createOpenClawToolsInScope(options));
+}
+
 export const __testing = {
+  /** The same build with no read scope: the reference a parity test compares against. */
+  createOpenClawToolsWithoutReadScope: createOpenClawToolsInScope,
   setDepsForTest(overrides?: Partial<OpenClawToolsDeps>) {
     openClawToolsDeps = overrides
       ? {

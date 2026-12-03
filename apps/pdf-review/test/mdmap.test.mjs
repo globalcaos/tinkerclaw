@@ -19,6 +19,8 @@ eq("visible text", P.text, "Hello bold and it the link co de & done");
 eq("bold span", "Hello **bold** and".slice(P.spans[6][0], P.spans[9][1]), "bold");
 eq("list item", parse("- an *item*\n  goes on").text, "an item goes on");
 eq("heading", parse("## A **title**").text, "A title");
+// printed lines longer than a source edited under the open page (a word made shorter): no crash, stops at the end
+eq("runs past the end", runs(parse("a big **iron** one"), 0, 40).map((r) => r.text).join(""), "a big iron one");
 eq("quote", parse("> one\n> two").text, "one two");
 eq("escape", parse("not \\*bold\\*").text, "not *bold*");
 eq("intraword _", parse("snake_case_word stays").text, "snake_case_word stays");
@@ -119,6 +121,18 @@ if (process.env.SWEEP) {
   console.log({ files: files.length, ok, refused, unsupported, wrong });
   n++;
   if (wrong) fails++;
+}
+
+// An emoji is two UTF-16 units: style and spans are indexed like text, one entry per unit (2026-11-22: a name with an
+// emoji before it made the lists one short per emoji and the editor threw on every open).
+{
+  const md = "🦊 Fox said **soft** words to 🐻 Bear.";
+  const E = parse(md);
+  eq("emoji: style per unit", E.style.length, E.text.length);
+  eq("emoji: spans per unit", E.spans.length, E.text.length);
+  eq("emoji: runs cover the text", (() => { try { return runs(E).map((r) => r.text).join(""); } catch (e) { return `ERR ${e.message}`; } })(), E.text);
+  eq("emoji: edit after an emoji keeps the bold", edit(md, "🦊 Fox said **soft** words to 🐻 Bear.".replace(/\*\*/g, "").replace("Bear", "Owl")), "🦊 Fox said **soft** words to 🐻 Owl.");
+  eq("emoji: edit inside bold after an emoji", edit(md, "🦊 Fox said kind words to 🐻 Bear."), "🦊 Fox said **kind** words to 🐻 Bear.");
 }
 
 console.log(`${n - fails}/${n} ${fails ? "FAIL" : "PASS"}`);

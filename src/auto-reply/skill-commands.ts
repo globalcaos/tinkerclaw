@@ -6,6 +6,8 @@ import {
 } from "../agents/agent-scope.js";
 import { canExecRequestNode } from "../agents/exec-defaults.js";
 import { buildWorkspaceSkillCommandSpecs, type SkillCommandSpec } from "../agents/skills.js";
+import { getSkillsSnapshotVersion } from "../agents/skills/refresh-state.js";
+import { isSkillsWatcherActive } from "../agents/skills/refresh.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { logVerbose } from "../globals.js";
 import { getRemoteSkillEligibility } from "../infra/skills-remote.js";
@@ -19,13 +21,50 @@ export {
   resolveSkillCommandInvocation,
 } from "./skill-commands-base.js";
 
+/**
+ * FORK 2026-11-29 (perf/preflight): the list is kept between messages, as the session's skills
+ * snapshot already is, instead of being rebuilt for every message that contains a "/".
+ *
+ * Building it reads and parses every SKILL.md of the workspace: 470 of the 502 ms of synchronous
+ * work `resolveReplyDirectives` did in a Pi CPU profile (130 skills), and get-reply-directives
+ * builds it for any message with a slash once model aliases are configured. A kept list is served
+ * only while everything it was built from is unchanged: the same config object (a reload swaps
+ * it), agent, skill filter and reserved command names, and the same skills snapshot version, which
+ * the workspace's skills watcher bumps on any SKILL.md change under the skill roots, a config
+ * change bumps, and a remote node change bumps. It is kept only when that watcher was already
+ * running before the build, so no change can fall between the build and the watch. The one input
+ * the version does not cover, a binary appearing on PATH that a skill requires, is the same blind
+ * spot the skills snapshot has; it is picked up at the next bump.
+ */
+type SkillCommandsMemo = {
+  cfg: OpenClawConfig;
+  reserved: string;
+  version: number;
+  commands: SkillCommandSpec[];
+};
+const SKILL_COMMANDS_MEMO_MAX = 16;
+const skillCommandsMemo = new Map<string, SkillCommandsMemo>();
+
 export function listSkillCommandsForWorkspace(params: {
   workspaceDir: string;
   cfg: OpenClawConfig;
   agentId?: string;
   skillFilter?: string[];
 }): SkillCommandSpec[] {
-  return buildWorkspaceSkillCommandSpecs(params.workspaceDir, {
+  const reservedNames = listReservedChatSlashCommandNames();
+  const reserved = [...reservedNames].join("\u0000");
+  const memoKey = JSON.stringify([
+    params.workspaceDir.trim(),
+    params.agentId ?? null,
+    params.skillFilter ?? null,
+  ]);
+  const watched = isSkillsWatcherActive(params.workspaceDir);
+  const version = getSkillsSnapshotVersion(params.workspaceDir.trim());
+  const kept = watched ? skillCommandsMemo.get(memoKey) : undefined;
+  if (kept && kept.cfg === params.cfg && kept.reserved === reserved && kept.version === version) {
+    return [...kept.commands];
+  }
+  const commands = buildWorkspaceSkillCommandSpecs(params.workspaceDir, {
     config: params.cfg,
     agentId: params.agentId,
     skillFilter: params.skillFilter,
@@ -37,8 +76,24 @@ export function listSkillCommandsForWorkspace(params: {
         }),
       }),
     },
-    reservedNames: listReservedChatSlashCommandNames(),
+    reservedNames,
   });
+  if (watched) {
+    skillCommandsMemo.delete(memoKey);
+    skillCommandsMemo.set(memoKey, { cfg: params.cfg, reserved, version, commands });
+    if (skillCommandsMemo.size > SKILL_COMMANDS_MEMO_MAX) {
+      const oldest = skillCommandsMemo.keys().next().value;
+      if (oldest !== undefined) {
+        skillCommandsMemo.delete(oldest);
+      }
+    }
+  }
+  return [...commands];
+}
+
+/** Test-only: forget the kept skill command lists. */
+export function resetSkillCommandsMemoForTest(): void {
+  skillCommandsMemo.clear();
 }
 
 function dedupeBySkillName(commands: SkillCommandSpec[]): SkillCommandSpec[] {

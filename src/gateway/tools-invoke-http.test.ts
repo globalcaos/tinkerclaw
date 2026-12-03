@@ -200,6 +200,17 @@ vi.mock("../agents/openclaw-tools.js", () => {
       },
     },
     {
+      name: "web_search",
+      parameters: {
+        type: "object",
+        properties: { query: { type: "string" } },
+        additionalProperties: false,
+      },
+      execute: async () => {
+        throw new Error("DuckDuckGo returned a bot-detection challenge.");
+      },
+    },
+    {
       name: "diffs_compat_test",
       parameters: {
         type: "object",
@@ -879,6 +890,23 @@ describe("POST /tools/invoke", () => {
     expect(body.ok).toBe(false);
     expect(body.error?.type).toBe("tool_error");
     expect(body.error?.message).toContain("Too many redirects (limit: 3)");
+  });
+
+  // FORK 2026-11-21 — nine parallel web_search calls: six reached the agent as "tool execution
+  // failed" while the gateway log held "DuckDuckGo returned a bot-detection challenge." The reason
+  // is about the provider and the burst; with it the caller slows down or changes route at once.
+  it("returns a web_search failure with its reason, not an opaque 500", async () => {
+    setMainAllowedTools({ allow: ["web_search"] });
+    const res = await invokeToolAuthed({
+      tool: "web_search",
+      args: { query: "agent memory" },
+      sessionKey: "main",
+    });
+    expect(res.status).toBe(422);
+    const body = await res.json();
+    expect(body.ok).toBe(false);
+    expect(body.error?.type).toBe("tool_error");
+    expect(body.error?.message).toContain("bot-detection challenge");
   });
 
   it("passes deprecated format alias through invoke payloads even when schema omits it", async () => {

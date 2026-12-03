@@ -151,4 +151,49 @@ describe("git-hooks/pre-commit (integration)", () => {
 
     expect(run(dir, "git", ["diff", "--cached", "--name-only"])).toBe("tracked.txt");
   });
+
+  // FORK 2026-12-02: the optics' privacy scan only ran inside the slow bible:invariants suite, and the
+  // named-optic form of that suite skips it, so three commits put refused text into two optics unseen.
+  // The hook now runs the scan whenever a commit stages an optic.
+  const recordingNode = (fakeBinDir: string) =>
+    writeExecutable(
+      fakeBinDir,
+      "node",
+      '#!/usr/bin/env bash\necho "$*" >> "$NODE_CALLS"\ncase "$*" in *pii-optics-clean.mjs*) exit "${PII_EXIT:-0}" ;; esac\nexit 0\n',
+    );
+
+  it("refuses a commit that stages a design-bible optic when the privacy scan fails", () => {
+    const dir = makeTempRepoRoot(tempDirs, "openclaw-pre-commit-pii-");
+    run(dir, "git", ["init", "-q", "--initial-branch=main"]);
+    const fakeBinDir = installPreCommitFixture(dir);
+    recordingNode(fakeBinDir);
+    const calls = path.join(dir, "node-calls.log");
+    mkdirSync(path.join(dir, "TINKER_UI_DESIGN_BIBLE"), { recursive: true });
+    writeFileSync(path.join(dir, "TINKER_UI_DESIGN_BIBLE", "panels.md"), "# optic\n", "utf8");
+    run(dir, "git", ["add", "--", "TINKER_UI_DESIGN_BIBLE/panels.md"]);
+    const env = { PATH: `${fakeBinDir}:${process.env.PATH ?? ""}`, NODE_CALLS: calls };
+
+    expect(() => run(dir, "bash", ["git-hooks/pre-commit"], { ...env, PII_EXIT: "1" })).toThrow();
+    expect(run(dir, "cat", [calls])).toContain("scripts/bible/pii-optics-clean.mjs");
+    // A clean scan lets the same commit through.
+    run(dir, "bash", ["git-hooks/pre-commit"], { ...env, PII_EXIT: "0" });
+  });
+
+  it("does not run the privacy scan when no design-bible optic is staged", () => {
+    const dir = makeTempRepoRoot(tempDirs, "openclaw-pre-commit-pii-");
+    run(dir, "git", ["init", "-q", "--initial-branch=main"]);
+    const fakeBinDir = installPreCommitFixture(dir);
+    recordingNode(fakeBinDir);
+    const calls = path.join(dir, "node-calls.log");
+    writeFileSync(calls, "", "utf8");
+    writeFileSync(path.join(dir, "notes.txt"), "plain\n", "utf8");
+    run(dir, "git", ["add", "--", "notes.txt"]);
+
+    run(dir, "bash", ["git-hooks/pre-commit"], {
+      PATH: `${fakeBinDir}:${process.env.PATH ?? ""}`,
+      NODE_CALLS: calls,
+      PII_EXIT: "1",
+    });
+    expect(run(dir, "cat", [calls])).not.toContain("pii-optics-clean.mjs");
+  });
 });

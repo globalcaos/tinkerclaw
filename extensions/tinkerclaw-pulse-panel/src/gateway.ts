@@ -9,7 +9,9 @@
  */
 import type { OpenClawPluginApi } from "../api.js";
 import type { ControlPanelResolvedConfig } from "./paths.js";
+import { fetchGa4Report, ga4PropertiesFromSources, parseGa4ReportRequest } from "./pollers/ga4.js";
 import { pollMetricNow } from "./pollers/index.js";
+import { listMetricHealth, setMetricRetired, syncStaleAlert } from "./store/health.js";
 import {
   addMetric,
   listMetrics,
@@ -63,7 +65,9 @@ export function registerPulsePanelMethods(params: {
   register(
     ["pulsepanel.list", "control-panel.list"],
     ok(({ respond }) => {
-      respond(true, { metrics: listMetrics(cfg) });
+      // `health` (2026-11-21, additive): per metric, whether it is ok, stale or
+      // ended, its newest point and the poller's last error, for the graph header.
+      respond(true, { metrics: listMetrics(cfg), health: listMetricHealth(cfg) });
     }),
     { scope: READ_SCOPE },
   );
@@ -166,7 +170,55 @@ export function registerPulsePanelMethods(params: {
     scope: WRITE_SCOPE,
   });
 
+  // FORK 2026-11-21: end a metric on purpose (its source is gone) so it stops
+  // being polled and stops alarming; `retiredAt: null` undoes it. The graph
+  // keeps its history and shows "ended <date>".
+  register(
+    ["pulsepanel.metrics.retire"],
+    ok(({ params: p, respond }) => {
+      if (typeof p?.id !== "string") {
+        respond(false, undefined, {
+          code: "invalid_argument",
+          message:
+            "metrics.retire requires `id`; `retiredAt` is a ms timestamp, null to undo, omitted for now",
+        });
+        return;
+      }
+      const at =
+        p.retiredAt === null ? null : typeof p.retiredAt === "number" ? p.retiredAt : Date.now();
+      if (!setMetricRetired(cfg, p.id, at)) {
+        respond(false, undefined, { code: "not_found", message: `no metric with id ${p.id}` });
+        return;
+      }
+      syncStaleAlert(cfg);
+      respond(true, { ok: true, id: p.id, retiredAt: at });
+    }),
+    { scope: WRITE_SCOPE },
+  );
+
+  // FORK 2026-11-21: where the website visits came from. Read-only GA4
+  // breakdown; the property must already be one a ga4.sessions:* metric uses,
+  // dimensions and metrics come from a fixed allowlist (see ga4.ts).
+  register(
+    ["pulsepanel.ga4.report", "control-panel.ga4.report"],
+    ok(async ({ params: p, respond }) => {
+      const allowed = ga4PropertiesFromSources(listMetrics(cfg).map((m) => m.source));
+      let req;
+      try {
+        req = parseGa4ReportRequest(p, allowed);
+      } catch (err) {
+        respond(false, undefined, {
+          code: "invalid_argument",
+          message: err instanceof Error ? err.message : String(err),
+        });
+        return;
+      }
+      respond(true, await fetchGa4Report(req));
+    }),
+    { scope: READ_SCOPE },
+  );
+
   log(
-    "registered pulsepanel.{ping, list, add-metric, record, query, metrics.poll} (+ control-panel.* aliases)",
+    "registered pulsepanel.{ping, list, add-metric, record, query, metrics.poll, metrics.retire, ga4.report} (+ control-panel.* aliases)",
   );
 }

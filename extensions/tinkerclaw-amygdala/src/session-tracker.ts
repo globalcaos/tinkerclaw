@@ -24,6 +24,11 @@ const MAX_WRITTEN = 200;
 /** Tool calls between their pre-tool and post-tool seams (normally one). */
 const MAX_PENDING = 20;
 /**
+ * A call that starts this soon after a failure was not written in answer to it. On the native runner the calls of one
+ * model step start under 50 ms apart and the next step takes at least a second (2026-11-01, measured since enforce).
+ */
+const SAME_STEP_MS = 500;
+/**
  * The agent's scratch folders: the workspace rule puts every task's scratch under `/tmp/jarvis/<task>/` (AGENTS.md, Red
  * Lines). Until 2026-10-25 nothing passed scratch folders in, so `scratch` was false on every step.
  */
@@ -75,6 +80,8 @@ interface SessionState {
   turnKind: TurnKind | undefined;
   /** The turn (`turnN`) whose reviews a Claude Code Stop hook, with its transcript, last queued; -1 before any. */
   hookReviewTurn: number;
+  /** The turn (`turnN`) a Claude Code Stop hook last ended without sending the reply back; -1 before any. */
+  stopHookTurn: number;
   toolRecord: ToolRecordEntry[];
   /** Absolute paths a successful tool call created this session: they did not exist before the call. */
   created: string[];
@@ -88,9 +95,33 @@ interface SessionState {
   results: number;
   repeatedErrors: number;
   lastErrorText: string | null;
+  /** When that error came back. */
+  lastErrorTs: number;
+  /** When the agent last started a tool call; null until a pre-tool seam is seen. */
+  lastCallTs: number | null;
   stepsSinceNewFact: number;
   recentDigests: string[];
+  /**
+   * The last exchanges of this chat as the gateway heard them: each prompt, who wrote it and when, and the reply that
+   * closed it. A second source for the conversation (2026-11-20): the worker's transcript does not always hold it (a
+   * fresh worker, a message that arrived while a turn ran), and from 11-13 to 11-20 the ambiguity screen read 19 of the
+   * owner's 178 prompts with no conversation in view. Memory only: gone at a gateway restart, never stored or sent.
+   */
+  heard: HeardTurn[];
 }
+
+interface HeardTurn {
+  who: "owner" | "job";
+  ask: string;
+  at: number;
+  reply: string;
+  repliedAt?: number;
+}
+
+/** How many exchanges a chat keeps in memory, and how much of each. */
+const HEARD_KEEP = 12;
+const HEARD_ASK_MAX = 1500;
+const HEARD_REPLY_MAX = 3000;
 
 function digest(s: string): string {
   return createHash("sha256").update(s).digest("hex").slice(0, 12);
@@ -203,6 +234,7 @@ export class SessionTracker {
         agentTurn: false,
         turnKind: undefined,
         hookReviewTurn: -1,
+        stopHookTurn: -1,
         toolRecord: [],
         created: [],
         edited: [],
@@ -210,8 +242,11 @@ export class SessionTracker {
         results: 0,
         repeatedErrors: 0,
         lastErrorText: null,
+        lastErrorTs: 0,
+        lastCallTs: null,
         stepsSinceNewFact: 0,
         recentDigests: [],
+        heard: [],
       };
     }
     this.sessions.set(sessionKey, s);
@@ -246,6 +281,21 @@ export class SessionTracker {
     return s !== undefined && s.hookReviewTurn === s.turnN;
   }
 
+  /** A Claude Code Stop hook let the reply of the current turn stand (2026-11-01 pick 02:51). */
+  noteStopHook(sessionKey: string): void {
+    const s = this.touch(sessionKey);
+    s.stopHookTurn = s.turnN;
+  }
+
+  /**
+   * Did a Stop hook end the current turn? Kept here, not on the turn state: the hooks reach one runtime and
+   * `agent_end` a later one, and this tracker is the one thing they share (`processTracker`).
+   */
+  stopHookAnswered(sessionKey: string): boolean {
+    const s = this.sessions.get(sessionKey);
+    return s !== undefined && s.stopHookTurn === s.turnN;
+  }
+
   /**
    * A prompt seam starts a new turn. The owner's prompt clears the request, so the situation builder derives it from
    * the prompt. An agent's prompt (`⟦AGENT:…⟧`, a long-job wake-up) continues the owner's last request when there is
@@ -258,6 +308,53 @@ export class SessionTracker {
     s.turnKind = turnKindOf(sessionKey, prompt);
     s.lastRequest = s.agentTurn ? s.lastOwnerRequest : undefined;
     s.turnWords = s.agentTurn && prompt ? stripPromptEnvelope(prompt) : undefined;
+    // A reflection answers nobody and belongs to no conversation.
+    const ask = prompt ? stripPromptEnvelope(prompt).replace(/\s+/g, " ").trim() : "";
+    if (ask && s.turnKind !== "reflection") {
+      s.heard.push({
+        who: s.agentTurn ? "job" : "owner",
+        ask: ask.slice(0, HEARD_ASK_MAX),
+        at: this.now(),
+        reply: "",
+      });
+      if (s.heard.length > HEARD_KEEP) s.heard.shift();
+    }
+  }
+
+  /** The reply that closed the current turn (stop seam): the last thing said after the prompt the tracker heard. */
+  noteReply(sessionKey: string, reply?: string): void {
+    const s = this.touch(sessionKey);
+    const last = s.heard[s.heard.length - 1];
+    const said = (reply ?? "").replace(/\s+/g, " ").trim();
+    if (!last || !said) return;
+    last.reply = said.slice(0, HEARD_REPLY_MAX);
+    last.repliedAt = this.now();
+  }
+
+  /**
+   * The conversation before the current prompt as this process heard it, in the forms `conversationBefore`
+   * (transcript.ts) gives: `text` for the judge, `wide` for the redundancy profile, `lastAt` for its age. The current
+   * prompt is the newest entry (`notePrompt` ran first), so it is left out. Empty after a gateway restart.
+   */
+  heardBefore(sessionKey: string): { text: string; wide: string; lastAt?: number } {
+    const s = this.sessions.get(sessionKey);
+    const before = s ? s.heard.slice(0, -1) : [];
+    if (before.length === 0) return { text: "", wide: "" };
+    const lines = (turns: readonly HeardTurn[], askMax: number, replyMax: number): string =>
+      turns
+        .flatMap((t) => [
+          `${t.who}: ${t.ask.slice(0, askMax)}`,
+          ...(t.reply ? [`agent: ${t.reply.slice(0, replyMax)}`] : []),
+        ])
+        .join("\n");
+    const last = before[before.length - 1] as HeardTurn;
+    let text = lines(before.slice(-4), 400, 700);
+    if (text.length > 3500) text = `…${text.slice(text.length - 3499)}`;
+    return {
+      text,
+      wide: lines(before, HEARD_ASK_MAX, HEARD_REPLY_MAX),
+      lastAt: Math.max(last.at, last.repliedAt ?? 0),
+    };
   }
 
   /** The words of this turn's prompt when a job or an agent woke it; nothing on his own turns and on a reflection. */
@@ -294,6 +391,7 @@ export class SessionTracker {
    */
   notePreTool(sessionKey: string, hook: HookPayload): void {
     const s = this.touch(sessionKey);
+    s.lastCallTs = this.now();
     const tool = typeof hook.tool_name === "string" ? hook.tool_name : "unknown";
     const fresh = this.writeTargets(tool, asRecord(hook.tool_input), hook.cwd).filter((p) => {
       try {
@@ -372,8 +470,15 @@ export class SessionTracker {
     if (s.toolRecord.length > RING) s.toolRecord.splice(0, s.toolRecord.length - RING);
 
     if (res.errorText !== null) {
-      s.repeatedErrors = res.errorText === s.lastErrorText ? s.repeatedErrors + 1 : 1;
+      // One model step is one try, however many calls it holds: they were all written before the first result came back.
+      // Only a call started after the agent could read the failure repeats it (2026-11-01: five searches of one step hit
+      // one missing key, read as a loop, and all 112 later calls of that run were denied). This lives here, not on the
+      // turn state, because the tracker is the one thing the pre-tool and post-tool runtimes are sure to share.
+      const sameStep = s.lastCallTs !== null && s.lastCallTs - s.lastErrorTs < SAME_STEP_MS;
+      if (res.errorText !== s.lastErrorText) s.repeatedErrors = 1;
+      else if (!sameStep) s.repeatedErrors += 1;
       s.lastErrorText = res.errorText;
+      s.lastErrorTs = this.now();
     } else {
       s.repeatedErrors = 0;
       s.lastErrorText = null;

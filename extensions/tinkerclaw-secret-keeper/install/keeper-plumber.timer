@@ -1,0 +1,10 @@
+# 02:15 every night, before the nightly backup (plan 4.8). Persistent: a night the Pi was off runs at the next boot.
+[Unit]
+Description=Secret Keeper plumber nightly at 02:15
+
+[Timer]
+OnCalendar=*-*-* 02:15:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

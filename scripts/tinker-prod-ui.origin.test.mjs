@@ -17,6 +17,7 @@ import { upstreamHeaders } from "./phone-door/door.mjs";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const EVIL = "https://evil.example";
 let tmp, child, port, gw, gwSeen, zen, zenSeen;
+let out = ""; // everything the server printed: the journal lines the tracing tests read
 
 const listen = (server) =>
   new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve(server.address().port)));
@@ -104,6 +105,9 @@ before(async () => {
     },
     stdio: ["ignore", "pipe", "inherit"],
   });
+  child.stdout.on("data", (d) => {
+    out += String(d);
+  });
   await new Promise((resolve, reject) => {
     child.stdout.on("data", (d) => String(d).includes("production Tinker") && resolve());
     child.on("exit", (code) => reject(new Error(`prod-ui exited ${code}`)));
@@ -189,8 +193,8 @@ describe("the owner's own page and local tools keep working", () => {
   it("the phone door's rewritten headers pass (Host and Origin set to the loopback form)", async () => {
     const h = upstreamHeaders(
       {
-        host: "raspberrypi.example.ts.net:8443",
-        origin: "https://raspberrypi.example.ts.net:8443",
+        host: "jarvis.example.ts.net:8443",
+        origin: "https://jarvis.example.ts.net:8443",
         "content-type": "text/plain",
       },
       `127.0.0.1:${port}`,
@@ -240,5 +244,105 @@ describe("the /zen/ proxy", () => {
     assert.equal(zenSeen.at(-1).url, "/api/sender");
     assert.match(zenSeen.at(-1).origin, /^http:\/\/127\.0\.0\.1:\d+$/);
     assert.notEqual(zenSeen.at(-1).origin, own());
+  });
+});
+
+// FORK 2026-11-29: the master/slave chains live in the ui-state choice "loop:chains", and a POST
+// carries the page's whole snapshot, so a page that holds an older list drops a chain another
+// page drew. Two builds lost their chain that way with nothing to say which page wrote it.
+describe("a state POST that changes the chain list is traced", () => {
+  const chains = (...pairs) =>
+    JSON.stringify(pairs.map(([master, slave]) => ({ master, slave, color: 0 })));
+  const post = (list, headers = {}) =>
+    send(
+      "POST",
+      "/api/ui-state",
+      { "content-type": "application/json", origin: own(), ...headers },
+      JSON.stringify({ collapsed: {}, flags: {}, choices: { "loop:chains": list } }),
+    );
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 150));
+
+  it("a dropped chain is named with the bundle and the device that sent the list", async () => {
+    assert.equal(await post(chains(["tab-a", "tab-b"], ["tab-c", "tab-d"])), 200);
+    assert.equal(
+      await post(chains(["tab-a", "tab-b"]), {
+        "x-tinker-build": "old-bundle",
+        "x-jarvis-device": "phone",
+      }),
+      200,
+    );
+    await settle();
+    assert.match(out, /\[ui-state\] chains 2→1 build=old-bundle device=phone .*-\[tab-c→tab-d\]/);
+  });
+
+  it("a POST that leaves the list as it was prints no chain line", async () => {
+    const lines = () => out.split("\n").filter((l) => l.includes("[ui-state] chains")).length;
+    const had = lines();
+    assert.equal(await post(chains(["tab-a", "tab-b"])), 200);
+    await settle();
+    assert.equal(lines(), had);
+  });
+
+  it("a list that is not JSON never breaks the write", async () => {
+    assert.equal(await post("not json"), 200);
+  });
+});
+
+// FORK 2026-12-01: an agent's chain request (slave-chat.py create|release) waits in
+// ~/.openclaw/data/chain-requests.json until the owner's page draws it and clears it.
+describe("chain requests for the page", () => {
+  const file = () => path.join(tmp, "home", ".openclaw", "data", "chain-requests.json");
+  const getList = () =>
+    new Promise((resolve, reject) => {
+      http
+        .get(
+          {
+            host: "127.0.0.1",
+            port,
+            path: "/api/chain/requests",
+            headers: { host: `127.0.0.1:${port}` },
+          },
+          (res) => {
+            let body = "";
+            res.on("data", (c) => (body += c));
+            res.on("end", () => resolve(JSON.parse(body).requests));
+          },
+        )
+        .on("error", reject);
+    });
+
+  it("lists fresh requests, drops expired ones, and DELETE clears one", async () => {
+    fs.mkdirSync(path.dirname(file()), { recursive: true });
+    const now = new Date().toISOString();
+    fs.writeFileSync(
+      file(),
+      JSON.stringify({
+        requests: [
+          {
+            id: "a",
+            op: "link",
+            masterKey: "agent:main:tinker:m",
+            slaveKey: "agent:main:tinker:s",
+            at: now,
+          },
+          { id: "b", op: "release", masterKey: "agent:main:tinker:m", at: now },
+          { id: "old", op: "link", masterKey: "m", slaveKey: "s", at: "2020-01-01T00:00:00Z" },
+          { id: "bad", op: "link", masterKey: "m", at: now },
+        ],
+      }),
+    );
+    assert.deepEqual(
+      (await getList()).map((r) => r.id),
+      ["a", "b"],
+    );
+    assert.equal(await send("DELETE", "/api/chain/requests?id=a"), 200);
+    assert.deepEqual(
+      (await getList()).map((r) => r.id),
+      ["b"],
+    );
+  });
+
+  it("a page of another site may not clear a request", async () => {
+    assert.equal(await send("DELETE", "/api/chain/requests?id=b", { origin: EVIL }), 403);
   });
 });

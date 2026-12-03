@@ -16,6 +16,8 @@
 import fs from "node:fs";
 
 export const ADMIN_ROLE = "role:admin";
+/** In `visibleTo`: every person with a seat (the shared Main, 2026-11-24). */
+export const EVERYONE = "*";
 const MAX_INHERIT_DEPTH = 6;
 /** Background lanes nobody chats in: at migration they stay admin-only, never shared with legacy users. */
 const SYSTEM_FAMILIES = new Set(["cron", "fractal-reflection", "orchestrator", "heartbeat"]);
@@ -44,7 +46,7 @@ export function isVisible(entry, user) {
   if (entry.deletedByAdmin) return false;
   if ((entry.hiddenFor ?? []).includes(user.operatorId)) return false;
   const vis = entry.visibleTo ?? [];
-  if (vis.includes(user.operatorId)) return true;
+  if (vis.includes(EVERYONE) || vis.includes(user.operatorId)) return true;
   return Boolean(user.admin && vis.includes(ADMIN_ROLE));
 }
 
@@ -72,6 +74,7 @@ function readJson(file, fallback) {
  * @param {string} [o.gatewayStoreFile] the gateway's sessions.json (legacy migration + parent lookup)
  * @param {string[]} [o.legacyUsers]   who keeps seeing the chats that existed before multi-user mode
  * @param {string} [o.defaultAgent]
+ * @param {string} [o.sharedMain]      one chat that is everyone's Main (and visible to everyone)
  * @param {() => number} [o.now]
  */
 export function createAcl(o) {
@@ -160,9 +163,18 @@ export function createAcl(o) {
     return typeof parent === "string" ? peek(parent, depth + 1) : null;
   }
 
+  // FORK 2026-11-25: the shared Main (DOOR_SHARED_MAIN) is every seat's chat, so it is visible to all of them
+  // without anyone writing "*" into its entry by hand; hiding it or an admin's delete still wins.
+  const sharedKey = o.sharedMain ? canonKey(o.sharedMain, defaultAgent) : null;
+  const visible = (e, k, user) =>
+    k === sharedKey
+      ? !e.deletedByAdmin && !(e.hiddenFor ?? []).includes(user.operatorId)
+      : isVisible(e, user);
+
   return {
     canon: (key) => canonKey(key, defaultAgent),
-    mainKeyFor: (operatorId) => userMainKey(operatorId, defaultAgent),
+    mainKeyFor: (operatorId) =>
+      o.sharedMain ? canonKey(o.sharedMain, defaultAgent) : userMainKey(operatorId, defaultAgent),
     entry: (key) => resolve(key),
     peek: (key) => peek(key),
     /**
@@ -173,7 +185,7 @@ export function createAcl(o) {
       const k = canonKey(key, defaultAgent);
       if (!k) return { ok: true };
       const e = resolve(k);
-      if (e) return isVisible(e, user) ? { ok: true, key: k } : { ok: false, key: k };
+      if (e) return visible(e, k, user) ? { ok: true, key: k } : { ok: false, key: k };
       if (!gatewayStore()[k]) {
         state.sessions[k] = newEntryFor(user, now());
         save();
@@ -184,7 +196,7 @@ export function createAcl(o) {
     /** Event filter: may this user receive an event about `key`? Unknown parentless chats: admins only. */
     canSee(user, key) {
       const e = resolve(key);
-      if (e) return isVisible(e, user);
+      if (e) return visible(e, canonKey(key, defaultAgent), user);
       return Boolean(user.admin);
     },
     claim(user, key) {

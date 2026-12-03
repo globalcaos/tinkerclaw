@@ -53,7 +53,9 @@ for f in glob.glob(home + "/.claude/projects/*/*.jsonl"):
                     "text": text[:4000], "len": len(p), "tools": tools, "replyChars": chars, "model": model})
 AGENT_KINDS = {"subagent", "fractal-reflection", "cron", "explicit"}
 agent_files = set()
-for idx in glob.glob(home + "/.openclaw/agents/*/sessions/sessions.json"):
+# sessions.cold.json: closed chats of the split session store (2026-11-29); same shape.
+for idx in glob.glob(home + "/.openclaw/agents/*/sessions/sessions.json") + glob.glob(
+        home + "/.openclaw/agents/*/sessions/sessions.cold.json"):
     try: store = json.load(open(idx))
     except Exception: continue
     for k, v in store.items():

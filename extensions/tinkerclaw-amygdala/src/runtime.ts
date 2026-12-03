@@ -15,6 +15,7 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { collectAllowItems, createAllowReviews, type AllowReviews } from "./allow-review.js";
 import { BridgeSessionMap, SeenSessions } from "./bridge-session-map.js";
 import { routingCompanion } from "./companion.js";
 import type { AmygdalaConfig } from "./config.js";
@@ -33,6 +34,7 @@ import {
 } from "./explain.js";
 import { chatSendViaCli, createFactCheck, type FactCheck } from "./fact-check.js";
 import { isOwnerChat } from "./families/common.js";
+import { isProviderError } from "./families/double-check.js";
 import { enabledFamilies, type Family } from "./families/index.js";
 import {
   changeView,
@@ -78,10 +80,10 @@ import {
   stepsForJudge,
 } from "./review.js";
 import type { SessionMap } from "./rewind.js";
-import { evaluateRules } from "./rules.js";
+import { evaluateRules, OWNER_OPENED_RULES } from "./rules.js";
 import { SessionTracker, type HookPayload } from "./session-tracker.js";
 import { buildSituation, turnKindOf, type SeamInput } from "./situation.js";
-import { dayBounds, spendLast30Days, spendToday } from "./spend.js";
+import { createSpendLast30DaysMemo, dayBounds, spendToday } from "./spend.js";
 import {
   buildStatus,
   OWNER_WAIT_WINDOW_MS,
@@ -95,7 +97,9 @@ import { AmygdalaStore } from "./store.js";
 import {
   agentSteps,
   narrationBefore,
+  conversationBefore,
   recentExchange,
+  refusedCallIds,
   type RunRecord,
   stepsAfter,
   stepsBefore,
@@ -234,6 +238,8 @@ export interface Runtime {
   learning(): Learning;
   /** Effect cards (effects.ts): changes other people can see, and their Revert. Null before start or without a runner. */
   effects(): EffectsBook | null;
+  /** Allow reviews (allow-review.ts): the judges' word on each guard that asked for an Allow, and the owner's vote. */
+  allowReviews(): AllowReviews | null;
 }
 
 const V31_DEFAULT_SETTINGS = join(
@@ -243,6 +249,8 @@ const V31_DEFAULT_SETTINGS = join(
   "amygdala",
   "cc-hook-settings.json",
 );
+/** FORK 2026-11-28: how long the feed reuses the 30-day spend's part before today. */
+const SPEND_30_MAX_AGE_MS = 60_000;
 const ANSWER_RE = /^(allow-once|keep-held|option:.+)$/;
 /** The relay: each fan-out unit started with no parent reports its end here, and no order he types ever lands here. */
 const RELAY_SESSION = /^agent:[^:]+:orchestrator$/;
@@ -319,6 +327,8 @@ export function createRuntime(o: RuntimeOptions): Runtime {
   const { config, logger } = o;
   const dataDir = o.dataDir ?? config.dataDir;
   const now = o.now ?? Date.now;
+  // FORK 2026-11-28: the feed's 30-day figure keeps its part before today for a minute (spend.ts).
+  const spend30 = createSpendLast30DaysMemo(SPEND_30_MAX_AGE_MS);
   const paths = policyPaths(dataDir);
   const v31Path = o.v31.settingsPath ?? V31_DEFAULT_SETTINGS;
   const newSettingsPath = join(dataDir, "cc-hook-settings.json");
@@ -354,6 +364,9 @@ export function createRuntime(o: RuntimeOptions): Runtime {
   let explainer: Explainer | null = null;
   let reviewer: Reviewer | null = null;
   let effects: EffectsBook | null = null;
+  let allowReviews: AllowReviews | null = null;
+  /** Turns whose Allow buttons were sent to the judges: a stop seam can fire more than once per turn. */
+  const allowTurns = new Set<string>();
   let factCheck: FactCheck | null = null;
   /** Turns already sent to the effect judge: a stop seam can fire more than once per turn. */
   const effectTurns = new Set<string>();
@@ -413,7 +426,12 @@ export function createRuntime(o: RuntimeOptions): Runtime {
   }
 
   function writePolicyNow(): void {
-    const p = compilePolicy({ mode: config.mode, v31Enforcing: v31On, now: now() });
+    const p = compilePolicy({
+      mode: config.mode,
+      v31Enforcing: v31On,
+      now: now(),
+      opened: OWNER_OPENED_RULES,
+    });
     writePolicy(dataDir, p);
     policyWrittenAt = now();
     rulesInfo = { n: p.rules.length, version: p.version };
@@ -647,6 +665,18 @@ export function createRuntime(o: RuntimeOptions): Runtime {
               logger,
             })
           : null;
+        allowReviews = o.explainRun
+          ? createAllowReviews({
+              dataDir,
+              run: o.explainRun,
+              ladder: config.review.ladder,
+              timeoutMs: config.explain.timeoutMs,
+              homeDir: homedir(),
+              emit,
+              now,
+              logger,
+            })
+          : null;
         factCheck = o.explainRun
           ? createFactCheck({
               mode: config.factCheck.mode,
@@ -677,6 +707,9 @@ export function createRuntime(o: RuntimeOptions): Runtime {
             enforceFamilies: config.enforceFamilies,
           },
           floorActive: () => floorActive,
+          aegisHookOn: () => v31On,
+          rules: (tool, args, ro) =>
+            evaluateRules(tool, args, { ...ro, opened: OWNER_OPENED_RULES }),
           now,
           idGen: o.idGen,
           emit,
@@ -736,6 +769,7 @@ export function createRuntime(o: RuntimeOptions): Runtime {
       explainer = null;
       reviewer = null;
       effects = null;
+      allowReviews = null;
       factCheck = null;
       earned = null;
       deps = null;
@@ -745,9 +779,10 @@ export function createRuntime(o: RuntimeOptions): Runtime {
     heartbeat(): void {
       if (!started) return;
       // The hard-rule layer is our own hooks/hard-rules.mjs since 2026-10-15; it enforces whenever hooks are on.
+      const v31Was = v31On;
       v31On = config.hooks.enabled;
       const next = computeFloorActive(config.mode, v31On);
-      if (next !== floorActive) {
+      if (next !== floorActive || v31On !== v31Was) {
         floorActive = next;
         writePolicyNow();
         logger.info(
@@ -787,6 +822,8 @@ export function createRuntime(o: RuntimeOptions): Runtime {
         tracker.notePreTool(sessionKey, hook);
       } else if (seam === "post-tool") {
         tracker.recordToolResult(sessionKey, hook);
+      } else if (seam === "stop") {
+        tracker.noteReply(sessionKey, str(hook.last_assistant_message));
       }
       // stop_hook_active is read for logging only.
       if (seam === "stop" && hook.stop_hook_active === true) {
@@ -798,6 +835,16 @@ export function createRuntime(o: RuntimeOptions): Runtime {
       const transcriptPath = str(hook.transcript_path);
       if (seam === "stop" && transcriptPath) {
         deps.contexts.get(sessionKey, turnId).transcriptPath = transcriptPath;
+      } else if (
+        seam === "stop" &&
+        tracker.stopHookAnswered(sessionKey) &&
+        !isProviderError(str(hook.last_assistant_message))
+      ) {
+        // `agent_end` runs this seam again and drops the answer (native.ts). Only a Stop hook carries a transcript path, and
+        // it is the one seam that can send a reply back, so a second judgement reaches no agent (2026-11-01: 97 send-backs in
+        // 3 days stored as enforced and drawn in the chat, none delivered). A provider's block stays: when the turn dies
+        // after a send-back, this is the only stop that sees it, and it owes the owner a Rewind.
+        return { decisionId: "", hook: { kind: "none" } };
       }
       // Surprise compares the result with what the agent said it was about to do (2026-10-03: never filled before).
       const toolUseId = str(hook.tool_use_id);
@@ -817,24 +864,43 @@ export function createRuntime(o: RuntimeOptions): Runtime {
         prompt: str(hook.prompt),
         reply: str(hook.last_assistant_message),
         cwd,
+        fromClaudeHook: transcriptPath !== undefined,
       };
       // FORK 2026-11-13 (ambiguity redesign): the screen reads the request next to the conversation before it, and
       // while a flagged reading is open each step carries what the agent wrote and ran in this turn (its readings,
       // pick and sources). Only the bounded tail of the transcript is read, and only then.
-      const context: { exchange?: string; restatement?: string; turnSteps?: string[] } = {};
-      if (transcriptPath && !sessionKey.startsWith("temp:")) {
-        if (seam === "prompt") {
-          context.exchange = recentExchange(transcriptPath, { skipLastAsk: str(hook.prompt) });
-        } else if (
-          (seam === "pre-tool" || seam === "post-tool") &&
-          deps.contexts.get(sessionKey, turnId).ambiguity === "open"
-        ) {
-          const since = store?.turnStartTs(turnId) ?? t - 3_600_000;
-          const turn = turnSince(transcriptPath, since - 1000);
-          context.exchange = recentExchange(transcriptPath);
-          if (turn.said) context.restatement = turn.said;
-          if (turn.ran.length) context.turnSteps = turn.ran;
-        }
+      const context: {
+        exchange?: string;
+        conversation?: string;
+        previousAt?: number;
+        restatement?: string;
+        turnSteps?: string[];
+      } = {};
+      // FORK 2026-11-20: the conversation has two sources, the worker's transcript and what this process heard at the
+      // earlier seams of the chat (session-tracker.ts `heardBefore`). A fresh worker's transcript holds none of it, and
+      // from 11-13 to 11-20 that left 19 of the owner's 178 prompts screened alone. The transcript goes first: it
+      // reaches back past a gateway restart. The longer view is only for the redundancy profile and is never sent.
+      if (seam === "prompt" && !sessionKey.startsWith("temp:")) {
+        const read: { text: string; wide: string; lastAt?: number } = transcriptPath
+          ? conversationBefore(transcriptPath, { skipLastAsk: str(hook.prompt) })
+          : { text: "", wide: "" };
+        const heard = tracker.heardBefore(sessionKey);
+        context.exchange = read.text || heard.text;
+        context.conversation = [read.wide, heard.wide].filter(Boolean).join("\n");
+        const previousAt = Math.max(read.lastAt ?? 0, heard.lastAt ?? 0);
+        if (previousAt > 0) context.previousAt = previousAt;
+      }
+      if (
+        transcriptPath &&
+        !sessionKey.startsWith("temp:") &&
+        (seam === "pre-tool" || seam === "post-tool") &&
+        deps.contexts.get(sessionKey, turnId).ambiguity === "open"
+      ) {
+        const since = store?.turnStartTs(turnId) ?? t - 3_600_000;
+        const turn = turnSince(transcriptPath, since - 1000);
+        context.exchange = recentExchange(transcriptPath);
+        if (turn.said) context.restatement = turn.said;
+        if (turn.ran.length) context.turnSteps = turn.ran;
       }
       const result: DecideResult = await decide(deps, {
         seam,
@@ -935,6 +1001,47 @@ export function createRuntime(o: RuntimeOptions): Runtime {
       // from 11-10 all 30 reviewed unchecked send-backs were judged against the reply they sent back, 19 before the
       // answer existed). A native run's stop (agent_end, no transcript) is its end, and its block reaches no agent.
       const sentBack = result.hook.kind === "block" && transcriptPath !== undefined;
+      // A Stop hook that let the reply stand ended the turn, so `agent_end` will not judge it again (pick 2026-11-01
+      // 02:51). One that sent it back leaves no mark: if the run then ends with no other Stop hook, `agent_end` is the
+      // only stop left to queue the turn's reviews (2026-11-16).
+      if (seam === "stop" && transcriptPath && !sentBack) tracker.noteStopHook(sessionKey);
+      // FORK 2026-11-28: every guard that handed the owner an Allow button this turn is judged once, in the background
+      // (allow-review.ts): did it block his work, is it too much, did the agent get around it.
+      if (
+        allowReviews &&
+        seam === "stop" &&
+        transcriptPath &&
+        !sentBack &&
+        !sessionKey.startsWith("temp:") &&
+        !allowTurns.has(result.situation.turnId)
+      ) {
+        const turnId = result.situation.turnId;
+        const startTs = store?.turnStartTs(turnId) ?? t - 3_600_000;
+        const steps = stepsAfter(transcriptPath, startTs - 1000, { max: Infinity });
+        const items = collectAllowItems({
+          spoolPath: aegisSpoolPath(dataDir),
+          refusedIds: new Set(steps.flatMap((x) => (x.refused && x.id ? [x.id] : []))),
+          sinceTs: startTs - 1000,
+          interventions: [...interventionEvents.values()].filter(
+            (e) => e.sessionKey === sessionKey && e.turnId === turnId,
+          ),
+        });
+        if (items.length > 0) {
+          allowTurns.add(turnId);
+          if (allowTurns.size > 2000) allowTurns.delete(allowTurns.values().next().value as string);
+          void allowReviews
+            .observe({
+              sessionKey,
+              turnId,
+              ts: t,
+              items,
+              steps,
+              reply: str(hook.last_assistant_message) ?? "",
+              exchange: recentExchange(transcriptPath, { turns: 2 }),
+            })
+            .catch((err) => console.error("[amygdala] allow-review observe failed", err));
+        }
+      }
       // FORK 2026-11-14: what the reply gives as fact is checked once, in the background, against the turn's own
       // evidence (fact-check.ts). Only the stop that ends the turn, and only in a chat the owner reads.
       if (factCheck && seam === "stop" && transcriptPath && !sentBack && isOwnerChat(sessionKey)) {
@@ -1054,6 +1161,13 @@ export function createRuntime(o: RuntimeOptions): Runtime {
                       transcriptPath,
                       passes.flatMap((p) => (p.situation.toolUseId ? [p.situation.toolUseId] : [])),
                       startTs,
+                    )
+                  : undefined,
+                // 2026-11-22: a passed call a hook refused is marked also when it sits before `did`'s last 256 KB.
+                refusedIds: transcriptPath
+                  ? refusedCallIds(
+                      transcriptPath,
+                      passes.flatMap((p) => (p.situation.toolUseId ? [p.situation.toolUseId] : [])),
                     )
                   : undefined,
                 homeDir: homedir(),
@@ -1213,7 +1327,7 @@ export function createRuntime(o: RuntimeOptions): Runtime {
         spend: {
           ...spendToday(s, t, rate),
           // FORK 2026-10-29: the same [t - 30 days, t) as one SUM, from cached whole days (spend.ts).
-          eur30: spendLast30Days(s, t, rate).eur,
+          eur30: spend30(s, t, rate).eur,
         },
       };
     },
@@ -1243,5 +1357,6 @@ export function createRuntime(o: RuntimeOptions): Runtime {
     },
 
     effects: () => effects,
+    allowReviews: () => allowReviews,
   };
 }

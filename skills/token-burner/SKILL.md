@@ -1,6 +1,7 @@
 ---
 name: token-burner
-description: Spend the weekly quota of a flat Claude subscription (Pro or Max) on a job queue you write, so it does not expire unused at the reset. It reads each Claude login's own usage meter, learns how much of the week one agent-hour costs, and picks how many agents to run in parallel so the week ends near a target (default 92 %) just before the reset, while keeping the five-hour window under its cap. With several logins (one CLAUDE_CONFIG_DIR each) only one burns at a time and the others stay free for your chats. It ships dormant, a simulation needs no account, and it never chooses work, spends money or uses an API key. Use when someone wants to "use up my Claude quota", "burn the rest of the week", "run my backlog overnight on the subscription", or schedule agent jobs against a weekly limit.
+version: 1.0.0
+description: "Spend the weekly quota of a flat Claude subscription (Pro or Max) on a job queue you write, so it does not expire unused at the reset. It reads each Claude login's own usage meter, learns how much of the week one agent-hour costs, and picks how many agents to run in parallel so the week ends near a target (default 92 %) just before the reset, while keeping the five-hour window under its cap. With several logins (one CLAUDE_CONFIG_DIR each) only one burns at a time and the others stay free for your chats. It ships dormant, a simulation needs no account, and it never chooses work, spends money or uses an API key. Use when someone wants to 'use up my Claude quota', 'burn the rest of the week', 'run my backlog overnight on the subscription', or schedule agent jobs against a weekly limit."
 metadata:
   openclaw:
     emoji: "🔥"
@@ -16,9 +17,27 @@ metadata:
       process_exec: "Only with --live and TOKEN_BURNER_ALLOW_LIVE=1: `claude -p` for prompt jobs, your command for cmd jobs, your verifier, and your admission hook. No process is started otherwise."
 ---
 
-# Token burner
+# Token Burner
 
-**What it is for.** People on a flat Claude subscription who watch part of the weekly allowance expire at every reset. You keep a queue of jobs you would run anyway: refactors, test sweeps, documentation passes, research. The burner runs them on your subscription at the pace that uses the week up, and stops short of the end so your own chats still have room.
+> One of dozens of skills and plugins in **[TinkerClaw](https://github.com/globalcaos/tinkerclaw)** — a self-improving OpenClaw fork that's been running 24/7 for months.
+
+Your week resets on Sunday. It is Friday, the meter says 41 %, and the rest is about to vanish.
+
+You paid for it. You also have a list: the tests nobody wrote, the module that wants splitting, the research you keep postponing. What you lack is the patience to sit there and feed it in.
+
+Write the list down once. Token Burner reads your own usage meter, works out what an hour of agent work really costs you, and runs your jobs at the pace that ends the week near 92 %, shortly before the reset. It slows down when the five-hour window fills up and speeds up when the week is lagging. In its own simulated fortnight, both weeks ended within about a point of the target.
+
+It does nothing until you say so twice, in two different places. It never invents work, never spends money, and you can watch it run a whole week on a fake clock before it touches your account.
+
+**Part of [TinkerClaw](https://github.com/globalcaos/tinkerclaw)** — real-time token tracking, self-improving crons, persistent cognitive memory. This is one piece of that stack; the repo has dozens more.
+
+👉 **https://github.com/globalcaos/tinkerclaw**
+
+_Clone it. Fork it. Break it. Make it yours._
+
+## What it is for
+
+People on a flat Claude subscription who watch part of the weekly allowance expire at every reset. You keep a queue of jobs you would run anyway: refactors, test sweeps, documentation passes, research. The burner runs them on your subscription at the pace that uses the week up, and stops short of the end so your own chats still have room.
 
 **How it was derived.** It is the scheduler of a private job runner, made generic. On a Max 20x plan, one Opus agent-hour measured about 0.7 % of a week; that is the starting guess here, and the meter replaces it within the first hours. A naive version let each seat pace itself as if it burned alone. With two seats the second one sat idle all week and missed its target by six points, which is why the width is computed across all seats (below).
 
@@ -30,17 +49,18 @@ metadata:
 - **It only runs your jobs.** The queue is a file you write. The burner never invents, picks or rewrites work.
 - **It never spends money.** Prompt jobs run `claude -p` with a clean environment: `HOME`, `PATH`, `LANG` and the seat's `CLAUDE_CONFIG_DIR`, nothing else. Command jobs get your environment minus `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL` and the Bedrock, Vertex and Foundry switches, so nothing bills a pay-per-token account by accident.
 - **No meter, no burning.** A seat whose reading is missing or older than 45 minutes gets width 0.
+- **Your logins, within your plan.** Jobs run through the official `claude` command, on logins that are yours. This paces work you already have; it is not for sharing a plan or getting past a limit. Read your plan's terms on automated use before you leave it running.
 - **Your jobs carry your risk.** A prompt job with `"permission_mode": "acceptEdits"` edits files the way `claude -p` would if you ran it yourself. Point `cwd` at a checkout you can throw away, and give each job a verifier.
 
 ## Quick start
 
 ```bash
-B=~/.openclaw/workspace/skills/token-burner/token-burner.py   # wherever the skill lives
+B={baseDir}/token-burner.py
 
 python3 -I "$B" simulate                     # a week on a fake clock: week % at each deadline
 python3 -I "$B" init --seat main=~/.claude   # add --seat work=~/.claude-work for a second login
 python3 -I "$B" meter                        # one read of each seat's meter
-cp examples/queue.example.jsonl ~/.local/share/token-burner/queue.jsonl   # then edit it
+cp {baseDir}/examples/queue.example.jsonl ~/.local/share/token-burner/queue.jsonl   # then edit it
 python3 -I "$B" plan                         # what would start now; starts nothing
 TOKEN_BURNER_ALLOW_LIVE=1 python3 -I "$B" run --live --once   # one tick, wait for its jobs, exit
 TOKEN_BURNER_ALLOW_LIVE=1 python3 -I "$B" run --live          # the loop, one tick every 15 minutes
@@ -67,7 +87,7 @@ Command jobs also see `TOKEN_BURNER_SEAT`, `TOKEN_BURNER_SEAT_DIR` and `TOKEN_BU
 
 ## Objective and strategy
 
-The queue says which jobs run. The objective says what they are for. Pick it in the Tinker **Token burner** tab (left bar, under Recipes): one of Maximize revenue, Improve and harden my code, Research and learning, Clear my project backlog, or a custom one with a short name. Under it you write a strategy, a few lines on how the objective is pursued. The tab can also ask an agent to read your recent chats and memory and propose both; nothing is saved until you accept.
+The queue says which jobs run. The objective says what they are for. This part is optional, and the tab that edits it comes with TinkerClaw; without the fork you can write the settings file by hand (`{"objective": "code", "strategy": "…"}`) or leave it out. In TinkerClaw, pick it in the **Token burner** tab (left bar, under Recipes): one of Maximize revenue, Improve and harden my code, Research and learning, Clear my project backlog, or a custom one with a short name. Under it you write a strategy, a few lines on how the objective is pursued. The tab can also ask an agent to read your recent chats and memory and propose both; nothing is saved until you accept.
 
 The tab saves `token-burner/settings.json` in the OpenClaw state folder (`~/.openclaw` unless `OPENCLAW_STATE_DIR` says otherwise; `TOKEN_BURNER_SETTINGS` points somewhere else). `plan` and `run` read it at every start and print the objective. Each job then carries it:
 
@@ -112,7 +132,7 @@ With a single seat there is no free seat for chats. What you leave above the tar
 ## Tests
 
 ```bash
-cd skills/token-burner && python3 -I -m unittest discover -s tests -t .
+cd {baseDir} && python3 -I -m unittest discover -s tests -t .
 ```
 
 They cover a simulated week ending near the target before each reset, two seats never running jobs at once, a guessed rate twice too high, the five-hour cap, the dormant gate, the clean environment, the queue format, the meter, and the objective reaching every planned job. No test calls a model or the network.
@@ -122,3 +142,8 @@ They cover a simulated week ending near the target before each reset, two seats 
 - The usage endpoint is not a documented API. If it changes or refuses, readings stop and so does burning.
 - The meter reads the login from `<config_dir>/.credentials.json`, which is where Claude Code keeps it on Linux. On macOS the login sits in the Keychain, and `meter` says the seat is not logged in.
 - The rate is learned per seat from your own jobs. A queue of tiny jobs and a queue of long Opus sessions drain the week at very different speeds, and the first hours of a new mix run on the old number.
+- The loop keeps running when the week is spent, so it can start again after the reset. Whatever lists your background jobs then shows a burn that is not burning. When the burning seat reads 99 % or more and nothing runs, stop the loop or its service in the same step and say so. Queued jobs stay queued for the next start.
+
+## Changelog
+
+- 1.0.0 — First release on ClawHub.

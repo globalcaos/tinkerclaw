@@ -371,8 +371,13 @@ export async function initSessionState(params: {
   // mtime granularity may miss rapid writes) can cause incorrect sessionId
   // generation, leading to orphaned transcript files. See #17971.
   const sessionStoreLoadStartMs = ingressTimingEnabled ? Date.now() : 0;
+  // FORK 2026-11-29 (perf/preflight): `clone: false`. With skipCache the load is already a fresh parse that
+  // no cache holds, so the default clone made a second full copy of it (13 MB on the Pi, ~48 ms of the
+  // Spark's pre:session-init per prompt). The parse shares only what every borrowed reader shares: the
+  // skills-snapshot sidecars' prompt strings and resolvedSkills arrays, which no code mutates.
   const sessionStore: Record<string, SessionEntry> = loadSessionStore(storePath, {
     skipCache: true,
+    clone: false,
   });
   if (ingressTimingEnabled) {
     log.info(

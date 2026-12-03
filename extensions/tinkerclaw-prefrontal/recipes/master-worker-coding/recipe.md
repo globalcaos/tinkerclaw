@@ -87,8 +87,13 @@ catches what a builder misses at the edges of the live system, and keeps the rec
 
 **Done when:** `loop-partner.mjs` returns `role: master` for this tab, a charter exists in `charter_dir`, and `charter_dir/gantt.json` exists with the phases and the real times so far and has been rendered once (`gantt.py render`), so the principal's Gantt tab is attached BEFORE the first send. A first send with no plan file shows him nothing.
 
-The principal chains the two tabs in the Tinker UI (right-click a tab, **Set conversation slave**). Resolve the
-worker's session key with `loop-partner.mjs` (see `adversarial-review-loop` Step 0); never guess from titles.
+The principal chains the two tabs in the Tinker UI (right-click a tab, **Set conversation slave**), or the master
+creates the worker and the chain in one call: `python3 -I ~/.openclaw/workspace/scripts/slave-chat.py create "<label>" --master-model <own model>`
+(skill `master-slave`: the worker runs one tier below the master, and each send carries Thalamus's effort for the
+order; 2026-12-01). Resolve the
+worker's session key with `loop-partner.mjs` (see `adversarial-review-loop` Step 0); never guess from titles. One call:
+`node ~/.openclaw/workspace/skills/conversation-loop/scripts/loop-partner.mjs --session "$TC_SESSION_KEY" --json`
+(the same folder holds `converse.mjs` and `wake-on-finish.mjs`; 2026-11-27 a master searched the repo for it and lost a call).
 
 The charter is the worker's memory. It re-reads it every turn, and it is the only thing that survives a gateway
 restart. It holds: the sources (plan, design, paper); the worktree and branch; the principal's decisions (apply,
@@ -97,6 +102,50 @@ switched off); a phases table (phase, deliverable, done-when; the last phase is 
 branch someone else ships from it is the principal's go only, never the master's, and the charter says which);
 the rules below; the **Speed tactics** below, copied in as rules; the reporting contract; and the master's
 checklist for every wake.
+
+**A decision that moves content names what leaves.** When a charter decision gives content a new home (a card
+becomes a tab, a panel becomes a popup, a list moves to another column), the same decision names the old home and
+says it is removed in the same phase, and that phase's done-when counts it: the old block's elements read 0 on the
+page, and each datum shows once. A decision that only describes the new home is half a decision: the worker builds
+the new home and keeps the old one, and its tests go on asserting that the old one is there. When the old home has
+to stay for a time, the charter says why and the reply tells the principal. (2026-11-28: a charter moved a plant's
+panels onto the map and the robot details into a card, and gave the old card under the map no fate; two turns went
+live with both.)
+
+**A picture of a machine is the principal's own, and the charter names its file.** When the charter asks for a
+picture of one of his machines (a robot, a conveyor, a cell), it names the file the picture is made from: the CAD
+drawing, the predecessor system's rendered pictures, the picture he already uses. It writes "none exists" only with
+the places searched. The order is: his picture, made sharper or vector, plus the marks the new page needs. "Start
+from X and draw our own in the vendor's class" orders a new look, and "the real proportions" with no drawing named
+cannot be checked. The phase's done-when measures the result against the named file (length over width, the parts
+that show) and puts the two side by side; a comparison with the vendor's sprites checks the style, not the machine.
+(2026-11-29: a charter told the worker to start from the predecessor's small icon and to draw the fleet's own
+vehicle "with the real proportions of the drawings", in the visual class of the vendor's sprites, to be judged
+beside those sprites. It did not name the drawing. The worker drew a new look with stripes and lamps, and a card
+drawing 2.18 times longer than wide against the real 1.83. The principal's CAD drawing, and the six sizes rendered
+from it, were in the predecessor's `models/` folder; he asked for his own picture back.)
+
+**A part of his machine carries the name his documents give it.** When a page names a part (a camera, a scanner,
+a drawer), the charter takes the name from the principal's drawing or parts table and says which document. A name
+made from what the part's output shows is a description, and it changes with where the machine stands. The charter
+also takes the COUNT of a part from that document: a part the machine should have and the system does not list is a
+finding for the page, not a smaller count.
+(2026-11-29: a charter told the worker to name each camera "from what its picture shows". The rear camera is tilted
+upward, so it became the "upward camera", and a robot whose front camera did not answer was shown as a robot with
+one camera. The parts table already said front camera and rear camera; the principal corrected both the same day.)
+
+**A place or a device of his plant is "not known" only after his documents were searched.** When a page shows where
+a fixed thing of the plant stands, or lists which of them exist (routers, antennas, chargers, stations), the charter
+names the drawing or table each fact is read from. A finding writes "not known", and a charter orders an estimate,
+only with the places searched, and the plant's own documentation folder is the first of them: a supplier's list is
+not the principal's drawing. The list of devices is counted against that drawing, and a device more or fewer is a
+finding. An estimate that is still needed stays labelled as one, and each place carries its kind (measured, drawing,
+assumed).
+(2026-11-30: a finding wrote the places of a plant's road routers as not known after two of the supplier's lists, and
+the charter built on it let the page estimate them from where the robots had stood. The list of routers it read held
+one address that does not exist and lacked one that was alive. The principal answered that the routers stand along
+the robots' route and that he had drawn them. His layout drawing, seven places marked by hand beside the robots'
+corridor, was in the plant's documentation folder; the next turn fitted it to the map and corrected the list.)
 
 The reporting contract separates two kinds of open question. **Decisions for the principal** are only the
 ones he keeps: product, customer, money, safety, people. **Technical choices** go to the master, each with the
@@ -127,7 +176,9 @@ below or has ended its turn.
 Write the turn file in `charter_dir/turns/<nn>-<phase>.md`: corrections from the last review first, then the
 phase.
 
-**Start every worker turn in a fresh session.** Before arming, reset the worker session
+**Start every worker turn in a fresh session.** Check the chain first (the `loop-partner.mjs` line of the block
+below): a reset before that check empties the worker's tab for a turn that is then never sent (2026-11-28). Then,
+before arming, reset the worker session
 (`openclaw gateway call sessions.reset --params '{"key":"<worker key>","reason":"reset"}'`; the old transcript stays
 on disk). **Check its answer before arming:** it must carry a new `sessionId`. A session the gateway still counts
 as active (a turn that just ended, or an idle worker process you have just stopped) is refused after 15 s with
@@ -181,6 +232,13 @@ Then:
 ```bash
 S=~/.openclaw/workspace/skills/conversation-loop/scripts
 [ "$TC_SESSION_KEY" = "<master key>" ] || { echo "not the master tab: never arm from the worker"; exit 1; }
+node $S/loop-partner.mjs --session "$TC_SESSION_KEY" --json | grep -q '"role": *"master"' \
+  || { echo "tabs not chained: ask the principal to re-chain, send nothing"; exit 1; }   # a lost chain also loses the wake
+# The clock, from `date` in this same call, never typed (write {{SENT}}, {{REPORT_BY}}, {{HARD_STOP}} in the turn file):
+NOW=$(date +%s); hm() { date -d "@$1" +%H:%M; }
+sed -i "s/{{SENT}}/$(hm $NOW)/g; s/{{REPORT_BY}}/$(hm $((NOW+9000)))/g; s/{{HARD_STOP}}/$(hm $((NOW+9900)))/g" <turn-file>
+grep -qiE "hard stop[^0-9]{0,20}$(hm $((NOW+9900)))" <turn-file> \
+  || { echo "typed or missing hard stop: the clock says $(hm $((NOW+9900))). Fix the turn file, send nothing"; exit 1; }
 READY=/tmp/<build>-wake.ready                  # one file per build
 systemctl --user is-active <build>-wake && { echo "watcher already running"; exit 1; }
 rm -f "$READY"
@@ -191,8 +249,12 @@ for i in $(seq 1 240); do [ -s "$READY" ] && break; sleep 0.25; done
 node $S/converse.mjs --session "$WORKER" --say-file <turn-file> --no-wait --json > <turn-file>.sent.json
 ```
 
-Then count the worker's processes for 30 s: `claude` processes whose `/proc/<pid>/environ` holds
-`TC_SESSION_KEY=<worker key>`. Do not match `--resume <session-id>` in the command line: file-transport workers
+Then count the worker's processes in one call: `bash $S/worker-procs.sh "$WORKER" --wait 180` (exit 0 = one worker,
+1 = none, 2 = more than one). It counts the `claude` processes whose `/proc/<pid>/environ` holds
+`TC_SESSION_KEY=<worker key>` and prints each one's age and what feeds its stdin. A process fed by the gateway (stdin
+under `$XDG_RUNTIME_DIR/tinkerclaw-workers/`) is a worker; one that reads a brief file on stdin is a helper lane the
+worker started itself, which inherits the key: the script lists it as "other" and does not count it. Never write
+this count by hand with `pgrep -f`: it matches the shell that runs it and the guard refuses the call. Do not match `--resume <session-id>` in the command line: file-transport workers
 start without it and that count reads 0 while the worker runs. **A zero is not a lost send until the gateway has had
 time:** on a loaded gateway the dispatch lags (2026-10-09: sent 19:24:46, the worker's first `llm_input` at 19:26:41, so a
 60 s count read 0 and the master wrongly concluded the turn never ran). Count until the journal shows the worker's
@@ -204,7 +266,7 @@ cannot be fed, so it is a leak, not a twin. Step 3.3's test (one prompt copy, on
 twin** (two live processes, two prompt copies): stop the unit whose `$XDG_RUNTIME_DIR/tinkerclaw-workers/<unit>/meta.json`
 reads `turn: null`, because the gateway no longer tracks it and its turn end wakes nobody. Then check every worktree
 and branch it made, and tell the survivor by SendMessage (its `cc-socks/<pid>.sock`) that it owns the turn, so it does
-not stand down for a dead twin's leftovers. **Count once before the send too:** the principal may have typed in
+not stand down for a dead twin's leftovers. **Count once before the send too** (the same script, without `--wait`): the principal may have typed in
 the worker's tab between turns, and that turn's process stays alive after it ends. A process that is already
 there before the send, whose `meta.json` reads `turn: null`, whose gateway pid is gone and whose last output
 line is a `result`, is a finished leftover, not part of this send: read what it did (it may have committed
@@ -213,6 +275,35 @@ principal.
 Never wait in the turn, never `--wait`, never spawn a subagent or a side CLI instead.
 
 **A recovery send owes a fresh watcher (2026-10-04).** Before resuming a worker after a provider failure, restart or manual handoff, inspect the watcher itself. A watcher that already emitted `slave failed` has finished; it does not watch a later successful continuation. Re-arm and confirm the ready file before EVERY recovery send, including a continuation sent manually from the worker tab. At the next master status request, compare the latest worker completion with the latest charter review and next-turn sent artifact. If a completion is unreviewed and the worker is idle, review it and dispatch the next eligible unit now; do not report a long-running build as active merely because its last unit passed. Evidence: turn 29 completed at 00:40 after the watcher had reported failure; at 08:20 no turn 30 existed and the loop had been idle overnight.
+
+**A wake can be lost while the master is busy (2026-11-27).** The watcher's wake is a prompt into the master's chat. When
+it lands while the master is in the middle of another turn (the principal typed, a long job reported), it can be dropped,
+and the watcher has already exited. So every master turn that was NOT started by the watcher ends with one check, whatever
+the turn was about: `systemctl --user is-active <build>-wake; ls -t charter_dir/status | head -1`. Watcher inactive and a
+status file newer than the last line of the review log means the worker finished and nobody reviewed it: review now
+(Step 3) and send the next turn in this same turn.
+
+**A lost chain does not stop the build (2026-11-28).** When the block above answers "tabs not chained" and the
+principal is away, the turn still runs: as ONE long job outside the gateway, with the turn file as its brief (in
+this house `run-briefs.sh` under `longjob`, on the worker's model, its end waking the master's chat). Nothing is
+sent to the worker tab and its session is not reset, so the turn has exactly one worker; this is the only case
+where a side CLI stands in for the worker tab. The turn file's first lines say how it runs (no watcher, no tab; the
+status file is still owed), the review log records the change, and the reply asks the principal to chain the tabs
+again. **Ask the chain again at every later wake before saying it is lost:** the list can come back without a
+word (a chain missing at 23:10 was in the file again by 01:10, and the 01:06 reply still called it missing).
+
+**A turn that cannot be sent waits on its blocker, not on the principal (2026-11-29).** When the send is held for
+something that can change without him (the seat's week is full, a login is signed out, a model does not answer its
+proof, a machine is off), the same turn does three things. (1) The master decides what runs when the blocker
+clears and writes it in the review log: which model and which seat build a turn is a technical choice (Step 0),
+not a question for him. (2) It arms a watcher ON THE BLOCKER: a long job that repeats the check, wakes the
+master's chat when the check passes, and wakes it anyway when its time runs out (in this house `wait-until.sh`
+under `longjob`, with `seat-has-room.sh` as the check for a seat; both in `~/.openclaw/workspace/scripts/`, the
+one call is in the first file's header). (3) The reply's first line says the turn is NOT running, what it waits
+for, that it starts by itself, and what he can do to start it sooner. A question may ride along. It is never the
+only thing that can restart the build, and a question asked late at night holds the build until he is back. At
+that wake: read the blocker again, then run the block above. The check that ends every master turn (the lost-wake
+paragraph above) asks this too: is a turn file written and not sent, and does its blocker still hold?
 
 **Then work in parallel, never sleep (principal, 2026-10-02).** A worker turn takes hours. After the send the
 master uses them on what makes the next turns faster or safer: test machines and runners, test speed, the next
@@ -256,8 +347,8 @@ the next turn is sent (Step 2) or the loop is stopped.
    window ran out at about 19:30 and refused the worker, the restart notice and the watcher's wake; nothing woke
    the master after the 20:30 reset and the principal had to nudge at 20:53. Tell the worker the run limit in the charter, plan turns to end well inside it, and
    write it into every turn file as clock times computed when you send: report by send + 2 h 30, hard stop by send +
-   2 h 45, the gateway's cut at send + 3 h. The send script refuses a turn file whose `hard stop HH:MM` is more than 2 h 50
-   away or missing. Then
+   2 h 45, the gateway's cut at send + 3 h. The send block in this step fills the three times from `date` and refuses a turn file whose
+   hard stop is not send + 2 h 45 by that clock (until 2026-11-28 this line named a send script that did not exist). Then
    give it a progress file to write when it has to stop mid-phase at a clean point. That stop includes its own
    Workflow: stop it by id (TaskStop) and check its processes are gone before writing the file. A Workflow lives as
    long as the worker process, not the turn. If one is still running at the wake anyway, the send's unit stop ends
@@ -281,6 +372,15 @@ the next turn is sent (Step 2) or the loop is stopped.
    (on 2026-10-09 a re-login, not automatic): say so in one line, move it if you can, else ask for that one step, then resend.
    The principal confirmed on 2026-10-12 that exhausting the active seat is fine, because the other seat has a fresh
    7-day budget.
+   **A wake you armed on the live state comes before the worker's report (2026-11-30).** When the principal waits
+   to see a change, the master may arm its own watcher on the live server and review the live page as soon as the
+   change is there. The worker is then still inside its turn: its status file is not written, and its branch is
+   already ahead of live. Review the live page by your own acts, as the rest of this step says. Then, before you
+   send a finding or tell the principal what is "not done", read what the worker already holds past the live
+   commit: `git log --oneline <live commit>..<the worker's newest branch>`, and any status file newer than your
+   last line in the review log. A finding those commits cover is not sent, and in the reply that work reads
+   "built, not live", never "ordered". Look for the status file once more right before the reply: it can appear
+   while you review.
 1. Read the status file. **Do not re-run the suites the worker already ran on the same tip.** The worker's
    final-run logs are saved outside `/tmp` and start with the SHA they ran on: check that SHA is the tip you
    accept, compare the counts with the status file, and re-run alone (as a longjob) only what was red,
@@ -294,6 +394,13 @@ the next turn is sent (Step 2) or the loop is stopped.
    Open the screenshots behind every UI claim and check each shows the loaded screen: a spinner, "Loading…",
    "Connecting…" or an empty frame means the test took its picture too early, and a manual built from it
    shows nothing. The fix is a capture helper that waits for the screen's own content and fails on a spinner.
+   **A picture is one window of the page.** For a phase that adds, moves or removes a block, look below the
+   window's edge too: list every scrolling area that hides content and open a picture with those areas at their
+   end, on real data, with the system's connection on. A whole-page capture is not enough where the columns
+   scroll inside a page that is exactly one window high: it returns the same picture. A picture of a switched-off
+   page (a "connection off" card) shows nothing of the page and is not evidence for it. Then read the page for
+   the same data shown twice. (2026-11-28: an old card stood under the map through two reviews; the picture
+   taken of that very page shows none of it.)
    Then run the EXISTING suites of every live file the phase changed, not only the worker's new tests: the worker names
    what it wrote. A red there is compared against the integration branch's tip in a scratch worktree before it is
    blamed on the branch; if the tip is red too, fix it on the integration branch, and the worker merges it in.
@@ -307,7 +414,11 @@ the next turn is sent (Step 2) or the loop is stopped.
    worker's transcript by time and session, never by grepping the turn file's first line: the master's own
    transcript holds that line too once the master has read the file, because a tool result is a `type == "user"`
    line (2026-10-01 21:06: the master's 5.6 MB transcript showed "2 copies"; the worker's fresh one held 1).
-4. Log one line in the charter's review log (date from `date`, never typed), then write the next turn. The time in
+4. Log one line in the charter's review log with `review-log.sh <charter> "<text>"` (the folder of
+   `loop-partner.mjs`): it stamps the line from the clock and refuses a text that starts with a date or a time of
+   its own. A wake checklist kept outside this recipe (in the charter, in a memory note) names this command in
+   its log step: a session that starts without the recipe open follows that checklist, and "log the review" alone
+   gets a `printf` with a typed time (2026-11-30). Then write the next turn. The time in
    a log line or a block header is generated by the command that writes it (`$(date +%H:%M)`, `datetime.now()`);
    a literal in that command is a typed time, even when `date` ran a minute before (2026-10-03 01:12: a block and
    a log line stamped "01:20", eight minutes ahead, the third such slip). A rule
@@ -319,6 +430,60 @@ the next turn is sent (Step 2) or the loop is stopped.
 worker, because a second prompt on a running session is how twins start. Change the charter (sources, a dated
 decision, the phase rows the new scope lands in), write `turns/pending-<nn>.md` for the next turn to open with, and
 make sure the charter's wake checklist tells whichever master session reviews next to prepend it.
+
+**A correction to the unit the worker is building right now is the exception (2026-11-30).** When the principal
+corrects the very thing in flight (he looked at the page before the turn was live), holding it for the next turn
+ships the wrong thing first. Write his words and the amending rule into the charter, then tell the running worker by
+SendMessage to its local session, never by a second chat prompt: what changes, what stands, the new clock. The local
+session is the newest CLI session the bridge holds for the worker's chat, matched to the live process that has it
+(`~/.claude/sessions/<pid>.json`); check that its transcript holds the turn file's first line before you send. On the
+home setup one call does the lookup: `slave-chat.py local <workerKey>`. New scope in the same message of his (another
+view, another feature) still waits: charter, findings, the next turn file.
+
+**Find each asked-for thing cold (2026-11-29).** For every thing the principal asked for by name in the phase under
+review (a button, a switch, a panel, a field), open the full-window picture and find it the way he will: without the
+source, and without knowing where it is. A control is there only when it LOOKS like a control: a border or a fill, and
+an icon when there is room. Text with no border, no fill and no icon is a caption, however well its click test passes.
+Do this for every named item of his request, not only for the one the last correction was about. A miss goes first
+into the next turn file; when the repair is two files, the master makes it at once and puts the rule into the charter.
+
+**An asked-for look is judged on the view the page opens with, and at every preset (2026-11-30).** When the phase
+under review changes how a page looks (a background, a colour scheme, a layout), open one picture per view the page
+offers, the opening view first. For each, say what a stranger sees first: which stripes, blocks and lines, and in
+which direction. Then list what sits on any new layer (rails, bars, neutral fills) and look at each against the
+layer's darkest tone. A picture that shows the asked-for thing somewhere is not the test; the strongest shape in the
+opening view is. Before go-live, try the change on the live page in a test browser (for OrbisMove:
+`fleet/preview.sh` in the build folder). The steps are in recipe `visual-feedback-loop`, Step 5.
+
+**Like items are compared with each other (2026-11-30).** When a picture shows several items of one kind (six
+battery modules, four robot cards, the rows of a table), read them side by side and list, for each item, the lines
+and parts it carries. An item that lacks what its neighbours show (a bar, a number, a unit), or prints a dash where
+they print a value, is a defect on the page, whatever the reason in the data. The reader cannot see the reason and
+reads the item as broken. The master knowing the reason is the trap: an oddity it can explain is the one it passes.
+The test for any oddity in a picture is whether a reader who knows nothing of the data would see a fault. The repair
+is never a guess: show in the same place what IS known (a floor with its sign, a band, a value computed from the
+others and marked as computed), and say why it differs in the item's own text and in its mouseover. Then read the rule
+that made the hole: a rule that forbids filling a value with a guess must also say what stands in its place.
+The repair LOOKS like its neighbours: the same shape, the same fill, the same lines. What differs is said by a sign
+in the item's own text (`≥`, a range) and in its mouseover, not by a drawing style of its own: stripes, a hatch or a
+legend line under the picture are the master's improvement on a request that said the item must look like the rest.
+And the picture is one surface of several: open the mouseover or detail card of the odd item beside a neighbour's and
+count the rows, and do the same in every list that names the items. (The first order for the missing bar asked for a
+striped one, and no review had opened that module's mouseover, which had four rows where its neighbours had twelve.
+The principal reported both before the first repair was live.)
+
+**A fault state is rendered and read before it ships (2026-12-01).** A page that shows the state of a machine also
+shows its faults, and a healthy lab never draws them. For a phase that shows state, list every fault text the code can
+print: grep the page's text tables and the server's notes for give-up words (`not found`, `unknown`, `not
+understood`, `no encontrado`, `desconocido`, a code with no words). For each one, open a picture of the page in that
+state, made from a fixture when the lab has no such fault today, and read it as the person standing at the machine:
+does it say what is wrong and what to do next? A give-up text on a fault path is a defect, not a fallback. Its usual
+cause is a finding that says "not found" after one place was searched. Read that finding's own "Next:" line and
+search those places first (every database of the system, not one pod's files); what is still unknown after that goes
+to the principal as a question before go-live, never onto the page as a text. (A robot card went live with an alarm
+code and the words "text not found". The finding behind it had searched one pod's files and named two more places to
+look, and nobody looked. Every review had opened pictures of healthy robots. The texts, 485 alarms with a cause and a
+solution, were in another database of the same system.)
 
 ### 4. Final testing on what the merge will produce
 
@@ -429,6 +594,22 @@ retire it when the fix is live.
 - **Say what comes first.** The turn file names what moves to the next turn if time runs short, so a clean stop
   at the 2 h 30 min point keeps the work that matters.
 
+**A contract-first fleet for work that splits by file (2026-11-27).** When a build has many pieces that each own their
+own files (tabs, sections, server modules), do not queue them as phases for one worker. (1) The master writes a
+`contract.md`: the seams every piece plugs into, the files each piece owns, the frozen files nobody edits, and the data
+shapes two pieces share. (2) One builder goes first and builds only the seams, with stubs for every section. (3) Every
+other piece gets a brief (what to read, its files, what to build, done-when, a report path) and runs as a plain
+`claude -p` process in its own worktree of a bare repo under `/tmp`, started by one driver script inside a `longjob`,
+outside the gateway. Pieces that must agree build against the contract's shapes with their own fixtures. (4) The worker
+integrates: merges each branch, replaces stand-ins by the real neighbour, rules on the builders' "Contract requests".
+Before integration the master greps every branch for AI signatures, secret-shaped strings and edits to frozen files.
+Measured on a four-tab product build on a Pi with 3 builders at once: the seams unit 35 min, eleven pieces of 8 to
+33 min each, twelve of twelve finished with clean trees in 120 min, no piece touched a frozen file; the same work had
+been planned as about 37 h of serial phases. The driver waits while `MemAvailable` is under 1.5 GB. Each builder needs a
+signed-in Claude CLI on its machine: check that with a one-line `claude -p` before choosing the machine (two idle
+machines with 16 and 30 cores could not be used that day for lack of a sign-in). The longjob's progress line must move
+during a unit (a commit count, not only "start" and "end" lines), or the stall alarm fires on a healthy builder.
+
 **Spread the suites over every machine at hand.** One laptop running every suite is the bottleneck the
 2026-10-01 numbers show. A runner image with the laptop's toolchain, a bare mirror on each test machine and one
 container and worktree slot per suite run turns any Docker host into extra cores: the product build does this with
@@ -468,6 +649,10 @@ laptop's. Then:
 - Every clock time the master writes (a review-log line, a §4b block header, a turn file's heading) comes from
   `date` inside the same command that writes it, never typed. Typed times drift ahead of the real clock, and once a
   sent turn file names a block by its time, that time cannot be corrected without breaking the worker's lookup.
+- A reason written into an order is a claim about the code. A charter line or a turn file that says why ("because
+  X cannot be reached on a tablet") names the file and the function the reason rests on, read in this turn. When
+  the master has not read it, the order goes without a reason. The worker builds on the reason as much as on the
+  order: a wrong one sends it to repair what works.
 - One send per worker turn; a turn may carry units of several phases. The worker never starts work the turn did
   not send.
 - The worker commits per unit by pathspec, never `git add -A`, with no AI signature of any kind.
@@ -495,6 +680,11 @@ laptop's. Then:
 - Code merged into the integration branch must be inert while its feature is off: prove it with a comparison
   against the integration branch in that state.
 
+- An edit that lowers what a test demands (a smaller count, a removed assertion, a wider tolerance) is held for the
+  principal by the guard rule `weakens-own-check`, in every project except the agent's own code. Read a count from the
+  fixture before you write it, so that the first version is the right one. Never put such an edit in the same command
+  as a commit: the hold stops the whole command, and a held command is not redone in parts.
+
 ## Safety Notes
 
 - The live system does not change during the loop: no gateway restart, no config edit, no plugin enabled, no
@@ -509,6 +699,50 @@ laptop's. Then:
   laptop under the real stack's free-space floor).
 
 ## Failures Overcome
+
+- **2026-12-01, OrbisMove robot card: a fault text nobody had ever seen on a screen.** The card built on 28 Nov showed a robot's alarm as a code with the words "text not found". The worker's finding had looked for the alarm texts in one pod's files, written "not in the rcms pod. Next: the AMS pod or the web bundle", and the build turned the gap into a text of the page. The reviews opened pictures of healthy robots only. On 1 Dec a forklift raised alarm 16-2 and the principal reported that the page could not say what was wrong or how to solve it. The texts were in the shared database of the same system (485 alarms, most with a cause and a solution), and the robot stood 133 mm beside its line, a number the page already held. Step 3 now renders every fault state from a fixture and reads it as the person at the machine; a give-up text on a fault path is a defect, and a finding's "Next:" is followed or put to the principal before go-live.
+
+- **2026-11-30, Customer-plant map build, turns 10 and 11: the plant's road routers were drawn at estimated places while the principal's own drawing marked them.** Finding B6 listed "the place of each router on the floor" under what it did not know, after the fleet's own list and the supplier's sequence of July 2025. Charter D34 then let the panel draw its own estimate from where the robots had stood, and read a list of seven addresses: one of them does not exist, and a live one was missing. Four hours later the principal wrote that the routers stand along the robots' route and that he had drawn them on a map. The drawing (the SCADA layout, seven places marked by hand) was in the plant's documentation folder on the lab server, which the finding did not name among its sources. Turn 11 fitted it to the laser map, named each router from the signal along the route, and put the live address in the list. It is the third correction of one kind in three days, after the robot's picture and the cameras' names. Rule: Step 0, "A place or a device of his plant is 'not known' only after his documents were searched". Replayed on B6 and D34: neither names the documentation folder, and D34 orders the estimate with no search named, so both fail the new line.
+
+- **2026-11-30, Customer-plant map build, turn 10: a go-live watcher woke the master five minutes before the worker's status file existed, and the reply called built work "ordered".** The principal asked to see the motor drives view, so the master had that lane put live first and armed its own watcher on the live server. The wake came at 19:03; the worker wrote its status file at 19:09. The master reviewed the live page by its own clicks, found the fault list in English on one long line and "what to do" only inside a mouseover, sent four findings to the running worker at 19:10 and told the principal these were ordered. The worker had committed the fault panel in plain sight, the current fault first and the count line at 18:54, and the page's words for the fault list at 19:08, on its next branch. The master had printed that this branch "holds work develop lacks" and had not listed the work. Step 3's sub-step 0 now says: at a wake armed on the live state, list the worker's commits past the live commit and its newer status files before a finding is sent or "not done" is said. Run on that case, the command shows the four commits. The same order had given a reason nobody had read in the code ("a mouseover does not exist on a tablet"; the worker's code pins the card at a tap). A fact check caught it and the charter was corrected three minutes later. Constraints now say: a reason in an order names the file and function it rests on, or is left out.
+
+- **2026-11-30, Customer-plant battery turns, half an hour on: the repair of that module was ordered with a look of its own, and its mouseover had never been opened.** The order for the missing bar asked for a striped bar and a line under the drawing, to mark that the value is a floor. Before it was live the principal reported the module again: it still did not look like the rest, and its mouseover lacked information. It had four rows where the five others had twelve, because the charter's rule about the lead module covered the tile only; and the pack's own facts (firmware, serial number, accumulated capacity), which are that module's facts, stood nowhere on it. The master changed the running turn by SendMessage: a solid bar, the temperature band, every mouseover row as a value, a bound or a value by elimination. Finding the worker's local session name took three calls, as it had three hours earlier. **Fix:** the like-items check in Step 3 now covers every surface and says the repair looks like its neighbours; a paragraph beside "Scope that arrives while the worker is mid-phase" tells a correction to the unit in flight (now, by SendMessage) from new scope (the next turn), with the one call that names the session.
+
+- **2026-11-30, Customer-plant battery turns: one of six battery modules was drawn without its charge bar, and two reviews passed it.** The lead module of the pack announces no charge of its own. The charter's rule for it forbade filling its values with a guess and did not name the charge, so the answer carried none, and the drawing left out its bar and its percent; its current printed as a dash in most reads. In the review of the next turn the master read the enlarged live picture, saw the gap and passed it as known. Twenty minutes later the principal reported the module without its green line. The bus had held a floor for that charge all along (the pack announces the lowest remaining capacity of all modules), and enough to compute the current (18.07 A computed against 18.06 A announced on one robot). The correction as first written still left the module's temperature blank beside five that show one, against the same charter rule, which asks for the band. Step 3 now compares like items with each other: a missing part is a defect whatever the data says, and the repair shows what is known in its place.
+
+- **2026-11-30, Customer-plant battery turn: the worker count was written by hand, refused once, and would have called a helper lane a twin.** Step 2 described the count in words. The master wrote it with `pgrep -f claude`; the guard refused it, because that pattern matches the calling shell (the Constraints already forbid `pgrep -f`, and the step gave no command to use instead). The send cost five calls: a count, the reset, the send, a refused count, a count. Twenty minutes later two processes carried the worker's key: the worker, and a `claude -p` helper lane it had started, which inherits the key. A count of two reads as a twin. **Fix:** `worker-procs.sh` in the conversation-loop scripts does the count in one call and tells a worker (fed by the gateway) from anything else by its stdin; Step 2 names it for the count before the send and the count after it.
+
+- **2026-11-30, Customer-plant map build: a day-tone background went live on one flattering picture.** The master built the request itself (a tone per day behind the Diagnóstico timeline, weekdays alternating, the weekend darker) and accepted it on the 7-day picture. The page opens at 24 hours. That night the window was all weekend, and each row's light rail crossed the dark tone, so the opening view showed horizontal stripes (the background changed 56 times more from row to row than from column to column). At 30 days the weekday tones flipped from week to week, because the master took the tone from the date's parity where the request named the weekdays. The principal reported it thirteen minutes after go-live. Step 3 now judges an asked-for look on the opening view and at every preset, and `fleet/preview.sh` tries a change on the live page before it ships.
+
+- **2026-11-30, Customer-plant map build: one lowered test count held the whole correction.** The master wrote a new assertion (more than three state bars) and, one command later, lowered it to "at least one" together with a README edit and the commit. The guard rule `weakens-own-check` held that command for the principal, who did not answer within the guard's wait. Nothing ran, and the corrected page stayed off the panel until his Allow. The count could have been read from the fixture before it was written. Constraints now say so, and that such an edit never shares a command with a commit.
+
+- **2026-11-30, Customer-plant map build: charter lines were stamped by `printf` with a typed time (22:40 written at 22:38, 00:25 written at 00:11).** The fifth sighting in this recipe's builds. `review-log.sh` had existed since the fourth, and the session did not use it: it had started without this recipe open and followed the wake checklist in the build's memory note, which named no tool for the log line. A cure that only this recipe names does not reach a session that never opens it. The check is now a session guard for every session (`jarvis-icu/scripts/session-guard/guard-future-stamp.py`): a write command whose line starts with a date and a time ahead of the clock is refused.
+
+- **2026-11-29, Customer-plant map build: a turn that could not be sent waited twelve hours on a question.** Turn 04 was written at 02:55 and held: the seat's week read 96 % and the other login was signed out. The 03:05 reply asked the principal which model should build it, and the master ended its turn with nothing watching the seat. He did not answer. The seat had room again during the morning and nothing looked. At 15:00 he asked for the same button a second time, and the turn went out six minutes later. Step 2 now makes a held send wait on its blocker: the master picks the default, arms a watcher on the blocker that wakes its chat, and says in the reply's first line that the turn is not running.
+
+- **2026-11-29, Customer-plant map build: the robot pictures were invented while the principal's own drawing existed.** The charter of turn 01 named the predecessor's small icon as a start, then ordered the fleet's own vehicle drawn in the visual class of the vendor's sprites, "with the real proportions of the drawings", and judged beside those sprites. The drawing itself was not named, so nothing measured the result against it: the card's drawing came out 2.18 times longer than wide for a machine that is 1.83. The principal's CAD drawing and the six sizes rendered from it were in the predecessor's repository; he asked for his own picture back. Step 0 now makes a machine picture his own picture made sharper, names its file, and has the done-when measure the result against that file.
+
+- **2026-11-29, Customer-plant map build: the acceptance line in the review log was stamped 01:15 by a command that ran at 01:06.** The fourth typed time after 2026-10-02, 2026-10-03 and 2026-11-28, and the rule to take the time from `date` stood in Step 3 each time. A rule that asks for care at the moment of writing had failed four times, so the time is no longer an argument: `review-log.sh` (conversation-loop skill) stamps the line itself and refuses a text that begins with a date or a time.
+
+- **2026-11-29, Customer-plant map build: a button the principal asked for by name went live as grey text.** The turn that
+  added "turn the map 90°" drew it as borderless grey text at the end of a card's title row. The bench clicked it in
+  four orientations and passed. The master's review opened the full-window picture to check that an old card was gone,
+  saw the words, and accepted the turn; the review of that review read the same picture for the same single item. Two
+  hours later the principal reported that he still could not see the button. The fix was two files (a border, a fill,
+  an icon), live 16 minutes after the report. Step 3 now finds each asked-for thing cold, and a control must look like
+  one.
+- **2026-11-28, Customer-plant map build: the old panels stayed on the page beside their new homes, through two accepted turns.** The charter's first decisions put the playas on the map, the robot details in a card and the tasks in the right column, and none of them said what happened to the old card under the map. The worker built the new homes and kept the old card, and its suite asserted that the old card was there. The master's reviews could not see it: a picture stops at the window's edge and the panel's columns scroll inside the page, so the card under the map was in no picture (the picture taken of that very page shows none of it), and the live page was switched off when the turn 02 pictures were taken, so they show a "connection off" card. The principal switched the page on and found both. Step 0 now makes a decision that moves content name what leaves, with a count in the done-when, and Step 3 looks below the window's edge on real data. The build's picture script got an option that lists what each scrolling area hides and photographs their ends; on the live page after the fix it lists the two side columns and nothing for the map's column.
+
+- **2026-11-28, same build: the chain was gone again, the worker tab was emptied for a send that never happened, and a later reply repeated the loss after the chain had come back.** Second sighting after 2026-11-27. The master reset the worker session first (Step 2's prose stood before the chain check in its block), then the check refused the send. The turn ran as one Opus long job outside the gateway and went live in 110 minutes. At the next wake the reply said the chain was still missing without asking again; the state file held it again by then. Step 2 now checks the chain before the reset, describes the long-job turn, and asks the chain again at every wake. The cause of the loss is not known: the chain list is one value that every open page overwrites whole, and nothing recorded which page wrote the shorter list. The production UI server now logs every write that removes a chain (bug-log `loop-chain-dropped-by-stale-page`).
+
+- **2026-11-28, Customer-plant map build: a turn file's times were typed 13 minutes ahead of the clock, and the guard this recipe named did not exist.** The master wrote "sent about 21:02, report by 23:20, hard stop 23:45" into turn 01, the charter's review log and its reply; the send receipt reads 20:49:20, so the hard stop stood 2 h 56 after the send, past the 2 h 50 this recipe said "the send script" refuses. No such script existed (`grep -i "hard stop"` over the conversation-loop scripts: nothing), and the Constraint "every clock time comes from `date`" sits 300 lines below the send block, in a part a master that reads Steps 0 to 2 does not reach. Second recurrence after 2026-10-02. Now the send block itself takes the clock: the turn file carries `{{SENT}}`, `{{REPORT_BY}}`, `{{HARD_STOP}}`, the block fills them from `date` and stops when the file's hard stop is not that time.
+
+- **2026-11-27, secret-keeper build: the chain was lost between two turns.** The worker tab was renamed and the master–slave chain disappeared. The watcher armed for turn 03 never woke the master, so a finished turn sat unseen for 68 minutes until the principal nudged, and the turn 04 send was then refused. The send block now checks `loop-partner.mjs` before arming: no master role, no watcher and no send, and the principal is asked to re-chain.
+
+- **2026-11-27, four-tab product build: the worker sat idle for two hours after its first turn.** It finished at about
+  12:05; the watcher's wake landed while the master was answering the principal's next prompts and never produced a
+  turn. The master noticed at 13:56, when an unrelated long job woke it. Three master turns in between had ended without
+  looking at the watcher or the status folder. Step 2 now ends every non-wake master turn with that check.
 
 - **2026-10-12, product build.** At the wake after turn 54 the week stood at 73 %, the stop level the master had written into
   turns 53 and 54, and the master sent no turn 55 and reported the build "paused until Monday" without asking. The principal rejected the weekly

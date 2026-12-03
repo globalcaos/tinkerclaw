@@ -129,6 +129,7 @@ class DeviceHandlerTest {
         "camera",
         "microphone",
         "location",
+        "locationBackground",
         "sms",
         "notificationListener",
         "notifications",

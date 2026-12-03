@@ -5,12 +5,14 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   accountLabel,
   accountOfToken,
-  buildReserve,
+  buildReserves,
+  knownLimits,
   liveAccountAt,
   readReports,
   readVault,
   rememberReport,
   stamp,
+  weekOwner,
 } from "./claude-accounts.js";
 
 /**
@@ -67,7 +69,9 @@ describe("stamp", () => {
   });
 });
 
-describe("buildReserve", () => {
+const buildReserve = (input: Parameters<typeof buildReserves>[0]) => buildReserves(input)[0];
+
+describe("buildReserves", () => {
   const base = {
     live: WORK,
     accounts: [GMAIL, WORK],
@@ -200,6 +204,59 @@ describe("buildReserve", () => {
   });
 });
 
+/**
+ * FORK 2026-11-27. The keeper moved the Pi from acme (97 %, week ends Saturday 07:00) to gmail
+ * (fresh week, ends Thursday 17:00) at 23:49. The gateway still held acme's token, so the next
+ * usage report was acme's; it came back unnamed and both halves of every Claude bar read 97 %.
+ */
+describe("weekOwner", () => {
+  const SAT_07 = at(28, 7, 0);
+  const THU_3_17 = new Date(2026, 11, 3, 17, 0).getTime();
+  const readings = {
+    [WORK]: { utilization: 0.97, resetsAt: SAT_07 / 1000, at: at(26, 23, 49) / 1000 },
+    [GMAIL]: { utilization: 0.02, resetsAt: THU_3_17 / 1000, at: at(26, 23, 49) / 1000 },
+  };
+  // Anthropic states the reset a fraction of a second before the hour the keeper reads.
+  const reportOf = (reset: number) => ({
+    seven_day: { utilization: 97, resets_at: new Date(reset - 475).toISOString() },
+  });
+
+  it("the night it was built for: a report whose week ends with acme's week is acme's", () => {
+    expect(weekOwner(reportOf(SAT_07), readings)).toBe(WORK);
+    expect(weekOwner(reportOf(THU_3_17), readings)).toBe(GMAIL);
+  });
+
+  it("CONTROL: no week reset, no matching reading, or no keeper names nobody", () => {
+    expect(weekOwner(null, readings)).toBeUndefined();
+    expect(weekOwner({ seven_day: { resets_at: null } }, readings)).toBeUndefined();
+    expect(weekOwner(reportOf(at(30, 12, 0)), readings)).toBeUndefined();
+    expect(weekOwner(reportOf(SAT_07), {})).toBeUndefined();
+  });
+
+  it("two accounts whose weeks end together cannot be told apart", () => {
+    const same = { ...readings, [GMAIL]: { ...readings[GMAIL], resetsAt: SAT_07 / 1000 } };
+    expect(weekOwner(reportOf(SAT_07), same)).toBeUndefined();
+  });
+});
+
+describe("knownLimits", () => {
+  const input = { readings: {}, reports: {}, cooling: {}, switchLog: SWITCH_LOG, now: NOW };
+
+  it("the live account right after a switch: the keeper's reading of its week", () => {
+    const k = knownLimits(GMAIL, {
+      ...input,
+      readings: { [GMAIL]: { utilization: 0.02, resetsAt: THU_17 / 1000, at: NOW / 1000 } },
+    });
+    expect(k?.limits).toEqual({
+      seven_day: { utilization: 2, resets_at: new Date(THU_17).toISOString() },
+    });
+  });
+
+  it("CONTROL: nothing known of the account is undefined, not a fabricated 0 %", () => {
+    expect(knownLimits(GMAIL, input)).toBeUndefined();
+  });
+});
+
 describe("files", () => {
   it("rememberReport keeps the newest report per account", () => {
     const file = join(tempDir(), "deep", "claude-accounts.json");
@@ -248,5 +305,32 @@ describe("files", () => {
       readings: { [GMAIL]: { utilization: 0.5 } },
       switchLog: SWITCH_LOG,
     });
+  });
+});
+
+describe("three subscriptions, two on one mail domain (2026-12-02)", () => {
+  const SECOND = "second@gmail.com";
+  const accounts = [GMAIL, SECOND, WORK];
+  const week = (utilization: number, ms: number) => ({
+    utilization,
+    resetsAt: ms / 1000,
+    at: NOW / 1000,
+  });
+
+  it("lists every reserve, soonest reset first, each with its own label", () => {
+    const r = buildReserves({
+      live: SECOND,
+      accounts,
+      readings: { [WORK]: week(0.99, at(21, 7, 0)), [GMAIL]: week(0.97, THU_17) },
+      reports: {},
+      cooling: {},
+      switchLog: "",
+      now: NOW,
+    });
+    expect(r.map((x) => [x.label, x.limits.seven_day?.utilization])).toEqual([
+      ["owner", 97],
+      ["acme", 99],
+    ]);
+    expect(accountLabel(SECOND, accounts)).toBe("second");
   });
 });

@@ -178,6 +178,14 @@ export function ensureSkillsWatcher(params: { workspaceDir: string; config?: Ope
   watchers.set(workspaceDir, state);
 }
 
+/**
+ * FORK 2026-11-29 (perf/preflight): whether a watcher bumps getSkillsSnapshotVersion for this
+ * workspace's skill roots, i.e. whether a memo keyed on that version is told about changes.
+ */
+export function isSkillsWatcherActive(workspaceDir: string): boolean {
+  return watchers.has(workspaceDir.trim());
+}
+
 export async function resetSkillsRefreshForTest(): Promise<void> {
   resetSkillsRefreshStateForTest();
 

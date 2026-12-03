@@ -643,7 +643,7 @@ def test_ask_log_is_written_when_the_wake_crashes(env, monkeypatch, tmp_path, ca
 def test_wake_exchange_does_not_move_the_work_date(env, capsys, monkeypatch, tmp_path):
     p = main_session(env, last_days_ago=3)
     with open(p, "a") as fh:
-        fh.write(json.dumps(rec_user("⟦ASK-SESSION⟧ Another agent asks. the architect wrote " + stamp() +
+        fh.write(json.dumps(rec_user("⟦ASK-SESSION⟧ Another agent asks. The owner wrote " + stamp() +
                                      " keep the SQLite\n\nQuestion: why?", iso(0, 90))) + "\n")
         fh.write(json.dumps(rec_assistant(iso(0, 89), "Because FTS5.")) + "\n")
     os.utime(p, (OLD, OLD))
@@ -890,3 +890,64 @@ def test_catalog_writes_the_stamp_the_gateway_reads(env, capsys):
     stamp_file = env.state / "ask-session" / "catalog.stamp"
     rec = json.loads(stamp_file.read_text())
     assert rec["seen"] == 1 and rec["changed"] == 1 and rec["ts"]
+
+
+# ------------------------------------------------------------ plain Claude Code, without the Tinker stamp
+
+def test_a_typed_terminal_session_is_main(env, capsys):
+    ts = iso(3)
+    cli = {"entrypoint": "cli"}
+    human = {"promptSource": "typed", "origin": {"kind": "human"}, **cli}
+    write_session(env.projects, "t-main", [
+        rec_user("<command-name>/effort</command-name>", ts, **cli),
+        rec_user("why does the parser drop the last row\n\n<system-reminder>injected</system-reminder>", ts, **human),
+        rec_user("Base directory for this skill: /x", ts, isMeta=True, **cli),
+        rec_user("<task-notification> done", ts, promptSource="system", origin={"kind": "task-notification"}, **cli),
+        rec_user("and add a test", ts, promptSource="queued", **cli),
+        rec_assistant(ts, "Fixed: the loop stopped one short."),
+    ], mtime=OLD)
+    # An older version wrote no promptSource: the interactive entrypoint is enough.
+    write_session(env.projects, "t-old", [rec_user("rename the parser module", ts, entrypoint="claude-vscode")], mtime=OLD)
+    # `claude -p` is headless, whatever it says.
+    write_session(env.projects, "t-head", [rec_user("classify the parser text", ts, entrypoint="sdk-cli", promptSource="sdk")], mtime=OLD)
+    # Only a command and its output: nobody typed a prompt.
+    write_session(env.projects, "t-cmd", [rec_user("<command-name>/exit</command-name>", ts, **cli)], mtime=OLD)
+    catalog(env)
+    assert {s: card(env, s)["kind"] for s in ("t-main", "t-old", "t-head", "t-cmd")} == {
+        "t-main": "main", "t-old": "main", "t-head": "other", "t-cmd": "other"}
+    c = card(env, "t-main")
+    assert c["title"] == "why does the parser drop the last row"
+    assert c["prompts"] == "why does the parser drop the last row\n---\nand add a test"
+    capsys.readouterr()
+    assert sorted(r["id"] for r in env.mod.find(env.mod.connect(), "parser")) == ["t-main", "t-old"]
+
+
+def test_an_open_terminal_is_found_in_the_claude_registry(env):
+    registry = env.home / ".claude" / "sessions"
+    registry.mkdir(parents=True)
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        with open(f"/proc/{proc.pid}/stat") as fh:
+            start = fh.read().rsplit(")", 1)[1].split()[19]
+        entry = registry / f"{proc.pid}.json"
+        entry.write_text(json.dumps({"pid": proc.pid, "sessionId": "s-open", "procStart": start}))
+        (registry / "broken.json").write_text("{")
+        assert env.mod.live_holders("s-open", registry=str(registry)) == [proc.pid]
+        assert env.mod.live_holders("s-else", registry=str(registry)) == []
+        # The pid now belongs to another process: a stale entry holds nothing.
+        entry.write_text(json.dumps({"pid": proc.pid, "sessionId": "s-open", "procStart": "1"}))
+        assert env.mod.live_holders("s-open", registry=str(registry)) == []
+    finally:
+        proc.kill()
+        proc.wait()
+    entry.write_text(json.dumps({"pid": proc.pid, "sessionId": "s-open"}))
+    assert env.mod.live_holders("s-open", registry=str(registry)) == []
+
+
+def test_only_the_owner_may_open_the_state_folder(env):
+    folder = env.state / "ask-session"
+    folder.mkdir(mode=0o755)
+    folder.chmod(0o755)
+    main_session(env)
+    catalog(env)
+    assert folder.stat().st_mode & 0o777 == 0o700

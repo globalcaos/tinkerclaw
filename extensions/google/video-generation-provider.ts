@@ -15,6 +15,26 @@ import type {
   VideoGenerationRequest,
 } from "openclaw/plugin-sdk/video-generation";
 import { parseGeminiAuth, resolveGoogleGenerativeAiApiOrigin } from "./api.js";
+import { isKeeperGeminiBaseUrl, keeperGeminiOrigin, keeperGeminiRoot } from "./keeper-base.js";
+
+const GOOGLE_API_ORIGIN = "https://generativelanguage.googleapis.com";
+
+// Secret Keeper (turn 11): with the keeper's base URL, the provider's own headers (the keeper's client token) go on
+// every video call, and loopback is allowed for 127.0.0.1 only. Without it, nothing changes.
+function resolveConfiguredGoogleHeaders(req: VideoGenerationRequest): Record<string, string> {
+  const raw = req.cfg?.models?.providers?.google?.headers as Record<string, unknown> | undefined;
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw ?? {})) {
+    if (typeof v === "string") {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function keeperPolicy(configuredBaseUrl?: string) {
+  return isKeeperGeminiBaseUrl(configuredBaseUrl) ? { allowedHostnames: ["127.0.0.1"] } : undefined;
+}
 import {
   createGoogleVideoGenerationProviderMetadata,
   DEFAULT_GOOGLE_VIDEO_MODEL,
@@ -171,9 +191,8 @@ async function downloadGeneratedVideo(params: {
   }
 }
 
-function resolveGoogleGeneratedVideoDownloadUrl(params: {
+export function resolveGoogleGeneratedVideoDownloadUrl(params: {
   uri: string | undefined;
-  apiKey: string;
   configuredBaseUrl?: string;
 }): string | undefined {
   const trimmed = normalizeOptionalString(params.uri);
@@ -186,10 +205,26 @@ function resolveGoogleGeneratedVideoDownloadUrl(params: {
   } catch {
     return undefined;
   }
+  // The key never goes into the URL (turn 11): it travels in x-goog-api-key, which the keeper overwrites.
+  url.searchParams.delete("key");
+  const keeperRoot = keeperGeminiRoot(params.configuredBaseUrl);
+  if (keeperRoot) {
+    if (url.origin === GOOGLE_API_ORIGIN) {
+      // The vendor answers with its own address; the download goes through the keeper instead.
+      return `${keeperRoot}${url.pathname}${url.search}`;
+    }
+    if (
+      url.origin === keeperGeminiOrigin(params.configuredBaseUrl) &&
+      url.pathname.startsWith("/gemini/")
+    ) {
+      return url.toString();
+    }
+    return undefined;
+  }
   if (url.protocol !== "https:") {
     return undefined;
   }
-  const allowedOrigins = new Set(["https://generativelanguage.googleapis.com"]);
+  const allowedOrigins = new Set([GOOGLE_API_ORIGIN]);
   if (params.configuredBaseUrl) {
     try {
       const configuredOrigin = new URL(params.configuredBaseUrl).origin;
@@ -203,29 +238,29 @@ function resolveGoogleGeneratedVideoDownloadUrl(params: {
   if (!allowedOrigins.has(url.origin)) {
     return undefined;
   }
-  if (!url.searchParams.has("key")) {
-    url.searchParams.set("key", params.apiKey);
-  }
   return url.toString();
 }
 
 async function downloadGeneratedVideoFromUri(params: {
   uri: string | undefined;
   apiKey: string;
+  headers?: Record<string, string>;
   configuredBaseUrl?: string;
   mimeType?: string;
   index: number;
 }): Promise<GeneratedVideoAsset | undefined> {
   const downloadUrl = resolveGoogleGeneratedVideoDownloadUrl({
     uri: params.uri,
-    apiKey: params.apiKey,
     configuredBaseUrl: params.configuredBaseUrl,
   });
   if (!downloadUrl) {
     return undefined;
   }
+  const policy = keeperPolicy(params.configuredBaseUrl);
   const { response, release } = await fetchWithSsrFGuard({
     url: downloadUrl,
+    init: { headers: { ...parseGeminiAuth(params.apiKey).headers, ...params.headers } },
+    ...(policy ? { policy } : {}),
   });
   try {
     if (!response.ok) {
@@ -277,6 +312,7 @@ async function requestGoogleVideoJson(params: {
   url: string;
   method: "GET" | "POST";
   headers: Record<string, string>;
+  policy?: { allowedHostnames: string[] };
   deadline: ReturnType<typeof createProviderOperationDeadline>;
   body?: unknown;
 }): Promise<unknown> {
@@ -297,6 +333,7 @@ async function requestGoogleVideoJson(params: {
         ...(params.body === undefined ? {} : { body: JSON.stringify(params.body) }),
       },
       signal: controller.signal,
+      ...(params.policy ? { policy: params.policy } : {}),
     });
     try {
       const text = await response.text();
@@ -316,6 +353,7 @@ async function requestGoogleVideoJson(params: {
 async function generateGoogleVideoViaRest(params: {
   baseUrl: string;
   headers: Record<string, string>;
+  policy?: { allowedHostnames: string[] };
   deadline: ReturnType<typeof createProviderOperationDeadline>;
   model: string;
   prompt: string;
@@ -328,6 +366,7 @@ async function generateGoogleVideoViaRest(params: {
     url: `${params.baseUrl}/${resolveGoogleVideoRestModelPath(params.model)}:predictLongRunning`,
     method: "POST",
     headers: params.headers,
+    policy: params.policy,
     deadline: params.deadline,
     body: {
       instances: [{ prompt: params.prompt }],
@@ -358,6 +397,7 @@ async function generateGoogleVideoViaRest(params: {
       url: `${params.baseUrl}/${operationName}`,
       method: "GET",
       headers: params.headers,
+      policy: params.policy,
       deadline: params.deadline,
     });
   }
@@ -396,7 +436,9 @@ export function buildGoogleVideoGenerationProvider(): VideoGenerationProvider {
 
       const configuredBaseUrl = resolveConfiguredGoogleVideoBaseUrl(req);
       const restBaseUrl = resolveGoogleVideoRestBaseUrl(configuredBaseUrl);
-      const authHeaders = parseGeminiAuth(apiKey).headers;
+      const providerHeaders = resolveConfiguredGoogleHeaders(req);
+      const authHeaders = { ...parseGeminiAuth(apiKey).headers, ...providerHeaders };
+      const policy = keeperPolicy(configuredBaseUrl);
       const durationSeconds = resolveDurationSeconds(req.durationSeconds);
       const model = normalizeOptionalString(req.model) || DEFAULT_GOOGLE_VIDEO_MODEL;
       const aspectRatio = resolveAspectRatio({ aspectRatio: req.aspectRatio, size: req.size });
@@ -411,6 +453,7 @@ export function buildGoogleVideoGenerationProvider(): VideoGenerationProvider {
         apiKey,
         httpOptions: {
           ...(configuredBaseUrl ? { baseUrl: configuredBaseUrl } : {}),
+          ...(Object.keys(providerHeaders).length ? { headers: providerHeaders } : {}),
           timeout: resolveProviderOperationTimeoutMs({
             deadline,
             defaultTimeoutMs: DEFAULT_TIMEOUT_MS,
@@ -440,6 +483,7 @@ export function buildGoogleVideoGenerationProvider(): VideoGenerationProvider {
         operation = await generateGoogleVideoViaRest({
           baseUrl: restBaseUrl,
           headers: authHeaders,
+          policy,
           deadline,
           model,
           prompt: req.prompt,
@@ -474,6 +518,7 @@ export function buildGoogleVideoGenerationProvider(): VideoGenerationProvider {
         operation = await generateGoogleVideoViaRest({
           baseUrl: restBaseUrl,
           headers: authHeaders,
+          policy,
           deadline,
           model,
           prompt: req.prompt,
@@ -502,6 +547,7 @@ export function buildGoogleVideoGenerationProvider(): VideoGenerationProvider {
           const directDownload = await downloadGeneratedVideoFromUri({
             uri: inline?.uri,
             apiKey,
+            headers: providerHeaders,
             configuredBaseUrl,
             mimeType: inline?.mimeType,
             index,

@@ -1,0 +1,33 @@
+# Turn 16 (secret keeper): stt.py and transcribe.py prefer the speech program's own token, KEEPER_TOKEN_SPEECH,
+# and fall back to KEEPER_CLIENT_TOKEN. Apply in ~/.openclaw: git -C ~/.openclaw apply <this file> (runbook step 44.4).
+--- a/workspace/scripts/stt.py
++++ b/workspace/scripts/stt.py
+@@ -23,7 +23,7 @@
+ def deepinfra():
+     e = env(); code = 0
+     if e.get("KEEPER_PROXY") and e.get("KEEPER_CLIENT_TOKEN"):
+-        code, body = post(e["KEEPER_PROXY"].rstrip("/") + "/deepinfra/v1/openai/audio/transcriptions", "X-Keeper-Client: " + e["KEEPER_CLIENT_TOKEN"], 120)
++        code, body = post(e["KEEPER_PROXY"].rstrip("/") + "/deepinfra/v1/openai/audio/transcriptions", "X-Keeper-Client: " + (e.get("KEEPER_TOKEN_SPEECH") or e["KEEPER_CLIENT_TOKEN"]), 120)
+         if not 200 <= code < 300: print(f"[stt] keeper route answered {code}", file=sys.stderr)
+     if not 200 <= code < 300:
+         if not e.get("DEEPINFRA_API_KEY"): raise RuntimeError(f"no route: keeper answered {code} and DEEPINFRA_API_KEY is not in .env")
+--- a/workspace/scripts/transcribe.py
++++ b/workspace/scripts/transcribe.py
+@@ -14,7 +14,7 @@
+ for l in open(os.environ.get("OPENCLAW_ENV_FILE") or os.path.expanduser("~/.openclaw/.env")):
+     if "=" in l and not l.lstrip().startswith("#"):
+         k, v = l.split("=", 1); env[k.strip()] = v.strip().strip("\"'")
+-secrets = [v for v in (env.get("DEEPINFRA_API_KEY"), env.get("KEEPER_CLIENT_TOKEN")) if v]
++secrets = [v for v in (env.get("DEEPINFRA_API_KEY"), env.get("KEEPER_CLIENT_TOKEN"), env.get("KEEPER_TOKEN_SPEECH")) if v]
+ def post(url, header):
+     r = subprocess.run(["curl", "-s", "-m", "600", "-w", "\n%{http_code}", "-H", "@-", "-F", "model=" + model,
+         "-F", "response_format=json", "-F", "file=@" + args[0], url], input=header + "\n", capture_output=True, text=True)
+@@ -22,7 +22,7 @@
+     return int(code) if code.isdigit() else 0, body
+ code, out = 0, ""
+ if env.get("KEEPER_PROXY") and env.get("KEEPER_CLIENT_TOKEN"):
+-    code, out = post(env["KEEPER_PROXY"].rstrip("/") + "/deepinfra/v1/openai/audio/transcriptions", "X-Keeper-Client: " + env["KEEPER_CLIENT_TOKEN"])
++    code, out = post(env["KEEPER_PROXY"].rstrip("/") + "/deepinfra/v1/openai/audio/transcriptions", "X-Keeper-Client: " + (env.get("KEEPER_TOKEN_SPEECH") or env["KEEPER_CLIENT_TOKEN"]))
+     if not 200 <= code < 300: print(f"keeper route answered {code}", file=sys.stderr)
+ if not 200 <= code < 300 and env.get("DEEPINFRA_API_KEY"):
+     code, out = post("https://api.deepinfra.com/v1/openai/audio/transcriptions", "Authorization: Bearer " + env["DEEPINFRA_API_KEY"])

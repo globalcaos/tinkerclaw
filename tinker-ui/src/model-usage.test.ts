@@ -606,7 +606,7 @@ describe("getModelUsage", () => {
   });
 });
 
-// FORK 2026-11-14 (the architect): the second Claude subscription rides in the lower half of each bar,
+// FORK 2026-11-14 (the architect): the second Claude subscription has its own line (2026-12-02),
 // and the hover names both. Shaped on the night it was asked for: the Pi on orbisvision (week
 // 50 %, Fable's own cap 67 %), gmail in reserve (week 66 %, Fable spent until Thursday).
 describe("getModelUsage with a reserve Claude account", () => {
@@ -671,7 +671,7 @@ describe("getModelUsage with a reserve Claude account", () => {
     expect(row?.tooltip).toMatch(/\ngmail · reserve\n7d: 66% \(read 23:34\)\n/);
   });
 
-  it("a reserve 5-hour window fills the top bar's lower half", () => {
+  it("a reserve 5-hour window fills the top half of its own line", () => {
     const budget = {
       ...twoAccounts,
       claudeReserve: {
@@ -684,6 +684,29 @@ describe("getModelUsage with a reserve Claude account", () => {
     };
     const row = usage("claude-code/claude-opus-5-5", budget);
     expect(row?.reserve).toMatchObject({ topPct: 40, bottomPct: 66 });
+  });
+
+  it("gives every reserve its own line and hover block (2026-12-02)", () => {
+    const first = twoAccounts.claudeReserve;
+    const row = usage("claude-code/claude-opus-5-5", {
+      ...twoAccounts,
+      claudeReserves: [
+        first,
+        {
+          label: "third",
+          limits: { seven_day: { utilization: 99, resets_at: "2026-08-01T06:00:00.000Z" } },
+        },
+      ],
+    });
+    expect(row?.tooltip).toMatch(
+      /\ngmail · reserve\n7d: 66%[^]*\nthird · reserve\n7d: 99%\nreset: /,
+    );
+    expect(row?.reserve).toMatchObject({ topPct: 66, bottomPct: 66 });
+    expect(row?.reserve?.resetIsos).toEqual([RESERVE_RESET, "2026-08-01T06:00:00.000Z"]);
+    expect(row?.reserve?.lines).toEqual([
+      { topPct: 66, bottomPct: 66 },
+      { topPct: 99, bottomPct: 99 },
+    ]);
   });
 
   it("without a known account name the top block still reads as the one in use", () => {

@@ -60,6 +60,18 @@ const CAPABILITY_CONTRACT_KEY: Record<CapabilityProviderRegistryKey, CapabilityC
   musicGenerationProviders: "musicGenerationProviders",
 };
 
+// FORK 2026-11-29: the three media-generation tools are built together (createOpenClawTools), and
+// each asked for a registry of the bundled plugins owning ITS key: three cold loads in the first
+// agent run after a gateway start (0.85 to 0.96 s each on the Pi) and three registries kept for the
+// life of the process. One plugin set for the three keys makes it one load and one registry. A key's
+// answer is unchanged: the set still holds every owner of that key, and a plugin registers
+// providers only for the contracts its manifest declares.
+const MEDIA_GENERATION_CONTRACT_KEYS: ReadonlySet<CapabilityContractKey> = new Set([
+  "imageGenerationProviders",
+  "videoGenerationProviders",
+  "musicGenerationProviders",
+]);
+
 const capabilityProviderPluginIdCache = new WeakMap<
   OpenClawConfig,
   WeakMap<NodeJS.ProcessEnv, Map<string, CapabilityProviderPluginIdCacheEntry>>
@@ -143,6 +155,11 @@ function resolveBundledCapabilityCompatPluginIds(params: {
   // FORK 2026-10-29: stamp the generation before reading the manifests the ids come from.
   const generation = capturePluginSnapshotGeneration(env);
   const contractKey = CAPABILITY_CONTRACT_KEY[params.key];
+  // FORK 2026-11-29: a media-generation key without a provider id loads the owners of all three.
+  const ownedKeys =
+    !params.providerId && MEDIA_GENERATION_CONTRACT_KEYS.has(contractKey)
+      ? [...MEDIA_GENERATION_CONTRACT_KEYS]
+      : [contractKey];
   const pluginIds = loadPluginManifestRegistryForPluginRegistry({
     config: params.cfg,
     env,
@@ -151,7 +168,7 @@ function resolveBundledCapabilityCompatPluginIds(params: {
     .plugins.filter(
       (plugin) =>
         plugin.origin === "bundled" &&
-        (plugin.contracts?.[contractKey]?.length ?? 0) > 0 &&
+        ownedKeys.some((key) => (plugin.contracts?.[key]?.length ?? 0) > 0) &&
         (!params.providerId || (plugin.contracts?.[contractKey] ?? []).includes(params.providerId)),
     )
     .map((plugin) => plugin.id)

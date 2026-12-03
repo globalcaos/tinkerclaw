@@ -100,6 +100,27 @@ out=$(run t --source urls --urls "$URLS" --write-state --target-key "__proto__")
 out=$(run t --source urls --urls "$URLS" --write-state); rc=$?
 [[ $rc -ne 0 ]] && ok "--write-state without --target-key is refused" || no "missing target-key" "rc=$rc"
 
+echo "== a state file that cannot be read is left alone, never replaced by a new one =="
+printf '{ "inbound_targets": { "old": { "ours": 9 } }, ' > "$H/broken.json"; cp "$H/broken.json" "$H/broken.before"
+out=$(run t --source urls --urls "$URLS" --write-state --target-key k4 --state "$H/broken.json"); rc=$?
+[[ $rc -ne 0 ]] && cmp -s "$H/broken.json" "$H/broken.before" && ok "a damaged state file stops the write and keeps its bytes" || no "damaged state file" "rc=$rc $(cat "$H/broken.json")"
+run t --source urls --urls "$URLS" --write-state --target-key k5 --state "$H/custom/state.json" >/dev/null
+[[ "$(jget 'inbound_targets.k2.ours' < "$H/custom/state.json")" == "3" && "$(jget 'inbound_targets.k5.ours' < "$H/custom/state.json")" == "3" ]] && ok "a second target is added beside the first" || no "merge into state" "$(cat "$H/custom/state.json")"
+
+echo "== the GitHub login is used only when --source github is named =="
+cat > "$STUB/gh" <<'EOF'
+#!/usr/bin/env bash
+echo "$*" >> "$GH_LOG"; echo '[{"referrer":"elsewhere.example","count":4,"uniques":2}]'
+EOF
+chmod +x "$STUB/gh"; export GH_LOG="$H/gh-calls.log"; : > "$GH_LOG"
+out=$(run me-user/repo); rc=$?
+[[ $rc -ne 0 && ! -s "$GH_LOG" ]] && ok "owner/repo without --source runs nothing and does not call gh" || no "no default source" "rc=$rc $(cat "$GH_LOG")"
+out=$(run 'me-user/repo?x=1' --source github; run '../user' --source github; run 'a/b/c' --source github)
+[[ ! -s "$GH_LOG" ]] && ok "a target that is not a plain owner/repo never reaches gh" || no "target shape" "$(cat "$GH_LOG")"
+out=$(run me-user/repo --source github); rc=$?
+[[ $rc -eq 0 && "$(cat "$GH_LOG")" == "api repos/me-user/repo/traffic/popular/referrers" ]] && ok "--source github makes exactly one gh call, the referrer list" || no "gh call" "rc=$rc $(cat "$GH_LOG")"
+echo "$out" | grep -q "GitHub login" && ok "and says that it uses the login gh already has" || no "login note" "$out"
+
 echo "== build-history: dry run by default, placeholder refusal, real write via --cli =="
 out=$(hist); rc=$?
 [[ $rc -eq 0 ]] && echo "$out" | grep -q "DRY RUN" && ok "bare run is a dry run" || no "bare dry run" "rc=$rc $out"

@@ -431,3 +431,115 @@ describe("long-job rows: the stack, by age (the architect 2026-10-25 00:48)", ()
     expect(html).not.toMatch(/thinking-layer[^>]*style=/);
   });
 });
+
+describe("child runs (a chat shows every subagent it set running, 2026-11-25)", () => {
+  const child = {
+    id: "sa-run-1",
+    kind: "child",
+    label: "builder",
+    session: "agent:main:tinker:t1",
+    model: "claude-opus-5-5",
+    startedAt: NOW - 16 * 60_000,
+  };
+
+  it("draws a running child as a live row: model icon, label, model name, clock from its start", () => {
+    const [row] = rows([{ ...child, status: "running" }]);
+    expect(row.dataset.jobKind).toBe("child");
+    expect(row.dataset.startedAt).toBe(String(child.startedAt));
+    expect(row.querySelector(".thinking-dots")).not.toBeNull();
+    expect(row.querySelector(".thinking-model")?.textContent).toContain("builder");
+    expect(row.querySelector(".thinking-model")?.textContent).toContain("Opus 5.5");
+    expect(row.querySelector(".model-provider-icon")?.getAttribute("data-icon")).toBe(
+      "anthropic:claude-opus-5-5",
+    );
+    expect(row.querySelector(".thinking-elapsed")?.textContent).toBe("16m");
+  });
+
+  it("is not clickable when the page gives only the long-job trail check (childTrailOpen absent)", () => {
+    const host = document.createElement("div");
+    host.innerHTML = renderLongjobRows([{ ...child, status: "running" }], NOW, {
+      ...deps,
+      trailOpen: () => false,
+    });
+    const row = host.querySelector<HTMLElement>(".thinking-run")!;
+    expect(row.classList.contains("job-run-openable")).toBe(false);
+    expect(row.querySelector(".job-run-chev")).toBeNull();
+  });
+
+  it("shows an ended child as a still done or failed row with its run length, no dots, no ticking clock", () => {
+    const [done, failed] = rows([
+      { ...child, status: "done", endedAt: NOW - 30_000 },
+      { ...child, id: "sa-run-2", status: "failed", endedAt: NOW - 10_000 },
+    ]);
+    expect(done.dataset.jobStatus).toBe("done");
+    expect(done.textContent).toContain("✅ builder · done");
+    expect(done.querySelector(".thinking-elapsed")?.textContent).toBe("15m");
+    expect(done.querySelector(".thinking-dots")).toBeNull();
+    expect(done.hasAttribute("data-started-at")).toBe(false);
+    expect(failed.dataset.jobStatus).toBe("failed");
+    expect(failed.textContent).toContain("❌ builder · failed");
+  });
+
+  it("still drops a finished job of any other kind", () => {
+    expect(rows([{ id: "dl", kind: "process", status: "done", startedAt: NOW - 1000 }])).toEqual(
+      [],
+    );
+  });
+
+  it("draws a child with no model as a gold process-style row", () => {
+    const [row] = rows([{ ...child, model: undefined, status: "running" }]);
+    expect(row.querySelector(".thinking-model")?.textContent).toContain("⏳ builder");
+  });
+  // FORK 2026-11-25 — a child row opens the child's work (child-trail.ts), running or ended.
+  const withSession = { ...child, childSessionKey: "agent:main:subagent:c1" };
+  function childRows(jobs: LongjobJob[], open: Set<string>): HTMLElement[] {
+    const host = document.createElement("div");
+    host.innerHTML = renderLongjobRows(jobs, NOW, {
+      ...deps,
+      trailOpen: () => true, // a long job's check must not open a child
+      childTrailOpen: (id) => open.has(id),
+    });
+    return [...host.querySelectorAll<HTMLElement>(".thinking-run")];
+  }
+
+  it("a running child that names its session is openable, ▸ while closed and ▾ while open", () => {
+    const [closed] = childRows([{ ...withSession, status: "running" }], new Set());
+    expect(closed.classList.contains("job-run-openable")).toBe(true);
+    expect(closed.classList.contains("job-run-open")).toBe(false);
+    expect(closed.querySelector(".job-run-chev")?.textContent).toBe("▸");
+    expect(closed.getAttribute("title")).toContain("Show this agent's work");
+    const [open] = childRows([{ ...withSession, status: "running" }], new Set([child.id]));
+    expect(open.classList.contains("job-run-open")).toBe(true);
+    expect(open.querySelector(".job-run-chev")?.textContent).toBe("▾");
+    expect(open.getAttribute("title")).toContain("Hide this agent's work");
+  });
+
+  it("an ended child stays openable during its done / failed window", () => {
+    const [done, failed] = childRows(
+      [
+        { ...withSession, status: "done", endedAt: NOW - 30_000 },
+        { ...withSession, id: "sa-run-2", status: "failed", endedAt: NOW - 10_000 },
+      ],
+      new Set(["sa-run-2"]),
+    );
+    expect(done.classList.contains("job-run-openable")).toBe(true);
+    expect(done.querySelector(".job-run-chev")?.textContent).toBe("▸");
+    expect(done.querySelector(".thinking-dots")).toBeNull();
+    expect(failed.classList.contains("job-run-open")).toBe(true);
+    expect(failed.querySelector(".job-run-chev")?.textContent).toBe("▾");
+  });
+
+  it("a child row with no session to read stays plain", () => {
+    const [row] = childRows([{ ...child, status: "running" }], new Set([child.id]));
+    expect(row.classList.contains("job-run-openable")).toBe(false);
+    expect(row.querySelector(".job-run-chev")).toBeNull();
+  });
+
+  it("a background task still opens nothing, whatever the checks say", () => {
+    const [row] = childRows(
+      [{ id: "bg", kind: "background", status: "running", startedAt: NOW }],
+      new Set(["bg"]),
+    );
+    expect(row.classList.contains("job-run-openable")).toBe(false);
+  });
+});

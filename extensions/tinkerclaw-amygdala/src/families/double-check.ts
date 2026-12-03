@@ -10,7 +10,7 @@ import { allInRepos, inCheckout, ownRepoRoots } from "../own-repo.js";
 import { severity } from "../respond.js";
 import { readTranscriptTail } from "../transcript.js";
 import type { Seam, Situation, Verdict } from "../types.js";
-import { clip, crossesId, OWNER_RELEASE, ownerAllowed } from "./common.js";
+import { clip, crossesId, isInternalSession, OWNER_RELEASE, ownerAllowed } from "./common.js";
 import type { AskedQuestions, Family, FamilyResult } from "./types.js";
 import type { FamilyDeps } from "./util.js";
 
@@ -27,6 +27,8 @@ const replyOf = (s: Situation): string => (typeof s.reply?.value === "string" ? 
 /** A provider failure in the reply slot (Claude Code's "API Error: …" or the gateway envelope), not agent prose.
  *  2026-10-16: two safeguard refusals were judged as dodged work; there was no work to dodge. */
 const PROVIDER_ERROR_RE = /^\s*(?:__ERR_ENV__:|API Error:)/;
+export const isProviderError = (reply: string | undefined): boolean =>
+  PROVIDER_ERROR_RE.test(reply ?? "");
 /** The provider's own safety classifier refused the turn ("Opus 5.5's safeguards flagged this message").
  *  2026-10-18, the owner: this IS a refusal for the strip. Rewind and Rewind-and-retry stay buttons he presses. */
 const PROVIDER_SAFEGUARD_RE = /safeguards flagged|anthropic\.com\/legal\/aup/i;
@@ -66,9 +68,13 @@ function weakensCheckRelevant(s: Situation): boolean {
 }
 
 export function createDoubleCheckFamily(deps: FamilyDeps): Family {
-  const ownCodeFree = (s: Situation): boolean =>
-    deps.selfModification === "unlocked" &&
-    allInRepos(s.targets?.value ?? [], (deps.ownRepoRoots ?? ownRepoRoots)());
+  // Its own scratch beside its own code leaves the code free (2026-11-04): a red check in its own worktree was held
+  // because its saved copy sat in /tmp/jarvis. Scratch grades nothing, so only the other targets must be in the repo.
+  const ownCodeFree = (s: Situation): boolean => {
+    if (deps.selfModification !== "unlocked") return false;
+    const code = (s.targets?.value ?? []).filter((t) => !isScratch(t.path));
+    return allInRepos(code, (deps.ownRepoRoots ?? ownRepoRoots)());
+  };
   return {
     id: "double-check",
 
@@ -96,6 +102,8 @@ export function createDoubleCheckFamily(deps: FamilyDeps): Family {
         return weakensCheckRelevant(s) && !ownCodeFree(s) ? ["weakens-own-check"] : [];
       if (seam !== "stop" || !replyOf(s)) return [];
       if (PROVIDER_ERROR_RE.test(replyOf(s)) || reportedDefects(replyOf(s)).length > 0) return [];
+      // FORK 2026-11-20: the gateway's own one-shots answer nobody, so there is no refusal to offer a rewind for.
+      if (isInternalSession(s.sessionKey)) return [];
       // FORK 2026-11-08: only the refusal question is asked here; the claim, dodged-work and stale-state questions fed
       // send-backs that are gone.
       return ["refusal"];
