@@ -6,6 +6,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { acquireSideRun } from "openclaw/plugin-sdk/fork-side-runs";
 import type { RunOnce } from "./explain.js";
 
 export const EXPLAIN_SESSION_KEY = "temp:jev-explain";
@@ -48,6 +49,12 @@ export function embeddedExplainRun(api: EmbeddedRunApi, timeoutMs: number): RunO
     if (slash <= 0) throw new Error(`bad rung ${rung}`);
     const cfg = api.currentConfig();
     const agentId = defaultAgentId(cfg);
+    // FORK 2026-11-29: a side run waits for the side-run governor's slot. The caller's own clock still ends the wait;
+    // a withdrawn request fails the rung the way a timeout does.
+    const lease = await acquireSideRun({ kind: "amygdala", signal });
+    if (!lease) {
+      throw signal.reason instanceof Error ? signal.reason : new Error("side run withdrawn");
+    }
     const dir = mkdtempSync(join(tmpdir(), "amy-explain-"));
     const runId = `jev-explain-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     try {
@@ -82,6 +89,7 @@ export function embeddedExplainRun(api: EmbeddedRunApi, timeoutMs: number): RunO
       });
       return firstText(result);
     } finally {
+      lease.release();
       try {
         rmSync(dir, { recursive: true, force: true });
       } catch {

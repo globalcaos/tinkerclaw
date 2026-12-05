@@ -63,3 +63,14 @@ export function fortuneForKey(key: string): string {
   }
   return FORTUNE_COOKIES[h % FORTUNE_COOKIES.length];
 }
+
+export const DEFAULT_NEW_CHAT_NAME = "New chat";
+
+/**
+ * FORK 2026-12-03: the name a chat wears until it has one of its own: one plain text for every chat
+ * (config `ui.newChatName`), or its fortune when the install sets that to an empty text. The page (createTab, /clear) and the server
+ * (the mint in listSessionsFromStore) both ask here, so they show the same name for the same key.
+ */
+export function provisionalChatName(key: string, plainName = DEFAULT_NEW_CHAT_NAME): string {
+  return plainName.trim() || fortuneForKey(key);
+}

@@ -19,6 +19,7 @@
  * Frontmatter `slug:` / `id:` still overrides when present (the index honours it;
  * `findRecipeFile` checks both the derived and the declared slug).
  */
+import { readdirSync } from "node:fs";
 import fs from "node:fs/promises";
 import { join } from "node:path";
 
@@ -75,6 +76,57 @@ export async function collectRecipeTargets(dir: string): Promise<RecipeFileTarge
     for (const child of nested) await collect(entryPath, child, depth + 1);
   };
   for (const entry of entries) await collect(dir, entry, 1);
+  return targets;
+}
+
+/**
+ * FORK 2026-11-29: `collectRecipeTargets` with synchronous reads, for the matcher's per-prompt cache check. The async
+ * walk awaited one `readdir` per directory in sequence, one event-loop round trip each, on every prompt (69 ms on the
+ * Spark for a 308-recipe library with nothing changed). Same walk, same order: a test holds the two to each other.
+ */
+export function collectRecipeTargetsSync(dir: string): RecipeFileTarget[] {
+  const targets: RecipeFileTarget[] = [];
+  let entries: string[];
+  try {
+    entries = readdirSync(dir);
+  } catch {
+    return targets;
+  }
+  const collect = (base: string, entry: string, depth: number): void => {
+    const entryPath = join(base, entry);
+    if (entry.endsWith(".md")) {
+      if (depth === 1 && NON_RECIPE_MD.has(entry)) {
+        return;
+      }
+      if ((RECIPE_FILENAMES as readonly string[]).includes(entry)) {
+        return;
+      }
+      targets.push({
+        slug: entry.replace(/\.recipe\.md$/, "").replace(/\.md$/, ""),
+        candidates: [entryPath],
+      });
+      return;
+    }
+    if (entry.startsWith(".")) {
+      return;
+    }
+    targets.push({ slug: entry, candidates: RECIPE_FILENAMES.map((f) => join(entryPath, f)) });
+    if (depth >= SCAN_MAX_DEPTH) {
+      return;
+    }
+    let nested: string[] = [];
+    try {
+      nested = readdirSync(entryPath);
+    } catch {
+      return;
+    }
+    for (const child of nested) {
+      collect(entryPath, child, depth + 1);
+    }
+  };
+  for (const entry of entries) {
+    collect(dir, entry, 1);
+  }
   return targets;
 }
 

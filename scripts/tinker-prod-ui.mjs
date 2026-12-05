@@ -1599,9 +1599,36 @@ function gzipOnce(file, stat, data) {
   return body;
 }
 
+/** FORK 2026-12-03: the install's page settings, as the plugin hands them to the page (tinkerclaw-tinker pageSettings). */
+function pageSettings() {
+  try {
+    const cfg = JSON.parse(fs.readFileSync(path.join(HOME, ".openclaw", "openclaw.json"), "utf8"));
+    const { look, voice, titleLanguage, projects } =
+      cfg?.plugins?.entries?.["tinkerclaw-tinker"]?.config ?? {};
+    const name = cfg?.ui?.newChatName;
+    return {
+      ...(look ? { look } : {}),
+      ...(voice?.engine === "browser" ? { voice } : {}),
+      ...(titleLanguage === "messages" ? { titleLanguage } : {}),
+      ...(projects?.enabled === true
+        ? {
+            projects: {
+              openPhrase: projects.openPhrase,
+              longChatMessages: projects.longChatMessages,
+            },
+          }
+        : {}),
+      ...(typeof name === "string" ? { newChatName: name.trim() } : {}),
+    };
+  } catch {
+    return {};
+  }
+}
+
 function serveIndex(res) {
   const raw = fs.readFileSync(path.join(DIST, "index.html"), "utf8");
-  const tag = `<script>window.__TINKER_CONFIG=${JSON.stringify({ token: TOKEN })}</script>`;
+  const config = JSON.stringify({ token: TOKEN, ...pageSettings() }).replace(/</g, "\\u003c");
+  const tag = `<script>window.__TINKER_CONFIG=${config}</script>`;
   const html = raw.includes("__TINKER_CONFIG") ? raw : raw.replace("</head>", `${tag}\n</head>`);
   res.writeHead(200, {
     "Content-Type": "text/html; charset=utf-8",

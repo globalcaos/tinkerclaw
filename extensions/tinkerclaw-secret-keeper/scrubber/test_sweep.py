@@ -6,6 +6,7 @@ import gzip
 import io
 import json
 import os
+import random
 import shutil
 import sqlite3
 import tempfile
@@ -18,6 +19,7 @@ import keeperconf
 import safeout
 import scrubberd
 import sweep
+from test_scrubberd import read_state
 
 KEY = "sk-ant-api03-FAKESWEEPONEFAKESWEEPONEFAKE01"
 KEY2 = "ghp_" + "FAKESWEEPTWOFAKESWEEPTWOFAKESWEEPTW2"
@@ -106,8 +108,7 @@ class Base(unittest.TestCase):
         return sum(1 for loc in self.ledger_paths() if loc.split("@")[0].split("!")[0].split("#")[0] == sp)
 
     def state(self):
-        with open(os.path.join(self.state_dir, "scrubber-state.json")) as f:
-            return json.load(f)
+        return read_state(self.state_dir)
 
 
 class NoSweep:
@@ -142,6 +143,28 @@ class TestExcluder(Base):
             self.assertEqual(ex(p), keeperconf.excluded(cfg, p), p)
         self.assertGreater(sum(map(ex, paths)), 50)
         self.assertGreater(sum(not ex(p) for p in paths), 10)
+
+    def test_same_answer_on_random_paths_for_every_shape_of_pattern(self):
+        pieces = ["/", "/", "/", "x", "a", "b", "c", "ab", "bc", ".", "-", "_", " ", "\n", "q", "z", "env", ".env", ".git",
+                  "whatsmeow", "credentials", ".key", ".pem", "id_rsa", "id_ed25519", "auth-profiles", ".json", ".ssh",
+                  "keeper-backups", "-wal", "-shm", "-journal", "secret-dir", ".dat", "FAKE", "*", "?", "[", "]", "dir",
+                  "pre", "abs", "é"]
+        shapes = [None, "*.x", "*q*z", "*q*z*", "*a?c", "*[ab].dat", "pre*", "/abs/*", "x*y", "**dir**", "*", "**", "", "?",
+                  "*a*b*c", "*ab*bc", "*/dir*/f", "*]x", "*[", "*FAKE*.json", "*.dat*", "*/abs", "a*", "*é"]
+        rng = random.Random(28)
+        paths = [("/" if rng.random() < 0.95 else "") + "".join(rng.choice(pieces) for _ in range(rng.randrange(1, 9)))
+                 for _ in range(2500)]
+        seen = set()
+        for shape in shapes:
+            cfg = self.cfg(never=[] if shape is None else [shape])
+            ex = keeperconf.Excluder(cfg)
+            for p in paths:
+                want = keeperconf.excluded(cfg, p)
+                seen.add((shape, want))
+                self.assertEqual(ex(p), want, "%r with %r" % (p, shape))
+        for shape in shapes:
+            if shape not in ("", "?"):
+                self.assertIn((shape, True), seen, "no random path was excluded under %r" % shape)
 
 
 class TestOrder(Base):

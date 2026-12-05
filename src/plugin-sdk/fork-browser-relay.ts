@@ -16,8 +16,11 @@
  * open a browser. Rewriting it as `await import("openclaw/plugin-sdk/fork-browser-relay")`
  * keeps the laziness and fixes the resolution.
  *
- * Lifecycle only: start, stop, and the auth headers a caller needs to reach the relay it
- * just started. The server type is exported so a caller can hold the handle.
+ * Lifecycle: start, stop, and the auth headers a caller needs to reach the relay it just started.
+ * The server type is exported so a caller can hold the handle.
+ *
+ * And one HTTP route: the browser plugin has a relay of its own for the same port, and both serve the
+ * Chrome extension's files in the same way.
  */
 
 export {
@@ -26,3 +29,9 @@ export {
   getChromeExtensionRelayAuthHeaders,
 } from "../browser/extension-relay.js";
 export type { ChromeExtensionRelayServer } from "../browser/extension-relay.js";
+export {
+  createChromeExtensionUpdateRoute,
+  EXTENSION_UPDATE_PATH,
+  readChromeExtensionUpdate,
+} from "../browser/chrome-extension-update.js";
+export type { ChromeExtensionUpdate } from "../browser/chrome-extension-update.js";

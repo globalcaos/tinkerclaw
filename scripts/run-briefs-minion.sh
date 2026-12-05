@@ -16,7 +16,8 @@
 # any other failure stops it. Each brief gets the branch $RB_BRANCH_PREFIX/<name>
 # (default briefs/<basename of briefs_dir>), starting at <base>. <name>.out ends with Claude's output.
 # Env: RB_CLAUDE (the local claude, default `claude`), RB_LOCAL=1 (never use a minion),
-#      MINION_HUB_URL / MINION_HUB_TOKEN_FILE as for the `minion` command.
+#      MINION_HUB_URL / MINION_HUB_TOKEN_FILE as for the `minion` command,
+#      RB_MCP=1 (a local run keeps Claude Code's MCP servers; by default it starts none, see below).
 B=${1:?briefs dir}; R=${2:?repo}; BASE=${3:?base commit}; M=${4:-claude-opus-5-5}
 L="${B%/}-log"; mkdir -p "$L" || exit 1
 # No apps/minion in this checkout: every brief runs here (claude_minion below finds none).
@@ -24,6 +25,11 @@ MIN="$(cd "$(dirname "${BASH_SOURCE[0]}")/../apps/minion" 2>/dev/null && pwd)" |
 R="$(cd "$R" && pwd)" || exit 1
 PREFIX="${RB_BRANCH_PREFIX:-briefs/$(basename "${B%/}")}"
 CLAUDE="${RB_CLAUDE:-claude}"
+# FORK 2026-11-29: a brief run starts no MCP server. Without this flag every `claude -p` also starts
+# the user config's servers, the `jarvis` stdio helper among them: two Node processes, 107 to 159 MB
+# on the Pi, for tools a coding brief does not use. RB_MCP=1 keeps them.
+MCP_FLAGS=(--strict-mcp-config)
+[ "${RB_MCP:-}" = 1 ] && MCP_FLAGS=()
 SHA="$(git -C "$R" rev-parse --verify "${BASE}^{commit}")" || { echo "no commit $BASE in $R"; exit 1; }
 
 # Prints the name of an awake minion with a Claude sign-in other than this machine's own; fails if none.
@@ -54,7 +60,7 @@ run_here() { # <brief> <branch> <name>
   rmdir "$wt"
   git -C "$R" worktree add -q -b "$2" "$wt" "$SHA" || { rm -rf "$wt"; return 1; }
   local_brief "$1" "$2" > "$L/$3.brief.md"
-  (cd "$wt" && "$CLAUDE" -p --thinking-display summarized --model "$M" --permission-mode bypassPermissions \
+  (cd "$wt" && "$CLAUDE" -p "${MCP_FLAGS[@]}" --thinking-display summarized --model "$M" --permission-mode bypassPermissions \
     --output-format text < "$L/$3.brief.md" > "$L/$3.out" 2> "$L/$3.err")
   rc=$?
   rm -f "$L/$3.brief.md"

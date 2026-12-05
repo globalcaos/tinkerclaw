@@ -15,6 +15,8 @@ Usage
                                                    parse (expect 0); exit 1 when any
   scrubberd.py rescan FILE... [--config FILE]      read these files again from their first byte with today's rules (in
                                                    the next passes); prints each path and queued or why not
+  scrubberd.py export-json [--config FILE]         write the state database back as the old code's scrubber-state.json
+                                                   (only to go back to code older than turn 28)
 
 A pass
   1. Kill switch: if the file `kill_switch` exists, nothing is read and nothing is changed.
@@ -32,6 +34,8 @@ A pass
      pass (or ahead of time with `backup`).
   7. A gzip archive is rewritten whole and atomically, only when no process holds it open and it has not changed for
      `wait_seconds`. A tar archive is reported, never rewritten.
+     The state (turn 28) is a database, state_dir/scrubber-state.db (statedb.py): read and written a page at a time,
+     opened only under the pass lock, committed where the JSON file used to be saved.
   8. Ledger lines (time, store, location, handle, rule, class, writer; no value) go to state_dir/ledger.tsv; the pass's
      counters to state_dir/last-pass.json. Its `status` is `complete` only when the due queue is empty, no file is
      set aside, and a sweep round has covered every root; `sweep_age_seconds` says how long ago that round began (every
@@ -48,6 +52,7 @@ import datetime
 import fcntl
 import gzip
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -67,6 +72,7 @@ import keeper_client  # noqa: E402  (adopt put ../keeper on the path)
 import keeperconf  # noqa: E402
 import redact  # noqa: E402
 import safeout  # noqa: E402
+import statedb  # noqa: E402
 import sweep  # noqa: E402
 
 SQLITE_MAGIC = b"SQLite format 3\x00"
@@ -151,33 +157,13 @@ def open_by_a_process(path):
     return False
 
 
-class State:
-    def __init__(self, path):
-        self.path = path
-        self.data = {"files": {}, "dbs": {}, "first_seen": {}, "backups": {}, "too_big": {}}
-        if os.path.exists(path):
-            with open(path, encoding="utf-8") as f:
-                self.data.update(json.load(f))
-
-    def save(self):
-        os.makedirs(os.path.dirname(self.path), exist_ok=True)
-        tmp = self.path + ".tmp"
-        text = json.dumps(self.data, separators=(",", ":"))  # the C encoder: 0.2 s for the live 26 MB, json.dump 1.1 s
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(text)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, self.path)
-
-
 class Scrubber:
     def __init__(self, cfg, clock=time.time, monotonic=time.monotonic, adopter=None, identity=None, canaries=None):
         self.cfg = cfg
         self.clock = clock
         self.monotonic = monotonic
         self.det = detect.load_detectors()
-        self.state = State(cfg["state_file"])
+        self._state = None  # turn 28: statedb.State, opened only under the pass lock (open_state)
         self.counts = {}
         self.ledger_rows = []
         self._adopter = adopter
@@ -195,9 +181,51 @@ class Scrubber:
         self.backlog_bytes = 0  # bytes of backlog worked in this pass (the estimate to finish)
         self.backlog_secs = 0.0  # turn 18: time the backlog got in this pass (why it did not move)
         self.rewritten = set()  # turn 20: line stores changed in place in this pass (told to the gateway)
+
+    # --------------------------------------------------------------- turn 28: the state is read under the pass lock
+    def lock(self, wait=0.0):
+        """The one pass lock -> the open lock file, or None when another holds it for longer than `wait` seconds."""
+        os.makedirs(self.cfg["state_dir"], mode=0o700, exist_ok=True)
+        f = open(os.path.join(self.cfg["state_dir"], "scrubber.lock"), "w")
+        end = None
+        while True:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return f
+            except OSError:
+                end = self.monotonic() + wait if end is None else end
+                if self.monotonic() >= end:
+                    f.close()
+                    return None
+                time.sleep(1)
+
+    def open_state(self):
+        """Call only holding the pass lock. Opens the database (importing the old JSON file the first time), begins a
+        transaction and runs the one-time migrations: what is read is what the last writer saved, never a copy read
+        before the lock."""
+        if self._state is None:
+            self._state = statedb.State(self.cfg["state_db"], self.cfg["state_file"])
+        self._state.open()
+        self._state.begin()
         self.migrate_keys()
         self.migrate_forensics()
         self.repair_tails()
+        return self._state
+
+    @property
+    def state(self):
+        """The state. Outside a pass (scan-big, drills, tests) it is opened under the lock, and a change made then is
+        written at once."""
+        if self._state is None:
+            lock = self.lock(wait=120)
+            if lock is None:
+                raise BlockingIOError("a pass holds the state")
+            try:
+                self.open_state().save()
+                self._state.end()
+            finally:
+                lock.close()
+        return self._state
 
     # --------------------------------------------------------------- turn 17: one state entry per path
     def migrate_keys(self):
@@ -304,22 +332,12 @@ class Scrubber:
         still being written: after the wait). Taken under the pass lock, waiting up to `wait` seconds for a running pass.
         -> [(path, status)], status: queued | busy | not_a_file | excluded | outside_roots | not_a_line_file |
         not_enforced | not_seen_yet."""
-        os.makedirs(self.cfg["state_dir"], mode=0o700, exist_ok=True)
-        lock = open(os.path.join(self.cfg["state_dir"], "scrubber.lock"), "w")
+        lock = self.lock(wait=wait)
+        if lock is None:
+            return [(p, "busy") for p in paths]
         try:
-            end = self.monotonic() + wait
-            while True:
-                try:
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except OSError:
-                    if self.monotonic() > end:
-                        return [(p, "busy") for p in paths]
-                    time.sleep(1)
-            self.state = State(self.cfg["state_file"])  # what the last pass saved, read under the lock
-            self.migrate_keys()
-            data = self.state.data
-            files, index, backlog = data["files"], data.get("index") or {}, data.setdefault("backlog", {})
+            data = self.open_state().data  # what the last pass saved, read under the lock
+            files, index, backlog = data["files"], data["index"], data["backlog"]
             roots = [os.path.realpath(r) for r in self.cfg["roots"]]
             out, now = [], self.clock()
             for p in paths:
@@ -343,24 +361,22 @@ class Scrubber:
                         files[path]["open_from"] = 0
                         backlog[path] = now
                         out.append((path, "queued"))
-            if any(st == "queued" for _, st in out):
-                self.state.save()
+            self.state.save()
             return out
         finally:
+            if self._state is not None:
+                self._state.end()
             lock.close()
 
     def run_pass(self, full=False):
         cfg = self.cfg
         if os.path.exists(cfg["kill_switch"]):
             return {"status": "killed"}
-        os.makedirs(cfg["state_dir"], mode=0o700, exist_ok=True)
-        lock = open(os.path.join(cfg["state_dir"], "scrubber.lock"), "w")
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            lock.close()
+        lock = self.lock()
+        if lock is None:
             return {"status": "busy"}
         try:
+            self.open_state()
             self.now = self.clock()
             start = self.monotonic()
             self.last_save = start
@@ -394,14 +410,14 @@ class Scrubber:
                     break
             if data["due"]:
                 self.bump("stopped_at_deadline")
-            fs = data["first_seen"]
-            for h in [h for h, t in fs.items() if h not in self.touched and self.now - t > FIRST_SEEN_KEEP]:
-                del fs[h]
+            data.prune_first_seen(self.now - FIRST_SEEN_KEEP, self.touched)
             self.state.save()
             self.write_ledger()
             self.ledger_rows = []
             return self.summary(start)
         finally:
+            if self._state is not None:
+                self._state.end()  # what was not saved is dropped, as a pass that dies drops it
             fcntl.flock(lock, fcntl.LOCK_UN)
             lock.close()
 
@@ -411,11 +427,7 @@ class Scrubber:
         data = self.state.data
         if data.get("forensics_class"):
             return
-        n = 0
-        for p, e in (data.get("index") or {}).items():
-            if e and e[0] == "t" and ("/forensic-sessions/" in p or "/forensic-dumps/" in p):
-                e[0] = "f"
-                n += 1
+        n = data.recode_forensics()
         data["forensics_class"] = True
         if n:
             self.bump("forensics_recoded", n)
@@ -428,19 +440,23 @@ class Scrubber:
         if data.get("tails_repaired"):
             return
         n = 0
-        idx = data.get("index") or {}
-        backlog, old = data.setdefault("backlog", {}), time.time() - FIRST_SIGHT_OLD
-        for p, e in (data.get("files") or {}).items():
-            if (idx.get(p) or ["n"])[0] in ("t", "l", "f") and e.get("clean_to", 0) < e.get("size", 0) \
-                    and not e.get("waiting") and not e.get("incomplete"):
-                if e.get("mtime_ns", 0) / 1e9 < old:
-                    # turn 21: old content, read in the backlog's share: as waiting entries 39,000 forensic files went
-                    # to the due queue in front of new chat content (dry run, hot_lag 169 s)
-                    e["open_from"] = min_or_none(e.get("open_from"), e.get("clean_to", 0))
-                    backlog[p] = self.clock()
-                else:
-                    e["waiting"] = True
-                n += 1
+        idx, files = data["index"], data["files"]
+        backlog, old = data["backlog"], time.time() - FIRST_SIGHT_OLD
+        for page in data.unread_tails():
+            data.prefetch(("index", "files", "backlog"), page)
+            for p in page:
+                e = files.get(p)
+                if (idx.get(p) or ["n"])[0] in ("t", "l", "f") and e.get("clean_to", 0) < e.get("size", 0) \
+                        and not e.get("waiting") and not e.get("incomplete"):
+                    if e.get("mtime_ns", 0) / 1e9 < old:
+                        # turn 21: old content, read in the backlog's share: as waiting entries 39,000 forensic files
+                        # went to the due queue in front of new chat content (dry run, hot_lag 169 s)
+                        e["open_from"] = min_or_none(e.get("open_from"), e.get("clean_to", 0))
+                        backlog[p] = self.clock()
+                    else:
+                        e["waiting"] = True
+                    n += 1
+            self.state.release()
         data["tails_repaired"] = True
         if n:
             self.bump("tails_repaired", n)
@@ -495,16 +511,15 @@ class Scrubber:
         except (OSError, ValueError, KeyError, TypeError):
             overdue = None  # a registry that does not read is reported as unknown, never as zero
         # hot lag: the oldest transcript or log change still unread (what the bound is about); the backlog: any class
-        due, idx, now = data["due"], data["index"], self.clock()
-        lines = [v[0] for p, v in due.items() if (idx.get(p) or ["n"])[0] in ("t", "l")]
-        hot_lag = int(now - min(lines)) if lines else 0
-        backlog = int(now - min(v[0] for v in due.values())) if due else 0
+        due, now = data["due"], self.clock()
+        oldest_line, oldest = data.first_noticed(("t", "l")), data.first_noticed()
+        hot_lag = int(now - oldest_line) if oldest_line is not None else 0
+        backlog = int(now - oldest) if oldest is not None else 0
         # complete: every root covered by a finished round, no file set aside, nothing noticed still unread
         complete = not due and not poison and rep["sweep_age_seconds"] is not None and not data["backlog"]
         # turn 17: the backlog (old findings to redact after a switch to enforce), with an honest estimate, and when the
         # first redaction of each class happened since its mode last changed (the master's check has a number)
-        files = data["files"]
-        left = sum(max(0, (files.get(p) or {}).get("size", 0) - ((files.get(p) or {}).get("open_from") or 0)) for p in data["backlog"])
+        left = data.backlog_left()
         eta = int(left / self.backlog_bytes * (self.monotonic() - start + TIMER_GAP)) if (left and self.backlog_bytes > 0) else (0 if not left else None)
         # turn 19: adoptions the keeper never confirmed; seconds the keeper's quota has blocked redaction
         a = self._adopter
@@ -559,9 +574,8 @@ class Scrubber:
         mode = self.mode_for(cls, path, count=False)
         if mode == "off":
             return False
-        key = "%s|%s" % (mode, path)
         if cls == "databases":
-            e = self.state.data["dbs"].get(key)
+            e = self.state.data["dbs"].get("%s|%s" % (mode, path))
             try:
                 return not e or bool(e.get("waiting")) or e.get("sig") != db_signature(path)
             except OSError:
@@ -601,12 +615,11 @@ class Scrubber:
         worked on longest ago, then the oldest change: a file cut by the deadline keeps its first noticed time (the lag
         stays honest) but goes behind the others next pass, so no 10 GB database holds the small ones back (measured on
         the live tree: five databases waited behind a 10.5 GB backup)."""
-        due, idx = self.state.data["due"], self.state.data["index"]
-        rank = lambda p: RANK.get((idx.get(p) or ["n"])[0], 3)  # noqa: E731
-        turn = lambda p: (due[p][2] if len(due[p]) > 2 else 0, due[p][0], p)  # noqa: E731
-        lines = sorted((p for p in due if rank(p) == 0), key=turn)
-        rest = sorted((p for p in due if rank(p) != 0), key=lambda p: (rank(p),) + turn(p))
-        backlog = self.state.data["backlog"]
+        data = self.state.data
+        data.drop_walks()
+        lines = data.due_order(RANK, True)  # turn 28: both lists are taken now, as sorted lists of the database
+        rest = data.due_order(RANK, False)
+        backlog = data["backlog"]
         # Turn 18: the order of one call, and why.
         #   1. New transcript and log content, up to two thirds of the window: the hot bound is unchanged.
         #   2. The backlog, a GUARANTEED third of what is left, whatever else waits in `due`. Turn 17 gave it only the
@@ -616,22 +629,18 @@ class Scrubber:
         #   3. Databases and archives, then new lines cut in step 1, until `until`.
         #   4. The backlog again, with whatever time is still left.
         now = self.monotonic()
-        left = self.work_list(lines, now + (until - now) * 2.0 / 3.0) if lines else []
+        left = self.work_list(lines, now + (until - now) * 2.0 / 3.0)
         if backlog and self.monotonic() < until:
             t = self.monotonic()
             self.work_backlog(self.backlog_order(), t + (until - t) / 3.0)
-        if rest:
-            self.work_list(rest, until)
-        if left:
-            self.work_list(left, until)
+        self.work_list(rest, until)
+        self.work_list(left, until)
         if backlog and self.monotonic() < until:
             self.work_backlog(self.backlog_order(), until)
 
     def backlog_order(self):
         """Smallest remaining work first: the count goes down fastest and the estimate is made from bytes."""
-        files = self.state.data["files"]
-        left = lambda p: (files.get(p) or {}).get("size", 0) - ((files.get(p) or {}).get("open_from") or 0)  # noqa: E731
-        return sorted(self.state.data["backlog"], key=lambda p: (left(p), p))
+        return self.state.data.backlog_order()
 
     def work_backlog(self, order, until):
         backlog, files = self.state.data["backlog"], self.state.data["files"]
@@ -648,6 +657,7 @@ class Scrubber:
             if path in self.done or path not in backlog:
                 continue
             self.maybe_save()
+            self.state.release()
             code = (self.state.data["index"].get(path) or ["n"])[0]
             cls = sweep.CLASS.get(code)
             e = files.get(path)
@@ -675,14 +685,16 @@ class Scrubber:
                 return
 
     def work_list(self, order, until):
-        """Work through `order` until `until`. -> the paths not done (the one cut by the deadline first)."""
+        """Work through `order` until `until`. -> an iterator of the paths not done (the one cut by the deadline first)."""
         data = self.state.data
         due, idx = data["due"], data["index"]
         poison = data.setdefault("poison", {})
-        for i, path in enumerate(order):
+        order = iter(order)
+        for path in order:
             if self.monotonic() > until:
-                return order[i:]
+                return itertools.chain([path], order)
             self.maybe_save()
+            self.state.release()
             ent = due.get(path)
             if ent is None:
                 continue
@@ -727,12 +739,12 @@ class Scrubber:
             self.done.add(path)
             if not done:
                 due[path] = [ent[0], ent[1], self.clock()]  # cut by the deadline: worked on now, behind the others next pass
-                return order[i:]
+                return itertools.chain([path], order)
             del due[path]
             data.get("strikes", {}).pop(path, None)
             if whole:
                 self.sw.read_whole_done(path)
-        return []
+        return iter(())
 
     def pending_bytes(self, path, mode, whole):
         e = self.state.data["files"].get(path)
@@ -1022,6 +1034,42 @@ class Scrubber:
         self.bump("databases.backups_made")
         return dest
 
+    def backup_now(self, path):
+        """The `backup` command: under the pass lock, so a running pass cannot lose the record."""
+        lock = self.lock(wait=120)
+        if lock is None:
+            raise BlockingIOError("a pass holds the state")
+        try:
+            self.open_state()
+            self.now = self.clock()
+            dest = self.backup(path)
+            self.state.save()
+            return dest
+        finally:
+            if self._state is not None:
+                self._state.end()
+            lock.close()
+
+    def export_json(self):
+        """The `export-json` command: the database as the old code's scrubber-state.json. -> a status word."""
+        lock = self.lock(wait=120)
+        if lock is None:
+            return "busy"
+        try:
+            db, old = self.cfg["state_db"], self.cfg["state_file"]
+            if not os.path.exists(db):
+                return "no_database"
+            if os.path.exists(old):
+                # a file written since the import is the old code's own state: never overwrite it
+                if not statedb.matches_source(db, old):
+                    return "json_written_since"
+                shutil.copy2(old, old + ".before-export")
+            statedb.export_json(db, old)
+            statedb.exported(db, old)
+            return "ok"
+        finally:
+            lock.close()
+
     def signal_rewrites(self):
         """Turn 20: one line per transcript or log changed in place, for the gateway (transcript-rewrite-watch.ts),
         which drops its parsed rows of that file and tells every open page to replace the rows it shows. A path and a
@@ -1184,7 +1232,7 @@ def redact_archive(r, path, max_mb):
 
 
 # what decides what the scrubber finds and changes: a change here is reported to the keeper as `config_changed code`
-CODE_FILES = ("scrubberd.py", "keeperconf.py", "redact.py", "detect.py", "adopt.py", "safeout.py", "sweep.py", "canary.py",
+CODE_FILES = ("scrubberd.py", "statedb.py", "keeperconf.py", "redact.py", "detect.py", "adopt.py", "safeout.py", "sweep.py", "canary.py",
               os.path.join("..", "rules", "detectors.json"), os.path.join("..", "keeper", "keeper_client.py"))
 TRACKED = ("classes", "never", "roots", "databases_enforce")  # sent one by one; the rest of the config goes in one hash
 
@@ -1310,7 +1358,8 @@ def set_class(path, cls, mode, out):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Secret Keeper live scrubber: one pass.")
-    ap.add_argument("cmd", choices=["pass", "backup", "status", "check-lines", "rescan", "scan-big", "check-config", "set-class"])
+    ap.add_argument("cmd", choices=["pass", "backup", "status", "check-lines", "rescan", "scan-big", "check-config", "set-class",
+                                    "export-json"])
     ap.add_argument("db", nargs="?")
     ap.add_argument("more", nargs="*", help="rescan: more files after the first")
     ap.add_argument("--config")
@@ -1345,10 +1394,13 @@ def main(argv=None):
             if not a.db:
                 sys.stderr.write("backup needs a database path\n")
                 return 2
-            s.now = s.clock()
-            dest = s.backup(os.path.abspath(a.db))
+            dest = s.backup_now(os.path.abspath(a.db))
             out.msg("backup", path=safeout.safe_path(dest))
             return 0
+        if a.cmd == "export-json":  # turn 28: only to go back to the code before it
+            st = s.export_json()
+            out.msg("export_json", path=cfg["state_file"], status=st)
+            return 0 if st == "ok" else 1
         if a.cmd == "scan-big":  # turn 21: lines too big to load, a count of findings each (read-only)
             res = s.scan_big()
             for x in res:
@@ -1428,10 +1480,11 @@ def main(argv=None):
             co = last.get("canaries_overdue")
             out.msg("canaries", **({"count": co} if co is not None else {"status": "unknown"}), kind="overdue")
             out.counters("counts", last.get("counts", {}))
-        for k in sorted(s.state.data.get("poison") or {}):
-            out.msg("poisoned", path=k, time=s.state.data["poison"][k]["since"])
-        for k in sorted(s.state.data["backups"]):
-            out.msg("backup", path=k, size=s.state.data["backups"][k]["bytes"])
+        small = statedb.read_maps(cfg["state_db"], cfg["state_file"], ("poison", "backups"))  # no lock, no import
+        for k in sorted(small["poison"]):
+            out.msg("poisoned", path=k, time=small["poison"][k]["since"])
+        for k in sorted(small["backups"]):
+            out.msg("backup", path=k, size=small["backups"][k]["bytes"])
         return 0
     except (keeperconf.ConfigError, adopt.AdoptError, safeout.Unsafe, OSError, sqlite3.Error) as e:
         sys.stderr.write("STOPPED: %s\n" % e.__class__.__name__)

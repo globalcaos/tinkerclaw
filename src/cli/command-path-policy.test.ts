@@ -144,6 +144,21 @@ describe("command-path-policy", () => {
     });
   });
 
+  // FORK 2026-11-29: one RPC skips the config guard, which could only print a notice for it.
+  it("skips the config guard for gateway call and no other gateway subcommand", () => {
+    expect(resolveCliCommandPathPolicy(["gateway", "call"])).toEqual({
+      bypassConfigGuard: true,
+      routeConfigGuard: "never",
+      loadPlugins: "never",
+      hideBanner: false,
+      ensureCliPath: true,
+      networkProxy: "bypass",
+    });
+    for (const sub of ["health", "probe", "restart", "stop", "usage-cost", "install"]) {
+      expect(resolveCliCommandPathPolicy(["gateway", sub]).bypassConfigGuard).toBe(false);
+    }
+  });
+
   it("defaults unknown command paths to network proxy routing", () => {
     expect(resolveCliNetworkProxyPolicy(["node", "openclaw", "googlemeet", "login"])).toBe(
       "default",

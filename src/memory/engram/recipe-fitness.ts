@@ -166,13 +166,32 @@ interface ArchiveIndexEntry {
  * no record (no archive, no matching entry, or an unreadable variant). Never
  * throws — a read failure degrades to neutral so the matcher never breaks.
  */
-export function loadRecipeFitness(baseDir: string, slug: string): RecipeFitnessSummary {
+/** The archive's `index.json`, or null when it is absent or unreadable. */
+function readArchiveIndex(baseDir: string): Record<string, ArchiveIndexEntry> | null {
+  try {
+    const indexPath = join(baseDir, RECIPE_ARCHIVE_DIRNAME, "index.json");
+    if (!existsSync(indexPath)) {
+      return null;
+    }
+    return JSON.parse(readFileSync(indexPath, "utf-8")) as Record<string, ArchiveIndexEntry>;
+  } catch {
+    return null;
+  }
+}
+
+export function loadRecipeFitness(
+  baseDir: string,
+  slug: string,
+  /** FORK 2026-11-29: the index one lookup already read (makeFitnessLookup), instead of reading it again. */
+  indexOf: () => Record<string, ArchiveIndexEntry> | null = () => readArchiveIndex(baseDir),
+): RecipeFitnessSummary {
   const neutral: RecipeFitnessSummary = { successRate: laplace(0, 0) };
   try {
     const root = join(baseDir, RECIPE_ARCHIVE_DIRNAME);
-    const indexPath = join(root, "index.json");
-    if (!existsSync(indexPath)) return neutral;
-    const index = JSON.parse(readFileSync(indexPath, "utf-8")) as Record<string, ArchiveIndexEntry>;
+    const index = indexOf();
+    if (!index) {
+      return neutral;
+    }
     // Resolve the recipeId: exact key first, else a bare-slug suffix match.
     let entry: ArchiveIndexEntry | undefined = index[slug];
     if (!entry && !slug.includes("/")) {
@@ -211,9 +230,13 @@ export function loadRecipeFitness(baseDir: string, slug: string): RecipeFitnessS
  */
 export function makeFitnessLookup(baseDir: string): (slug: string) => number | undefined {
   const cache = new Map<string, number | undefined>();
+  // FORK 2026-11-29: the matcher asks once per catalog recipe on every prompt; each ask read and parsed the whole
+  // index.json again. One lookup (one prompt) now reads it once.
+  let index: Record<string, ArchiveIndexEntry> | null | undefined;
+  const indexOf = () => (index === undefined ? (index = readArchiveIndex(baseDir)) : index);
   return (slug: string): number | undefined => {
     if (cache.has(slug)) return cache.get(slug);
-    const { successRate } = loadRecipeFitness(baseDir, slug);
+    const { successRate } = loadRecipeFitness(baseDir, slug, indexOf);
     // A record exactly at the Laplace neutral is indistinguishable from "no record"
     // here; both read as 0.5 → return undefined so the matcher applies no boost
     // (fitnessFeedbackDelta(undefined) === fitnessFeedbackDelta(0.5) === 0 anyway).

@@ -887,6 +887,13 @@ export const GENERATED_BASE_CONFIG_SCHEMA: BaseConfigSchemaResponse = {
             description:
               "Primary accent color used by UI surfaces for emphasis, badges, and visual identity cues. Use high-contrast values that remain readable across light/dark themes.",
           },
+          newChatName: {
+            type: "string",
+            maxLength: 60,
+            title: "New Chat Name",
+            description:
+              'Plain name a new chat wears until it is renamed or gets its automatic title. Unset, it is "New chat", and fortunes appear only on request from the UI button. Set it to an empty text to give each chat its own fortune-cookie line instead.',
+          },
           assistant: {
             type: "object",
             properties: {
@@ -27362,6 +27369,11 @@ export const GENERATED_BASE_CONFIG_SCHEMA: BaseConfigSchemaResponse = {
     "ui.seamColor": {
       label: "Accent Color",
       help: "Primary accent color used by UI surfaces for emphasis, badges, and visual identity cues. Use high-contrast values that remain readable across light/dark themes.",
+      tags: ["advanced"],
+    },
+    "ui.newChatName": {
+      label: "New Chat Name",
+      help: 'Plain name a new chat wears until it is renamed or gets its automatic title. Unset, it is "New chat", and fortunes appear only on request from the UI button. Set it to an empty text to give each chat its own fortune-cookie line instead.',
       tags: ["advanced"],
     },
     "ui.assistant": {

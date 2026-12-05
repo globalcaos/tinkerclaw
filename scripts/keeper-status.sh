@@ -162,7 +162,9 @@ try:
 except OSError:
     pass
 print("  ledger lines %d, last %s" % (n, last))
-print("  scrubber state written %s" % when(os.path.join(ST, "scrubber-state.json")))
+# turn 28: the state is a database; the old JSON file stays as it was and would show a frozen time
+state = [p for p in (os.path.join(ST, n) for n in ("scrubber-state.db", "scrubber-state.db-wal")) if os.path.exists(p)]
+print("  scrubber state written %s" % when(max(state, key=os.path.getmtime) if state else os.path.join(ST, "scrubber-state.json")))
 pl = load(os.path.join(ST, "plumber-state.json")) or {}
 print("  plumber last run %s" % pl.get("last_run", "never"))
 reports = sorted(glob.glob(os.path.join(ST, "reports", "plumber-report-*.md")))

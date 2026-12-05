@@ -399,6 +399,8 @@ describe("google transport stream", () => {
     ["gemini-pro-latest", "LOW"],
     ["gemini-flash-latest", "MINIMAL"],
     ["gemini-flash-lite-latest", "MINIMAL"],
+    ["gemini-3.6-flash", "MINIMAL"],
+    ["gemini-3.8-flash", "LOW"],
   ] as const)(
     "uses thinkingLevel instead of disabled thinkingBudget for %s defaults",
     (id, level) => {

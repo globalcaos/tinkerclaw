@@ -45,6 +45,7 @@ import {
 } from "../../infra/outbound/agent-delivery.js";
 import { shouldDowngradeDeliveryToSessionOnly } from "../../infra/outbound/best-effort-delivery.js";
 import { resolveMessageChannelSelection } from "../../infra/outbound/channel-selection.js";
+import { dispatchWhenSideRunGranted } from "../../infra/side-run-governor.js";
 import { isAbortError } from "../../infra/unhandled-rejections.js";
 import {
   loadVoiceWakeRoutingConfig,
@@ -334,7 +335,11 @@ function dispatchAgentRunFromGateway(params: {
       // Best-effort only: background task tracking must not block agent runs.
     }
   }
-  void agentCommandFromIngress(params.ingressOpts, defaultRuntime, params.context.deps)
+  // FORK 2026-11-29: a subagent announce (`announce:…`) waits for the side-run governor's slot; the caller only
+  // waits for the ack above, so the hold is not on its clock.
+  void dispatchWhenSideRunGranted(params.idempotencyKey, params.ingressOpts.abortSignal, () =>
+    agentCommandFromIngress(params.ingressOpts, defaultRuntime, params.context.deps),
+  )
     .then((result) => {
       if (shouldTrackTask) {
         const aborted = result?.meta?.aborted === true;

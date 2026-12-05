@@ -455,6 +455,7 @@ export const OpenClawSchema = z
     ui: z
       .object({
         seamColor: HexColorSchema.optional(),
+        newChatName: z.string().max(60).optional(),
         assistant: z
           .object({
             name: z.string().max(50).optional(),

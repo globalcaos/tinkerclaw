@@ -48,7 +48,13 @@ openclaw browser extension path
 
 The extension ships inside the OpenClaw release (npm package) as static files. There is no separate “build” step.
 
-After upgrading OpenClaw:
+It updates itself once it knows its folder. In the extension's Options, under Updates, press “Choose the folder” and pick the directory printed by `openclaw browser extension path` and press “Allow”. The page goes away for a second and comes back: press its “Allow” button and choose “Allow on every visit”. After that:
+
+- The relay offers the files that came with your OpenClaw version (`GET /extension/update`). The extension asks every four hours, when Chrome starts and when you open its options.
+- A newer version installs itself when no shared tab has been used for five minutes.
+- An arrow (↑) on the icon means it needs a click in Options, for example because the new version asks for a new permission.
+
+By hand, or on a Chrome older than 122:
 
 - Re-run `openclaw browser extension install` to refresh the installed files under your OpenClaw state directory.
 - Chrome → `chrome://extensions` → click “Reload” on the extension.
@@ -90,6 +96,7 @@ openclaw browser create-profile \
 - `ON`: attached; OpenClaw can drive that tab.
 - `…`: connecting to the local relay.
 - `!`: relay not reachable (most common: browser relay server isn’t running on this machine).
+- `↑`: a new version of the extension waits for you in its Options page.
 
 If you see `!`:
 
@@ -170,6 +177,7 @@ Recommendations:
 - Keep the Gateway and any node hosts tailnet-only; rely on Gateway auth + node pairing.
 - Avoid exposing relay ports over LAN (`0.0.0.0`) and avoid Funnel (public).
 - The relay blocks non-extension origins and requires an internal auth token for CDP clients.
+- Extension updates come only from the relay host in its options. Unless the extension carries a signing key, they are as trustworthy as that machine and the network path to it: use the tailnet or an SSH tunnel, not plain LAN.
 
 Related:
 

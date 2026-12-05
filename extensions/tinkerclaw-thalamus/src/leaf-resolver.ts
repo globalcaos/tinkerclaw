@@ -15,6 +15,8 @@
 // model, a sub-agent spawned with no model, the Claude roles of a round-table (`ModelChoiceSite`). `orchestrate-auto`
 // acts under `enforce.orchestrateAuto` as before; the rest act under `enforce.ownModelChoices`. Each caller keeps its
 // fixed model as the fallback, so an empty answer changes nothing.
+//
+// NEVER THE RESERVED MODEL (2026-12-04). A helper that names no model builds what a dearer one designed: see architect.ts.
 
 import {
   approxTokens,
@@ -26,6 +28,7 @@ import {
   type ThalamusBoardLike,
   type Unit,
 } from "openclaw/plugin-sdk/fork-thalamus";
+import { builderBoard, type StopModel } from "./architect.js";
 import type { ThalamusConfig } from "./config.js";
 import type { PlanRequest, Scheduler } from "./scheduler.js";
 import type { FreshPointRow } from "./store.js";
@@ -41,6 +44,8 @@ export type LeafResolverDeps = {
   /** The scheduler's pricing of one unit (its `priceUnit`). */
   priceUnit: Scheduler["priceUnit"];
   now: () => number;
+  /** The owner's model at a dial stop; absent = no workhorse to start from (the reserved model stays out all the same). */
+  stopModel?: StopModel;
   record: (row: Omit<FreshPointRow, "ts" | "mode">) => void;
   onError?: (err: unknown) => void;
 };
@@ -74,12 +79,16 @@ export function createLeafResolver(
         const full = d.board(nowMs);
         if (!full) return undefined;
         const allowed = new Set(cfg.orchestrate.allowedLeafProviders);
-        const board: ThalamusBoardLike = {
-          ...full,
-          rungs: full.rungs.filter((r) =>
-            allowed.has(r.key.slice(0, Math.max(0, r.key.indexOf("/")))),
-          ),
-        };
+        const board: ThalamusBoardLike = builderBoard(
+          {
+            ...full,
+            rungs: full.rungs.filter((r) =>
+              allowed.has(r.key.slice(0, Math.max(0, r.key.indexOf("/")))),
+            ),
+          },
+          site,
+          d.stopModel ?? (() => undefined),
+        );
         const id = `leaf:${nowMs}:${++n}`;
         const unit: Unit = {
           id,

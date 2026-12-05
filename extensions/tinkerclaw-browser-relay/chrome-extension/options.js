@@ -1,3 +1,5 @@
+import { mountUpdatePanel } from "./update-panel.js";
+
 const PORT = 18792;
 const DEFAULT_HOST = "127.0.0.1";
 const statusEl = document.getElementById("status");
@@ -138,3 +140,5 @@ void (async () => {
     showIndicator(connEl, "err", "red", "Not configured. Paste your gateway token below.");
   }
 })();
+
+void mountUpdatePanel();

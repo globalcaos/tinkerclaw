@@ -6,6 +6,7 @@ import { withProgress } from "../progress.js";
 
 export type GatewayRpcOpts = {
   config?: OpenClawConfig;
+  configPath?: string;
   url?: string;
   token?: string;
   password?: string;
@@ -33,6 +34,7 @@ export const callGatewayCli = async (method: string, opts: GatewayRpcOpts, param
     async () =>
       await callGateway({
         config: opts.config,
+        configPath: opts.configPath,
         url: opts.url,
         token: opts.token,
         password: opts.password,

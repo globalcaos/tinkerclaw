@@ -82,6 +82,7 @@ The loop runs in the foreground. Keep it in `tmux`, or start it as a user servic
 | `agents`                                                                 | How many agents the job runs at once (default 1). A `cmd` job that starts three agents should say 3.                                                                               |
 | `timeout`                                                                | Seconds (default 3600).                                                                                                                                                            |
 | `model`, `effort`, `tools`, `allowed_tools`, `permission_mode`, `system` | Prompt jobs only. They become the matching `claude -p` flags; `system` is appended to the default system prompt.                                                                   |
+| `mcp`                                                                    | Prompt jobs only. `true` lets the job start the MCP servers in Claude Code's config; by default a prompt job starts none (`--strict-mcp-config`).                                  |
 
 Command jobs also see `TOKEN_BURNER_SEAT`, `TOKEN_BURNER_SEAT_DIR` and `TOKEN_BURNER_JOB`. A job stopped by a usage-limit message goes back in the queue, up to three tries.
 

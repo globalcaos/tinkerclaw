@@ -399,3 +399,138 @@ describe("7F: runDebate seeds round-1 propose with contextMixin.priorSynthesis",
     expect(proposeSpy.mock.calls[0][2]).toBeUndefined();
   });
 });
+
+// -- 2026-12-03: faults found by a code review (votes, convergence, cost) --
+
+describe("checkConvergence compares short texts by what they say", () => {
+  it("does not treat two different short answers as the same", () => {
+    expect(checkConvergence("Yes", "No")).toBe(false);
+    expect(checkConvergence("We can", "Do not")).toBe(false);
+  });
+  it("still converges on the same short answer", () => {
+    expect(checkConvergence("Yes ", "yes")).toBe(true);
+  });
+});
+
+describe("a resumed debate's old synthesis is context, not a round", () => {
+  it("does not converge in round 1 because the new synthesis repeats the old one", async () => {
+    const old = "Use a write-through cache with short expiry times";
+    const a = createMockParticipant("a", "architect");
+    const s = createMockParticipant("b", "synthesizer");
+    s.synthesize = async () => old;
+    const result = await runDebate(
+      "Refine the cache design",
+      [a, s],
+      { ...DEFAULT_DEBATE_CONFIG, maxRounds: 4 },
+      undefined,
+      { priorSynthesis: old },
+    );
+    expect(result.rounds[0].converged).toBe(false);
+    expect(result.convergenceRound).toBe(2);
+  });
+});
+
+describe("the cost of a round counts everything that was sent", () => {
+  it("prices propose with the prior synthesis it was given", async () => {
+    const a = createMockParticipant("a", "architect");
+    const prior = "long prior synthesis ".repeat(200);
+    const result = await runDebate(
+      "Task",
+      [a],
+      { ...DEFAULT_DEBATE_CONFIG, maxRounds: 1 },
+      undefined,
+      { priorSynthesis: prior },
+    );
+    const row = result.totalCosts.find((c) => c.phase === "propose")!;
+    const expected =
+      (row.inputTokens / 1000) * a.profile.costPer1kInput +
+      (row.outputTokens / 1000) * a.profile.costPer1kOutput;
+    expect(row.inputTokens).toBeGreaterThan(1000);
+    expect(row.estimatedCost).toBeCloseTo(expected, 10);
+  });
+
+  it("adds a cost row for the backup that replaced a failed participant", async () => {
+    const failing = createMockParticipant("claude-opus", "architect");
+    failing.propose = async () => "[claude-code/opus/architect] (error)";
+    const synthesizer = createMockParticipant("claude-sonnet", "synthesizer");
+    const backup = createMockParticipant("backup-model", "architect");
+    const text = "recovered architect proposal ".repeat(50);
+    const round = await runDebateRound(
+      "Design a cache",
+      [failing, synthesizer],
+      1,
+      undefined,
+      DEFAULT_DEBATE_CONFIG,
+      { selectBackup: () => backup, callBackup: async () => text },
+    );
+    const row = round.costs.find((c) => c.phase === "propose" && c.model === "backup-model");
+    expect(row?.outputTokens).toBe(Math.ceil(text.length / 4));
+    expect(row?.estimatedCost).toBeGreaterThan(0);
+  });
+});
+
+describe("a debate in which the models failed is not a consensus", () => {
+  const dead = (id: string, role: string): DebateParticipant => {
+    const fail = async () => `[x/${id}/${role}] (error)`;
+    return {
+      ...createMockParticipant(id, role),
+      propose: fail,
+      challenge: fail,
+      defend: fail,
+      synthesize: fail,
+    };
+  };
+
+  it("never converges on an error text, even when every vote says accept", async () => {
+    const synthesizer = createMockParticipant("b", "synthesizer");
+    synthesizer.synthesize = async () => "[x/b/synthesizer] (error)";
+    const result = await runDebate("Task", [createMockParticipant("a", "architect"), synthesizer], {
+      ...DEFAULT_DEBATE_CONFIG,
+      maxRounds: 3,
+    });
+    expect(result.converged).toBe(false);
+  });
+
+  it("stops after one round when nobody answered at all", async () => {
+    const result = await runDebate("Task", [dead("a", "architect"), dead("b", "synthesizer")], {
+      ...DEFAULT_DEBATE_CONFIG,
+      maxRounds: 6,
+    });
+    expect(result.converged).toBe(false);
+    expect(result.rounds).toHaveLength(1);
+  });
+});
+
+describe("a failed answer does not travel into the later phases", () => {
+  it("is not challenged, defended or merged", async () => {
+    const sentinel = "[x/a/architect] (error)";
+    const failing = createMockParticipant("a", "architect");
+    failing.propose = async () => sentinel;
+    failing.challenge = async () => sentinel;
+    failing.defend = vi.fn(async () => "a defense of nothing");
+    const healthy = createMockParticipant("b", "synthesizer");
+    healthy.challenge = vi.fn(async () => "a challenge to nothing");
+    healthy.defend = vi.fn(async () => "my defense");
+    healthy.synthesize = vi.fn(async () => "the synthesis");
+
+    const round = await runDebateRound("Task", [failing, healthy], 1);
+
+    expect(healthy.challenge).not.toHaveBeenCalled();
+    expect(failing.defend).not.toHaveBeenCalled();
+    expect(healthy.defend).toHaveBeenCalledWith([], "synthesizer");
+    expect(healthy.synthesize).toHaveBeenCalledWith([round.proposals.b], [], ["my defense"]);
+    expect(round.proposals.a).toBe(sentinel); // the record keeps the failure
+  });
+});
+
+describe("checkConvergence compares words, not their punctuation", () => {
+  it("treats a full stop or a comma as no change", () => {
+    expect(checkConvergence("The plan is ready.", "The plan is ready")).toBe(true);
+    expect(checkConvergence("Cache, then queue", "Cache then queue")).toBe(true);
+  });
+
+  it("still sees a changed number", () => {
+    expect(checkConvergence("Move 100% of traffic", "Move 20% of traffic")).toBe(false);
+    expect(checkConvergence("Keep 3 replicas.", "Keep 5 replicas.")).toBe(false);
+  });
+});

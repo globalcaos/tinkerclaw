@@ -346,3 +346,93 @@ describe("chain requests for the page", () => {
     assert.equal(await send("DELETE", "/api/chain/requests?id=b", { origin: EVIL }), 403);
   });
 });
+
+// FORK 2026-12-03: the install's page settings reach the page here as they do from the plugin (pageSettings in both).
+describe("the page is told the install's settings", () => {
+  const cfgFile = () => path.join(tmp, "home", ".openclaw", "openclaw.json");
+  const page = () =>
+    new Promise((resolve, reject) => {
+      http
+        .get(
+          { host: "127.0.0.1", port, path: "/tinker/", headers: { host: `127.0.0.1:${port}` } },
+          (res) => {
+            let body = "";
+            res.on("data", (c) => (body += c));
+            res.on("end", () => resolve(body));
+          },
+        )
+        .on("error", reject);
+    });
+  const withVoice = (voice) => {
+    const cfg = JSON.parse(fs.readFileSync(cfgFile(), "utf8"));
+    cfg.plugins = { entries: { "tinkerclaw-tinker": { config: { voice } } } };
+    fs.writeFileSync(cfgFile(), JSON.stringify(cfg));
+  };
+  const AS_BEFORE =
+    '<html><head><script>window.__TINKER_CONFIG={"token":"test-gateway-token"}</script>\n</head><body></body></html>';
+
+  it("nothing set, or the gateway's voice: the page is as before", async () => {
+    assert.equal(await page(), AS_BEFORE);
+    withVoice({ engine: "gateway", lang: "es-ES" });
+    assert.equal(await page(), AS_BEFORE);
+  });
+  it("the browser's voice: the next load has it, with no restart of this server", async () => {
+    withVoice({ engine: "browser", gender: "female", lang: "es-ES" });
+    assert.match(
+      await page(),
+      /__TINKER_CONFIG=\{"token":"test-gateway-token","voice":\{"engine":"browser","gender":"female","lang":"es-ES"\}\}</,
+    );
+  });
+  it("the look, as it is set", async () => {
+    const withLook = (look) => {
+      const cfg = JSON.parse(fs.readFileSync(cfgFile(), "utf8"));
+      cfg.plugins = { entries: { "tinkerclaw-tinker": { config: { look } } } };
+      fs.writeFileSync(cfgFile(), JSON.stringify(cfg));
+    };
+    withLook({ enabled: true, theme: "linen" });
+    assert.match(
+      await page(),
+      /__TINKER_CONFIG=\{"token":"test-gateway-token","look":\{"enabled":true,"theme":"linen"\}\}</,
+    );
+    withLook({ enabled: false });
+    assert.match(
+      await page(),
+      /__TINKER_CONFIG=\{"token":"test-gateway-token","look":\{"enabled":false\}\}</,
+    );
+  });
+  it("the projects: only when they are switched on, and not which files they are", async () => {
+    const withProjects = (projects) => {
+      const cfg = JSON.parse(fs.readFileSync(cfgFile(), "utf8"));
+      cfg.plugins = { entries: { "tinkerclaw-tinker": { config: { projects } } } };
+      fs.writeFileSync(cfgFile(), JSON.stringify(cfg));
+    };
+    withProjects({
+      enabled: true,
+      dir: "notes",
+      openPhrase: "About {name}: ",
+      longChatMessages: 0,
+    });
+    assert.match(
+      await page(),
+      /__TINKER_CONFIG=\{"token":"test-gateway-token","projects":\{"openPhrase":"About \{name\}: ","longChatMessages":0\}\}</,
+    );
+    withProjects({ dir: "notes" });
+    assert.equal(await page(), AS_BEFORE);
+  });
+  it("the plain name of new chats, and the empty one that brings the fortunes back", async () => {
+    const withName = (newChatName) => {
+      const cfg = JSON.parse(fs.readFileSync(cfgFile(), "utf8"));
+      fs.writeFileSync(cfgFile(), JSON.stringify({ ...cfg, plugins: {}, ui: { newChatName } }));
+    };
+    withName("New chat");
+    assert.match(
+      await page(),
+      /__TINKER_CONFIG=\{"token":"test-gateway-token","newChatName":"New chat"\}</,
+    );
+    withName(" ");
+    assert.match(
+      await page(),
+      /__TINKER_CONFIG=\{"token":"test-gateway-token","newChatName":""\}</,
+    );
+  });
+});

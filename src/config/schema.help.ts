@@ -1161,6 +1161,8 @@ export const FIELD_HELP: Record<string, string> = {
   ui: "UI presentation settings for accenting and assistant identity shown in control surfaces. Use this for branding and readability customization without changing runtime behavior.",
   "ui.seamColor":
     "Primary accent color used by UI surfaces for emphasis, badges, and visual identity cues. Use high-contrast values that remain readable across light/dark themes.",
+  "ui.newChatName":
+    'Plain name a new chat wears until it is renamed or gets its automatic title. Unset, it is "New chat", and fortunes appear only on request from the UI button. Set it to an empty text to give each chat its own fortune-cookie line instead.',
   "ui.assistant":
     "Assistant display identity settings for name and avatar shown in UI surfaces. Keep these values aligned with your operator-facing persona and support expectations.",
   "ui.assistant.name":

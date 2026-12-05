@@ -19,16 +19,17 @@
 #      the owner's own laptop. The bundle holds only commits after the laptop's last one;
 #   3. there: a detached worktree under ~/.cache/tclaw-build/, pnpm install --frozen-lockfile (both
 #      CPU types), pnpm build, tinker-ui vite build, smoke `node dist/index.js --version`;
-#   4. copy dist/, dist-runtime/, tinker-ui/dist/ back into the worktree here, hard-linking files that
-#      match the live ones (--link-dest) instead of copying all 2 GB;
-#   5. the same gates as deploy-worktree.sh, plus "an addon for this CPU is present", plus a smoke
-#      run here against this host's own node_modules.
+#   4. copy dist/, dist-runtime/, tinker-ui/dist/ back into the worktree here, taking files that match
+#      the live ones from the live build (--copy-dest) instead of sending all 2 GB. Never --link-dest:
+#      the gateway refuses a plugin file with a second hard link and does not start (2026-12-03);
+#   5. the same gates as deploy-worktree.sh, plus "an addon for this CPU is present", plus "no file has
+#      a second hard link", plus a smoke run here against this host's own node_modules.
 #   Prints "keeping worktree at <dir>" like `deploy-worktree.sh --keep-worktree`, so
 #   rebuild-and-restart.sh stages it the same way.
 #
 # USAGE  scripts/laptop-build.sh [--sha <sha>]          (default: develop)
 # EXIT   0 ok · 69 laptop unreachable (caller builds locally) · 10 worktree · 11 bundle/transfer ·
-#        12 remote install/build failed · 13 copy back failed · 20-27 gates (as deploy-worktree.sh)
+#        12 remote install/build failed · 13 copy back failed · 20-29 gates (as deploy-worktree.sh)
 # ENV    TC_BUILD_HOST (default user@100.64.0.20), TC_BUILD_KEY (default ~/.ssh/id_ed25519_build),
 #        TC_REPO (default: this script's repo)
 set -uo pipefail
@@ -113,10 +114,10 @@ say "built on the laptop ($((SECONDS - T0))s)"
 
 say "── phase 2: copy the build back ──"
 for d in dist dist-runtime tinker-ui/dist; do
-  LINK=()
-  [ -d "$REPO/$d" ] && LINK=(--link-dest="$REPO/$d")
+  HAVE=()
+  [ -d "$REPO/$d" ] && HAVE=(--copy-dest="$REPO/$d")
   mkdir -p "$WT/$d"
-  if ! nice -n 10 rsync -a --checksum --delete -e "${SSH[*]}" "${LINK[@]}" "${HOST}:${RREL}/$d/" "$WT/$d/"; then
+  if ! nice -n 10 rsync -a --checksum --delete -e "${SSH[*]}" "${HAVE[@]}" "${HOST}:${RREL}/$d/" "$WT/$d/"; then
     say "copying $d back failed"; exit 13
   fi
 done
@@ -151,6 +152,8 @@ while IFS= read -r rel; do
   mkdir -p "$WT/$(dirname "$rel")" && cp -p "$REPO/$rel" "$WT/$rel" || exit 28
   say "took ${rel##*/} from the live build (same ${pkg##*/} ${v_live})"
 done < <(cd "$REPO" && find dist -name "*.node" | grep -E "(linux[-_]${ARCH}|/linux/${ARCH}/)")
+SHARED="$(find "$WT/dist" "$WT/dist-runtime" -type f -links +1 -print -quit)"
+[ -z "$SHARED" ] || { say "gate: ${SHARED} has more than one hard link; the gateway would not start"; exit 29; }
 # Smoke here, with this host's root node_modules, as the live gateway will resolve them.
 ln -s "$REPO/node_modules" "$WT/node_modules"
 SMOKE="$(node "${WT}/dist/index.js" --version 2>&1)"

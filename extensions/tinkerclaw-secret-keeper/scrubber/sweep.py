@@ -5,6 +5,8 @@ FOR: a bound on how long new content can wait before a pass reads it, on a tree 
      files late in the walk order were never looked at again).
 DERIVED: 2026-11-28, turn 16. Measured on the Pi: 5,458 directories, 7,357 files changed in 24 h, a stat costs about
      25 us of CPU, an open + 4 KB read about 130 us. The decision and its numbers: build/status/16s-scrubber-starvation.md.
+     Turn 28: the maps are tables (statedb.py). A walk reads and writes them a page at a time and holds no directory
+     listing longer than NAMES_IN_MEMORY names; on a plain dict (tests) it works as before.
 CHANGE: the sizes are `sweep_seconds` and `hot_seconds` in keeperconf; the order of work is scrubberd.Scrubber.work().
 
 Three ways a change is noticed, cheapest first:
@@ -25,10 +27,13 @@ and their .meta.json, .json, pictures) are stat-ed by the sweep and never opened
 import os
 import stat as statmod
 
+import statedb
+
 CODE = {"transcripts": "t", "logs": "l", "databases": "d", "archives": "a", "forensics": "f", None: "n"}
 CLASS = {v: k for k, v in CODE.items()}
 HEAD = 4096
 SKIP_DIRS = {"node_modules", ".git", "__pycache__"}
+TABLES = ("index", "files", "due", "backlog", "hot")  # the maps one file's note() reads
 DIR_SETTLE_NS = 2 * 10**9  # a directory changed this recently is listed again next pass (two changes in one clock tick)
 CHECK_EVERY = 64  # files between two looks at the clock
 
@@ -73,6 +78,29 @@ class Sweeper:
 
     def bump(self, k, n=1):
         self.counts[k] = self.counts.get(k, 0) + n
+
+    # ------------------------------------------------------------------ the state, a page at a time
+    def prefetch(self, paths, names=TABLES):
+        fetch = getattr(self.d, "prefetch", None)
+        if fetch:
+            fetch(names, paths)
+
+    def release(self):
+        """Write what changed and let go of what was read. Never while holding a value of the state."""
+        release = getattr(self.d, "release", None)
+        if release:
+            release()
+
+    def keys(self, name, names):
+        """The keys of one map as it is, a page of them in hand, the rows of `names` fetched for each page."""
+        pages = getattr(self.d, "pages", None)
+        if pages is None:
+            yield from list(self.d[name])
+            return
+        for page in pages(name):
+            self.prefetch(page, names)
+            yield from page
+            self.release()
 
     def read_whole_done(self, path):
         e = self.d["index"].get(path)
@@ -134,7 +162,7 @@ class Sweeper:
         now = self.clock()
         dirs = self.d["dirs"]
         n = 0
-        for dpath in list(dirs):
+        for dpath in self.keys("dirs", ("dirs",)):
             n += 1
             if n % CHECK_EVERY == 0 and self.monotonic() > until:
                 return False
@@ -148,7 +176,7 @@ class Sweeper:
                 if not self.list_dir(dpath, now, new_only=True, until=until):
                     return False
         hot = self.d["hot"]
-        for path in list(hot):
+        for path in self.keys("hot", TABLES):
             n += 1
             if n % CHECK_EVERY == 0 and self.monotonic() > until:
                 return False
@@ -168,33 +196,45 @@ class Sweeper:
         listing and recorded only when the listing finished. -> False when `until` passed first."""
         try:
             m = os.stat(dpath).st_mtime_ns
-            entries = list(os.scandir(dpath))
+            it = os.scandir(dpath)
         except OSError:
             self.d["dirs"].pop(dpath, None)
             return True
         idx, dirs = self.d["index"], self.d["dirs"]
         mapped = self.sw.get("rounds_done", 0) > 0  # before that, an unknown subdirectory is the sweep's, not new
         n = 0
-        for e in entries:
-            n += 1
-            if n % CHECK_EVERY == 0 and self.monotonic() > until:
-                return False
-            if e.is_dir(follow_symlinks=False):
-                if mapped and e.path not in dirs and e.name not in SKIP_DIRS and not self.excluded(e.path + "/x"):
-                    if not self.list_dir(e.path, now, new_only=False, until=until):
+        with it:
+            pages = in_pages(it)
+            while True:
+                try:
+                    page = next(pages, None)
+                except OSError:
+                    dirs.pop(dpath, None)
+                    return True
+                if page is None:
+                    break
+                self.prefetch([e.path for e in page], ("index",))
+                for e in page:
+                    n += 1
+                    if n % CHECK_EVERY == 0 and self.monotonic() > until:
                         return False
-                continue
-            if new_only and e.path in idx:
-                continue
-            if e.is_symlink() or self.excluded(e.path):
-                continue
-            try:
-                st = e.stat(follow_symlinks=False)
-            except OSError:
-                continue
-            if statmod.S_ISREG(st.st_mode):
-                self.note(e.path, st, now)
-                self.bump("found_new")
+                    if e.is_dir(follow_symlinks=False):
+                        if mapped and e.path not in dirs and e.name not in SKIP_DIRS and not self.excluded(e.path + "/x"):
+                            if not self.list_dir(e.path, now, new_only=False, until=until):
+                                return False
+                        continue
+                    if new_only and e.path in idx:
+                        continue
+                    if e.is_symlink() or self.excluded(e.path):
+                        continue
+                    try:
+                        st = e.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if statmod.S_ISREG(st.st_mode):
+                        self.note(e.path, st, now)
+                        self.bump("found_new")
+                self.release()
         dirs[dpath] = m if time_ns(now) - m > DIR_SETTLE_NS else 0
         return True
 
@@ -247,20 +287,14 @@ class Sweeper:
         while stack:
             rel, con = stack.pop()
             dpath = os.path.join(root, *rel) if rel else root
+            subdirs = []
             try:
                 m = os.stat(dpath).st_mtime_ns
-                entries = list(os.scandir(dpath))
+                with os.scandir(dpath) as it:
+                    files = self.sort_names(self.file_names(it, subdirs))  # consumes the listing: subdirs is complete
             except OSError:
                 self.d["dirs"].pop(dpath, None)
                 continue
-            files, subdirs = [], []
-            for e in entries:
-                if e.is_dir(follow_symlinks=False):
-                    if e.name not in SKIP_DIRS and not self.excluded(e.path + "/x"):
-                        subdirs.append(e.name)
-                elif not e.is_symlink():
-                    files.append(e)
-            files.sort(key=lambda e: e.name)
             subdirs.sort()
             # where the cursor stands relative to this directory
             if con is None:
@@ -270,19 +304,21 @@ class Sweeper:
             else:
                 own_after, child_con = None, con  # an ancestor of the cursor: its files were done this round
             if own_after is not None:
-                for e in files:
-                    if own_after and e.name <= own_after:
-                        continue
-                    if self.excluded(e.path):
-                        continue
-                    try:
-                        st = e.stat(follow_symlinks=False)
-                    except OSError:
-                        continue
-                    if statmod.S_ISREG(st.st_mode):
-                        self.note(e.path, st, now)
-                        yield rel, e.name
-                    now = self.clock()
+                for page in in_pages(files):
+                    page = [(name, os.path.join(dpath, name)) for name in page if not (own_after and name <= own_after)]
+                    self.prefetch([path for _name, path in page])
+                    for name, path in page:
+                        if self.excluded(path):
+                            continue
+                        try:
+                            st = os.lstat(path)
+                        except OSError:
+                            continue
+                        if statmod.S_ISREG(st.st_mode):
+                            self.note(path, st, now)
+                            yield rel, name
+                        now = self.clock()
+                    self.release()
                 if not own_after:
                     # every file of this directory was noted in this listing: its mtime may stand for them
                     self.d["dirs"][dpath] = m if time_ns(now) - m > DIR_SETTLE_NS else 0
@@ -299,6 +335,19 @@ class Sweeper:
                     push.append((crel, None))
             stack += reversed(push)
 
+    def file_names(self, it, subdirs):
+        """The names of the files of a listing; the subdirectories to walk go into `subdirs`."""
+        for e in it:
+            if e.is_dir(follow_symlinks=False):
+                if e.name not in SKIP_DIRS and not self.excluded(e.path + "/x"):
+                    subdirs.append(e.name)
+            elif not e.is_symlink():
+                yield e.name
+
+    def sort_names(self, names):
+        held = getattr(self.d, "sorted_names", None)
+        return held(names) if held else iter(sorted(names))
+
     def finish_round(self, partial=False):
         """Every root covered: forget what the round did not see (deleted or newly excluded paths). partial: a --full
         request cut the round short; nothing is forgotten and no round counts as done."""
@@ -306,9 +355,25 @@ class Sweeper:
         if partial:
             self.sw.update(round=rnd + 1, cursor=None, round_files=0)
             self.sw.pop("round_start", None)
-            for e in self.d["index"].values():
-                e[3] = rnd + 1
+            mark = getattr(self.d, "mark_all_seen", None)
+            if mark:
+                mark(rnd + 1)
+            else:
+                for e in self.d["index"].values():
+                    e[3] = rnd + 1
             return
+        forget = getattr(self.d, "forget_unseen", None)
+        self.bump("forgotten", forget(rnd) if forget else self.forget_unseen(rnd))
+        now = self.clock()
+        self.sw.update(last_round_start=self.sw.get("round_start", now), last_round_end=now,
+                       last_round_files=self.sw.get("round_files", 0), rounds_done=self.sw.get("rounds_done", 0) + 1,
+                       round=rnd + 1, cursor=None)
+        self.sw["last_round_seconds"] = round(now - self.sw["last_round_start"], 1)
+        self.sw.pop("round_start", None)
+        self.sw["round_files"] = 0
+
+    def forget_unseen(self, rnd):
+        """On a plain dict; the state's tables do the same in statedb.Data.forget_unseen."""
         idx = self.d["index"]
         gone = [p for p, e in idx.items() if e[3] != rnd]
         for p in gone:
@@ -322,14 +387,7 @@ class Sweeper:
                 t = self.d.get(table) or {}
                 for k in [k for k in t if k.split("|", 1)[-1] in g]:
                     del t[k]
-        self.bump("forgotten", len(gone))
-        now = self.clock()
-        self.sw.update(last_round_start=self.sw.get("round_start", now), last_round_end=now,
-                       last_round_files=self.sw.get("round_files", 0), rounds_done=self.sw.get("rounds_done", 0) + 1,
-                       round=rnd + 1, cursor=None)
-        self.sw["last_round_seconds"] = round(now - self.sw["last_round_start"], 1)
-        self.sw.pop("round_start", None)
-        self.sw["round_files"] = 0
+        return len(gone)
 
     # ------------------------------------------------------------------ what the pass reports
     def report(self, now):
@@ -340,6 +398,17 @@ class Sweeper:
                 "indexed": len(self.d["index"]), "rounds_done": self.sw.get("rounds_done", 0),
                 "last_round_seconds": self.sw.get("last_round_seconds"), "last_round_files": self.sw.get("last_round_files"),
                 "round_files_so_far": self.sw.get("round_files", 0) if self.sw.get("cursor") else 0}
+
+
+def in_pages(it, size=statedb.PAGE):
+    page = []
+    for x in it:
+        page.append(x)
+        if len(page) >= size:
+            yield page
+            page = []
+    if page:
+        yield page
 
 
 def time_ns(t):

@@ -11,6 +11,24 @@ import { writeOfficialChannelCatalog } from "./write-official-channel-catalog.mj
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const ROOT_RUNTIME_ALIAS_PATTERN = /^(?<base>.+\.(?:runtime|contract))-[A-Za-z0-9_-]+\.js$/u;
 
+const BROWSER_RELAY_EXTENSION = "extensions/tinkerclaw-browser-relay/chrome-extension";
+
+/** Every file under a source folder, as asset entries. A missing folder is one entry, so it warns. */
+function listAssetTree(src) {
+  if (!fs.existsSync(path.join(ROOT, src))) {
+    return [{ src, dest: `dist/${src}` }];
+  }
+  const out = [];
+  for (const entry of fs.readdirSync(path.join(ROOT, src), { withFileTypes: true })) {
+    if (entry.isDirectory()) {
+      out.push(...listAssetTree(`${src}/${entry.name}`));
+    } else if (entry.isFile()) {
+      out.push({ src: `${src}/${entry.name}`, dest: `dist/${src}/${entry.name}` });
+    }
+  }
+  return out;
+}
+
 /**
  * Copy static (non-transpiled) runtime assets that are referenced by their
  * source-relative path inside bundled extension code.
@@ -32,6 +50,13 @@ export const STATIC_EXTENSION_ASSETS = [
     src: `extensions/tinkerclaw-moral-code/prompts/${file}`,
     dest: `dist/extensions/tinkerclaw-moral-code/prompts/${file}`,
   })),
+  // FORK: the Chrome extension. `openclaw browser extension install` copies it and the relay serves it
+  // to browsers that update themselves (extensions/browser/src/browser/chrome-extension-files.ts).
+  // Listed from disk, not by name: a file left out here would be missing from every update.
+  ...listAssetTree(BROWSER_RELAY_EXTENSION),
+  ...(fs.existsSync(path.join(ROOT, `${BROWSER_RELAY_EXTENSION}.sig`))
+    ? [{ src: `${BROWSER_RELAY_EXTENSION}.sig`, dest: `dist/${BROWSER_RELAY_EXTENSION}.sig` }]
+    : []),
   // acpx MCP proxy — co-deployed alongside the acpx index bundle so that
   // `path.resolve(dirname(import.meta.url), "mcp-proxy.mjs")` resolves correctly
   // at runtime from the built ACPX extension directory.

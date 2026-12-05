@@ -17,6 +17,41 @@ export type PrecomputedBundledRuntimeMirrorMetadata = Pick<
   "sourceRoot" | "sourceFingerprint"
 >;
 
+const mirroredDistRootSignatures = new Map<string, string>();
+
+function readDistRootMirrorSignature(
+  sourceDistRoot: string,
+  mirrorDistRoot: string,
+): string | undefined {
+  try {
+    const source = fs.statSync(sourceDistRoot);
+    const mirror = fs.statSync(mirrorDistRoot);
+    return `${source.ino}:${source.mtimeMs}:${mirror.ino}`;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Every bundled plugin shares the same dist root chunks. Mirroring them again for
+ * each plugin blocks the gateway for minutes when the source cannot be hard-linked,
+ * so one process mirrors a dist root once, until the source or the mirror is replaced.
+ */
+export function mirrorBundledRuntimeDistRootOnce(
+  params: { sourceDistRoot: string; mirrorDistRoot: string },
+  mirror: () => void,
+): void {
+  const key = `${path.resolve(params.sourceDistRoot)}\0${path.resolve(params.mirrorDistRoot)}`;
+  const signature = readDistRootMirrorSignature(params.sourceDistRoot, params.mirrorDistRoot);
+  if (signature !== undefined && mirroredDistRootSignatures.get(key) === signature) {
+    return;
+  }
+  mirror();
+  if (signature !== undefined) {
+    mirroredDistRootSignatures.set(key, signature);
+  }
+}
+
 export function refreshBundledPluginRuntimeMirrorRoot(params: {
   pluginId: string;
   sourceRoot: string;

@@ -128,6 +128,32 @@ describe("deliverWebReply", () => {
     ({ whatsappOutbound } = await import("../outbound-adapter.js"));
   });
 
+  it("sends the done-separator after a text reply, except in a chat listed in quietChats", async () => {
+    const { setRuntimeConfigSnapshot, clearRuntimeConfigSnapshot } =
+      await import("openclaw/plugin-sdk/runtime-config-snapshot");
+    const repliesWith = async (quietChats: string[]) => {
+      setRuntimeConfigSnapshot({ channels: { whatsapp: { quietChats } } } as never);
+      const msg = makeMsg();
+      await deliverWebReply({
+        replyResult: { text: "hi" },
+        msg,
+        maxMediaBytes: 1024 * 1024,
+        textLimit: 200,
+        replyLogger,
+        skipLog: true,
+      });
+      return vi.mocked(msg.reply).mock.calls.map((call) => call[0]);
+    };
+    try {
+      expect((await repliesWith([])).at(-1)).toBe("⚡");
+      const quiet = await repliesWith(["+10000000000"]);
+      expect(quiet).toHaveLength(1);
+      expect(quiet[0]).toContain("hi");
+    } finally {
+      clearRuntimeConfigSnapshot();
+    }
+  });
+
   it("suppresses payloads flagged as reasoning", async () => {
     await expectReplySuppressed({ text: "Reasoning:\n_hidden_", isReasoning: true });
   });

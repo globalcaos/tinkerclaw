@@ -67,6 +67,20 @@ describe("google thinking policy", () => {
     ).toBe(expected);
   });
 
+  // FORK 2026-12-03 (Gemini did not answer in a hosted agent's chats): Google refuses MINIMAL on 3.8 Flash
+  // with a 400 and serves 3.7 Flash from 3.8. One word was asked of each of these models that day.
+  it.each([
+    ["gemini-3.8-flash", "LOW"],
+    ["google/gemini-3.7-flash", "LOW"],
+    ["gemini-3.6-flash", "MINIMAL"],
+    ["gemini-3.5-flash", "MINIMAL"],
+    ["gemini-3-flash-preview", "MINIMAL"],
+  ] as const)("asks %s for its lowest level, %s, when thinking is off", (modelId, lowest) => {
+    expect(resolveGoogleGemini3ThinkingLevel({ modelId, thinkingLevel: "off" })).toBe(lowest);
+    expect(resolveGoogleGemini3ThinkingLevel({ modelId, thinkingLevel: "minimal" })).toBe(lowest);
+    expect(resolveGoogleGemini3ThinkingLevel({ modelId, thinkingBudget: 0 })).toBe(lowest);
+  });
+
   it("removes thinkingBudget=0 for Gemini 2.5 Pro", () => {
     const payload = {
       config: {

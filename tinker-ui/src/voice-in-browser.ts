@@ -1,6 +1,15 @@
 import fx from "../../apps/android/app/src/thirdParty/assets/pack/voice-fx.json";
 import { encodeWav16, jarvisChain, parseWav16, SCRIPT_FX } from "./voice-chain.js";
 import { exaggerateIntonation, singingFork } from "./voice-intonation.js";
+import {
+  type BrowserVoiceSetting,
+  lineLang,
+  pickVoice,
+  plainForSpeech,
+  type VoiceInfo,
+  voiceKey,
+} from "./voice-pick.js";
+import { speakLine, type SpeechLine, speechOf, voicesReady } from "./voice-speech.js";
 import { getVoiceVolume, onVoiceVolume } from "./voice-volume.js";
 // FORK 2026-10-15: play the Jarvis voice in the browser when the agent runs on another machine. The
 // `jarvis` script plays on the GATEWAY's speaker and also drops each line in a folder the Tinker
@@ -236,6 +245,7 @@ export function setVoiceRate(r: number): number {
     /* storage blocked: this page only */
   }
   if (playing && playingFollows) playing.playbackRate = voiceRate;
+  if (speechFollows) speech?.refresh();
   return voiceRate;
 }
 
@@ -245,6 +255,11 @@ export function voicePaused(): boolean {
 }
 /** Hold the line playing now in place. False when nothing can be held (the voice is still being made). */
 export function pauseVoiceNow(): boolean {
+  if (speech && !paused) {
+    speech.pause();
+    paused = true;
+    return true;
+  }
   if (playing && !playing.paused) {
     playing.pause();
     paused = true;
@@ -261,6 +276,10 @@ export function pauseVoiceNow(): boolean {
 export function resumeVoiceNow(backSec = 0.7): boolean {
   if (!paused) return false;
   paused = false;
+  if (speech) {
+    speech.resume();
+    return true;
+  }
   if (playing) {
     playing.currentTime = Math.max(0, playing.currentTime - backSec);
     void playing.play().catch((err) => console.error("[voice-in-browser] resume failed", err));
@@ -301,6 +320,75 @@ export function playAudioToEnd(url: string, followRate = false): Promise<void> {
     a.onerror = done;
     a.play().catch(done);
   });
+}
+
+// FORK 2026-12-03 (need: a hosted agent has no speaker and no voice script; its reader's browser speaks, in a natural
+// voice with no effects). Set when the install's plugin config says `voice.engine: "browser"`; everything this page says
+// then goes through the Web Speech API (voice-speech.ts) and nothing is asked of the gateway. Null = as before.
+let browserVoice: BrowserVoiceSetting | null = null;
+let speech: SpeechLine | null = null;
+let speechFollows = false; // the line on the air follows the speed (a selection read aloud)
+export function useBrowserVoice(setting: BrowserVoiceSetting | null): void {
+  browserVoice = setting;
+}
+
+const CHOSEN_KEY = "tinker.browserVoice";
+/** The voices the reader chose on this browser: language -> voiceKey. */
+export function chosenVoices(): Record<string, string> {
+  try {
+    const v: unknown = JSON.parse(localStorage.getItem(CHOSEN_KEY) ?? "{}");
+    return v && typeof v === "object" ? (v as Record<string, string>) : {};
+  } catch {
+    return {};
+  }
+}
+/** Choose the voice for a language; null = the best one, found by the page. */
+export function chooseVoice(lang: string, voice: VoiceInfo | null): void {
+  const all = chosenVoices();
+  if (voice) all[lang] = voiceKey(voice);
+  else delete all[lang];
+  try {
+    localStorage.setItem(CHOSEN_KEY, JSON.stringify(all));
+  } catch (err) {
+    console.error("[voice-in-browser] the chosen voice could not be kept", err);
+  }
+}
+
+/**
+ * Say `text` with the browser's own voice for its language. Resolves when it has been said or stopped. `followRate`: as
+ * in playAudioToEnd. `lang`: the language, when the caller knows it (the picker's "try").
+ */
+export async function speakWithBrowserVoice(
+  text: string,
+  followRate = false,
+  lang?: string,
+): Promise<void> {
+  const synth = speechOf();
+  const setting = browserVoice;
+  if (!synth || !setting) return;
+  const base = lang ?? lineLang(text, setting.lang);
+  const words = plainForSpeech(speakableText(text), base);
+  if (!words) return;
+  const epoch = stopEpoch;
+  await voicesReady(synth);
+  if (epoch !== stopEpoch) return; // stopped while the voices loaded
+  const line = speakLine(synth, words, {
+    voice: (localOnly) =>
+      pickVoice(synth.getVoices(), base, setting, { chosen: chosenVoices(), localOnly })?.voice ??
+      null,
+    lang: base,
+    rate: () => (followRate ? voiceRate : 1),
+    volume: getVoiceVolume,
+  });
+  speech = line;
+  speechFollows = followRate;
+  paused = false;
+  const unfollow = onVoiceVolume(line.refresh);
+  const h = holdStop(line.stop);
+  await line.done;
+  dropStop(h);
+  unfollow();
+  if (speech === line) speech = null;
 }
 
 /**
@@ -495,7 +583,7 @@ function renderInBrowser(text: string): Promise<string | null> | null {
 
 /** Make a waiting line in this browser now, so it plays at once later (no-op in the phone app). */
 export function prepareInBrowser(text: string | null): void {
-  if (text) renderInBrowser(text);
+  if (text && !browserVoice) renderInBrowser(text);
 }
 
 const LATE = Symbol("late");
@@ -535,6 +623,7 @@ export function speakableText(text: string): string {
 export async function speakText(text: string, live: () => boolean = () => true): Promise<void> {
   const t = speakableText(text);
   if (!t) return;
+  if (browserVoice) return speakWithBrowserVoice(t, true);
   const audio = renderInBrowser(t);
   const url = audio ? await within(audio, 30_000) : null;
   if (!live()) return; // stopped or moved on while the voice was being made

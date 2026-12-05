@@ -1,0 +1,16 @@
+# Secret Keeper password check helper, the socket (turn 25). System unit, installed by the keeper installer (root).
+# Only root and the keeper group can connect; the helper then checks the caller's uid itself (SO_PEERCRED).
+# Protocol and behaviour: install/keeper-pwcheck.py.
+[Unit]
+Description=Secret Keeper password check helper socket
+
+[Socket]
+ListenStream=/run/keeper-pwcheck.sock
+SocketUser=root
+SocketGroup=keeper
+SocketMode=0660
+Accept=no
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

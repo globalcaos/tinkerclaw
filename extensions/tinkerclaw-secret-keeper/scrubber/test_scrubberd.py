@@ -18,6 +18,7 @@ import unittest
 import adopt
 import redact
 import scrubberd
+import statedb
 import keeperconf
 from test_adopt import keypair
 
@@ -42,6 +43,15 @@ class Clock:
 def sha(path):
     with open(path, "rb") as f:
         return hashlib.sha256(f.read()).hexdigest()
+
+
+def read_state(state_dir):
+    """The scrubber's state in the old file's shape (turn 28: it is a database now)."""
+    with tempfile.TemporaryDirectory() as d:
+        out = os.path.join(d, "state.json")
+        statedb.export_json(os.path.join(state_dir, "scrubber-state.db"), out)
+        with open(out, encoding="utf-8") as f:
+            return json.load(f)
 
 
 class Base(unittest.TestCase):
@@ -320,7 +330,7 @@ class TestDatabases(Base):
         self.assertEqual(res["counts"].get("databases.cells_updated"), 2)
         self.assertEqual(res["counts"].get("databases.old_in_wal"), 0)
         self.assertEqual(res["counts"].get("databases.old_in_main"), 0)
-        st = json.load(open(os.path.join(self.state, "scrubber-state.json")))
+        st = read_state(self.state)
         self.assertIn(p, st["backups"])
         self.assertTrue(st["backups"][p]["file"].endswith(".age"), "a clean, complete pass seals the backup")
         self.assertEqual(self.backup_rows(st["backups"][p]["file"]), 3, "the sealed backup is a full copy")
@@ -341,7 +351,7 @@ class TestDatabases(Base):
         p = self.make_db()
         cfg = self.cfg(databases_enforce=[p])
         self.scrub(cfg)  # first sight: the backup is made, the findings wait 300 s
-        st = json.load(open(os.path.join(self.state, "scrubber-state.json")))
+        st = read_state(self.state)
         plain = st["backups"][p]["file"]
         self.assertTrue(plain.endswith(".sqlite") and os.path.exists(plain), "the plain backup is the rollback until then")
         self.assertFalse(os.path.exists(plain + ".age"))
@@ -355,7 +365,7 @@ class TestDatabases(Base):
             self.assertTrue(f.read(21).startswith(b"age-encryption.org/v1"))
         self.assertEqual(adopt.decrypt(sealed, self.recovery_id)[:16], b"SQLite format 3\x00", "the recovery key opens it too")
         self.assertEqual(self.backup_rows(sealed), 3)
-        st = json.load(open(os.path.join(self.state, "scrubber-state.json")))
+        st = read_state(self.state)
         self.assertTrue(st["backups"][p]["plain_removed"])
         self.clock.t += 301
         self.scrub(cfg, full=True)  # sealing happens once
@@ -377,7 +387,7 @@ class TestDatabases(Base):
             res = self.scrub(cfg)
         finally:
             redact.Redactor._post_checks = real
-        st = json.load(open(os.path.join(self.state, "scrubber-state.json")))
+        st = read_state(self.state)
         plain = st["backups"][p]["file"]
         self.assertTrue(plain.endswith(".sqlite") and os.path.exists(plain), "plain backup must remain")
         self.assertFalse(os.path.exists(plain + ".age"), "nothing encrypted")
@@ -392,7 +402,7 @@ class TestDatabases(Base):
         ticks = iter([0] * 3 + list(range(1000, 100000, 1000)))  # the deadline passes before the database is finished
         s = scrubberd.Scrubber(cfg, clock=self.clock, monotonic=lambda: next(ticks))
         s.run_pass()
-        st = json.load(open(os.path.join(self.state, "scrubber-state.json")))
+        st = read_state(self.state)
         self.assertFalse(st["backups"][p]["file"].endswith(".age"))
         self.assertTrue(os.path.exists(st["backups"][p]["file"]))
 

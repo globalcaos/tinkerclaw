@@ -64,6 +64,7 @@ const WhatsAppSharedSchema = z.object({
   // is required to trigger Jarvis. Outside this list, allowlisted senders
   // (including the owner) must start their message with `triggerPrefix`.
   noPrefixChats: z.array(z.string()).optional(),
+  quietChats: z.array(z.string()).optional(),
   // FORK 2026-05-03: optional security guard prepended to inbound text from
   // third parties (non-owner senders). Two placeholders: {senderName} and
   // {senderId}. Owner messages are never prepended.

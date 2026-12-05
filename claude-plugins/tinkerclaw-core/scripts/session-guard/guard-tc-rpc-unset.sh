@@ -2,9 +2,10 @@
 # PreToolUse(Bash) — refuse a plan call through `node "$TC_RPC"` when TC_RPC is not set and the command
 # cannot reach the gateway any other way.
 #
-# WHY: the tinker bridge exports TC_RPC (its lean RPC client) only when the gateway's own environment
-# carries the gateway URL and token. On a host whose gateway reads its token from config, TC_RPC is
-# never set, and a shortened plan call runs `node ""`: it sends nothing and exits 0, or
+# WHY: the tinker bridge exports TC_RPC (its lean RPC client) only when the worker can use it: its own
+# route on the gateway (TC_RPC_URL, since 2026-11-29), or the gateway URL and token in the gateway's
+# environment. A worker started the old way, or any other session, has no TC_RPC, and a shortened
+# plan call then runs `node ""`: it sends nothing and exits 0, or
 # waits forever when stdin is a pipe. Three times in two days a plan update was lost that way, and a
 # written note after the second did not stop the third:
 #   2026-11-15  `node "$TC_RPC" … || openclaw gateway call …`   the fallback never ran, four steps lost

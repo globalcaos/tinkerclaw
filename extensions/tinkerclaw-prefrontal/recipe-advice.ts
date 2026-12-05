@@ -15,8 +15,10 @@
 
 import {
   adviceLine,
+  forgetTaskRanking,
   isInteractiveSession,
   previousUserTextOf,
+  rankTextFor,
   recipeSlugOf,
   recommendable,
   requestTaskRanking,
@@ -46,8 +48,44 @@ export type Owed = { owed: false; why: SkipWhy } | { owed: true; ranking?: TaskR
 const none = (ms: number): Promise<undefined> =>
   new Promise((r) => setTimeout(() => r(undefined), ms).unref?.());
 
+/**
+ * FORK 2026-11-29: start this run's ranking at model resolve, before the run's set-up stages, so the Jev wait runs
+ * beside them instead of in front of the prompt. Only when the request it would make at prompt build is already known:
+ * the same gate, and a prompt with a subject of its own (`rankTextFor` ranks such a prompt by itself, so the history
+ * the prompt-build request adds would not be read). Returns whether it started one.
+ */
+export function startRankingEarly(t: {
+  runId: string;
+  sessionKey: string;
+  prompt: string;
+  trigger?: string;
+}): boolean {
+  if (!t.runId) {
+    return false;
+  }
+  if (!recommendable({ text: t.prompt, sessionKey: t.sessionKey, trigger: t.trigger }).ok) {
+    return false;
+  }
+  const basis = rankTextFor(t.prompt, undefined, () => false);
+  if (!("basis" in basis) || basis.basis !== "own") {
+    return false;
+  }
+  return (
+    requestTaskRanking({
+      runId: t.runId,
+      sessionKey: t.sessionKey,
+      text: t.prompt,
+      ...(t.trigger ? { trigger: t.trigger } : {}),
+    }) !== undefined
+  );
+}
+
 /** Is this turn owed a recommendation, and if so what is the ranking (undefined when Thalamus is off or the ranking is late)? */
-export async function rankForTurn(t: TurnFacts): Promise<Owed> {
+export async function rankForTurn(t: TurnFacts & { earlyPrompt?: string }): Promise<Owed> {
+  // An early ranking was started from a different prompt: forget it, ask as before.
+  if (t.earlyPrompt !== undefined && t.earlyPrompt !== t.prompt && t.runId) {
+    forgetTaskRanking(t.runId);
+  }
   const gate = recommendable({
     text: t.prompt,
     sessionKey: t.sessionKey,

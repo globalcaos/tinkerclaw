@@ -1,5 +1,11 @@
 import { vi } from "vitest";
 
+// FORK 2026-11-29: the side-run governor (src/infra/side-run-governor.ts) reads the host's /proc/pressure; on a busy
+// test machine it would hold side runs that unrelated tests start. Its own tests switch it on explicitly.
+process.env.OPENCLAW_SIDE_RUNS ??= "off";
+// total-recall's background store load (20 s after register) is off in tests; its own test switches it on.
+process.env.OPENCLAW_TOTAL_RECALL_PREWARM_MS ??= "0";
+
 declare global {
   // Optional per-test delegate for the shared OAuth mock.
   var __OPENCLAW_TEST_REFRESH_OPENAI_CODEX_TOKEN__: ((...args: unknown[]) => unknown) | undefined;

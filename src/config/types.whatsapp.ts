@@ -126,6 +126,11 @@ type WhatsAppConfigCore = {
   responsePrefix?: string;
   /** FORK 2026-05-03: chat JIDs (DMs or groups) where no body prefix is required to trigger Jarvis. */
   noPrefixChats?: string[];
+  /**
+   * Chats that get the reply and nothing else: no thinking reaction (each change of it rings the
+   * other person's phone) and no done-separator message. Entries are phone numbers or chat JIDs.
+   */
+  quietChats?: string[];
   /** FORK 2026-05-03: optional security guard prepended to inbound text from non-owner senders. */
   thirdPartyGuardPrompt?: string;
 };

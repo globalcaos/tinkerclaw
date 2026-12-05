@@ -424,7 +424,14 @@ export function registerGatewayCli(program: Command) {
         await runGatewayCommand(async () => {
           const rpcOpts = resolveGatewayRpcOptions(opts, command);
           const params = JSON.parse(String(opts.params ?? "{}"));
-          const result = await callGatewayCli(method, rpcOpts, params);
+          // FORK 2026-11-29: one RPC needs the gateway's URL and auth, not a validated runtime
+          // config. getRuntimeConfig() validated the whole file against every plugin's schema and
+          // collected the plugins' legacy rules: 768 of 1527 ms of this command on a config with
+          // channels and plugins. The read stage is what `mcp tools` already uses for the same
+          // two values (src/config/gateway-client-config.ts).
+          const { readGatewayClientConfig } = await import("../../config/gateway-client-config.js");
+          const { config, configPath } = await readGatewayClientConfig();
+          const result = await callGatewayCli(method, { ...rpcOpts, config, configPath }, params);
           if (rpcOpts.json) {
             defaultRuntime.writeJson(result);
             return;

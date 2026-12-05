@@ -7,6 +7,232 @@
   "configSchema": {
     "type": "object",
     "additionalProperties": false,
-    "properties": {}
+    "properties": {
+      "look": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "What a browser starts with: color theme, text size, layout. Left out: the page as it ships. Each reader can choose otherwise in their own browser, from the ⚙ in the top bar.",
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "default": true,
+            "description": "false takes these choices out of the ⚙ menu and leaves the page as it ships."
+          },
+          "theme": {
+            "type": "string",
+            "enum": ["original", "linen", "sage", "mist", "night", "ink"],
+            "default": "original",
+            "description": "Color theme. linen, sage and mist are light; night and ink are dark; original is the page as it ships."
+          },
+          "bigText": {
+            "type": "boolean",
+            "default": false,
+            "description": "Larger text in the conversation and the box."
+          },
+          "layout": {
+            "type": "string",
+            "enum": ["full", "simple"],
+            "default": "full",
+            "description": "simple: one reading column, the side bar behind a \"More\" button, a greeting on an empty chat, and no timings or other instruments in the conversation."
+          },
+          "foldSteps": {
+            "type": "boolean",
+            "default": false,
+            "description": "While the agent works, show only its newest step and fold the others. The folded ones open with a click."
+          },
+          "yesNo": {
+            "type": "boolean",
+            "default": false,
+            "description": "Yes and No buttons under an answer that ends by asking permission for one thing. A button sends the reply together with the question."
+          },
+          "lang": {
+            "type": "string",
+            "enum": ["en", "es"],
+            "description": "Language of the menu, the buttons and the names of the side bar. Left out: English."
+          },
+          "emblem": {
+            "type": "string",
+            "enum": ["none", "eclipse"],
+            "default": "none",
+            "description": "The agent's mark, in the theme's accent color: beside its name, on the empty chat of the simple layout, in place of 🔮 or 🌑 in tabs and labels, and as a moon that crosses a circle while it thinks."
+          },
+          "welcome": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "The empty chat of the simple layout.",
+            "properties": {
+              "greeting": {
+                "type": "string",
+                "maxLength": 80,
+                "description": "The line in the middle. Left out: What are we doing today?"
+              },
+              "shortcuts": {
+                "type": "array",
+                "maxItems": 6,
+                "items": {
+                  "type": "string",
+                  "maxLength": 40
+                },
+                "description": "Topics shown as buttons under the greeting. A button writes the topic in the box and sends nothing."
+              }
+            }
+          }
+        }
+      },
+      "titleLanguage": {
+        "type": "string",
+        "enum": ["model", "messages"],
+        "default": "model",
+        "description": "Language of the automatic chat titles on the Tinker page. model: the model that writes them picks, often English. messages: the language the user writes in."
+      },
+      "voice": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Who speaks the agent's spoken line on the Tinker page. Left out: the gateway's voice script, as always.",
+        "properties": {
+          "engine": {
+            "type": "string",
+            "enum": ["gateway", "browser"],
+            "default": "gateway",
+            "description": "gateway: the page plays what the voice script on the gateway made. browser: the reader's own browser speaks each new answer's line in a natural voice, and the gateway makes no sound."
+          },
+          "gender": {
+            "type": "string",
+            "enum": ["female", "male"],
+            "default": "female",
+            "description": "The voice to look for (engine browser). A browser that has none in the line's language uses the best it has and says so in the Config tab."
+          },
+          "lang": {
+            "type": "string",
+            "description": "Language and region, for example es-ES (engine browser): used when a line's own language is not clear or the browser has no voice for it. Left out: the browser's language."
+          }
+        }
+      },
+      "projects": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "A list of projects in the side panel of the Tinker page. A project has fixed instructions and as many chats as needed: pressing it opens a new chat with its name, its icon and a phrase in the box. Left out: no list.",
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "default": false,
+            "description": "true shows the list."
+          },
+          "dir": {
+            "type": "string",
+            "default": "memory/projects",
+            "maxLength": 200,
+            "description": "Folder of the project sheets, relative to the agent's workspace. Each .md file is one project, named by its first # heading, or by the file when it has none. README.md and names that start with _ are left out."
+          },
+          "instructionsHeading": {
+            "type": "string",
+            "default": "Fixed instructions",
+            "maxLength": 80,
+            "description": "Heading of the section of a sheet that holds the project's fixed instructions. The page shows and saves that section only."
+          },
+          "openPhrase": {
+            "type": "string",
+            "default": "Project {name}: ",
+            "maxLength": 200,
+            "description": "What stands in the box of a project's new chat, {name} being the project. Nothing is sent: the reader adds the topic. A skill of the agent can wait for this phrase."
+          },
+          "items": {
+            "type": "array",
+            "maxItems": 200,
+            "description": "Icons, and projects whose instructions are a file of their own. These come first in the list, in this order.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["name"],
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 80,
+                  "description": "Name of the project. The name of a sheet gives that project the icon and the file below."
+                },
+                "icon": {
+                  "type": "string",
+                  "maxLength": 20,
+                  "description": "book, house, course, chart, globe, moon, star, lotus, megaphone, factory, card, screen, bolt, briefcase, bulb, people or folder. Anything else: folder."
+                },
+                "instructionsFile": {
+                  "type": "string",
+                  "maxLength": 300,
+                  "description": "File with the project's instructions, relative to the agent's workspace."
+                }
+              }
+            }
+          },
+          "longChatMessages": {
+            "type": "integer",
+            "default": 30,
+            "minimum": 0,
+            "description": "In a project's chat with this many messages, one line by the box offers a new chat of the same project. A prompt and its answer are two messages. 0: never."
+          }
+        }
+      }
+    }
+  },
+  "uiHints": {
+    "look.enabled": {
+      "label": "Look and its menu"
+    },
+    "look.theme": {
+      "label": "Color theme"
+    },
+    "look.bigText": {
+      "label": "Big text"
+    },
+    "look.layout": {
+      "label": "Layout"
+    },
+    "look.foldSteps": {
+      "label": "Fold the steps of a running turn"
+    },
+    "look.yesNo": {
+      "label": "Yes/No buttons"
+    },
+    "look.lang": {
+      "label": "Language of the look"
+    },
+    "look.welcome.greeting": {
+      "label": "Greeting of an empty chat"
+    },
+    "look.welcome.shortcuts": {
+      "label": "Topics under the greeting"
+    },
+    "titleLanguage": {
+      "label": "Language of chat titles"
+    },
+    "voice.engine": {
+      "label": "Who speaks",
+      "help": "Choose browser for an agent on a server with no speaker and no voice script."
+    },
+    "voice.gender": {
+      "label": "Voice"
+    },
+    "voice.lang": {
+      "label": "Language",
+      "help": "For example es-ES."
+    },
+    "projects.enabled": {
+      "label": "List of projects"
+    },
+    "projects.dir": {
+      "label": "Folder of the project sheets"
+    },
+    "projects.instructionsHeading": {
+      "label": "Heading of the fixed instructions"
+    },
+    "projects.openPhrase": {
+      "label": "Phrase in the box of a new chat"
+    },
+    "projects.items": {
+      "label": "Icons and other instruction files"
+    },
+    "projects.longChatMessages": {
+      "label": "Messages before the long-chat notice"
+    }
   }
 }

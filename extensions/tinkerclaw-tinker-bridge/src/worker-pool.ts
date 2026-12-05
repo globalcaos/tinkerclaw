@@ -36,9 +36,10 @@
  */
 import os from "node:os";
 import { createSubsystemLogger } from "openclaw/plugin-sdk/runtime-env";
-import { PRIMARY_SEAT, seatForSpawn } from "./claude-seats.js";
+import { liveLoginId, PRIMARY_SEAT, seatForSpawn } from "./claude-seats.js";
 import { getLatestResumeSessionIdByOpenclawSessionId, getResumeSessionId } from "./session-map.js";
 import { isAdaptiveEffortModel } from "./thinking-budget.js";
+import { workerIdleMs } from "./worker-idle.js";
 import { isOneShotSessionKey, isOneShotWorker } from "./worker-unit-args.js";
 import { ClaudeCodeWorker, type WorkerSpawnParams } from "./worker.js";
 
@@ -69,6 +70,8 @@ export interface PoolWorker {
    * sweep must not take that for idle. Optional so a test fake without it behaves as before.
    */
   lastActivityAt?(): number;
+  /** FORK 2026-11-29: why isBusy() is true, for the idle log; null when it is not. */
+  busyReason?(): string | null;
   /** FORK 2026-10-01: a turn the CLI started on its own, waiting for its run (unprompted-turn.ts). */
   unpromptedTurn?(): { id: string } | null;
   kill(signal?: NodeJS.Signals): void;
@@ -90,7 +93,10 @@ export interface SessionWorkerPoolOptions {
    * FORK 2026-10-19: defaults to defaultMaxWorkers(), one per GiB of RAM, 4 to 32.
    */
   maxWorkers?: number;
-  /** A non-busy worker idle longer than this is reaped on the next sweep. */
+  /**
+   * A non-busy worker idle longer than this is reaped on the next sweep; 0 = never. Default: the
+   * bridge setting `idleMs` (worker-idle.ts), read at each sweep.
+   */
   idleTtlMs?: number;
   /**
    * FORK 2026-10-19: the idle TTL of a one-shot session (isOneShotSessionKey, on the pool key or
@@ -110,12 +116,15 @@ export interface SessionWorkerPoolOptions {
   now?: () => number;
   /** FORK 2026-11-03: the Claude seat a worker should run on now (claude-seats.ts); tests inject it. */
   chooseSeat?: () => string;
+  /** FORK 2026-12-04: the account the primary seat's login is on now (claude-seats.ts); tests inject it. */
+  liveLogin?: () => string | undefined;
 }
 
 // idleTtlMs must comfortably exceed the longest legitimate turn (observed
 // people-profiles turns up to ~620s); `isBusy()` is the real guard, this is
 // the backstop for a worker that finished but will never be reused.
-const DEFAULT_IDLE_TTL_MS = 15 * 60_000;
+// FORK 2026-11-29: the 15 min constant is now the default of the bridge setting `idleMs`
+// (worker-idle.ts DEFAULT_WORKER_IDLE_MS), which the pool reads at every sweep.
 
 // FORK 2026-10-19 (JarvisPi OOM, 21:12): a Jev explanation runs under a fresh
 // `temp:jev-explain:<runId>` session and a Fractal reflection under a fresh
@@ -169,6 +178,11 @@ export class SessionWorkerPool {
   // chooser asked on every turn. A worker with no entry (adopted after a restart) counts as primary.
   private spawnedSeat = new Map<string, string>();
   private readonly chooseSeat: () => string;
+  // FORK 2026-12-04: the account a primary-seat worker's login was on at spawn. The seat keeper may swap that login
+  // below the bridge (a 5-hour cap on one account); a warm worker keeps its cached token until it fails, and a
+  // usage-limit error does not make it re-read, so the pool respawns it once idle, like a seat change.
+  private spawnedLogin = new Map<string, string>();
+  private readonly liveLogin: () => string | undefined;
   // FORK 2026-06-11 (the lag fix): when a think-level change arrives mid-turn
   // we must NOT kill the busy worker; we record the pending change here so the
   // caller can apply it (e.g. surface a notice / force a respawn next turn)
@@ -183,7 +197,9 @@ export class SessionWorkerPool {
   private promptChanged = new Set<string>();
   private readonly createWorker: (params: WorkerSpawnParams) => PoolWorker;
   private readonly maxWorkers: number;
-  private readonly idleTtlMs: number;
+  private readonly idleTtlOverride: number | undefined;
+  /** FORK 2026-11-29: when the pool last said why it kept an idle worker, per key. */
+  private keptIdleNotedAt = new Map<string, number>();
   private readonly oneShotIdleTtlMs: number;
   private readonly sweepIntervalMs: number;
   private readonly freeMemBytes: () => number;
@@ -195,7 +211,7 @@ export class SessionWorkerPool {
   constructor(options: SessionWorkerPoolOptions = {}) {
     this.createWorker = options.createWorker ?? ((params) => new ClaudeCodeWorker(params));
     this.maxWorkers = options.maxWorkers ?? defaultMaxWorkers();
-    this.idleTtlMs = options.idleTtlMs ?? DEFAULT_IDLE_TTL_MS;
+    this.idleTtlOverride = options.idleTtlMs;
     this.oneShotIdleTtlMs = options.oneShotIdleTtlMs ?? ONE_SHOT_IDLE_TTL_MS;
     this.sweepIntervalMs = options.sweepIntervalMs ?? SWEEP_INTERVAL_MS;
     // FORK 2026-10-19: os.freemem() is MemAvailable on Linux with libuv >= 1.45 (on the Pi it read
@@ -206,6 +222,7 @@ export class SessionWorkerPool {
       options.memoryFloorBytes ?? Math.max(1.5 * 2 ** 30, 0.1 * os.totalmem());
     this.now = options.now ?? (() => Date.now());
     this.chooseSeat = options.chooseSeat ?? (() => seatForSpawn(this.now()));
+    this.liveLogin = options.liveLogin ?? liveLoginId;
   }
 
   getOrCreate(params: WorkerSpawnParams): ClaudeCodeWorker {
@@ -216,6 +233,7 @@ export class SessionWorkerPool {
     if (seat !== PRIMARY_SEAT) {
       params = { ...params, claudeSeat: seat };
     }
+    const login = seat === PRIMARY_SEAT ? this.safeLiveLogin() : undefined;
     const existing = this.workers.get(params.sessionKey);
     if (existing && existing.isAlive()) {
       // FORK 2026-06-11 (the lag fix): a warm worker bakes its think level into
@@ -249,8 +267,21 @@ export class SessionWorkerPool {
           `[claude-seat] ${params.sessionKey}: ${this.spawnedSeat.get(params.sessionKey) ?? PRIMARY_SEAT} -> ${seat}${existing.isBusy() ? " (after this turn)" : ""}`,
         );
       }
+      // FORK 2026-12-04: same seat name, another account under it. Unknown on either side = no change.
+      const spawnedLogin = this.spawnedLogin.get(params.sessionKey);
+      const loginChanged =
+        !seatChanged && login !== undefined && spawnedLogin !== undefined && spawnedLogin !== login;
+      if (loginChanged) {
+        log.info(
+          `[claude-seat] ${params.sessionKey}: the primary login moved to another account${existing.isBusy() ? " (respawn after this turn)" : "; respawning"}`,
+        );
+      }
       const respawnNeeded =
-        levelChanged || modelChanged || seatChanged || this.promptChanged.has(params.sessionKey);
+        levelChanged ||
+        modelChanged ||
+        seatChanged ||
+        loginChanged ||
+        this.promptChanged.has(params.sessionKey);
       if (respawnNeeded && !existing.isBusy()) {
         // Safe to respawn: idle worker. Evict the warm cache and FALL THROUGH
         // to the create path below, which re-derives resumeSessionId from the
@@ -322,6 +353,11 @@ export class SessionWorkerPool {
     // spawned with so a later turn can detect a model-pin change.
     this.spawnedModel.set(params.sessionKey, params.model);
     this.spawnedSeat.set(params.sessionKey, seat);
+    if (login !== undefined) {
+      this.spawnedLogin.set(params.sessionKey, login);
+    } else {
+      this.spawnedLogin.delete(params.sessionKey);
+    }
     this.sweep(now, params.sessionKey);
     return worker as ClaudeCodeWorker;
   }
@@ -345,10 +381,27 @@ export class SessionWorkerPool {
       if (key === exemptKey) {
         continue;
       }
+      const oneShot = this.isOneShot(key, worker);
+      const ttlMs = oneShot ? this.oneShotIdleTtlMs : this.chatIdleTtlMs();
+      if (ttlMs <= 0) {
+        continue;
+      }
       const idleMs = now - this.lastSeen(key, worker, now);
-      const ttlMs = this.isOneShot(key, worker) ? this.oneShotIdleTtlMs : this.idleTtlMs;
-      if (idleMs > ttlMs && !worker.isBusy()) {
-        this.evict(key, worker);
+      if (idleMs > ttlMs) {
+        if (!worker.isBusy()) {
+          if (!oneShot) {
+            log.info(
+              `[worker-pool] stopped idle worker ${key}: no turn for ${Math.round(idleMs / 1000)} s (limit ${Math.round(ttlMs / 1000)} s); the next prompt resumes the conversation`,
+            );
+          }
+          this.evict(key, worker);
+        } else if (!oneShot) {
+          this.noteKeptIdle(key, now, ttlMs, worker.busyReason?.() ?? "busy");
+        }
+      } else if (!oneShot && now - (this.lastUsedAt.get(key) ?? now) > ttlMs) {
+        // The turn clock says idle; a line the child printed since keeps it (lastSeen).
+        const lineAgo = Math.round((now - (worker.lastActivityAt?.() ?? now)) / 1000);
+        this.noteKeptIdle(key, now, ttlMs, `its child printed a line ${lineAgo} s ago`);
       }
     }
     if (this.workers.size > this.maxWorkers) {
@@ -474,6 +527,14 @@ export class SessionWorkerPool {
    * 14:29:33 the sweep stopped a child still running a Workflow and another still working a turn
    * the gateway was not tracking.
    */
+  private safeLiveLogin(): string | undefined {
+    try {
+      return this.liveLogin();
+    } catch {
+      return undefined;
+    }
+  }
+
   /** The chooser must never break a turn: any failure keeps the primary login. */
   private safeChooseSeat(): string {
     try {
@@ -481,6 +542,30 @@ export class SessionWorkerPool {
     } catch {
       return PRIMARY_SEAT;
     }
+  }
+
+  /** The account this worker's login was on when it started; undefined when unknown or on a bridge seat of its own. */
+  loginOf(sessionKey: string): string | undefined {
+    return this.spawnedLogin.get(sessionKey);
+  }
+
+  /** FORK 2026-11-29: the idle limit of a chat worker now; 0 = the idle stop is off. */
+  private chatIdleTtlMs(): number {
+    return this.idleTtlOverride ?? workerIdleMs();
+  }
+
+  /**
+   * FORK 2026-11-29: say why a worker with no turn past the limit stays, once per limit period per
+   * worker, so a host where chat workers live until a restart shows which guard holds them.
+   */
+  private noteKeptIdle(key: string, now: number, ttlMs: number, reason: string): void {
+    const last = this.keptIdleNotedAt.get(key);
+    if (last !== undefined && now - last < ttlMs) {
+      return;
+    }
+    this.keptIdleNotedAt.set(key, now);
+    const sinceTurn = Math.round((now - (this.lastUsedAt.get(key) ?? now)) / 1000);
+    log.info(`[worker-pool] kept idle worker ${key}: no turn for ${sinceTurn} s, but ${reason}`);
   }
 
   private lastSeen(key: string, worker: PoolWorker, fallback: number): number {
@@ -491,11 +576,13 @@ export class SessionWorkerPool {
     worker.kill("SIGTERM");
     this.workers.delete(key);
     this.lastUsedAt.delete(key);
+    this.keptIdleNotedAt.delete(key);
     // FORK 2026-06-11 (the lag fix): drop the recorded spawned level + any
     // pending change for an evicted key so it can't go stale.
     this.spawnedThinkLevel.delete(key);
     this.spawnedModel.delete(key);
     this.spawnedSeat.delete(key);
+    this.spawnedLogin.delete(key);
     this.lastThinkLevelPending.delete(key);
     this.adoptedKeys.delete(key);
     this.promptChanged.delete(key);
@@ -547,6 +634,11 @@ export class SessionWorkerPool {
     this.lastUsedAt.set(key, this.now());
     this.spawnedThinkLevel.set(key, spawned.thinkLevel);
     this.spawnedModel.set(key, spawned.model);
+    // The last gateway's record is gone; the account at adoption is the best answer, and it catches every later switch.
+    const login = this.safeLiveLogin();
+    if (login !== undefined) {
+      this.spawnedLogin.set(key, login);
+    }
     this.adoptedKeys.add(key);
   }
 
@@ -629,6 +721,11 @@ export class SessionWorkerPool {
     this.spawnedThinkLevel.delete(from);
     this.spawnedModel.set(to, this.spawnedModel.get(from));
     this.spawnedModel.delete(from);
+    const login = this.spawnedLogin.get(from);
+    this.spawnedLogin.delete(from);
+    if (login !== undefined) {
+      this.spawnedLogin.set(to, login);
+    }
     if (this.promptChanged.delete(from)) {
       this.promptChanged.add(to);
     }
@@ -710,6 +807,7 @@ export class SessionWorkerPool {
       this.lastUsedAt.delete(key);
       this.spawnedThinkLevel.delete(key);
       this.spawnedModel.delete(key);
+      this.spawnedLogin.delete(key);
       this.lastThinkLevelPending.delete(key);
       this.adoptedKeys.delete(key);
       this.promptChanged.delete(key);

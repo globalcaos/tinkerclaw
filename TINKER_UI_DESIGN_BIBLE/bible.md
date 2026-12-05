@@ -905,7 +905,31 @@ The only way to hide it is to launch Chrome with `--silent-debugger-extension-ap
 
 The relay's `sendToExtension` can log every forwarded CDP method + duration when `OPENCLAW_RELAY_CDP_TRACE=1` is set. Off by default — Playwright's CRPage init sends 200+ messages and logging them all is noise. Turn on for regression diagnosis only.
 
-#### 5.81f-g Open follow-ups
+#### 5.81f-g The extension updates itself (2026-12-03)
+
+**WANT.** An extension change goes out once, with the gateway, and the person at the browser has next to nothing to do. **RUN:** proven in Debian's Chromium 156 with a window, in Spanish, with the real relay (2026-12-03): set-up, installs with the browser open and after a restart, a refused copy, a spoiled file, a kill in the middle of writing, signed versions. Not yet seen: macOS, Windows, Google's own Chrome, an update served by a built gateway.
+
+**The road.** Manifest V3 forbids running downloaded code, so the extension writes the new files to the folder Chrome loaded it from and calls `chrome.runtime.reload()`, which reads an unpacked extension from disk again. The options page asks for that folder once (`showDirectoryPicker`) and the handle lives in IndexedDB. The native helper was not chosen: its installer is a Terminal command and knows only the Linux folders.
+
+**Server.** Two relays know port 18792 and whichever binds first serves the browsers: the browser plugin's (`extensions/browser/src/browser/extension-relay.ts`) and the one the relay plugin starts (`src/browser/extension-relay.ts`, through `openclaw/plugin-sdk/fork-browser-relay`). Both answer `GET /extension/update` and `/extension/update/files/<path>` with the same route, `src/browser/chrome-extension-update.ts`. The route knows no plugin: each relay is given the folder, the browser plugin by `bundledChromeExtensionDir()`, the relay plugin by its own entry file. The files are read once, at the first question, so a new version is offered after the gateway restarts.
+
+**Do not regress:**
+
+- Everything is downloaded and checked before the first write, the replaced files are in IndexedDB before the first write, and `manifest.json` is written last. That order is what makes a half-written update undoable.
+- The folder is checked before each install: the manifest name first, then a random text written there and read back through the extension's own address. Two copies of the extension look the same; only the second check tells them apart.
+- It installs by itself only with the permission still granted, no new permission in the manifest, and no agent command for five minutes; and once per version. A click is needed for the rest. `Target.getTargetInfo` is not such a command: the relay sends it to every shared tab whenever somebody lists the tabs (`watchDriving` in `updates.js`).
+- Chrome offers "Allow on every visit" only from the second visit on, so after each permission question the worker takes the options page away for a second and brings it back (`comeBack` in `updates.js`). It must go to a page that is not the extension's: after `about:blank` Chrome forgets nothing. And the worker must not look at the folder in there, or Chrome keeps the folder window's permission and asks the plain question without "every visit".
+- "This time" and "every visit" give the page the same answer, `granted`. Only what is left after the page went away tells them apart, so the card says that new versions install themselves only then.
+- For a file that is not there, `fetch` of the extension's own address fails; it does not answer 404. The stand-ins in the tests do the same.
+- Both relays offer updates. Until 2026-12-03 only the browser plugin's did, and a browser on an install where the relay plugin owns the port would have read "does not offer updates yet" for ever. `extension-relay.update.test.ts` runs every case against both.
+- The relay plugin must not take the folder from `api.rootDir`: that can be `dist-runtime`, where each `.js` of the extension is a one-line wrapper.
+- Only the options page may ask the worker to install. A content script runs under the address of the page it is in, so `sender.url` is checked, not only `sender.id`.
+- The version number is the only trigger: a change to the extension without a bump reaches nobody.
+- `update-key.js` holds a public key since 1.3.1, so an update needs the signature in `chrome-extension.sig`. Any edit of the folder makes that signature invalid: sign last. What that covers, and how to sign, is in the extension's README, "What protects an update". The key pair is separate from the phone pack's on purpose.
+
+**Files:** `chrome-extension/{update-core,updates,update-panel,messages,update-key}.js`, `src/browser/chrome-extension-update.ts`, `scripts/browser-extension-sign.mjs`, and the build step in `scripts/runtime-postbuild.mjs` that puts the extension into `dist`.
+
+#### 5.81f-h Open follow-ups
 
 - **Storage.getCookies / Storage.setCookies real proxy** via `chrome.cookies.*` API in the extension. Today's empty-list stub is fine for npm-publish-style flows but breaks anything that probes login state. Spec exists in `docs/superpowers/specs/2026-04-29-browser-relay-cdp-bridge-design.md` §4.2.
 - **Playwright connection caching at the gateway.** Each `browser.request` may currently open a fresh `connectOverCDP`; with iframe filtering, init time drops from 20s to ~2s, but reusing the connection across requests would make tool calls near-instant. Investigate `browser-tool.runtime.ts` connection management.
