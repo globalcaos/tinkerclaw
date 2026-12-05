@@ -1,0 +1,47 @@
+{
+  "_note": "Example only: invented secrets, showing the shape keeper-registry.py imports. A real cards file names machines and people, so it is kept outside this repository.",
+  "cards": [
+    {
+      "id": "bound:openai",
+      "kind": "bound",
+      "name": "Example model API key",
+      "level": "high",
+      "context": "Account paid by use.",
+      "use": "Model calls.",
+      "used_by": ["example gateway"],
+      "where": "keeper vault; used through the proxy",
+      "consequence": "Someone could run paid calls until the key is revoked.",
+      "replace": "Make a new key at the provider, then bind it in the keeper."
+    },
+    {
+      "id": "ssh:id_example",
+      "kind": "ssh",
+      "name": "Example lab SSH key",
+      "level": "high",
+      "use": "Logs in to the example lab machine.",
+      "where": "~/.ssh/id_example",
+      "consequence": "Someone could log in to the example lab machine.",
+      "replace": "New key pair; update authorized_keys."
+    },
+    {
+      "id": "sealed:example-disk.age",
+      "kind": "sealed",
+      "name": "Example disk recovery key",
+      "level": "high",
+      "where": "/root/example-disk.age (root only)",
+      "consequence": "Someone holding the disk could read it.",
+      "replace": "Add a new recovery key, remove the old one."
+    },
+    {
+      "id": "file:~/.config/example/test-vm.secret",
+      "kind": "file",
+      "name": "Example test VM login",
+      "level": "low",
+      "use": "Signing in to a throwaway test machine.",
+      "where": "~/.config/example/test-vm.secret (plain text)",
+      "consequence": "A nuisance: the machine holds nothing of value.",
+      "replace": "Change the password in the VM.",
+      "open_by_choice": true
+    }
+  ]
+}

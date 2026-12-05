@@ -1,0 +1,10 @@
+# 05:20 every day. Persistent: a day the Pi was off at that time runs at the next boot.
+[Unit]
+Description=Secret Keeper, daily redaction check at 05:20
+
+[Timer]
+OnCalendar=*-*-* 05:20:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

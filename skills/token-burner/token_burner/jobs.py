@@ -18,7 +18,7 @@ from pathlib import Path
 from . import steer as steermod
 
 ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$")
-PROMPT_ONLY = ("model", "effort", "tools", "allowed_tools", "permission_mode", "system")
+PROMPT_ONLY = ("model", "effort", "tools", "allowed_tools", "permission_mode", "system", "mcp")
 KNOWN = {"id", "prompt", "cmd", "verify", "cwd", "timeout", "agents"} | set(PROMPT_ONLY)
 
 
@@ -62,6 +62,8 @@ def parse_job(d, where="job"):
         for k in PROMPT_ONLY:
             if k in d:
                 job[k] = d[k]
+        if "mcp" in d and not isinstance(d["mcp"], bool):
+            raise QueueError(f"{where}: mcp must be true or false")
     else:
         stray = [k for k in PROMPT_ONLY if k in d]
         if stray:

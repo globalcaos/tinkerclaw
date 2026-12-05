@@ -15,6 +15,8 @@ THE GATE IS THE ASSERTION, NOT THE NETWORK. Jarvis (uid globalcaos) can reach th
      - enrol its own passkey (the first one needs a root-issued one-time address; later ones need an assertion).
 HONEST LIMIT: root on this Pi, and the docker group, can edit grants.json or this code. Same limit as the vault.
      Losing every passkey: root starts enrolment again (`door.py enrol-start`), the same root limit.
+THE REGISTRY (turn 25, keeper/registry_door.py): `/registry` and the routes under /api/registry/ on this same origin,
+opened with the machine owner's password, not with a passkey. /api/state carries no card, only the times of lock-outs.
 MOVING: on its own board only rp_id/origin change; passkeys are bound to the RP ID, so they are enrolled again.
 
 Files (state_dir, keeper only): grants.json, pending.json, passkeys.json, door-enrol.json.
@@ -36,6 +38,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import owned  # noqa: E402
+import registry_door  # noqa: E402
 import webauthn  # noqa: E402
 from webauthn import WebAuthnError, b64u, unb64u  # noqa: E402
 
@@ -74,8 +77,13 @@ class DoorRefused(Exception):
 
 
 class Door:
+    Refused = DoorRefused  # for keeper/registry_door.py
+    canon = staticmethod(canon)
+
     def __init__(self, keeper, clock=time.time):
         self.k, self.cfg, self.clock = keeper, keeper.cfg, clock
+        # turn 25; the root CLI (enrol-start) builds a Door with no registry
+        self.registry = registry_door.RegistryDoor(self) if getattr(keeper, "registry", None) else None
         d = self.cfg["state_dir"]
         self.paths = {n: os.path.join(d, n + ".json") for n in ("grants", "pending", "passkeys", "door-enrol")}
         self.lock = threading.RLock()
@@ -356,23 +364,30 @@ class Door:
         act, cred = body.get("act"), body.get("credential") or {}
         if not isinstance(act, dict) or not isinstance(cred, dict):
             raise DoorRefused(400, "bad request")
-        ch = self._take(cred, "act", canon(act), now)
+        pkid = self.verify_tap(cred, "act", canon(act), act.get("act"))
+        with self.lock:
+            return self._apply(act, pkid, now, value=body.get("value"))
+
+    def verify_tap(self, cred, kind, bound, name):
+        """A fresh assertion of an enrolled passkey over exactly `bound` (challenge of this `kind`) -> its id."""
+        now = self.clock()
+        ch = self._take(cred, kind, bound, now)
         passkeys = self.load("passkeys")
         pk = passkeys.get(str(cred.get("id", "")))
         if not pk:
-            self.ledger("act", act.get("act"), "-", "refused", "unknown passkey")
+            self.ledger("act", name, "-", "refused", "unknown passkey")
             raise DoorRefused(403, "unknown passkey")
         try:
             counter = webauthn.verify_assertion(cred, pk, ch, self.cfg["door_rp_id"], self.origin)
         except WebAuthnError as e:
-            self.ledger("act", act.get("act"), pk["id"][:12], "refused", str(e))
+            self.ledger("act", name, pk["id"][:12], "refused", str(e))
             raise DoorRefused(403, "assertion refused: %s" % e)
         with self.lock:
             passkeys = self.load("passkeys")
             passkeys[pk["id"]]["counter"] = counter
             passkeys[pk["id"]]["last_used"] = now
             self.save("passkeys", passkeys)
-            return self._apply(act, pk["id"], now, value=body.get("value"))
+        return pk["id"]
 
     def _apply(self, act, pkid, now, value=None):
         who = pkid[:12]
@@ -575,7 +590,8 @@ class Door:
         return {"now": now, "pending": sorted(pending, key=lambda x: -x["last"]), "grants": sorted(grants, key=lambda x: -x["approved_at"]),
                 "passkeys": passkeys, "programs": P.public(), "program_requests": reqs,
                 "scrubber": self.k.heartbeat.public() if getattr(self.k, "heartbeat", None) else None,
-                "owned": self.k.owned.public() if getattr(self.k, "owned", None) else None}
+                "owned": self.k.owned.public() if getattr(self.k, "owned", None) else None,
+                "registry": self.registry.alarm() if self.registry else None}  # lock-out times only, never a card
 
     def summary(self):
         st = self.state()
@@ -586,6 +602,7 @@ class Door:
     def start(self):
         door = self
         page = door_page()
+        rpage = registry_door.page(self.origin, STYLE) if self.registry else None
 
         class H(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
@@ -594,7 +611,7 @@ class Door:
             def log_message(self, *a):
                 pass
 
-            def send(self, code, body, ctype="application/json"):
+            def send(self, code, body, ctype="application/json", csp=None, extra=()):
                 data = body if isinstance(body, bytes) else json.dumps(body).encode()
                 self.send_response(code)
                 self.send_header("Content-Type", ctype)
@@ -603,8 +620,10 @@ class Door:
                 self.send_header("X-Content-Type-Options", "nosniff")
                 self.send_header("Referrer-Policy", "no-referrer")
                 if ctype.startswith("text/html"):
-                    self.send_header("Content-Security-Policy", page["csp"])
+                    self.send_header("Content-Security-Policy", csp or page["csp"])
                     self.send_header("X-Frame-Options", "DENY")
+                for name, value in extra:
+                    self.send_header(name, value)
                 self.end_headers()
                 self.wfile.write(data)
 
@@ -614,6 +633,8 @@ class Door:
                     return self.send(200, page["html"], "text/html; charset=utf-8")
                 if path == "/api/state":
                     return self.send(200, door.state())
+                if path == "/registry" and rpage:
+                    return self.send(200, rpage["html"], "text/html; charset=utf-8", csp=rpage["csp"])
                 return self.send(404, {"error": "not found"})
 
             def do_POST(self):
@@ -624,6 +645,9 @@ class Door:
                     body = json.loads(self.rfile.read(n))
                     if not isinstance(body, dict):
                         raise ValueError
+                    if self.path.startswith("/api/registry/") and door.registry:
+                        code, out, extra = door.registry.handle(self.path[len("/api/registry/"):], body, self.headers)
+                        return self.send(code, out, extra=extra)
                     route = {"/api/challenge": door.challenge, "/api/act": door.perform,
                              "/api/enrol/options": door.enrol_options, "/api/enrol/finish": door.enrol_finish}.get(self.path)
                     if not route:
@@ -633,6 +657,8 @@ class Door:
                     return self.send(e.status, {"error": e.reason})
                 except (ValueError, KeyError, TypeError):
                     return self.send(400, {"error": "bad request"})
+                except (OSError, door.k.Refused):  # never a traceback beside a request that may carry a password
+                    return self.send(500, {"error": "the keeper could not do it"})
 
         class S(socketserver.ThreadingMixIn, http.server.HTTPServer):
             daemon_threads = True
@@ -701,6 +727,7 @@ async function load(){
   else if(w.alarm){const c=$('div','Scrubber alarm: '+w.open.join(', ')+'. Still true: '+(w.active.join(', ')||'none')+'. Last heartbeat '+(w.last_heartbeat||'never')+'.','card agent');
     const b=$('button','Acknowledge');b.onclick=()=>act({act:'ack_scrubber'},'acknowledge the scrubber alarm');c.append(b);W.replaceChildren(c)}
   else W.replaceChildren($('p','Scrubber: no alarm. Last heartbeat '+(w.last_heartbeat||'never')+'.','k'));
+  if(s.registry)W.append($('div','Registry: wrong passwords locked it '+s.registry.locks_today+' time(s) in the last day, last at '+when(s.registry.last)+'.','card agent'));
   const P=document.getElementById('pending'),G=document.getElementById('grants'),K=document.getElementById('keys');
   P.replaceChildren();G.replaceChildren();K.replaceChildren();
   if(!s.pending.length)P.append($('p','Nothing waits.'));
@@ -777,6 +804,7 @@ def door_page():
     html = ("<!doctype html><html lang=en><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
             "<title>Secret Keeper Door</title><style>%s</style></head><body>"
             "<h1>Secret Keeper: the Door</h1><div class=k>This page belongs to the keeper, not to Jarvis. Every change needs your passkey.</div>"
+            "<div><a href='/registry'>Registry of secrets</a> (opens with your password)</div>"
             "<div id=msg class=msg></div>"
             "<div id=reveal></div>"
             "<div id=main><div id=watch></div><h2>Waiting for you</h2><div id=pending></div><h2>Grants</h2><div id=grants></div><h2>Programs</h2><div id=programs></div><h2>Passkeys</h2><div id=keys></div>"

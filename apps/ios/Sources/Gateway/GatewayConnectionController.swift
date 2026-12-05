@@ -459,6 +459,17 @@ final class GatewayConnectionController {
         GatewaySettingsStore.saveLastDiscoveredGatewayStableID(first.stableID)
     }
 
+    /// The agent this phone belongs to (JarvisNodeLink). Its session adds the sign-in, so there is no pin to check.
+    func connectJarvis(url: URL, token: String) {
+        self.startAutoConnect(
+            url: url,
+            gatewayStableID: "jarvis|\(url.host ?? "")",
+            tls: nil,
+            token: token,
+            bootstrapToken: nil,
+            password: nil)
+    }
+
     private func startAutoConnect(
         url: URL,
         gatewayStableID: String,
@@ -853,6 +864,7 @@ final class GatewayConnectionController {
             OpenClawTalkCommand.pttCancel.rawValue,
             OpenClawTalkCommand.pttOnce.rawValue,
         ]
+        commands.append(contentsOf: JarvisNodeCommands.all)
 
         let caps = Set(self.currentCaps())
         if caps.contains(OpenClawCapability.camera.rawValue) {

@@ -16,21 +16,76 @@
  * Safety: talks to the relay on loopback only, keeps cookies whose domain is
  * obramat.es only, and never prints a cookie value.
  */
-const http = require("http");
-const fs = require("fs");
-const path = require("path");
+// Works as a CommonJS file (a copied skill) and as an ES module (inside the package, "type": "module").
+const load = process.getBuiltinModule("node:module").createRequire(process.argv[1]);
+const http = load("http");
+const fs = load("fs");
+const path = load("path");
 
-const WS = globalThis.WebSocket || require(process.env.OBRAMAT_WS_MODULE || "ws");
+const WS = globalThis.WebSocket || load(process.env.OBRAMAT_WS_MODULE || "ws");
 const PORT = process.argv[2] || process.env.OBRAMAT_CDP_PORT || "18792";
-const OUT = process.env.OBRAMAT_COOKIE_FILE || path.join(__dirname, "..", "state", "cookies.json");
+const OUT =
+  process.env.OBRAMAT_COOKIE_FILE ||
+  path.join(path.dirname(process.argv[1]), "..", "state", "cookies.json");
 const EXPECTED = (process.env.OBRAMAT_STORE || "").trim();
+
+// --- resolveConfigRef: begin (keep identical in every copy) ---
+function resolveConfigRef(v) {
+  const m = typeof v === "string" ? /^\$\{([A-Z_][A-Z0-9_]*)\}$/.exec(v) : null;
+  if (!m) return v;
+  if (process.env[m[1]]) return process.env[m[1]];
+  try {
+    const fs = process.getBuiltinModule("node:fs");
+    const p = process
+      .getBuiltinModule("node:path")
+      .join(process.getBuiltinModule("node:os").homedir(), ".openclaw", ".env");
+    for (const line of fs.readFileSync(p, "utf8").split("\n")) {
+      const k = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/.exec(line);
+      if (k && k[1] === m[1] && k[2]) return k[2].replace(/^(['"])(.*)\1$/, "$2");
+    }
+  } catch {}
+  return undefined;
+}
+// --- resolveConfigRef: end ---
+// --- relayHeaders: begin (keep identical in every copy) ---
+// The header for a browser relay on this machine; {} for any other address or when no gateway token is found. What is
+// sent is a key derived for this one port, so the gateway token itself never leaves this process.
+function relayHeaders(relayUrl) {
+  try {
+    const { hostname, port } = new URL(relayUrl);
+    if (!/^(127\.\d+\.\d+\.\d+|localhost|\[::1\])$/.test(hostname)) {
+      return {};
+    }
+    let token = process.env.OPENCLAW_GATEWAY_TOKEN;
+    if (!token) {
+      const p = process
+        .getBuiltinModule("node:path")
+        .join(process.getBuiltinModule("node:os").homedir(), ".openclaw", "openclaw.json");
+      const config = JSON.parse(process.getBuiltinModule("node:fs").readFileSync(p, "utf8"));
+      token = resolveConfigRef(config?.gateway?.auth?.token);
+    }
+    if (!token) {
+      return {};
+    }
+    const key = process
+      .getBuiltinModule("node:crypto")
+      .createHmac("sha256", token)
+      .update(`openclaw-extension-relay-v1:${port}`)
+      .digest("hex");
+    return { "x-openclaw-relay-token": key };
+  } catch {
+    return {};
+  }
+}
+// --- relayHeaders: end ---
 
 const isObramat = (domain) => /(^|\.)obramat\.es$/i.test((domain || "").replace(/^\./, ""));
 
 function getTargets() {
+  const list = `http://127.0.0.1:${PORT}/json/list`;
   return new Promise((resolve, reject) => {
     http
-      .get(`http://127.0.0.1:${PORT}/json/list`, (res) => {
+      .get(list, { headers: relayHeaders(list) }, (res) => {
         let buf = "";
         res.on("data", (c) => (buf += c));
         res.on("end", () => {
@@ -83,7 +138,7 @@ const fold = (s) =>
     console.error("NO_OBRAMAT_PAGE: ask the user to open + share an obramat.es tab");
     process.exit(2);
   }
-  const ws = new WS(t.webSocketDebuggerUrl);
+  const ws = new WS(t.webSocketDebuggerUrl, { headers: relayHeaders(t.webSocketDebuggerUrl) });
   const timeout = setTimeout(() => {
     console.error("TIMEOUT");
     process.exit(2);

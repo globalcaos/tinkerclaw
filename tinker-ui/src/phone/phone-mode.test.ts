@@ -399,6 +399,26 @@ describe("initPhoneMode", () => {
       expect(document.body.classList.contains("phone-left-open")).toBe(false);
     });
 
+    it("the projects' list opens inside the left drawer; a project picked in it closes it", () => {
+      // What projects.ts puts after the Chat button.
+      document
+        .querySelector('.nav-btn[data-tab="chat"]')!
+        .insertAdjacentHTML(
+          "afterend",
+          '<button class="nav-btn" id="projects-btn"></button><div id="projects-list">' +
+            '<button class="project-open"></button><button class="project-edit"></button></div>',
+        );
+      ctl.openDrawer("left");
+      for (const [pressed, open] of [
+        ["#projects-btn", true],
+        [".project-edit", true],
+        [".project-open", false],
+      ] as const) {
+        document.querySelector<HTMLElement>(pressed)!.click();
+        expect(document.body.classList.contains("phone-left-open"), pressed).toBe(open);
+      }
+    });
+
     it("a chat picked in the sessions panel closes the right drawer; its buttons do not", async () => {
       ctl.openDrawer("right");
       document.querySelector<HTMLElement>(".session-delete-btn")!.click();

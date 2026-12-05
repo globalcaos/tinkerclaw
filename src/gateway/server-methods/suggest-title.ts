@@ -33,6 +33,7 @@ import {
 import { runEmbeddedPiAgent } from "../../agents/embedded-agent.js";
 import { runWithModelFallback } from "../../agents/model-fallback.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
+import { acquireSideRun } from "../../infra/side-run-governor.js";
 import { createSubsystemLogger } from "../../logging/subsystem.js";
 
 const log = createSubsystemLogger("suggest-title");
@@ -105,6 +106,12 @@ export async function suggestTitleViaBridge({
   cfg: OpenClawConfig;
   ladder?: readonly string[];
 }): Promise<string | null> {
+  // FORK 2026-11-29: a side run; it waits for the side-run governor's slot, and a dropped request has no title.
+  const lease = await acquireSideRun({ kind: "title-suggest" });
+  if (!lease) {
+    log.info("title suggestion skipped: the side-run governor dropped it");
+    return null;
+  }
   let tempDir: string | null = null;
 
   try {
@@ -185,6 +192,7 @@ export async function suggestTitleViaBridge({
     log.error(`Failed to suggest title (ladder ${ladder.join(" → ")} exhausted): ${message}`);
     return null;
   } finally {
+    lease.release();
     if (tempDir) {
       try {
         await fs.rm(tempDir, { recursive: true, force: true });

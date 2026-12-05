@@ -5,6 +5,7 @@ import {
   resolveTitleKind,
   sameSubject,
   sendTitleAction,
+  titleLanguageInstruction,
   titleSourceTexts,
   titleWords,
   turnEndTitleAction,
@@ -120,6 +121,15 @@ describe("refreshAnchorInstruction", () => {
     expect(s).toContain('"auth token refresh"');
     expect(s).toMatch(/EXACTLY that current name/);
     expect(s).toMatch(/genuinely shifted/);
+  });
+});
+
+describe("titleLanguageInstruction", () => {
+  it("asks for the language of the messages only where the install does", () => {
+    expect(titleLanguageInstruction("messages")).toMatch(/language of MY messages/);
+    for (const setting of [undefined, "", "model", true]) {
+      expect(titleLanguageInstruction(setting)).toBe("");
+    }
   });
 });
 

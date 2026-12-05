@@ -8,7 +8,7 @@ import unittest
 
 import keeperconf
 import scrubberd
-from test_scrubberd import KEY1, Base
+from test_scrubberd import KEY1, Base, read_state
 
 
 def one_line_doc(path, key):
@@ -57,7 +57,7 @@ class TestForensicsClass(Base):
         one_line_doc(p, "nothing")
         self.scrub()
         sp = os.path.join(self.tmp, "state", "scrubber-state.json")
-        st = json.load(open(sp))
+        st = read_state(os.path.join(self.tmp, "state"))
         st["index"][p][0] = "t"
         st.pop("forensics_class", None)
         json.dump(st, open(sp, "w"))

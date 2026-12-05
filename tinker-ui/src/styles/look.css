@@ -1,0 +1,546 @@
+/* The look of the page (tinker-ui/src/look.ts, plugin config `look`). Nothing here shows until the install or the reader
+   chooses it: every rule hangs from a body.look-* class or from an element look.ts adds. Colors come only from the page's
+   variables: a theme changes those, and look-colors.ts rewrites the literal ones of the other stylesheets. */
+
+/* A small card under a button of the top bar (topbar-card.ts); the fortune button uses it too. */
+.topbar-card {
+  position: fixed;
+  z-index: 99999;
+  box-sizing: border-box;
+  max-width: min(300px, calc(100vw - 16px));
+  padding: 14px 18px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+/* ── the menu ── */
+#settings-menu {
+  width: 230px;
+  padding: 8px;
+  font-size: 13px;
+}
+#settings-menu button {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 7px 8px;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+#settings-menu button:hover,
+#settings-menu button[aria-checked="true"] {
+  background: var(--surface2);
+}
+#settings-menu button[aria-checked="true"]::after {
+  content: "✓";
+  margin-left: auto;
+}
+#settings-menu button:focus-visible {
+  outline: 2px solid var(--accent);
+}
+#settings-menu button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+#settings-menu i {
+  flex: none;
+  width: 34px;
+  height: 20px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+#settings-menu hr {
+  margin: 6px 0;
+  border: 0;
+  border-top: 1px solid var(--border);
+}
+
+/* ── a color theme ── */
+body.look-themed
+  :is(
+    .sidebar,
+    .topbar,
+    .right-panels,
+    .bottom-right-panel,
+    .context-timeline,
+    .treemap-footer,
+    .phone-header,
+    .chat-input
+  ) {
+  background: var(--surface2);
+}
+body.look-themed .pf-tree-panel {
+  background: var(--surface);
+}
+body.look-themed :is(.chat-area, .alt-view, .msg.msg-thinking)::before {
+  background: none;
+}
+body.look-themed .chat-input textarea {
+  border-color: var(--border);
+  background: var(--surface);
+  color: var(--text);
+}
+body.look-themed .chat-input textarea:focus {
+  border-color: var(--accent);
+}
+body.look-themed .chat-input button:not(.rec-btn) {
+  color: var(--look-on-accent);
+}
+body.look-themed .chat-input button.queue {
+  background: var(--accent2);
+}
+/* The messages of other agents and of the system keep their own colors. */
+body.look-themed .msg.user:not(.msg-agent, .msg-system-auto) {
+  border-color: transparent;
+  border-radius: 14px;
+  background: var(--look-user);
+  color: var(--look-user-text);
+}
+body.look-themed .msg.assistant:not([class*="msg-"]) {
+  border-color: var(--border);
+  border-radius: 14px;
+  background: var(--surface);
+  color: var(--text);
+}
+body.look-themed #agent-name-text {
+  color: var(--text);
+  text-shadow: none;
+}
+body.look-themed .topbar .logo {
+  width: 40px;
+  height: 40px;
+  background: var(--accent);
+  filter: none;
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 47 48' fill='none' stroke='black' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M22 4 L22.0 4.0 L18.2 4.9 L19.0 9.3 L15.1 11.3 L12.0 8.0 L8.0 12.0 L11.3 15.1 L9.3 19.0 L4.9 18.2 L4.0 23.7 L8.5 24.3 L9.2 28.5 L5.1 30.5 L7.6 35.5 L11.6 33.3 L14.7 36.4 L12.5 40.4 L17.5 42.9 L19.5 38.8 L22.0 39.5 L22 44'/%3E%3Cpath d='M22 17a7 7 0 0 0 0 14'/%3E%3Cpath d='M27 6c5-3 10 0 10 5c5 1 7 6 4 10c4 4 3 10-2 12c0 6-6 10-12 8V6'/%3E%3Cpath d='M27 16c4 0 6-1 7-4M27 25c5 0 8 0 10-3M27 34c3 0 6-1 7-5'/%3E%3C/svg%3E")
+    center / contain no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 47 48' fill='none' stroke='black' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M22 4 L22.0 4.0 L18.2 4.9 L19.0 9.3 L15.1 11.3 L12.0 8.0 L8.0 12.0 L11.3 15.1 L9.3 19.0 L4.9 18.2 L4.0 23.7 L8.5 24.3 L9.2 28.5 L5.1 30.5 L7.6 35.5 L11.6 33.3 L14.7 36.4 L12.5 40.4 L17.5 42.9 L19.5 38.8 L22.0 39.5 L22 44'/%3E%3Cpath d='M22 17a7 7 0 0 0 0 14'/%3E%3Cpath d='M27 6c5-3 10 0 10 5c5 1 7 6 4 10c4 4 3 10-2 12c0 6-6 10-12 8V6'/%3E%3Cpath d='M27 16c4 0 6-1 7-4M27 25c5 0 8 0 10-3M27 34c3 0 6-1 7-5'/%3E%3C/svg%3E")
+    center / contain no-repeat;
+}
+body.look-themed .topbar .logo img {
+  visibility: hidden;
+}
+/* Each icon of the side bar carries its own color in its markup, hence the !important of these rules. */
+body.look-themed .sidebar .nav-btn svg {
+  stroke: var(--muted) !important;
+}
+body.look-themed .sidebar .nav-btn:is(:hover, .nav-active) svg {
+  stroke: var(--accent) !important;
+}
+body.look-themed :is(.turn-seg, .turn-rail-cap) {
+  --rail: var(--accent2) !important;
+}
+body.look-themed [style*="--glow-color"] {
+  --glow-color: color-mix(in srgb, var(--accent2) 33%, transparent) !important;
+  --glow-bg: color-mix(in srgb, var(--accent2) 9%, transparent) !important;
+  --glow-bg2: color-mix(in srgb, var(--accent2) 19%, transparent) !important;
+}
+body.look-themed :is(.tab-icon-glyph, .thinking-indicator, .msg-phase-group) {
+  filter: grayscale(1);
+}
+/* Line icons in the theme's colors in place of the emoji. A button that has none here keeps its emoji. */
+body.look-themed .toolbox > .topbar-icon-btn {
+  border-color: transparent;
+  background: none;
+  box-shadow: none;
+}
+body.look-themed .toolbox > .topbar-icon-btn.tb-active {
+  background: var(--border);
+}
+body.look-themed
+  .toolbox
+  > :is(#tb-settings, #tb-fortune, #tb-exec, #tb-fractal, #tb-voice, #tb-timeline, #tb-models) {
+  font-size: 0;
+  opacity: 1;
+}
+body.look-themed
+  .toolbox
+  > :is(
+    #tb-settings,
+    #tb-fortune,
+    #tb-exec,
+    #tb-fractal,
+    #tb-voice,
+    #tb-timeline,
+    #tb-models
+  )::before {
+  content: "";
+  display: block;
+  width: 18px;
+  height: 18px;
+  background: var(--muted);
+  -webkit-mask: var(--look-icon) center / contain no-repeat;
+  mask: var(--look-icon) center / contain no-repeat;
+}
+body.look-themed .toolbox > .topbar-icon-btn:hover::before {
+  background: var(--text);
+}
+body.look-themed .toolbox > .topbar-icon-btn.tb-active::before {
+  background: var(--accent);
+}
+body.look-themed .toolbox > .topbar-icon-btn.tb-error::before {
+  background: var(--red);
+}
+#tb-settings {
+  --look-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z'/%3E%3Ccircle cx='12' cy='12' r='3'/%3E%3C/svg%3E");
+}
+#tb-fortune {
+  --look-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 14a9 9 0 0 1 18 0c0 3-3 4-5 2l-4-4-4 4c-2 2-5 1-5-2zM12 12V8'/%3E%3C/svg%3E");
+}
+#tb-exec {
+  --look-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='3' y='3' width='7' height='9' rx='1'/%3E%3Crect x='14' y='3' width='7' height='5' rx='1'/%3E%3Crect x='14' y='12' width='7' height='9' rx='1'/%3E%3Crect x='3' y='16' width='7' height='5' rx='1'/%3E%3C/svg%3E");
+}
+#tb-fractal {
+  --look-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 12a9 9 0 0 1 15.5-6.200L21 8M21 3v5h-5M21 12a9 9 0 0 1-15.5 6.200L3 16M3 21v-5h5'/%3E%3C/svg%3E");
+}
+#tb-voice {
+  --look-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M11 5 6 9H3v6h3l5 4zM15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13'/%3E%3C/svg%3E");
+}
+#tb-timeline {
+  --look-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='3' y='3' width='18' height='18' rx='2'/%3E%3Cpath d='M3 15h18'/%3E%3C/svg%3E");
+}
+#tb-models {
+  --look-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='3' y='3' width='18' height='18' rx='2'/%3E%3Cpath d='M15 3v18'/%3E%3C/svg%3E");
+}
+
+/* ── big text ── */
+body.look-big :is(.msg.user, .msg.assistant, .chat-input textarea) {
+  font-size: 16px;
+  line-height: 1.55;
+}
+
+/* ── the simple layout: one reading column and a calm frame. On a phone the page is one column already. ── */
+body.look-simple {
+  --look-side: max(16px, calc((100% - 820px) / 2));
+}
+body.look-simple:not(.phone) #messages {
+  padding: 24px var(--look-side);
+}
+body.look-simple:not(.phone) .chat-area > .chat-input {
+  padding: 12px var(--look-side) 16px;
+}
+body.look-simple.look-themed:not(.phone) .chat-area > .chat-input {
+  background: var(--bg);
+}
+body.look-simple:not(.phone) .chat-area > .attach-strip {
+  padding-right: var(--look-side);
+  padding-left: var(--look-side);
+}
+body.look-simple:not(.phone) .chat-input textarea {
+  padding: 10px 14px;
+  border-radius: 12px;
+  font-size: 15px;
+  line-height: 1.45;
+}
+body.look-simple:not(.phone) :is(.msg.user, .msg.assistant) {
+  font-size: 15px;
+  line-height: 1.6;
+}
+body.look-simple.look-big:not(.phone) :is(.msg.user, .msg.assistant) {
+  font-size: 17px;
+}
+body.look-simple:not(.phone) .msg.user {
+  max-width: 75%;
+  padding: 10px 16px;
+}
+body.look-simple:not(.phone) .msg.assistant {
+  max-width: 100%;
+}
+/* Without the bubble only on a theme's plain ground: the original's has a photograph. */
+body.look-simple.look-themed:not(.phone) .msg.assistant:not([class*="msg-"]) {
+  padding: 4px 8px;
+  border-color: transparent;
+  background: none;
+}
+body.look-simple:not(.phone) .msg.assistant p {
+  margin: 0 0 0.7em;
+}
+body.look-simple:not(.phone) .msg.assistant li {
+  margin: 0.25em 0;
+}
+/* The instruments of a turn. A guard that is paused, off or refused stays in view: only the one that is on is hidden. */
+body.look-simple :is(.msg-phase-group, .msg-elapsed, .thinking-label, .jev-chip--on) {
+  display: none;
+}
+body.look-simple .turn-rail-logo {
+  opacity: 0;
+}
+body.look-simple .turn-rail-line {
+  opacity: 0.35;
+}
+body.look-simple .reasoning-header {
+  border-color: transparent;
+  background: none;
+}
+body.look-simple :is(.msg-skill-notice, .msg-recipe-notice, .msg-plugin-notice) {
+  filter: grayscale(1);
+  opacity: 0.7;
+}
+body.look-simple :is(.msg.assistant.msg-thinking, .reasoning-content .msg.assistant) {
+  color: var(--muted);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+body.look-simple:not(.phone) #agent-name-text {
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+}
+/* The flat logo is smaller than the original's: the name moves to its place, over the side bar's column. */
+body.look-simple.look-themed:not(.phone) .topbar {
+  padding-left: 24px;
+}
+body.look-simple.look-themed:not(.phone) .topbar .logo {
+  margin-left: -16px;
+}
+/* An install behind a sign-in proxy may lay a sign-out link (oauth2-proxy's path) over the top right corner. Its style is
+   written in the element. */
+body.look-themed > a[href*="/sign_out"] {
+  border: 1px solid var(--border) !important;
+  background: var(--surface2) !important;
+  color: var(--muted) !important;
+}
+body.look-simple:not(.phone) > a[href*="/sign_out"] {
+  top: 25px !important;
+}
+body.look-simple:not(.phone):has(> a[href*="/sign_out"]) .topbar-controls {
+  padding-right: 84px;
+}
+
+/* The side bar keeps the chat, the open view and "More", which opens the rest with their names. */
+#look-more {
+  display: none;
+}
+body.look-simple:not(.phone) #look-more {
+  display: flex;
+  flex: none;
+  align-items: center;
+  width: 36px;
+  height: 36px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: var(--muted);
+  cursor: pointer;
+}
+body.look-simple:not(.phone) #look-more:hover {
+  color: var(--accent);
+}
+#look-more svg {
+  width: 18px;
+  height: 18px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2.5;
+  stroke-linecap: round;
+}
+body.look-simple:not(.phone, .look-nav-open) .sidebar > .nav-sep,
+body.look-simple:not(.phone, .look-nav-open)
+  .sidebar
+  > .nav-btn:not([data-tab="chat"], .nav-active) {
+  display: none;
+}
+body.look-simple.look-nav-open:not(.phone) .sidebar {
+  z-index: 60;
+  align-items: stretch;
+  width: 220px;
+  padding-right: 6px;
+  padding-left: 6px;
+}
+body.look-simple.look-nav-open:not(.phone) .sidebar > .nav-btn {
+  flex: none;
+  justify-content: flex-start;
+  gap: 12px;
+  width: 100%;
+  padding: 0 9px;
+}
+body.look-simple.look-nav-open:not(.phone) .sidebar > .nav-btn svg {
+  flex: none;
+}
+body.look-simple.look-nav-open:not(.phone) .sidebar > .nav-btn::after {
+  content: attr(data-hint);
+  overflow: hidden;
+  color: var(--text);
+  font-size: 13px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* The greeting of an empty chat. It waits a moment: a chat that is being read is empty too.
+   The cards of what the agent did outside can stand in a chat with no messages: no greeting over them. */
+.look-welcome {
+  display: none;
+}
+body.look-simple
+  .chat-area:not(:has(#messages .msg, .amy-effect), :has(> .history-loading:not([hidden])))
+  > .look-welcome {
+  position: absolute;
+  z-index: 2;
+  top: 34%;
+  right: 0;
+  left: 0;
+  display: block;
+  text-align: center;
+  pointer-events: none;
+  animation: look-appear 0.3s 1s both;
+}
+@keyframes look-appear {
+  from {
+    opacity: 0;
+  }
+}
+.look-welcome p {
+  margin: 0 0 20px;
+  color: var(--text);
+  font-size: 26px;
+  font-weight: 500;
+}
+:is(.look-welcome, #look-yesno) button {
+  padding: 8px 16px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 14px;
+  cursor: pointer;
+  pointer-events: auto;
+}
+.look-welcome button {
+  margin: 0 5px 8px;
+}
+:is(.look-welcome, #look-yesno) button:hover,
+#look-yesno button:first-child {
+  border-color: var(--accent);
+}
+
+/* ── Yes/No ── */
+#look-yesno {
+  display: flex;
+  gap: 8px;
+  padding: 8px 12px 0;
+}
+body.look-simple:not(.phone) #look-yesno {
+  padding: 8px var(--look-side) 0;
+}
+
+/* ── the emblem (setting `emblem`): an eclipse in the accent color ── */
+body.look-eclipse #agent-name-text::before,
+body.look-eclipse .look-emblem {
+  content: "";
+  display: inline-block;
+  width: 1em;
+  height: 1em;
+  margin-right: 0.4em;
+  overflow: hidden;
+  background: var(--accent);
+  vertical-align: -0.14em;
+  /* The emoji stays in the page for who copies or listens to it, out of the drawing. */
+  text-indent: 3em;
+  white-space: nowrap;
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black'%3E%3Ccircle cx='12' cy='12' r='9.5' stroke-width='1.5'/%3E%3Ccircle cx='13.6' cy='11' r='6.6' fill='black' stroke='none'/%3E%3C/svg%3E")
+    center / contain no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black'%3E%3Ccircle cx='12' cy='12' r='9.5' stroke-width='1.5'/%3E%3Ccircle cx='13.6' cy='11' r='6.6' fill='black' stroke='none'/%3E%3C/svg%3E")
+    center / contain no-repeat;
+}
+body.look-eclipse .tab-icon-glyph:has(.look-emblem) {
+  filter: none;
+}
+body.look-eclipse .look-emblem {
+  margin-right: 0.1em;
+}
+body.look-eclipse .tab-icon-glyph .look-emblem {
+  margin-right: 0;
+}
+body.look-eclipse .look-welcome::before {
+  content: "";
+  display: block;
+  width: 150px;
+  height: 150px;
+  margin: 0 auto 28px;
+  background: var(--accent);
+  opacity: 0.28;
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black'%3E%3Ccircle cx='12' cy='12' r='10' stroke-width='.35'/%3E%3Ccircle cx='13.6' cy='11' r='6.6' fill='black' stroke='none'/%3E%3C/svg%3E")
+    center / contain no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black'%3E%3Ccircle cx='12' cy='12' r='10' stroke-width='.35'/%3E%3Ccircle cx='13.6' cy='11' r='6.6' fill='black' stroke='none'/%3E%3C/svg%3E")
+    center / contain no-repeat;
+}
+body.look-simple.look-eclipse
+  .chat-area:not(:has(#messages .msg, .amy-effect), :has(> .history-loading:not([hidden])))
+  > .look-welcome {
+  top: 16%;
+}
+/* While it thinks: a moon crosses a circle. First in the row of the chat, in place of the three dots; then in the strip over
+   the box, which the simple layout keeps as the only one. A background job keeps its dots. */
+body.look-eclipse .thinking-run:not(.job-run) {
+  --thinking-glow: color-mix(in srgb, var(--accent) 12%, transparent) !important;
+  --thinking-glow-bg: color-mix(in srgb, var(--accent) 8%, transparent) !important;
+  --thinking-glow-bg2: color-mix(in srgb, var(--accent) 18%, transparent) !important;
+}
+body.look-themed.look-eclipse .thinking-indicator:has(> .thinking-run:not(.job-run)) {
+  filter: none;
+}
+body.look-eclipse .thinking-run:not(.job-run) .thinking-dots span {
+  display: none;
+}
+body.look-eclipse
+  :is(
+    .thinking-run:not(.job-run) .thinking-dots,
+    .attach-row:has(> [data-attach-id^="run:"]) .attach-dot
+  ) {
+  position: relative;
+  box-sizing: border-box;
+  flex: none;
+  width: 20px;
+  height: 20px;
+  overflow: hidden;
+  border: 1.5px solid var(--accent);
+  border-radius: 50%;
+  background: none;
+  box-shadow: none;
+}
+body.look-eclipse
+  :is(
+    .thinking-run:not(.job-run) .thinking-dots,
+    .attach-row:has(> [data-attach-id^="run:"]) .attach-dot
+  )::before {
+  content: "";
+  position: absolute;
+  inset: 2px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: look-moon 6s ease-in-out infinite;
+  animation-delay: var(--thinking-phase, 0ms);
+}
+@keyframes look-moon {
+  from {
+    transform: translateX(-18px);
+  }
+  45%,
+  55% {
+    transform: none;
+  }
+  to {
+    transform: translateX(18px);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  body.look-eclipse :is(.thinking-dots, .attach-dot)::before {
+    animation: none !important;
+  }
+}
+body.look-simple.look-eclipse
+  .chat-area:has(.attach-row > [data-attach-id^="run:"])
+  .thinking-run:not(.job-run) {
+  display: none;
+}

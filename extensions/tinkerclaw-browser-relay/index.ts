@@ -9,13 +9,15 @@
  * Set it to a LAN address or 0.0.0.0 so a Chrome on another machine can share its tabs. That
  * is gated on a gateway auth token being configured — see bind-host.ts for why.
  */
-import {
-  definePluginEntry,
-  type OpenClawPluginApi,
-} from "openclaw/plugin-sdk/core";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { definePluginEntry, type OpenClawPluginApi } from "openclaw/plugin-sdk/core";
 import { resolveRelayBind } from "./bind-host.js";
 
 const RELAY_PORT = 18792;
+// Beside this file in the source tree and in dist (scripts/runtime-postbuild.mjs). Not api.rootDir: that
+// can be dist-runtime, where every script of the extension is only a wrapper.
+const EXTENSION_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "chrome-extension");
 
 export default definePluginEntry({
   id: "tinkerclaw-browser-relay",
@@ -46,14 +48,16 @@ export default definePluginEntry({
           // and ensureChromeExtensionRelayServer rejects a non-loopback cdpUrl host.
           cdpUrl: `http://127.0.0.1:${RELAY_PORT}`,
           bindHost,
+          extensionFiles: {
+            dir: EXTENSION_DIR,
+            warn: (message) => api.logger.warn(`[tinkerclaw-browser-relay] ${message}`),
+          },
         });
         api.logger.info(
           `[tinkerclaw-browser-relay] Extension relay listening on ws://${bindHost}:${RELAY_PORT}/extension`,
         );
       } catch (err) {
-        api.logger.warn(
-          `[tinkerclaw-browser-relay] Failed to start relay: ${String(err)}`,
-        );
+        api.logger.warn(`[tinkerclaw-browser-relay] Failed to start relay: ${String(err)}`);
       }
     });
 

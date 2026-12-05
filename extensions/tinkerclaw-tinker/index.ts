@@ -10,6 +10,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { inflateSync } from "node:zlib";
+import { resolveDefaultAgentId } from "openclaw/plugin-sdk/config-runtime";
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/core";
 import {
   TINKER_SEAT_COOKIE,
@@ -27,6 +28,7 @@ import {
   uiStatePath,
   upsertOperator,
 } from "../../src/shared/hivemind-seats.ts";
+import { handleProjects, type ProjectsConfig } from "./projects.js";
 
 const PREFIX = "/tinker";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -77,6 +79,50 @@ function isInsideAllowedRoots(resolvedPath: string): boolean {
 export function resolveHouseToken(configToken: unknown, envToken: string | undefined): string {
   if (typeof configToken === "string" && configToken) return configToken;
   return envToken ?? "";
+}
+
+/**
+ * FORK 2026-12-03: what the page is told about this install, beside the token. A setting that is not switched on is left
+ * out, so the page of an install that sets nothing is the same to the byte. scripts/tinker-prod-ui.mjs hands out the same.
+ * - `look` (plugin config): read in tinker-ui/src/look-settings.ts.
+ * - `voice` (plugin config): read in tinker-ui/src/voice-pick.ts.
+ * - `titleLanguage` (plugin config): read in tinker-ui/src/tab-title-policy.ts.
+ * - `projects` (plugin config): what the page itself needs, read in tinker-ui/src/projects-settings.ts. Which files they are
+ *   stays here (projects.ts).
+ * - `newChatName` (core config `ui.newChatName`): the gateway gives new chats this same name (session-utils.ts).
+ */
+export function pageSettings(
+  pluginConfig: unknown,
+  coreConfig: unknown,
+): {
+  look?: unknown;
+  voice?: unknown;
+  titleLanguage?: string;
+  projects?: unknown;
+  newChatName?: string;
+} {
+  const { look, voice, titleLanguage, projects } = (pluginConfig ?? {}) as {
+    look?: unknown;
+    voice?: { engine?: unknown };
+    titleLanguage?: unknown;
+    projects?: ProjectsConfig;
+  };
+  const name = (coreConfig as { ui?: { newChatName?: unknown } } | undefined)?.ui?.newChatName;
+  return {
+    ...(look ? { look } : {}),
+    ...(voice?.engine === "browser" ? { voice } : {}),
+    ...(titleLanguage === "messages" ? { titleLanguage } : {}),
+    ...(projects?.enabled === true
+      ? {
+          projects: {
+            openPhrase: projects.openPhrase,
+            longChatMessages: projects.longChatMessages,
+          },
+        }
+      : {}),
+    // An empty text is a choice too: it brings the fortunes back.
+    ...(typeof name === "string" ? { newChatName: name.trim() } : {}),
+  };
 }
 
 export function resolveInsideRoots(rawPath: string, roots: string[]): string | null {
@@ -347,7 +393,78 @@ const plugin = {
   configSchema: {
     type: "object" as const,
     additionalProperties: false,
-    properties: {},
+    // The same as openclaw.plugin.json, which carries the descriptions.
+    properties: {
+      look: {
+        type: "object" as const,
+        additionalProperties: false,
+        properties: {
+          enabled: { type: "boolean" as const, default: true },
+          theme: {
+            type: "string" as const,
+            enum: ["original", "linen", "sage", "mist", "night", "ink"],
+            default: "original",
+          },
+          bigText: { type: "boolean" as const, default: false },
+          layout: { type: "string" as const, enum: ["full", "simple"], default: "full" },
+          foldSteps: { type: "boolean" as const, default: false },
+          yesNo: { type: "boolean" as const, default: false },
+          lang: { type: "string" as const, enum: ["en", "es"] },
+          emblem: { type: "string" as const, enum: ["none", "eclipse"], default: "none" },
+          welcome: {
+            type: "object" as const,
+            additionalProperties: false,
+            properties: {
+              greeting: { type: "string" as const, maxLength: 80 },
+              shortcuts: {
+                type: "array" as const,
+                maxItems: 6,
+                items: { type: "string" as const, maxLength: 40 },
+              },
+            },
+          },
+        },
+      },
+      titleLanguage: { type: "string" as const, enum: ["model", "messages"], default: "model" },
+      voice: {
+        type: "object" as const,
+        additionalProperties: false,
+        properties: {
+          engine: { type: "string" as const, enum: ["gateway", "browser"], default: "gateway" },
+          gender: { type: "string" as const, enum: ["female", "male"], default: "female" },
+          lang: { type: "string" as const },
+        },
+      },
+      projects: {
+        type: "object" as const,
+        additionalProperties: false,
+        properties: {
+          enabled: { type: "boolean" as const, default: false },
+          dir: { type: "string" as const, default: "memory/projects", maxLength: 200 },
+          instructionsHeading: {
+            type: "string" as const,
+            default: "Fixed instructions",
+            maxLength: 80,
+          },
+          openPhrase: { type: "string" as const, default: "Project {name}: ", maxLength: 200 },
+          items: {
+            type: "array" as const,
+            maxItems: 200,
+            items: {
+              type: "object" as const,
+              additionalProperties: false,
+              required: ["name"],
+              properties: {
+                name: { type: "string" as const, minLength: 1, maxLength: 80 },
+                icon: { type: "string" as const, maxLength: 20 },
+                instructionsFile: { type: "string" as const, maxLength: 300 },
+              },
+            },
+          },
+          longChatMessages: { type: "integer" as const, default: 30, minimum: 0 },
+        },
+      },
+    },
   },
 
   register(api: OpenClawPluginApi) {
@@ -381,10 +498,11 @@ const plugin = {
       }
       const raw = indexHtmlCache.raw;
       if (raw.includes("__TINKER_CONFIG")) return raw;
-      const config = JSON.stringify(presentedToken ? { token: presentedToken } : {}).replace(
-        /</g,
-        "\\u003c",
-      );
+      const config = JSON.stringify({
+        ...(presentedToken ? { token: presentedToken } : {}),
+        // The live config: a change under `ui` does not restart the plugins.
+        ...pageSettings(api.pluginConfig, api.runtime?.config.current() ?? api.config),
+      }).replace(/</g, "\\u003c");
       return raw.replace("</head>", `<script>window.__TINKER_CONFIG=${config}</script>\n</head>`);
     }
 
@@ -405,6 +523,15 @@ const plugin = {
       const v = Array.isArray(raw) ? raw[0] : raw;
       return sanitizeSeatId(v ?? "");
     }
+
+    // FORK 2026-12-04: a project file that cannot be used is told once, not on every look at the list.
+    const projectsWarned = new Set<string>();
+    const warnProjects = (message: string) => {
+      if (!projectsWarned.has(message)) {
+        projectsWarned.add(message);
+        api.logger.warn(message);
+      }
+    };
 
     async function readJsonBody(req: IncomingMessage, max = 64 * 1024): Promise<unknown> {
       const chunks: Buffer[] = [];
@@ -532,6 +659,20 @@ const plugin = {
               displayName: rec?.displayName ?? null,
             }),
           );
+          return true;
+        }
+
+        if (pathname === `${PREFIX}/api/projects`) {
+          await handleProjects(req, res, {
+            config: (api.pluginConfig as { projects?: ProjectsConfig } | undefined)?.projects,
+            workspaceDir: () => {
+              const cfg = api.runtime.config.current() as typeof api.config;
+              return api.runtime.agent.resolveAgentWorkspaceDir(cfg, resolveDefaultAgentId(cfg));
+            },
+            name: url.searchParams.get("name"),
+            readBody: readJsonBody,
+            warn: warnProjects,
+          });
           return true;
         }
 

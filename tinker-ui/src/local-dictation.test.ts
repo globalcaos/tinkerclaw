@@ -1,0 +1,173 @@
+import { describe, expect, it, vi } from "vitest";
+import {
+  browserSpeechRecognition,
+  prepareComposerDictation,
+  prepareLocalDictation,
+  startLocalDictation,
+  warmLocalDictation,
+  type LocalRecognition,
+  type RecognitionConstructor,
+} from "./local-dictation.ts";
+
+class FakeRecognition extends EventTarget {
+  processLocally = false;
+  lang = "";
+  continuous = false;
+  interimResults = false;
+  startedWith: MediaStreamTrack | "none" | null = null;
+  start(track?: MediaStreamTrack) {
+    this.startedWith = track ?? "none";
+  }
+  stop() {
+    this.dispatchEvent(new Event("end"));
+  }
+  abort() {}
+}
+
+function ctor(
+  available: RecognitionConstructor["available"],
+  Recognition: new () => LocalRecognition = FakeRecognition as unknown as new () => LocalRecognition,
+  install?: RecognitionConstructor["install"],
+): RecognitionConstructor {
+  const C = Recognition as RecognitionConstructor;
+  C.available = available;
+  C.install = install;
+  return C;
+}
+
+describe("browserSpeechRecognition", () => {
+  it("prefers SpeechRecognition and falls back to webkitSpeechRecognition", () => {
+    const SpeechRecognition = FakeRecognition as unknown as RecognitionConstructor;
+    const webkit = function Webkit() {} as unknown as RecognitionConstructor;
+    expect(
+      browserSpeechRecognition({
+        SpeechRecognition,
+        webkitSpeechRecognition: webkit,
+      } as Window & {
+        SpeechRecognition?: RecognitionConstructor;
+        webkitSpeechRecognition?: RecognitionConstructor;
+      }),
+    ).toBe(SpeechRecognition);
+    expect(
+      browserSpeechRecognition({
+        webkitSpeechRecognition: webkit,
+      } as Window & { webkitSpeechRecognition?: RecognitionConstructor }),
+    ).toBe(webkit);
+    expect(browserSpeechRecognition({} as Window)).toBe(undefined);
+  });
+});
+
+describe("prepareLocalDictation", () => {
+  it("returns null when the API cannot prove on-device processing", async () => {
+    expect(await prepareLocalDictation(undefined, "en-US")).toBeNull();
+    expect(await prepareLocalDictation(ctor(undefined), "en-US")).toBeNull();
+    class StickyFalse extends FakeRecognition {
+      set processLocally(_value: boolean) {}
+      get processLocally() {
+        return false;
+      }
+    }
+    expect(
+      await prepareLocalDictation(
+        ctor(async () => "available", StickyFalse as unknown as new () => LocalRecognition),
+        "en-US",
+      ),
+    ).toBeNull();
+    expect(
+      await prepareLocalDictation(
+        ctor(async () => "downloadable"),
+        "en-US",
+      ),
+    ).toBeNull();
+  });
+  it("returns a continuous local recognizer when available says so", async () => {
+    const speech = await prepareLocalDictation(
+      ctor(async () => "available"),
+      "en-GB",
+    );
+    expect(speech?.processLocally).toBe(true);
+    expect(speech?.lang).toBe("en-GB");
+    expect(speech?.continuous).toBe(true);
+    expect(speech?.interimResults).toBe(true);
+  });
+});
+
+describe("prepareComposerDictation", () => {
+  it("falls back to the browser recognizer when on-device is not proven", async () => {
+    const speech = await prepareComposerDictation(ctor(undefined), "en-US");
+    expect(speech?.lang).toBe("en-US");
+    expect(speech?.continuous).toBe(true);
+    expect(speech?.processLocally).toBe(false);
+  });
+});
+
+describe("warmLocalDictation", () => {
+  it("starts an install only when the pack is downloadable", async () => {
+    const install = vi.fn(async () => true);
+    expect(
+      await warmLocalDictation(
+        ctor(async () => "available", FakeRecognition as never, install),
+        "en-US",
+      ),
+    ).toBe("available");
+    expect(install).not.toHaveBeenCalled();
+    expect(
+      await warmLocalDictation(
+        ctor(async () => "downloadable", FakeRecognition as never, install),
+        "en-US",
+      ),
+    ).toBe("downloadable");
+    expect(install).toHaveBeenCalledWith({ langs: ["en-US"], processLocally: true });
+    expect(
+      await warmLocalDictation(
+        ctor(async () => "unavailable"),
+        "en-US",
+      ),
+    ).toBe("unavailable");
+  });
+});
+
+describe("startLocalDictation", () => {
+  it("joins final results and ignores a cloud-style start() miss by falling back", async () => {
+    class TrackOnly extends FakeRecognition {
+      start(track?: MediaStreamTrack) {
+        if (!track) {
+          throw new Error("needs track");
+        }
+        this.startedWith = track;
+      }
+    }
+    const speech = new TrackOnly();
+    const track = { id: "mic" } as MediaStreamTrack;
+    const updates: string[] = [];
+    const session = startLocalDictation(speech, track, (finals, interim) => {
+      updates.push(`${finals}|${interim}`);
+    });
+    expect(session.started).toBe(true);
+    expect(speech.startedWith).toBe(track);
+    speech.dispatchEvent(
+      Object.assign(new Event("result"), {
+        results: [
+          { isFinal: true, 0: { transcript: "Hello" } },
+          { isFinal: false, 0: { transcript: "test" } },
+        ],
+      }),
+    );
+    expect(updates.at(-1)).toBe("Hello|test");
+    speech.dispatchEvent(
+      Object.assign(new Event("result"), {
+        results: [
+          { isFinal: true, 0: { transcript: "Hello" } },
+          { isFinal: true, 0: { transcript: "testing" } },
+        ],
+      }),
+    );
+    await expect(session.stop()).resolves.toBe("Hello testing");
+  });
+  it("returns empty on error so the clip can still be kept as audio", async () => {
+    const speech = new FakeRecognition();
+    const session = startLocalDictation(speech);
+    speech.dispatchEvent(new Event("error"));
+    await expect(session.stop()).resolves.toBe("");
+  });
+});

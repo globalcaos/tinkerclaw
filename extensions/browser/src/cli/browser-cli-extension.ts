@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import type { Command } from "commander";
+import { bundledChromeExtensionDir } from "../browser/chrome-extension-files.js";
 import { movePathToTrash } from "../browser/trash.js";
 import { copyToClipboard, resolveStateDir } from "../core-api.js";
 import type { BrowserParentOpts } from "./browser-cli-shared.js";
@@ -32,13 +32,8 @@ import {
 // carries <all_urls> plus the tabGroups/alarms permissions, and holds every relay feature the
 // bible documents (§5.81 per-tab consent, tab persistence + auto-reconnect, cross-site
 // Page.navigate blocking). It had ZERO references, so six weeks of relay work never shipped.
-// assets/chrome-extension has been deleted; this is now the single source.
-function bundledExtensionRootDir() {
-  const here = path.dirname(fileURLToPath(import.meta.url));
-  // extensions/browser/src/cli -> extensions/. A dist/cli/ build sits at the same depth, so
-  // the walk holds whether this module is loaded from source or from a build.
-  return path.resolve(here, "../../../tinkerclaw-browser-relay/chrome-extension");
-}
+// assets/chrome-extension has been deleted; this is now the single source, and
+// bundledChromeExtensionDir() is shared with the relay route that serves updates from it.
 
 function installedExtensionRootDir() {
   return path.join(resolveStateDir(), "browser", "chrome-extension");
@@ -52,7 +47,7 @@ export async function installChromeExtension(opts?: {
   stateDir?: string;
   sourceDir?: string;
 }): Promise<{ path: string }> {
-  const src = opts?.sourceDir ?? bundledExtensionRootDir();
+  const src = opts?.sourceDir ?? bundledChromeExtensionDir();
   if (!hasManifest(src)) {
     throw new Error("Bundled Chrome extension is missing. Reinstall OpenClaw and try again.");
   }

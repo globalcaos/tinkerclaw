@@ -13,11 +13,65 @@ export class CdpError extends Error {
   }
 }
 
+// --- resolveConfigRef: begin (keep identical in every copy) ---
+function resolveConfigRef(v) {
+  const m = typeof v === "string" ? /^\$\{([A-Z_][A-Z0-9_]*)\}$/.exec(v) : null;
+  if (!m) return v;
+  if (process.env[m[1]]) return process.env[m[1]];
+  try {
+    const fs = process.getBuiltinModule("node:fs");
+    const p = process
+      .getBuiltinModule("node:path")
+      .join(process.getBuiltinModule("node:os").homedir(), ".openclaw", ".env");
+    for (const line of fs.readFileSync(p, "utf8").split("\n")) {
+      const k = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/.exec(line);
+      if (k && k[1] === m[1] && k[2]) return k[2].replace(/^(['"])(.*)\1$/, "$2");
+    }
+  } catch {}
+  return undefined;
+}
+// --- resolveConfigRef: end ---
+// --- relayHeaders: begin (keep identical in every copy) ---
+// The header for a browser relay on this machine; {} for any other address or when no gateway token is found. What is
+// sent is a key derived for this one port, so the gateway token itself never leaves this process.
+function relayHeaders(relayUrl) {
+  try {
+    const { hostname, port } = new URL(relayUrl);
+    if (!/^(127\.\d+\.\d+\.\d+|localhost|\[::1\])$/.test(hostname)) {
+      return {};
+    }
+    let token = process.env.OPENCLAW_GATEWAY_TOKEN;
+    if (!token) {
+      const p = process
+        .getBuiltinModule("node:path")
+        .join(process.getBuiltinModule("node:os").homedir(), ".openclaw", "openclaw.json");
+      const config = JSON.parse(process.getBuiltinModule("node:fs").readFileSync(p, "utf8"));
+      token = resolveConfigRef(config?.gateway?.auth?.token);
+    }
+    if (!token) {
+      return {};
+    }
+    const key = process
+      .getBuiltinModule("node:crypto")
+      .createHmac("sha256", token)
+      .update(`openclaw-extension-relay-v1:${port}`)
+      .digest("hex");
+    return { "x-openclaw-relay-token": key };
+  } catch {
+    return {};
+  }
+}
+// --- relayHeaders: end ---
+
 /** The shared amazon.es tab, preferring one that is not parked on a sign-in page. */
 export async function findTab(relay = RELAY) {
   let list;
   try {
-    const r = await fetch(`${relay}/json/list`, { signal: AbortSignal.timeout(15000) });
+    const r = await fetch(`${relay}/json/list`, {
+      signal: AbortSignal.timeout(15000),
+      headers: relayHeaders(relay),
+    });
+    if (!r.ok) throw new Error(`/json/list answered ${r.status}`);
     list = await r.json();
   } catch (e) {
     throw new CdpError("NO_RELAY", `browser relay not reachable at ${relay}: ${e.message}`);
@@ -35,7 +89,9 @@ export async function findTab(relay = RELAY) {
 
 /** Attach to the tab and return a small command sender bound to its session. Close it when done. */
 export async function connect(tab, timeoutMs = 30000) {
-  const ws = new WebSocket(tab.webSocketDebuggerUrl);
+  const ws = new WebSocket(tab.webSocketDebuggerUrl, {
+    headers: relayHeaders(tab.webSocketDebuggerUrl),
+  });
   const pending = new Map();
   let nextId = 1;
   let sessionId;

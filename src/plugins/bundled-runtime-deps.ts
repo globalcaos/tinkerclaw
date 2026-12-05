@@ -350,8 +350,18 @@ function shouldRemoveRuntimeDepsLock(
   owner: Pick<RuntimeDepsLockOwner, "pid" | "createdAtMs" | "lockDirMtimeMs" | "ownerFileMtimeMs">,
   nowMs: number,
   isAlive: (pid: number) => boolean = isProcessAlive,
+  processStartedAtMs: number = Date.now() - process.uptime() * 1000,
 ): boolean {
   if (typeof owner.pid === "number") {
+    // In a container the gateway is always pid 1, so a lock left by the previous
+    // run names our own live pid. A lock older than this process is not ours.
+    if (
+      owner.pid === process.pid &&
+      typeof owner.createdAtMs === "number" &&
+      owner.createdAtMs < processStartedAtMs
+    ) {
+      return true;
+    }
     return !isAlive(owner.pid);
   }
 
@@ -585,18 +595,55 @@ function walkRuntimeDistJavaScriptFiles(params: {
   return files.toSorted((left, right) => left.localeCompare(right));
 }
 
-function isPluginOwnedDistImporter(params: {
-  relativePath: string;
-  source: string;
-  pluginIds: readonly string[];
-}): boolean {
-  return params.pluginIds.some((pluginId) => {
-    const pluginPathPrefix = `${BUNDLED_EXTENSION_DIST_DIR}/${pluginId}/`;
-    return (
-      params.relativePath.startsWith(pluginPathPrefix) ||
-      params.source.includes(`//#region ${pluginPathPrefix}`)
-    );
-  });
+type RootDistImporter = {
+  packageNames: readonly string[];
+  regionPluginIds: ReadonlySet<string>;
+};
+
+const rootDistImportersByDistDir = new Map<
+  string,
+  { signature: string; importers: readonly RootDistImporter[] }
+>();
+
+/**
+ * The packages each shared dist chunk imports, and the plugins whose source it holds.
+ * Every plugin load asks for this and the answer needs the text of every chunk, so it is
+ * read once per process and again only when the dist directory changes.
+ */
+function readRootDistImporters(distDir: string): readonly RootDistImporter[] {
+  const stat = fs.statSync(distDir, { throwIfNoEntry: false });
+  if (!stat) {
+    return [];
+  }
+  const signature = `${stat.ino}:${stat.mtimeMs}`;
+  const cached = rootDistImportersByDistDir.get(distDir);
+  if (cached?.signature === signature) {
+    return cached.importers;
+  }
+  const importers: RootDistImporter[] = [];
+  for (const filePath of walkRuntimeDistJavaScriptFiles({
+    rootDir: distDir,
+    skipTopLevelDirs: new Set([BUNDLED_EXTENSION_DIST_DIR]),
+  })) {
+    const source = fs.readFileSync(filePath, "utf8");
+    const packageNames = new Set<string>();
+    for (const specifier of extractStaticRuntimeImportSpecifiers(source)) {
+      const packageName = packageNameFromSpecifier(specifier);
+      if (packageName) {
+        packageNames.add(packageName);
+      }
+    }
+    if (packageNames.size === 0) {
+      continue;
+    }
+    const regionPluginIds = new Set<string>();
+    for (const match of source.matchAll(/\/\/#region extensions\/([^/\s]+)\//gu)) {
+      regionPluginIds.add(match[1] ?? "");
+    }
+    importers.push({ packageNames: [...packageNames], regionPluginIds });
+  }
+  rootDistImportersByDistDir.set(distDir, { signature, importers });
+  return importers;
 }
 
 function collectBundledRuntimeDependencyOwners(packageRoot: string): Map<
@@ -650,17 +697,8 @@ function collectRootDistMirroredRuntimeDeps(params: {
   }
   const mirrored = new Map<string, { name: string; version: string; pluginIds: string[] }>();
   const distDir = path.join(params.packageRoot, "dist");
-  for (const filePath of walkRuntimeDistJavaScriptFiles({
-    rootDir: distDir,
-    skipTopLevelDirs: new Set(["extensions"]),
-  })) {
-    const source = fs.readFileSync(filePath, "utf8");
-    const relativePath = path.relative(distDir, filePath).replaceAll(path.sep, "/");
-    for (const specifier of extractStaticRuntimeImportSpecifiers(source)) {
-      const dependencyName = packageNameFromSpecifier(specifier);
-      if (!dependencyName) {
-        continue;
-      }
+  for (const importer of readRootDistImporters(distDir)) {
+    for (const dependencyName of importer.packageNames) {
       const owner = dependencyOwners.get(dependencyName);
       if (!owner) {
         continue;
@@ -671,7 +709,7 @@ function collectRootDistMirroredRuntimeDeps(params: {
       ) {
         continue;
       }
-      if (isPluginOwnedDistImporter({ relativePath, source, pluginIds: owner.pluginIds })) {
+      if (owner.pluginIds.some((pluginId) => importer.regionPluginIds.has(pluginId))) {
         continue;
       }
       const dep = parseInstallableRuntimeDep(dependencyName, params.runtimeDeps[dependencyName]);

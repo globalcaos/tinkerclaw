@@ -2,7 +2,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { refreshBundledPluginRuntimeMirrorRoot } from "./bundled-runtime-mirror.js";
+import {
+  mirrorBundledRuntimeDistRootOnce,
+  refreshBundledPluginRuntimeMirrorRoot,
+} from "./bundled-runtime-mirror.js";
 
 const tempRoots: string[] = [];
 
@@ -88,5 +91,48 @@ describe("refreshBundledPluginRuntimeMirrorRoot", () => {
 
     expect(fs.lstatSync(path.join(targetRoot, "entry")).isFile()).toBe(true);
     expect(fs.readFileSync(path.join(targetRoot, "entry"), "utf8")).toContain("2");
+  });
+});
+
+describe("mirrorBundledRuntimeDistRootOnce", () => {
+  it("mirrors a dist root once, and again when the source or the mirror is replaced", () => {
+    const root = makeTempRoot();
+    const sourceDistRoot = path.join(root, "app", "dist");
+    const mirrorDistRoot = path.join(root, "stage", "dist");
+    fs.mkdirSync(sourceDistRoot, { recursive: true });
+    fs.mkdirSync(mirrorDistRoot, { recursive: true });
+    let runs = 0;
+    const mirror = () =>
+      mirrorBundledRuntimeDistRootOnce({ sourceDistRoot, mirrorDistRoot }, () => {
+        runs += 1;
+      });
+
+    mirror();
+    mirror();
+    expect(runs).toBe(1);
+
+    fs.utimesSync(sourceDistRoot, new Date(1_000), new Date(1_000));
+    mirror();
+    expect(runs).toBe(2);
+
+    fs.renameSync(mirrorDistRoot, `${mirrorDistRoot}.old`);
+    fs.mkdirSync(mirrorDistRoot);
+    mirror();
+    expect(runs).toBe(3);
+  });
+
+  it("tries again after a failed mirror", () => {
+    const root = makeTempRoot();
+    const roots = { sourceDistRoot: root, mirrorDistRoot: root };
+    expect(() =>
+      mirrorBundledRuntimeDistRootOnce(roots, () => {
+        throw new Error("disk full");
+      }),
+    ).toThrow("disk full");
+    let runs = 0;
+    mirrorBundledRuntimeDistRootOnce(roots, () => {
+      runs += 1;
+    });
+    expect(runs).toBe(1);
   });
 });

@@ -11,6 +11,7 @@
  * store passed at construction time.
  */
 
+import { randomUUID } from "node:crypto";
 import { appendFileSync, readFileSync, existsSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import type { ArchitectureType } from "./debate-architectures.js";
@@ -214,17 +215,8 @@ export function createPersistentDeliberation(options: JsonlStoreOptions): Persis
   }
 
   function recallConclusion(debateId: string): DebateConclusion | undefined {
-    const entries = readJsonl(conclusionsPath);
-    for (const entry of entries) {
-      if (entry.kind === "debate_synthesis" && entry.tags?.includes(debateId)) {
-        try {
-          return JSON.parse(entry.content) as DebateConclusion;
-        } catch {
-          continue;
-        }
-      }
-    }
-    return undefined;
+    // Append-only file: the newest conclusion wins, as in recallSpeakerMemory.
+    return recallAllConclusions().findLast((c) => c.debateId === debateId);
   }
 
   function recallAllConclusions(): DebateConclusion[] {
@@ -284,7 +276,7 @@ export function createPersistentDeliberation(options: JsonlStoreOptions): Persis
   }
 
   function updateDeliberationMemory(result: DebateResult, architecture: ArchitectureType): void {
-    const debateId = `debate-${Date.now()}`;
+    const debateId = `debate-${Date.now()}-${randomUUID().slice(0, 8)}`;
     storeConclusion({
       debateId,
       task: result.task,

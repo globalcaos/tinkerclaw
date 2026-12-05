@@ -6,6 +6,8 @@
  * WHAT IS PUBLISHED: the live board (rungs, supplies, windows, dial), the hand-picked check, and use attribution.
  */
 export { readThalamusBoard, isHandPicked, type ThalamusBoard } from "../infra/thalamus-board.js";
+// FORK 2026-12-04: the owner's model at a dial stop, for the workhorse a Fable chat's builders start from.
+export { thalamusSuggestionFor } from "../infra/thalamus-board-build.js";
 export {
   attributeToolUsage,
   getUsageRegistry,

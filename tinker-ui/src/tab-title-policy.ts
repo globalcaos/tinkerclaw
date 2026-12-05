@@ -140,6 +140,17 @@ export function refreshAnchorInstruction(currentTitle: string): string {
   ].join(" ");
 }
 
+/**
+ * FORK 2026-12-03: the line that keeps a title in the language of the chat. The rest of the prompt and its examples are in
+ * English, so the namer often answers in English to messages written in something else. Plugin config `titleLanguage`:
+ * "messages" asks for this; anything else adds nothing and the namer picks, as before.
+ */
+export function titleLanguageInstruction(setting: unknown): string {
+  return setting === "messages"
+    ? `Write the title in the language of MY messages below, whatever language these instructions and examples are in.`
+    : "";
+}
+
 /** A user prompt as the tab namer should read it: no attachment lines, no time stamp, no recording
  *  marks. "" for a voice-only prompt, whose words are in the audio, not in the text. */
 export function promptWordsForTitle(text: string): string {

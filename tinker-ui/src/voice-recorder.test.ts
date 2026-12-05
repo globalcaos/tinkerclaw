@@ -7,6 +7,7 @@ import {
   formatRecordingSize,
   pickRecorderMime,
   recordingFileName,
+  recordingAttachment,
   recordingPromptText,
 } from "./voice-recorder.ts";
 
@@ -86,5 +87,26 @@ describe("recordingPromptText", () => {
     expect(recordingPromptText("   ", 12_000)).toBe(
       "🎙️ Voice prompt (0:12). The recording is my whole prompt.",
     );
+  });
+  it("lists several clips on one message", () => {
+    expect(recordingPromptText("", [5_000, 12_000])).toBe(
+      "🎙️ Voice prompt (0:05, 0:12). The recordings are my whole prompt.",
+    );
+    expect(recordingPromptText("Summarize both.", [5_000, 12_000])).toBe(
+      "Summarize both.\n\n🎙️ Recording attached (0:05, 0:12).",
+    );
+  });
+});
+
+describe("recordingAttachment", () => {
+  it("sends the clip as audio with the gateway fields", () => {
+    expect(
+      recordingAttachment({ mime: "audio/webm", fileName: "recording-a.webm", base64: "xxxx" }),
+    ).toEqual({
+      type: "audio",
+      mimeType: "audio/webm",
+      fileName: "recording-a.webm",
+      content: "xxxx",
+    });
   });
 });

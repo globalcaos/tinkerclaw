@@ -38,10 +38,18 @@ function isForegroundGatewayRunArgv(argv: string[]): boolean {
   return positionals.length === 0 || (positionals.length === 1 && positionals[0] === "run");
 }
 
+// FORK 2026-11-29: `mcp tools`, the stdio proxy Claude Code starts for the `jarvis` server, talks
+// only to the loopback gateway over plain HTTP. It needs neither the CA bundle nor the warning flag
+// the respawn adds, and the respawn made it two Node processes (the launcher alone held 72 MB).
+function isMcpToolsArgv(commandPath: string[]): boolean {
+  return commandPath[0] === "mcp" && commandPath[1] === "tools";
+}
+
 export function shouldSkipRespawnForArgv(argv: string[]): boolean {
   const invocation = resolveCliArgvInvocation(argv);
   return (
     invocation.hasHelpOrVersion ||
-    (invocation.primary === "gateway" && isForegroundGatewayRunArgv(argv))
+    (invocation.primary === "gateway" && isForegroundGatewayRunArgv(argv)) ||
+    isMcpToolsArgv(invocation.commandPath)
   );
 }

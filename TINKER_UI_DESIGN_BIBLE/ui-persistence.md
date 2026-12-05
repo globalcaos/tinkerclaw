@@ -221,6 +221,10 @@ Legacy `tinker.execGroupCollapsed.*` keys are enumerated by scanning `localStora
 
 Composer drafts, EEG traces, per-session model/effort pins, `tinker-pf-debug`, `tinkerDisableRunSet`. These are data or dev switches, not UI chrome. Widening the store to cover them adds blast radius for no gain and is **explicitly rejected**.
 
+Also out, since 2026-12-03: `tinker.look` (theme, big text, simple layout: `tinker-ui.md` §5.8AZ). The store is ONE file for every browser of the install, and these follow the person and the screen in front of them: large letters on one laptop must not reach the next. A browser that clears its storage falls back to the install's default, which is the plugin setting, so nothing is lost that the install cares about.
+
+In the store, with the tab list: `Tab.project` (`tinker-ui.md` §5.8BA), the project a chat was opened from and whether its long-chat notice was closed. It belongs to the chat, so it follows the tab to every browser.
+
 ### `tinker-tabs` WAS on this list. The exclusion was wrong, and was reversed on 2026-08-16
 
 This file used to rule the tab list out on the grounds that it "is a data structure with its own lifecycle, not chrome", and that widening the store bought "no gain". The first half is still true and is exactly why the tabs namespace is shaped differently from the three maps. The second half was **falsified by the bug it caused**:

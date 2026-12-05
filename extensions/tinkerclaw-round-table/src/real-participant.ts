@@ -10,7 +10,7 @@
  */
 
 import type { ProviderProfile } from "./cognitive-diversity.js";
-import type { DebateParticipant } from "./raac-protocol.js";
+import { isDropout, type DebateParticipant } from "./raac-protocol.js";
 
 export type Phase = "propose" | "challenge" | "defend" | "synthesize" | "ratify";
 
@@ -180,20 +180,21 @@ export function buildPhasePrompt(
   }
 }
 
+/** "unacceptable", "not accept", "cannot really accept": a refusal that contains "accept". */
+const REFUSED_ACCEPT = /\bunaccept\w*|(?:\b(?:not|never|cannot)|n['’]t)\s+(?:\w+\s+)?accept\w*/g;
+
 export function normalizeVote(text: string): "accept" | "reject" | "amend" {
-  const t = text.toLowerCase();
-  // First explicit keyword wins; default accept (consensus-biased; matches prior
-  // createSimulatedParticipant behavior where ratify always returned "accept").
-  const candidates: Array<["accept" | "reject" | "amend", number]> = (
-    [
-      ["accept", t.indexOf("accept")],
-      ["reject", t.indexOf("reject")],
-      ["amend", t.indexOf("amend")],
-    ] as Array<["accept" | "reject" | "amend", number]>
-  ).filter(([, i]) => i >= 0);
-  if (candidates.length === 0) return "accept";
-  candidates.sort((a, b) => a[1] - b[1]);
-  return candidates[0][0];
+  // A failed call is not a vote for the synthesis. "amend" keeps it out of the accept rate
+  // without counting as a rejection.
+  if (isDropout(text)) return "amend";
+  // First explicit keyword wins, which is the vote line when the model kept to the prompt.
+  // Default accept (consensus-biased; matches prior createSimulatedParticipant behavior
+  // where ratify always returned "accept").
+  const vote = text
+    .toLowerCase()
+    .replace(REFUSED_ACCEPT, "reject")
+    .match(/\b(accept|reject|amend)/);
+  return (vote?.[1] as "accept" | "reject" | "amend" | undefined) ?? "accept";
 }
 
 export interface RealParticipantDeps {

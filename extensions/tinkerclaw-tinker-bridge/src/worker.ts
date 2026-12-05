@@ -73,6 +73,12 @@ import {
   type TaskNotice,
 } from "./unprompted-turn.js";
 import {
+  WORKER_RPC_URL_ENV,
+  WORKER_TOKEN_ENV,
+  workerMcpForSpawn,
+  type WorkerMcpMode,
+} from "./worker-mcp.js";
+import {
   FileChannel,
   getBridgeTransport,
   ownedUnits,
@@ -408,12 +414,14 @@ export function resolveTcRpcPath(env: NodeJS.ProcessEnv = process.env): string {
 }
 
 /**
- * FORK 2026-10-29: whether the child gets TC_RPC. tc-rpc reads the gateway's address and token from
- * OPENCLAW_GATEWAY_URL and OPENCLAW_GATEWAY_TOKEN and nothing else, and the allowlist in start()
- * forwards those only when the gateway's own environment has them: a gateway that reads its token
- * from config has neither. Advertising the client without them would fail every plan call once
- * before the CLI fallback, so TC_RPC is set only when the child can use it (bible #24: no seam
- * ahead of its producer).
+ * FORK 2026-10-29: whether the child gets TC_RPC. Advertising the client to a child that cannot use
+ * it would fail every plan call once before the CLI fallback, so TC_RPC is set only when the child
+ * can use it (bible #24: no seam ahead of its producer).
+ *
+ * FORK 2026-11-29: tc-rpc has two ways in. The worker route (TC_RPC_URL plus the worker's own
+ * TC_MCP_TOKEN, worker-mcp.ts) works whatever the gateway reads its token from, which is how the
+ * reference host runs: its gateway reads the token from the config, so the second way, the
+ * gateway's URL and shared token, was never in the worker env there and TC_RPC was always off.
  */
 export function tcRpcEnvFor(
   childEnv: NodeJS.ProcessEnv,
@@ -422,17 +430,30 @@ export function tcRpcEnvFor(
   if (!scriptPath) {
     return { off: "bin/tc-rpc.mjs was not found beside the bridge" };
   }
-  if (!childEnv.OPENCLAW_GATEWAY_URL?.trim() || !childEnv.OPENCLAW_GATEWAY_TOKEN?.trim()) {
+  const workerRoute = Boolean(
+    childEnv[WORKER_RPC_URL_ENV]?.trim() && childEnv[WORKER_TOKEN_ENV]?.trim(),
+  );
+  const sharedToken = Boolean(
+    childEnv.OPENCLAW_GATEWAY_URL?.trim() && childEnv.OPENCLAW_GATEWAY_TOKEN?.trim(),
+  );
+  if (!workerRoute && !sharedToken) {
     return {
       off:
-        "the worker env has no OPENCLAW_GATEWAY_URL and OPENCLAW_GATEWAY_TOKEN " +
-        "(the bridge forwards them only from the gateway's own environment)",
+        "the worker env has neither the worker RPC route (TC_RPC_URL, TC_MCP_TOKEN) nor " +
+        "OPENCLAW_GATEWAY_URL and OPENCLAW_GATEWAY_TOKEN (the bridge forwards those only from the " +
+        "gateway's own environment)",
     };
   }
   return { TC_RPC: scriptPath };
 }
 /** The reason tc-rpc is off goes to the log once per gateway process, not once per spawn. */
 let tcRpcOffLogged = false;
+
+/** FORK 2026-11-29: "http" (the gateway's `jarvis` route) or "stdio" (the old helper); index.ts sets it. */
+let workerMcpMode: WorkerMcpMode = "http";
+export function setWorkerMcpMode(mode: WorkerMcpMode): void {
+  workerMcpMode = mode;
+}
 
 // FORK 2026-04-20 (extracted to prompts/subagent-helper.md 2026-04-28 per
 // bible §5.76): one short system-prompt block teaching how to spawn
@@ -871,6 +892,16 @@ export class ClaudeCodeWorker extends EventEmitter {
     // the new child never mentioned).
     this.stderrBuf = "";
     const binary = this.params.binary?.trim() || DEFAULT_BINARY;
+    // FORK 2026-11-29 (worker-mcp.ts): the `jarvis` tools over HTTP on the gateway. The entry
+    // passed here wins over the user-scope stdio `jarvis`, so the two-process helper never starts.
+    // When the endpoint is off or failed its probe, nothing is added: the CLI starts the stdio
+    // helper as before, and the log says why. The flag goes before --permission-mode: the CLI
+    // reads --mcp-config as a list and stops at the next flag.
+    const chatKey = this.params.openclawSessionKey ?? this.sessionKey;
+    const mcp = await workerMcpForSpawn(chatKey, workerMcpMode);
+    if (!mcp.ok) {
+      log.info(`[jarvis-mcp] ${this.sessionKey}: worker starts the stdio helper: ${mcp.reason}`);
+    }
     const args: string[] = [
       "--input-format",
       "stream-json",
@@ -890,6 +921,7 @@ export class ClaudeCodeWorker extends EventEmitter {
       "--include-partial-messages",
       "--verbose",
       "-p",
+      ...(mcp.ok ? mcp.args : []),
       "--permission-mode",
       DEFAULT_PERMISSION_MODE,
     ];
@@ -1292,9 +1324,15 @@ export class ClaudeCodeWorker extends EventEmitter {
         cleanEnv[key] = v;
       }
     }
+    // FORK 2026-11-29: the worker's own token for the gateway's `jarvis` route and, on a token
+    // gateway, the plan-call route tc-rpc uses (worker-mcp.ts). It opens those two routes for this
+    // chat only; the gateway's shared token stays out of the worker.
+    if (mcp.ok) {
+      Object.assign(cleanEnv, mcp.env);
+    }
     // FORK 2026-10-29: TC_RPC, the lean plan-call client (bin/tc-rpc.mjs, prompts/plan-tools.md).
-    // It rides on the gateway URL and token just forwarded, so it is decided here, from the env the
-    // child really gets.
+    // It rides on the worker route above or on the gateway URL and token just forwarded, so it is
+    // decided here, from the env the child really gets.
     const tcRpc = tcRpcEnvFor(cleanEnv, resolveTcRpcPath());
     if ("TC_RPC" in tcRpc) {
       cleanEnv.TC_RPC = tcRpc.TC_RPC;
@@ -2784,6 +2822,27 @@ export class ClaudeCodeWorker extends EventEmitter {
       this.bgTasks.size > 0 ||
       this.holdsUnpromptedTurn()
     );
+  }
+
+  /** FORK 2026-11-29: which of isBusy()'s guards holds, for the pool's kept-idle log. */
+  busyReason(): string | null {
+    if (this.currentTurn !== null || this.pendingTurn !== null) {
+      return "a turn is in flight";
+    }
+    if (this.turnQueue.length > 0) {
+      return `${this.turnQueue.length} turn(s) are queued`;
+    }
+    if (this.draining) {
+      return "it is draining for a restart";
+    }
+    if (this.bgTasks.size > 0) {
+      const names = [...this.bgTasks.values()].map((t) => t.description.slice(0, 60)).join("; ");
+      return `${this.bgTasks.size} background task(s) it started are live (${names})`;
+    }
+    if (this.holdsUnpromptedTurn()) {
+      return "it holds a turn it started on its own";
+    }
+    return null;
   }
 
   private holdsUnpromptedTurn(): boolean {

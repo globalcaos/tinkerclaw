@@ -12,7 +12,8 @@
 #   --restore-db  writes the database's full backup (decrypted with the keeper key when sealed) to a NEW file
 #                 DB.keeper-restore-<UTC stamp> beside it, owned by OWNER, and checks it with quick_check. It never
 #                 replaces the live database: that needs its writer stopped and is the operator's decision; the script
-#                 prints the two commands. --state: the scrubber state (default ~OWNER/.local/state/keeper/scrubber-state.json).
+#                 prints the two commands. --state: the scrubber state, a .db (turn 28) or the older .json
+#                 (default ~OWNER/.local/state/keeper/scrubber-state.db, or scrubber-state.json when there is no database).
 #   HANDLE  [[SECRET:xxxxxxxx]] or the 8 characters
 #   --root  dry run against DIR/var/lib/keeper (tests: no root needed, no runuser)
 # Note: the value comes back in plain text. The scrubber will find it again and redact it after its 300 s wait unless
@@ -54,9 +55,23 @@ if [ "$DRY" = 0 ] && [ "$(id -u)" != 0 ]; then echo "run as root" >&2; exit 3; f
 as_owner() { if [ "$DRY" = 1 ]; then "$@"; else runuser -u "$OWNER" -- "$@"; fi; }
 
 if [ -n "$RESTORE_DB" ]; then
-  [ -n "$STATE" ] || STATE="$(getent passwd "$OWNER" | cut -d: -f6)/.local/state/keeper/scrubber-state.json"
+  if [ -z "$STATE" ]; then
+    sd="$(getent passwd "$OWNER" | cut -d: -f6)/.local/state/keeper"
+    STATE="$sd/scrubber-state.db"
+    [ -e "$STATE" ] || STATE="$sd/scrubber-state.json"
+  fi
   # the record, read as OWNER (path names only)
-  bk="$(as_owner python3 -I -c 'import json,sys; r=json.load(open(sys.argv[1]))["backups"].get(sys.argv[2]); print(r["file"] if r else "")' "$STATE" "$RESTORE_DB")" || { echo "cannot read the scrubber state" >&2; exit 4; }
+  bk="$(as_owner python3 -I -c '
+import json, sqlite3, sys
+state, db = sys.argv[1], sys.argv[2]
+if state.endswith(".db"):
+    con = sqlite3.connect("file:%s?mode=ro" % state, uri=True, timeout=60)
+    row = con.execute("SELECT v FROM t_backups WHERE k = ?", (db,)).fetchone()
+    r = json.loads(row[0]) if row else None
+else:
+    r = json.load(open(state))["backups"].get(db)
+print(r["file"] if r else "")
+' "$STATE" "$RESTORE_DB")" || { echo "cannot read the scrubber state" >&2; exit 4; }
   [ -n "$bk" ] && [ -e "$bk" ] || { echo "no backup record for this database" >&2; exit 4; }
   out="$RESTORE_DB.keeper-restore-$(date -u +%Y%m%dT%H%M%SZ)"
   [ -e "$out" ] && { echo "restore file exists already" >&2; exit 2; }

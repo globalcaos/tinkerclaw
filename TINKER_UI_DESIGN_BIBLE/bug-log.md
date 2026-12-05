@@ -54,9 +54,87 @@ verify:
     cmd: cd "${BIBLE_DIR:-$HOME/src/tinkerclaw/TINKER_UI_DESIGN_BIBLE}/.." && d=extensions/tinkerclaw-amygdala && grep -qF 'export const OWN_FILES_NAME = "own-files.jsonl";' $d/src/own-files.ts && grep -qF 'ownFilesPath: join(dataDir, OWN_FILES_NAME)' $d/src/runtime.ts && grep -qF 'const OWN_FILES_PATH = join(dirname(POLICY_PATH), "own-files.jsonl");' $d/hooks/hard-rules.mjs && grep -qF 'decision: mine === "own" ? "own-files" : "fresh-files"' $d/hooks/hard-rules.mjs && grep -qF 'rule: "GUARD_OWN_LIST_WRITE"' $d/src/rules.ts && test -f $d/__tests__/own-files.test.ts && test -f $d/__tests__/hard-rules-own-files.test.ts
   - name: the hook tail sends amygdala.hook through the broadcast a feed call hands over, the feed keeps what the hook acted on, and the page reads the hook feed on every connect (bug allow-button-never-sent, 2026-11-22)
     cmd: cd "${BIBLE_DIR:-$HOME/src/tinkerclaw/TINKER_UI_DESIGN_BIBLE}/.." && d=extensions/tinkerclaw-learned-intuition && grep -qF 'captureHookBroadcast(context);' $d/index.ts && grep -qF 'const send = currentHookBroadcast(api);' $d/index.ts && ! grep -qF 'broadcast("amygdala.hook", ev);' $d/index.ts && grep -qF 'i < 300 || hookActed(d)' $d/index.ts && test -f $d/src/broadcast.ts && ! grep -qF 'amygdalaAll.length === 0' tinker-ui/src/app.ts && test -f tinker-ui/src/amygdala-hook-feed-connect.test.ts
+  - name: the stop button of the row above the box acts on the mouse press, so a redraw of the row cannot swallow it (bug attach-stop-lost-click, 2026-12-03)
+    cmd: cd "${BIBLE_DIR:-$HOME/src/tinkerclaw/TINKER_UI_DESIGN_BIBLE}/.." && grep -A4 -F 'el.addEventListener("pointerdown", (ev) => {' tinker-ui/src/app.ts | grep -qF 'stopUnder(ev);' && grep -qF 'el.addEventListener("click", stopUnder);' tinker-ui/src/app.ts
+  - name: an answer of another model (GPT, Grok, Gemini) takes no part in the claude-cli import merge: not in the two coverage filters, not in the text dedup (bug other-model-answer-hidden, 2026-12-03)
+    cmd: cd "${BIBLE_DIR:-$HOME/src/tinkerclaw/TINKER_UI_DESIGN_BIBLE}/.." && a=src/gateway/cli-session-history.ts && m=src/gateway/cli-session-history.merge.ts && grep -qF '|| isOtherModelAnswer(m)) {' $a && grep -qF '|| isOtherModelAnswer(existing)) {' $m && grep -qF '|| isOtherModelAnswer(message)) {' $m && grep -qF '=== "assistant" && !isOtherModelAnswer(msg)) {' $m && test -f src/gateway/cli-session-history.other-model.test.ts
 ---
 
 # Bug Fix Log
+
+### FIXED [scope-mismatch]: a 5-hour limit on one Claude account stopped every chat for two hours while another account had room (2026-12-04; bug id `limit-waits-with-a-free-account`)
+
+- **Seen:** 2026-12-04 18:48, the CLI's 5-hour limit line with a reset at 20:50. The chats got a wake for 20:52. A second account had used 2 % of its week. The switch was made by hand at 20:26.
+- **Root cause, three parts:** (1) the seat keeper (an operator script outside this repo) chose by the week only, so an account with a full 5-hour window was still "with room". (2) The bridge answered an account-wide limit with one thing, a wake at the reset, and asked nobody for another account. (3) A warm worker keeps the token it started with: after a switch below the bridge the seat name is still `primary`, so nothing respawned it and the next turn failed on the old account.
+- **Fix:** `limit-resume.ts` asks the keeper to look at once and checks every 20 s, up to 12 times, whether the login left the account the failed worker was started on (`worker-pool.ts` `loginOf`). After the move it waits for a usage reading of the new account, then wakes the chat. The pool respawns an idle worker whose login moved, with `--resume`; a busy one finishes first. With no account free and the reset more than 20 min away, a chat on Auto goes on with another supply, once per reset. A chat pinned by hand waits for its model. The limit is filed in the cooling store, so a prompt on Auto in between goes round it. The keeper script now reads both windows.
+- **Tests:** `limit-resume.test.ts` ("a seat-wide limit asks the seat keeper …", 11), `worker-pool.test.ts` ("primary login moved to another account", 4).
+- **Not changed:** an install with no keeper and one account still waits for its reset when its chat is pinned, and on Auto its next prompt goes to another supply.
+- **Rule:** a limit has an owner. Before waiting for it, ask who else can do the same work: the same model on another account, then the next best model, then the clock.
+
+### FIXED [contract-stubbed]: no wake after a usage limit was ever delivered (2026-12-04; bug id `limit-wake-never-sent`)
+
+- **Seen:** 2026-12-04, by the type check of the change above: `callGateway` does not exist on `openclaw/plugin-sdk/gateway-runtime`. The gateway journal then showed it live: 2026-12-03 14:42, three chats, nine lines "wake attempt failed: TypeError: callGateway is not a function", and not one delivered wake in the journal.
+- **Root cause:** `limit-resume.ts` loads the gateway client on use, from a module that does not export it. The load is dynamic, so nothing failed at start. The extensions type check reports it among several hundred old errors that nobody reads. Each test gave the module its own sender, so the real one never ran.
+- **Fix:** `loadGatewayCall` takes the client from `openclaw/plugin-sdk/testing`, the one `unprompted-turn.ts` and prefrontal already use live. The success line now names the kind of wake.
+- **Tests:** `limit-resume.test.ts`, "the gateway client the wake is sent through is really there" loads the real module.
+- **Rule:** when every test replaces a call that leaves the module, one test must load the real one.
+
+### FIXED [scope-mismatch]: helpers of a chat on the reserved model ran on the reserved model too (2026-12-04; bug id `architect-builders-reserved`)
+
+- **Seen:** 2026-12-04, the owner asked for a chat on Fable to design and for a cheaper model to build. On the live board, a helper spawned with no model at dial 5 and 6 was priced onto Fable at high effort.
+- **Root cause:** the leaf resolver starts from the dial's own stop, and the `smart` stop is the reserved model. The rule that opens the reserved set at the top position was written for the turn a person sees, and the helper used it as well. Nothing told the chat itself to hand work over.
+- **Fix:** `extensions/tinkerclaw-thalamus/src/architect.ts`. `builderBoard` takes the reserved model off a helper's board and starts it from the `default` stop, then `budget`. `architectNote` gives a human chat on the reserved model a short brief per turn. Both act only under `enforce.ownModelChoices`. A model named on purpose is never replaced, and the round-table keeps its board.
+- **Tests:** `extensions/tinkerclaw-thalamus/__tests__/architect.test.ts`.
+
+### FIXED [host-assumption]: the design checks of a release read develop's files, not the release's (2026-12-03; bug id `bible-checks-fixed-path`)
+
+- **Seen:** a release push was refused by one check that was green in the release. A line it reads had changed on develop after the cut. The opposite was possible too: a defect in the cut that develop does not have would have passed.
+- **Root cause:** `BIBLE_DIR` only reached commands that use it. 222 others name `~/src/tinkerclaw` directly. The runner's header had listed this as a known limit since 2026-10-01, with a plan to convert each command by hand.
+- **Fix:** `aimAtCheckout` in `scripts/test-invariants.mjs` points every such path at the checkout that owns the bible under test. Two checks in `topology.md` are about the build installed on this machine (`dist/`); they start with `true shared-build;` and keep reading the shared checkout.
+- **Not covered:** a path a check script builds for itself from the home folder.
+- **Tests:** `test/scripts/test-invariants.test.ts` (a real run whose file exists only in the cut).
+
+### FIXED [failure-as-value+event-ordering]: a forensic record read while the secret keeper rewrote it lost text from the middle of a call (2026-12-03; bug id `forensic-run-torn-read`)
+
+- **Seen:** in a test, before the class was ever enforced. A record over 4 MB, read while the scrubber replaced keys in it, came back with 108 characters missing from one message. It parsed without error, so the next call would have written the damaged text back.
+- **Root cause:** the scrubber rewrites a record in place at the same length, with everything after a key moved left. `readRunFile` reads in 4 MB pieces and works through each one before the next, so one piece can come from before the write and the next from after it. The pieces came with `forensic-run-rewrite`; the reader before it asked for the whole file at once.
+- **Fix:** `readRunFile` takes a read only if inode, size, mtime and ctime are the same after it as before. Otherwise it reads again, up to three times.
+- **Not covered:** a read that starts while the scrubber's single write is under way.
+- **Tests:** `src/forensic/run-store-redaction.test.ts` (real writer, reader, rewrite watch and scrubber; the two torn-read cases were red first).
+
+### FIXED [host-assumption]: in a container the first message froze the gateway for minutes (2026-12-03; bug id `container-plugin-mirror`)
+
+- **Symptom:** a hosted agent (read-only `/app`, plugin files staged in its home) answered its health check, then blocked on the first message. A CPU profile showed 99.8 % of the time in `sleepSync`, and with the lock directories removed, 60.8 % in `mirrorBundledPluginRuntimeRoot`.
+- **Root cause (1):** a runtime-deps lock left by a killed run names its pid. In a container the gateway is always pid 1, so the next run saw a live owner, itself, and waited the full 5 minutes.
+- **Root cause (2):** each plugin load deleted and copied every shared chunk of the dist root again. On one filesystem a hard link hides the cost; across the read-only mount each one is a copy, once per plugin.
+- **Root cause (3):** each plugin load read the text of every shared chunk again to list the packages it imports (67 % of the first message once 1 and 2 were gone).
+- **Fix:** `readRootDistImporters` keeps that list for the life of the process. `shouldRemoveRuntimeDepsLock` treats a lock with our own pid that is older than this process as stale. `mirrorBundledRuntimeDistRootOnce` mirrors a dist root once per process, and again only if the source or the mirror directory is replaced.
+- **Lesson:** a pid identifies an owner only together with a start time.
+
+### FIXED [crash-on-startup+dist-gap]: a build assembled from hard links kept the gateway from starting (2026-12-03; bug id `delta-build-hard-links`)
+
+- **Seen:** the gateway went down at 14:42 with an upgrade and did not come back: 20 starts, each exit 1 after about 10 s with `Unable to open bundled plugin public surface ollama/provider-policy-api.js`, thrown while it read its config. Up again at 15:15 on the same build, every file of it copied.
+- **Root cause:** `apps/minion/adapters/build_delta.py` put a build together from hard links to the live one, and `src/plugins/public-surface-loader.ts` refuses a plugin file that has a second link (`rejectHardlinks`). 98,872 of the 101,095 files in `dist/` had one. The first build that came this way (13:14) worked by luck: its live files had mode 664, the new ones 644, and a different mode was copied. From the second build on the modes match and everything is linked.
+- **Why no gate saw it:** the smoke run is `dist/index.js --version`, which reads no config and opens no plugin file. The test asserted the hard link as the wanted result.
+- **Fix:** the assembly copies, always. `scripts/laptop-build.sh` uses `rsync --copy-dest`, not `--link-dest`, which had the same fault and needed only an equal mtime. Both refuse a build in which any file has a second link (gate 29). On the machine that runs the gateway, the start hook that swaps a staged build in gives such a build real files first, or keeps the running one.
+- **Tests:** `apps/minion/tests/test_pi_build.py` (same mode, the same content twice, a sent object with another link, gate 29).
+- **Rule:** the loader's refusal is a security check and stays. What we ship has to pass the checks of the code that reads it, so a gate on a build must include the reader's own conditions.
+
+### FIXED [event-ordering]: the stop button above the message box sometimes did nothing (2026-12-03; bug id `attach-stop-lost-click`)
+
+- **Symptom:** a user pressed Stop on the "turn running" row and nothing happened. The server's stop worked when called directly.
+- **Root cause:** the poll rebuilds the strip's `innerHTML`. When that falls between mouse press and release, the pressed button is gone and the browser sends no `click` to its replacement. The listener on the static host was right and never heard anything.
+- **Fix:** `initAttachStrip` in `app.ts` stops on `pointerdown` of the mouse's main button. `click` stays for the keyboard and for touch. The stop redraws the row as "stopping…" at once, so one press gives one stop.
+- **LESSON:** a delegated listener saves the handler from a redraw, not the gesture. A control inside markup that is rebuilt on a timer must act on the press, or the rebuild must wait for the release.
+
+### FIXED [failure-as-value]: a debate in which every model failed was reported as a consensus (2026-12-03; bug id `debate-failure-counts-as-accept`)
+
+- **Symptom:** none reported. A code review named seven faults in `tinkerclaw-round-table`; reading the stored debates to check them showed an eighth: 36 of the 44 rows in `~/.openclaw/synapse/conclusions.jsonl` are `converged: true` with `[model/role] (error)` as the conclusion. All 44 came from two unit tests (their home folder is private since 2026-10-10); no real debate is on file.
+- **Root cause:** a participant call that fails resolves to a sentinel text, and later phases read it as an answer. `normalizeVote` found no keyword in it and fell back to "accept"; a failed synthesizer returned the same text twice, which the word comparison read as agreement.
+- **Fix:** `real-participant.ts` `normalizeVote` counts a failed call as "amend", never as "accept", and matches whole words, so "unacceptable" and "cannot accept" are refusals. `raac-protocol.ts` never converges on a sentinel and stops after a round in which nobody answered; a resumed debate's old synthesis reaches propose as `seedSynthesis` and no longer counts as a previous round; two texts of short words are compared as text; propose is charged for the prior synthesis it reads, and a backup call gets its own cost row. `persistent-deliberation.ts` `recallConclusion` returns the newest conclusion of exactly that id, and a debate id carries a random part.
+- **Tests:** `raac-protocol.test.ts` (+7), `real-participant.test.ts` (+3), `persistent-deliberation.test.ts` (+3); every fault has a test that fails on the old code. Not run: a live debate with real models.
+- **Second pass (2026-12-03):** a second review named six more faults; two can happen through the real caller and are fixed in `raac-protocol.ts`. A proposal that failed and was not recovered was still challenged, defended and merged; now failed texts stay in the record and out of the later phases. `checkConvergence` read "ready." and "ready" as two words; it now drops sentence punctuation and compares numbers of any length. 3 more tests, each fails on the old code (135 pass). Left as they are, because `index.ts` cannot produce them: an empty or thrown answer (`callModel` turns both into the sentinel), an empty participant list, a backup call that throws, and a zero budget (no billing figure exists yet; when `agent.getBillingState` ships, a clamp to 0 still runs round 1).
+- **LESSON:** when a failure travels as a string, every reader of that string is a place where it becomes an answer. Test each reader with the sentinel, not only the one that recovers from it.
 
 ### FIXED [failure-as-value]: two sessions could take the same stale file lease (2026-12-02; bug id `lease-lock-empty-text`)
 
@@ -4369,11 +4447,14 @@ build, so nothing has been sampled yet.
 - **Verify:** src/gateway/server-chat.slow-consumer.test.ts (fails on the old broadcaster), src/gateway/server-broadcast.test.ts.
 - **Open:** thinking agent events are just as cumulative and still not droppable, so a frozen page on a very long reasoning stream can still be closed; the page-side repair of a run whose final it missed is not built; past 8 MB a stalled page can end with no post-tool bubble; past 500,000 chars every delta is flagged replace and held to 50 MB.
 
-### OPEN [event-loop-hog]: the forensic session store re-serializes a whole session on every model call (2026-11-04; bug id `forensic-run-rewrite`)
+### FIXED [event-loop-hog]: the forensic session store re-serialized a whole session on every model call (2026-11-04, fixed 2026-12-03; bug id `forensic-run-rewrite`)
 
 - **Symptom:** gateway RSS reached 7.0 GB and the kernel OOM-killed it at 19:08:52; heap samples right after each start show ~950 MB allocated in safeJsonStringify; the event loop blocks 4-6 s per call on the heaviest session and 10-13 s when it reloads cold.
 - **Cause (proven):** src/forensic/dump-writer.ts keeps every call of a session with its full request (system prompt twice, tools, whole conversation) and rewrites the whole run at capture and again at turn end. The orchestrator run held 511 calls since 2026-08-29: a 478 MB file, 887 MiB once parsed, a ~948 MiB string per write.
-- **Status:** a bounded version (f48a30cb0f10) was merged and reverted the same evening (7a534880e7c4): it slimmed calls older than the newest five inside the forensic store, which the retention line in FOUNDATION.md rules out without the owner's explicit decision. Next: keep every call on disk, written once, and bound only what sits in memory, loading older calls on demand.
+- **Status:** a bounded version (f48a30cb0f10) was merged and reverted the same evening (7a534880e7c4): it slimmed calls older than the newest five inside the forensic store, which the retention line in FOUNDATION.md rules out without the owner's explicit decision. The line above asked for every call kept and written once.
+- **Second sighting (2026-12-03):** the gateway was killed by the kernel twice in one hour (5.7 and 5.0 GB), and its heap sample 3 minutes after a start showed 1.15 GB in this file's `readFileSync` and 1.07 GB in `loadSessionFromDisk`. One live chat's file: 129 calls, 268 MB, 36,359 stored messages of which 769 differ (5 MB).
+- **Fix:** `src/forensic/run-store.ts`: each message, prompt section and tool list is stored once and calls point at it; nothing is dropped, so the retention line holds. The reader takes a file one call at a time, so a file past V8's string limit (one is 535 MB, read as absent and overwritten before) is readable again.
+- **Verify:** `src/forensic/run-store.test.ts` (4 of 6 fail on the old code). On that 268 MB record, old against new: peak memory 2,696 → 278 MB, one write 920 → 37 ms, file 277 → 8 MB, and all 129 calls come back byte for byte.
 
 ### FIXED [gate-blindspot]: an observe-only hard rule kept the AEGIS hook from ever denying an exfil (2026-11-09; bug id `aegis-observe-shadows-deny`)
 
@@ -4867,12 +4948,14 @@ build, so nothing has been sampled yet.
 - **Known limits:** a record of another file still waits until that file is opened. A page now writes its base again after each drain, one write of the file's size per confirmed mark (1.1 MB for a chapter).
 - **Rule:** a flag that says "already stored" must go when the thing it names goes, or the store must be asked instead. A wait that can never end is a failure: a record that cannot be sent leaves the queue that gates the owner's action, once its bytes are safe somewhere else.
 
-### OPEN [scope-mismatch]: a Fable limit filed on one Claude seat keeps Fable closed after the keeper switches to the other seat (2026-11-18; bug id `cooling-survives-seat-switch`)
+### FIXED [scope-mismatch]: a Fable limit filed on one Claude seat kept Fable closed after the keeper switched to the other seat (2026-11-18, fixed 2026-12-04; bug id `cooling-survives-seat-switch`)
 
 - **Seen:** 2026-11-18 09:05, by a Fractal reflection counting the models the picker shows as routable against the routes that can actually serve. No report from the owner yet.
 - **Known (read 2026-11-18):** `~/.openclaw/thalamus-cooling.json` holds `model:fable` with `reason: rate_limit`, `stated: true`, filed 2026-11-14 18:15 and closed until 2026-11-19 17:00, the reset the Fable limit error stated. `claude-seat-vault.py status` (08:40): the keeper switched the live login to the Acmevision seat on 2026-11-15 11:13; the gmail seat, whose week resets Thu 19 Nov 17:00 (the stated reset), is at 97 %. `budget.usage` (08:07 UTC): the live seat's own Fable window `scoped.fable.utilization` is 21, resetting 2026-11-21. The budget panel already credits a cooling entry to the seat that filed it (`extensions/tinkerclaw-budget-panel/src/claude-accounts.ts`, from the keeper's `switch.log`), so the picker shows Fable pickable, which is right for the live seat.
 - **Assumed:** `readThalamusCooling` (`src/infra/thalamus-cooling.ts`) keys entries by supply only, so Thalamus has treated Fable as closed for the live seat since 2026-11-15 11:13, about four days, and Auto routed hard work to a weaker model. Not yet checked against Thalamus' turn decisions; whether a hand pin of Fable is honoured meanwhile is also unchecked.
-- **Fix plan:** `recordModelLimit` stores the seat in use when the limit is filed (the keeper's live login); `readThalamusCooling` skips a Claude `model:*` entry whose seat is not the live one, using the same switch-log rule as `claude-accounts.ts` (move that rule into `src/shared` so both read one copy). Test: an entry filed under seat A with seat B live is not cooled; with seat A live it is. Goes live with a gateway restart.
+- **Root cause:** an entry in the cooling store named the supply or the model, never the account that hit the limit, and a switch changes the account under the same login.
+- **Fix:** every Claude entry (`anthropic` and `model:*`) is filed with the account that hit it (`liveClaudeLoginId`, `src/infra/claude-login.ts`, or the account the failed worker was started on). `readThalamusCooling` skips an entry of an account not in use. A switch back closes it again. Unknown on either side counts as before.
+- **Tests:** `src/infra/thalamus-cooling.test.ts`, "a Claude limit belongs to the account that hit it" (4).
 - **Note that described it as behaviour:** `~/.openclaw/workspace/memory/knowledge/tools-one-calls-2026-10-28.md` § Fable spent or not (2026-11-13) records that the cooling entry is keyed by model, not by seat, and outlives a switch.
 
 ### FIXED [scope-mismatch]: the phone's PDF button opened nothing when the Pi did not answer (2026-11-20; bug id `pdf-button-needs-pi`)
@@ -5141,3 +5224,48 @@ build, so nothing has been sampled yet.
 - **Proof so far:** the real plugin behind the real `tinker-prod-ui`, phone door and hive door, with a throwaway home: every caller that got an answer before still gets it, and only the caller without a credential is refused. **Pending:** the live gateway, after the deploy: the first `curl` above must answer 401 on :18789 and 200 on :18793.
 - **Still open:** a local picture inside a sandboxed card should no longer load on a page served by the gateway itself, because such a frame carries no cookie (expected, not measured in a browser). It loads on `tinker-prod-ui`; the two doors ask for their own cookie and have the same limit already. `src/agents/context-anatomy-http.ts` has the same open header, but nothing except its test calls it.
 - **Rule:** a check that every address must remember to call is a check that some address forgets. Put it once, in front of the prefix.
+
+### FIXED [dist-gap]: `openclaw browser extension install` could not find the Chrome extension from a built gateway (2026-12-03; bug id `extension-install-from-dist`)
+
+- **Seen:** by reading the code while building the extension's own updates, then confirmed in an existing build: the path is computed in a chunk at the root of `dist/`, and the extension is not in `dist/`. Nobody had reported it.
+- **Root cause:** the path was measured from the source file (`extensions/browser/src/cli` → `../../../tinkerclaw-browser-relay/chrome-extension`), and its comment said a build sits at the same depth. The bundle puts that code in a chunk at the root of `dist/`, so the same walk leaves the repository. Besides, nothing copied the extension into `dist/`. The test that guards the path reads the source file, so it could not see either.
+- **Fix:** `bundledChromeExtensionDir()` in `extensions/browser/src/browser/chrome-extension-files.ts` looks beside the built code first and in the source tree second, and `scripts/runtime-postbuild.mjs` copies the whole extension folder into `dist/extensions/tinkerclaw-browser-relay/`. The browser plugin's relay uses the same function for its update route.
+- **Tests:** `chrome-extension-files.test.ts` (both layouts) and `test/scripts/runtime-postbuild.test.ts` (every file of the folder is declared). **Pending:** a real build, then `openclaw browser extension install` from it.
+- **Rule:** a path measured from `import.meta.url` is two paths, one in source and one in the bundle. Test both.
+
+### FIXED [failure-as-value+scope-mismatch]: with shared tabs open, `openclaw browser … tabs` printed an empty list and three skills got 401 (2026-12-03; bug id `relay-token-not-sent`)
+
+- **Seen:** reported from a hosted install. The relay listed the tabs to a caller that sent its token; the CLI and `linkedin-hack` did not send one. Seen again here with two real relays over HTTP, red before the change.
+- **Root cause:** two plugins can own port 18792. The browser plugin's relay lets callers on this machine list the tabs; the relay plugin's one (`src/browser/extension-relay.ts`) asks everybody for the token. The browser plugin had a function that gives the token header, and nothing called it, so a relay it did not start answered 401, and the listing turned that failure into "no tabs". The skills (`linkedin-hack`, `amazon-account`, `obramat`) and `scripts/amazon-sweep-tab.mjs` never had the header.
+- **Fix:** `c9c50340cde` keeps the token of each local relay by port in `extension-relay-tokens.ts`, and `getHeadersWithAuth` sends it to that port on this machine and nowhere else. `1354c365464` gives the skills one block that derives the token for the port. A published skill cannot import it, so each holds a copy and a test compares the copies. `obramat/scripts/refresh_cookies.js` could not start at all (`require` in an ES module); fixed on the way.
+- **Tests:** `extensions/browser/src/browser/extension-relay.tab-list.test.ts` (real relays, a stand-in for the extension's socket) and `test/scripts/relay-headers.test.ts` (each script runs against a real relay; the browser is a stand-in). **Pending:** the same call on an install whose relay plugin owns the port.
+- **Rule:** a list that could not be read is not an empty list.
+
+### FIXED [cache-staleness]: the list of shared tabs kept the address a tab had when it was shared (2026-12-03; bug id `relay-tab-list-old-address`)
+
+- **Seen:** reported from a hosted install: a person shared a tab, went to another page, and looked as if they had shared the wrong one.
+- **Root cause:** the relay kept the address it got when the tab was attached and waited for `Target.targetInfoChanged`. Chrome does not send that event to a tab's own debugger session, so it never came.
+- **Fix:** `9e0fa9a1675`: `/json/list` asks each shared tab where it is (`Target.getTargetInfo`, all at once, 400 ms at most) and keeps the old answer for a tab that does not reply. Both copies of the relay.
+- **Tests:** `extension-relay.tab-list.test.ts` (both relays: a tab that moved, a tab that does not answer; a stand-in answers for Chrome). The older `src/browser/extension-relay.test.ts` is in no vitest lane (`src/browser/**` is excluded), so it was run by hand. **Pending:** a real Chrome.
+
+### FIXED [scope-mismatch+chat-divergence]: an answer of GPT, Grok or Gemini was missing from a chat in which Claude had answered within five minutes (2026-12-03; bug id `other-model-answer-hidden`)
+
+- **Seen:** while testing GPT on a private copy of a hosted agent: three GPT answers in the local store, none in `chat.history`. The person who uses that agent had moved between Claude, GPT and Grok in one chat that day.
+- **Root cause:** a claude-cli transcript holds Claude's turns only, and the import merge judged by time and text, never by who answered. `dropImportCoveredLocalAssistants` dropped every local answer within five minutes of an imported Claude answer, on the promise that the import re-provides it. The merge's slot coverage and its text dedup had the same gap in the other direction. A Claude limit notice is an imported answer too, so the answer of the model the person moved to was the one most likely to vanish.
+- **Fix:** `68e2216e3f0`: `isOtherModelAnswer` (`cli-session-history.merge.ts`): an answer whose provider cannot be in a claude-cli transcript takes no part in the three checks. Answers of `claude-code`, `claude-cli` and `anthropic`, the gateway's own rows (`openclaw`) and rows without a provider are judged as before.
+- **Tests:** `cli-session-history.other-model.test.ts` (8 of its first 14 cases red on the old code); the random rows of `cli-session-history.merge-index.test.ts` now carry a provider, so the index and the scan are compared on this rule too. Replayed with the real functions on the 29 chats of one gateway where another model answered (733 such answers): 2 hidden before, 0 after, no row lost.
+
+### OPEN [scope-mismatch]: the model menu of a hosted agent offers names the agent cannot reach, and a turn on one of them ends in two seconds (2026-12-03; bug id `menu-name-without-route`)
+
+- **Seen:** a person on a hosted agent tried three GPT models; each turn ended at once with `FailoverError: Unknown model: openai-codex/gpt-6.2-sol`, `reason=model_not_found next=none` in the gateway log.
+- **Root cause (known):** the menu is `agents.defaults.models`, copied from the main gateway with 71 names. The row that says how to reach the GPT models (`models.providers.openai-codex`) was not copied with it: that agent had no provider row at all. Nothing compares the two lists. The red-cross list of the page (`unroutable-models.generated.ts`) is baked at build time from the main gateway's routes, so on a hosted agent it says nothing. `openclaw models list --json` is no proof either: without the row it still answers `missing: false, available: true`.
+- **Done:** the row was copied to that agent and a real answer came back. A private script on the hosting side reports the gap.
+- **Owed:** `config.models` (`extensions/tinkerclaw-budget-panel/index.ts`) should mark a menu name that `resolveModelWithRegistry` (`src/agents/embedded-agent-runner/model.ts`) cannot resolve, and the page should draw it like its other unreachable names.
+
+### FIXED [scope-mismatch]: Gemini 3.7 and 3.8 Flash gave no answer when thinking was off or minimal (2026-12-03; bug id `gemini-flash-minimal-refused`)
+
+- **Seen:** each turn on these two models ended empty, with Google's 400 "Thinking level MINIMAL is not supported for this model" in the gateway log, on the main gateway and on a hosted agent.
+- **Root cause:** `resolveGoogleGemini3ThinkingLevel` (`src/plugin-sdk/provider-stream-shared.ts`) turned `off`, `minimal` and a zero budget into `MINIMAL` for every Gemini 3 Flash. One word asked of each model: 3.5 and 3.6 Flash take it, 3.7 and 3.8 refuse it. 3.8 was asked at `low` too and answered.
+- **Fix:** 3.7 and 3.8 Flash get `LOW` as their lowest level.
+- **Tests:** `extensions/google/thinking.test.ts`, `extensions/google/transport-stream.test.ts` (3 cases red before the fix, 49 green after).
+- **Not this bug:** `gemini-4-neon` gave no reply in three tries the same day, at `off` and at `low`. Cause unknown.

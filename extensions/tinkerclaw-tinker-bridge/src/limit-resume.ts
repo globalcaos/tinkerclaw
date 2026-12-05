@@ -37,8 +37,10 @@ import {
   modelLimitFamily,
   parseRateLimitReset,
   recordModelLimit,
+  recordSupplyLimit,
 } from "openclaw/plugin-sdk/fork-rate-limit-reset";
 import { createSubsystemLogger } from "openclaw/plugin-sdk/runtime-env";
+import { askSeatKeeper, listSeats, liveLoginId } from "./claude-seats.js";
 
 const log = createSubsystemLogger("tinkerclaw-tinker-bridge");
 
@@ -64,6 +66,31 @@ export const rerouteMessage = (family: string): string =>
   `⟦AGENT:🔀 Rerouted⟧ The ${family[0].toUpperCase()}${family.slice(1)} limit stopped your last turn. Thalamus now skips that model until its reset; continue where you stopped on the best model still open.`;
 const lastReroute = new Map<string, number>();
 
+/**
+ * FORK 2026-12-04 — A LIMIT ON ONE ACCOUNT IS A SWITCH, NOT A WAIT. One account hit its 5-hour cap and every chat
+ * waited two hours for its reset while a second account had 98 % of its week free. The closest thing to what the chat
+ * was doing is tried first:
+ *   1. the same model on another account: the seat keeper is asked to look at once (claude-seats.ts askSeatKeeper),
+ *      and every SEAT_SWITCH_CHECK_MS this checks whether the login left the account the WORKER WAS STARTED ON. A busy
+ *      turn that ends after the switch still fails on the old account; comparing with the login at the error would
+ *      compare the new account with itself;
+ *   2. no account free after SEAT_SWITCH_TRIES checks, the reset more than SEAT_REROUTE_MIN_WAIT_MS away, and the chat
+ *      on Auto: the best model of another supply, once per reset;
+ *   3. else the plain reset wake, as before. A chat pinned by hand to its model always waits for it.
+ * The limit is filed in Thalamus's store with its account, so a prompt typed before the move on Auto is routed round the
+ * wall, and it stops counting with the move. The wake then waits until the gateway's own usage reading shows room: the
+ * router reads that snapshot, and the old account's 100 % would send the chat away from the account just opened.
+ */
+export const SEAT_SWITCH_CHECK_MS = 20_000;
+export const SEAT_SWITCH_TRIES = 12;
+export const SEAT_REROUTE_MIN_WAIT_MS = 20 * 60_000;
+export const SEAT_SWITCH_MESSAGE =
+  "⟦AGENT:🔀 Account switched⟧ One Claude account reached its usage limit and stopped your last turn. This machine now runs on another account with room; continue where you stopped.";
+export const SEAT_REROUTE_MESSAGE =
+  "⟦AGENT:🔀 Rerouted⟧ The Claude usage limit stopped your last turn and no other Claude account has room. Thalamus skips Claude until the reset; continue where you stopped on the best model still open.";
+/** Chat → the reset it was already rerouted for: one reroute per reset, never a loop against a wall. */
+const seatRerouted = new Map<string, number>();
+
 export const LIMIT_RESUME_MESSAGE =
   "⟦AGENT:⏰ Limit reset⟧ The usage limit that stopped your last turn has reset; continue where you stopped.";
 
@@ -79,12 +106,65 @@ export type LimitResumeRecord = {
   raw: string;
   /** Set for a limit on one model: the family, and the wake carries on at once on another model. */
   reroute?: string;
+  /**
+   * Set while the seat keeper may still move the login: the account the failed turn ran on, and which check this is.
+   * `movedAt`: when a check saw the login moved; only a usage reading newer than that is awaited.
+   */
+  seatSwitch?: { from: string; tries: number; movedAt?: number };
 };
 
 export type LimitResumeDeps = {
   send: (req: { sessionKey: string; message: string; idempotencyKey: string }) => Promise<void>;
   promptedSince: (sessionKey: string, sinceMs: number) => boolean;
+  /** The account the CLI's login is on now (claude-seats.ts liveLoginId). */
+  liveLogin: () => string | undefined;
+  /** Ask the seat keeper to look now; false when the install has none (claude-seats.ts askSeatKeeper). */
+  askKeeper: () => boolean;
+  /** Whether a usage reading taken after `sinceMs` shows Claude with room. */
+  claudeOpen: (sinceMs: number) => Promise<boolean>;
+  /** Whether a person pinned this chat to its model. */
+  pinned: (sessionKey: string) => Promise<boolean>;
 };
+
+/**
+ * The loopback client every call here goes through, loaded on use. Its own function so that a test loads the real one:
+ * until 2026-12-04 it came from `plugin-sdk/gateway-runtime`, which does not export it, and no wake was ever delivered
+ * while every test passed with its own sender.
+ */
+export async function loadGatewayCall() {
+  return (await import("openclaw/plugin-sdk/testing")).callGateway;
+}
+
+/**
+ * True when the gateway's own reading of the account in use, taken after `sinceMs`, has both windows open. The call
+ * answers from the last snapshot and fetches behind it, so an older reading is still the old account's: ask again.
+ * No panel, or no reading at all = nothing to wait for.
+ */
+async function claudeOpenOnGateway(sinceMs: number): Promise<boolean> {
+  try {
+    const callGateway = await loadGatewayCall();
+    const usage = await callGateway<{
+      claude?: {
+        fetchedAt?: string;
+        limits?: Record<string, { utilization?: unknown } | undefined>;
+      };
+    }>({ method: "budget.usage", params: { forceRefresh: true }, timeoutMs: 30_000 });
+    const reading = usage?.claude;
+    if (Date.parse(reading?.fetchedAt ?? "") < sinceMs) {
+      return false;
+    }
+    return !["five_hour", "seven_day"].some(
+      (w) => Number(reading?.limits?.[w]?.utilization ?? 0) >= 100,
+    );
+  } catch {
+    return true;
+  }
+}
+
+async function handPicked(sessionKey: string): Promise<boolean> {
+  const { isHandPicked } = await import("openclaw/plugin-sdk/fork-thalamus-runtime");
+  return isHandPicked({}, sessionKey.split(":")[1], sessionKey);
+}
 
 const TINKER_CHAT_RE = /^agent:[^:]+:tinker:[^:]+$/;
 
@@ -247,21 +327,87 @@ async function sendThroughGateway(req: {
   message: string;
   idempotencyKey: string;
 }): Promise<void> {
-  const { callGateway } = await import("openclaw/plugin-sdk/gateway-runtime");
+  const callGateway = await loadGatewayCall();
   await callGateway({ method: "chat.send", params: req, timeoutMs: 30_000 });
 }
 
-let deps: {
-  send: LimitResumeDeps["send"];
+let deps: Omit<LimitResumeDeps, "promptedSince"> & {
   promptedSince: (sessionKey: string, sinceMs: number) => boolean | Promise<boolean>;
-} = { send: sendThroughGateway, promptedSince: promptedSinceOnDisk };
+} = {
+  send: sendThroughGateway,
+  promptedSince: promptedSinceOnDisk,
+  liveLogin: liveLoginId,
+  askKeeper: askSeatKeeper,
+  claudeOpen: claudeOpenOnGateway,
+  pinned: handPicked,
+};
 
-/** Tests replace the gateway call and/or the transcript read; null restores both. */
+/** Tests replace any of the calls that leave this module; null restores all. */
 export function setLimitResumeDeps(next: Partial<LimitResumeDeps> | null): void {
   deps = {
     send: next?.send ?? sendThroughGateway,
     promptedSince: next?.promptedSince ?? promptedSinceOnDisk,
+    liveLogin: next?.liveLogin ?? liveLoginId,
+    askKeeper: next?.askKeeper ?? askSeatKeeper,
+    claudeOpen: next?.claudeOpen ?? claudeOpenOnGateway,
+    pinned: next?.pinned ?? handPicked,
   };
+}
+
+/** Store and arm one wake for its chat, replacing any other. */
+function store(record: LimitResumeRecord): void {
+  const others = readLimitResumes().filter((w) => w.sessionKey !== record.sessionKey);
+  writeLimitResumes([...others, record]);
+  arm(record.sessionKey, record.fireAt);
+}
+
+/**
+ * One account-switch check. Returns the message to send now, or undefined when a later wake was stored instead.
+ */
+async function seatSwitchStep(record: LimitResumeRecord): Promise<string | undefined> {
+  const seat = record.seatSwitch!;
+  const { sessionKey } = record;
+  const login = deps.liveLogin();
+  const now = Date.now();
+  if (login !== undefined && login !== seat.from) {
+    if (seat.movedAt === undefined) {
+      log.info(`[limit-resume] ${sessionKey}: the login moved to another account`);
+    }
+    const movedAt = seat.movedAt ?? now;
+    if ((await deps.claudeOpen(movedAt)) || seat.tries >= SEAT_SWITCH_TRIES) {
+      return SEAT_SWITCH_MESSAGE;
+    }
+    store({
+      ...record,
+      fireAt: now + REROUTE_DELAY_MS,
+      seatSwitch: { ...seat, movedAt, tries: seat.tries + 1 },
+    });
+    return undefined;
+  }
+  if (seat.tries < SEAT_SWITCH_TRIES) {
+    store({
+      ...record,
+      fireAt: now + SEAT_SWITCH_CHECK_MS,
+      seatSwitch: { ...seat, tries: seat.tries + 1 },
+    });
+    return undefined;
+  }
+  if (
+    record.resetAt - now > SEAT_REROUTE_MIN_WAIT_MS &&
+    seatRerouted.get(sessionKey) !== record.resetAt &&
+    !(await deps.pinned(sessionKey))
+  ) {
+    seatRerouted.set(sessionKey, record.resetAt);
+    log.info(`[limit-resume] ${sessionKey}: no account with room; on to another supply`);
+    return SEAT_REROUTE_MESSAGE;
+  }
+  const { seatSwitch: _done, ...plain } = record;
+  const fireAt = Math.max(record.resetAt, now) + LIMIT_RESUME_DELAY_MS;
+  store({ ...plain, fireAt });
+  log.info(
+    `[limit-resume] ${sessionKey}: no account with room; waiting for the reset, wake at ${new Date(fireAt).toISOString()}`,
+  );
+  return undefined;
 }
 
 const SEND_ATTEMPTS = 4;
@@ -300,16 +446,20 @@ async function fire(sessionKey: string): Promise<void> {
     );
     return;
   }
+  let message = record.reroute ? rerouteMessage(record.reroute) : LIMIT_RESUME_MESSAGE;
+  if (record.seatSwitch) {
+    const step = await seatSwitchStep(record);
+    if (step === undefined) {
+      return;
+    }
+    message = step;
+  }
   const idempotencyKey = `limit-resume-${sessionKey}-${record.errorAt}`;
   for (let attempt = 1; attempt <= SEND_ATTEMPTS; attempt++) {
     try {
-      await deps.send({
-        sessionKey,
-        message: record.reroute ? rerouteMessage(record.reroute) : LIMIT_RESUME_MESSAGE,
-        idempotencyKey,
-      });
+      await deps.send({ sessionKey, message, idempotencyKey });
       log.info(
-        `[limit-resume] ${sessionKey}: woke after the reset of ${new Date(record.resetAt).toISOString()} (attempt ${attempt})`,
+        `[limit-resume] ${sessionKey}: woke, ${/⟦AGENT:(.*?)⟧/u.exec(message)?.[1] ?? "wake"}; the limit resets ${new Date(record.resetAt).toISOString()} (attempt ${attempt})`,
       );
       return;
     } catch (err) {
@@ -332,26 +482,55 @@ export function scheduleLimitResume(params: {
   sessionKey: string | undefined;
   raw: string;
   now?: number;
+  /** The account the failed turn's worker was started on (worker-pool.ts loginOf). */
+  login?: string;
 }): LimitResumeRecord | null {
   try {
     const now = params.now ?? Date.now();
     const family = modelLimitFamily(params.raw);
     if (family) {
-      return scheduleReroute(params.sessionKey, params.raw, family, now);
+      return scheduleReroute(params.sessionKey, params.raw, family, now, params.login);
     }
-    const plan = planLimitResume({
+    // An account-wide window (5-hour, weekly), whatever the session: a chat or a worker lane.
+    const accountWide = isLongUsageWindow(params.raw);
+    const live = accountWide ? deps.liveLogin() : undefined;
+    const from = params.login ?? live;
+    const moved = from !== undefined && live !== undefined && from !== live;
+    const keeper = accountWide && !moved && deps.askKeeper();
+    // With several bridge seats (claude-seats.ts) one seat's cap is not Claude's: the pool moves to the next seat itself.
+    if (accountWide && listSeats().length <= 1) {
+      const until = parseRateLimitReset(params.raw, now);
+      recordSupplyLimit({
+        provider: "claude-code",
+        reason: "rate_limit",
+        error: params.raw,
+        ...(until !== undefined ? { untilMs: until } : {}),
+        ...(from !== undefined ? { account: from } : {}),
+        nowMs: now,
+      });
+      log.info(
+        `[limit-resume] account-wide limit${moved ? " of the account used before the switch" : ""}: filed${keeper ? ", the seat keeper was asked to look now" : ""} (provider: ${params.raw})`,
+      );
+    }
+    const reset = planLimitResume({
       sessionKey: params.sessionKey,
       raw: params.raw,
       now,
     });
-    if (!plan) {
+    if (!reset) {
       return null;
     }
-    const others = readLimitResumes().filter((w) => w.sessionKey !== plan.sessionKey);
-    writeLimitResumes([...others, plan]);
-    arm(plan.sessionKey, plan.fireAt);
+    const plan: LimitResumeRecord =
+      from !== undefined && (keeper || moved) && now + SEAT_SWITCH_CHECK_MS < reset.fireAt
+        ? {
+            ...reset,
+            fireAt: now + (moved ? REROUTE_DELAY_MS : SEAT_SWITCH_CHECK_MS),
+            seatSwitch: { from, tries: 1 },
+          }
+        : reset;
+    store(plan);
     log.info(
-      `[limit-resume] ${plan.sessionKey}: wake armed for ${new Date(plan.fireAt).toISOString()} (provider: ${plan.raw})`,
+      `[limit-resume] ${plan.sessionKey}: ${plan.seatSwitch ? "account-switch check" : "wake"} armed for ${new Date(plan.fireAt).toISOString()} (provider: ${plan.raw})`,
     );
     return plan;
   } catch (err) {
@@ -365,9 +544,15 @@ function scheduleReroute(
   raw: string,
   family: string,
   now: number,
+  login?: string,
 ): LimitResumeRecord | null {
   const resetAt = parseRateLimitReset(raw, now);
-  const cooled = recordModelLimit({ raw, untilMs: resetAt, nowMs: now });
+  const cooled = recordModelLimit({
+    raw,
+    untilMs: resetAt,
+    nowMs: now,
+    ...(login ? { account: login } : {}),
+  });
   log.info(
     `[limit-resume] ${family} limit: ${cooled ? `cooled ${cooled.key} until ${new Date(cooled.entry.until).toISOString()}` : "NOT cooled (no cooling store)"} (provider: ${raw})`,
   );
@@ -429,6 +614,7 @@ export function rearmLimitResumes(now: number = Date.now()): number {
 /** Test hook: clear the in-memory timers, as a gateway restart does. The store is left alone. */
 export function __resetLimitResumeTimersForTest(): void {
   lastReroute.clear();
+  seatRerouted.clear();
   for (const timer of timers.values()) {
     clearTimeout(timer);
   }

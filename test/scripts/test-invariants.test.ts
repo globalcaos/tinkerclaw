@@ -1,9 +1,13 @@
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { resolveBibleDir, selectBibleFiles } from "../../scripts/test-invariants.mjs";
+import {
+  aimAtCheckout,
+  resolveBibleDir,
+  selectBibleFiles,
+} from "../../scripts/test-invariants.mjs";
 
 // FORK 2026-09-24 (final fix brief F14) — the bible gate read only the SHARED checkout's bible,
 // so a worktree's bible edits could not be gated before a merge. BIBLE_DIR overrides it.
@@ -94,5 +98,52 @@ describe("test-invariants named files", () => {
     });
     expect(selectBibleFiles(all, [])).toEqual({ files: all, missing: [] });
     expect(selectBibleFiles(all, ["x.md"]).missing).toEqual(["x.md"]);
+  });
+});
+
+// FORK 2026-12-03: a release cut was judged by develop's files, because 222 verify commands name the
+// shared checkout directly and BIBLE_DIR did not reach them.
+describe("test-invariants checks the bible's own checkout", () => {
+  const home = "/home/someone";
+  const cut = "/tmp/cut/TINKER_UI_DESIGN_BIBLE";
+
+  it("points every form of the shared path at the checkout under test", () => {
+    const aim = (cmd: string) => aimAtCheckout(cmd, cut, home);
+    expect(aim("test -x ~/src/tinkerclaw/git-hooks/pre-push")).toBe(
+      "test -x /tmp/cut/git-hooks/pre-push",
+    );
+    expect(aim('open(os.path.expanduser("~/src/tinkerclaw/src/a.ts"))')).toBe(
+      'open(os.path.expanduser("/tmp/cut/src/a.ts"))',
+    );
+    expect(aim("git -C $HOME/src/tinkerclaw ls-files")).toBe("git -C /tmp/cut ls-files");
+    expect(aim("ls /home/someone/src/tinkerclaw")).toBe("ls /tmp/cut");
+  });
+
+  it("leaves other paths, the shared checkout's own run and a loose bible folder alone", () => {
+    const cmd = "cat ~/src/tinkerclaw-old/x ~/.openclaw/openclaw.json";
+    expect(aimAtCheckout(cmd, cut, home)).toBe(cmd);
+    const own = "test -f ~/src/tinkerclaw/x";
+    expect(aimAtCheckout(own, `${home}/src/tinkerclaw/TINKER_UI_DESIGN_BIBLE`, home)).toBe(own);
+    expect(aimAtCheckout(own, "/tmp/loose-bible", home)).toBe(own);
+    const build = "true shared-build; node ~/src/tinkerclaw/scripts/bible/x.mjs";
+    expect(aimAtCheckout(build, cut, home)).toBe(build);
+  });
+
+  it("the runner reads the checkout under test, not the shared one", () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "bible-cut-"));
+    tmpDirs.push(root);
+    const dir = path.join(root, "TINKER_UI_DESIGN_BIBLE");
+    mkdirSync(dir);
+    writeFileSync(path.join(root, "only-in-the-cut.txt"), "x");
+    writeFileSync(
+      path.join(dir, "a.md"),
+      "---\nverify:\n  - name: reads the cut\n    cmd: test -f ~/src/tinkerclaw/only-in-the-cut.txt\n---\n",
+    );
+    const run = spawnSync(process.execPath, ["scripts/test-invariants.mjs"], {
+      env: { ...process.env, BIBLE_DIR: dir },
+      encoding: "utf8",
+      timeout: 30_000,
+    });
+    expect(run.stdout).toContain("PASS a.md (1/1)");
   });
 });

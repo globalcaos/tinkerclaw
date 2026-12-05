@@ -4,13 +4,14 @@ import fs from "node:fs";
 // for each. SAME-SITE ONLY (amazon.es → amazon.es), per the standing relay rule.
 // Restores the original URL when done.
 import { WebSocket } from "ws";
+import { relayHeaders } from "./lib/relay-headers.mjs";
 
 const WSURL = "ws://127.0.0.1:18792/cdp";
 const TARGET = process.argv[2];
 const TOMORROW = "p_90%3A6820340031";
 const QUERIES = ["micro sd 128gb", "micro sd 256gb", "micro sd 512gb", "micro sd 1tb"];
 
-const ws = new WebSocket(WSURL);
+const ws = new WebSocket(WSURL, { headers: relayHeaders(WSURL) });
 let id = 0;
 const waiters = new Map();
 const send = (m, p, sid) =>

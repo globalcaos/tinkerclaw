@@ -5,7 +5,7 @@
 import { mkdtempSync, rmSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, vi } from "vitest";
 import {
   createPersistentDeliberation,
   MAX_RETAINED_TURNS,
@@ -311,5 +311,57 @@ describe("7F: speaker memory round-trips via JSONL", () => {
     expect(recalled!.turns[recalled!.turns.length - 1].synthesis).toBe(
       `s${MAX_RETAINED_TURNS + 5}`,
     );
+  });
+});
+
+describe("Persistent Deliberation: the newest conclusion of exactly that debate", () => {
+  const conclusion = (debateId: string, finalSynthesis: string) => ({
+    debateId,
+    task: "Task",
+    architecture: "fan-out" as const,
+    finalSynthesis,
+    participantModels: ["a"],
+    rounds: 1,
+    converged: true,
+    totalCost: 0.1,
+    timestamp: new Date().toISOString(),
+    metadata: {},
+  });
+
+  it("returns the last stored conclusion for an id", () => {
+    const pd = makePd();
+    pd.storeConclusion(conclusion("d1", "first"));
+    pd.storeConclusion(conclusion("d2", "other"));
+    pd.storeConclusion(conclusion("d1", "second"));
+    expect(pd.recallConclusion("d1")?.finalSynthesis).toBe("second");
+  });
+
+  it("does not match the tags every conclusion carries", () => {
+    const pd = makePd();
+    pd.storeConclusion(conclusion("d1", "first"));
+    expect(pd.recallConclusion("synapse")).toBeUndefined();
+    expect(pd.recallConclusion("debate-conclusion")).toBeUndefined();
+  });
+
+  it("gives two debates that end in the same millisecond two ids", () => {
+    const pd = makePd();
+    const now = vi.spyOn(Date, "now").mockReturnValue(1_800_000_000_000);
+    try {
+      const result = {
+        task: "Task",
+        rounds: [],
+        finalSynthesis: "Final",
+        totalCosts: [],
+        totalEstimatedCost: 0,
+        converged: true,
+        convergenceRound: 1,
+      };
+      pd.updateDeliberationMemory(result, "fan-out");
+      pd.updateDeliberationMemory(result, "fan-out");
+    } finally {
+      now.mockRestore();
+    }
+    const ids = pd.recallAllConclusions().map((c) => c.debateId);
+    expect(new Set(ids).size).toBe(2);
   });
 });

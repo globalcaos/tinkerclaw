@@ -13,6 +13,7 @@
  *   diag.stalls     {}               the last stalls the watchdog logged (FORK 2026-11-28)
  *   diag.caches     {}               every registered long-lived cache: entries, bytes, limit, and the
  *                                    live fs.watch handles by owner (FORK 2026-11-29)
+ *   diag.sideRuns   {}               the side-run governor's counts per kind, waits, holds (FORK 2026-11-29)
  *
  * The stall watchdog (src/stall-watchdog.ts) runs from start: one log line per event-loop stall of
  * `stallThresholdMs` (default 500; 0 turns it off), naming the RPC or plugin hook that held it.
@@ -39,6 +40,7 @@ import {
   takeHeapSample,
 } from "./src/heap-sample.js";
 import { heapReport } from "./src/heap.js";
+import { registerSideRunsMethod } from "./src/side-runs.js";
 import { createStallWatchdog, DEFAULT_STALL_THRESHOLD_MS } from "./src/stall-watchdog.js";
 
 const READ_SCOPE = "operator.read" as const;
@@ -110,6 +112,8 @@ export default definePluginEntry({
         stalls.stop();
       },
     });
+
+    registerSideRunsMethod(api);
 
     api.registerGatewayMethod(
       "diag.stalls",

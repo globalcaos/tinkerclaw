@@ -2613,6 +2613,34 @@ blockquote:has(> .bq-copy) {
   align-items: center;
   justify-content: center;
 }
+.file-chip .file-chip-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 6px;
+  border: 1px solid rgba(220, 232, 204, 0.25);
+  border-radius: 4px;
+}
+.file-chip .file-chip-name {
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.file-chip .file-chip-size {
+  opacity: 0.75;
+}
+.file-chip .file-discard {
+  background: none;
+  border: none;
+  color: #dce8cc;
+  cursor: pointer;
+  font-size: 13px;
+  padding: 0 2px;
+}
+.file-chip .file-discard:hover {
+  color: var(--red);
+}
 .chat-input button.rec-btn svg {
   width: 16px;
   height: 16px;
@@ -2661,6 +2689,14 @@ blockquote:has(> .bq-copy) {
 .rec-chip audio {
   height: 28px;
   max-width: 260px;
+}
+.rec-chip .rec-chip-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 6px;
+  border: 1px solid rgba(220, 232, 204, 0.25);
+  border-radius: 4px;
 }
 .rec-chip .rec-discard {
   background: none;

@@ -9,7 +9,7 @@ metadata:
     requires:
       capabilities: ["network", "file_write"]
     permissions:
-      network: "Credentialed HTTPS only to www.amazon.es, checked per request and per redirect hop; the browser relay on 127.0.0.1 for capture and fallback."
+      network: "Credentialed HTTPS only to www.amazon.es, checked per request and per redirect hop; the browser relay on 127.0.0.1 for capture and fallback, opened with a key derived from your gateway token (OPENCLAW_GATEWAY_TOKEN, else ~/.openclaw/openclaw.json); the token itself is never sent."
       file_write: "One session file, ~/.config/jarvis/amazon-es.session.json (dir 0700, file 0600), plus a request-timestamp file beside it."
       account_write: "Basket add/remove and list item add/remove only, through a four-endpoint POST allowlist. No purchase, address, payment or account-settings endpoint exists in the code."
 ---

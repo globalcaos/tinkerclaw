@@ -9,7 +9,16 @@ metadata:
     requires:
       # Must match the permissions block below, one for one.
       capabilities:
-        ["browser", "network", "credentials", "shell", "file_read", "file_write", "file_delete", "env_read"]
+        [
+          "browser",
+          "network",
+          "credentials",
+          "shell",
+          "file_read",
+          "file_write",
+          "file_delete",
+          "env_read",
+        ]
       bins: ["node"]
     notes:
       security: "Rides a LinkedIn session cookie (li_at + JSESSIONID) that is password-equivalent — whoever holds it is signed in as you, with no password prompt and no second factor. So this version never holds it: every Voyager call is a fetch() executed INSIDE the linkedin.com tab you shared, the cookies stay in the browser, and there is no code left that extracts, stores or replays them. Removed outright in 1.2.1 (deleted, not disabled): the cookie extractor (session extract-cdp / extract-browser), the session store (session store, the OS-keychain write and the 0600 plaintext file, along with --allow-plaintext-store), the external cookie-replay transport and its automatic fallback (LINKEDIN_TRANSPORT), and the LINKEDIN_ALLOW_REMOTE_RELAY escape hatch. Origin pinning: every request target, every tab navigation and every tab pick must be exactly https://www.linkedin.com, compared by parsed origin, so www.linkedin.com.evil.example, a bare linkedin.com, plain http and a non-default port are all refused — and LINKEDIN_TARGET_ID goes through the same check instead of being trusted blind, which previously allowed script execution in any shared tab. Requests are additionally confined to /voyager/api/, and the in-page fetch re-checks same-origin before sending, so the csrf-token can never be carried to another host. The browser relay must be a literal loopback IP (127.0.0.0/8 or [::1]) — hostnames, localhost included, are refused rather than resolved, so DNS rebinding cannot move it — with no override, because that channel is full control of a signed-in tab. The only write to LinkedIn is message-send, which requires per-action consent: --i-mean-it must repeat the exact conversation URN, so a blanket yes cannot be reused on another recipient; without it the message is printed as a draft and nothing is sent. Daily ceilings count RECORDS REQUESTED (each command's --top, or 1 per lookup), the full amount is reserved before the first request and not refunded, --top has a hard per-command maximum and an out-of-range value is rejected, limits in the activity file can only lower a ceiling, and the guard cannot be wound backwards (activity bump refuses a non-positive step). Off switch: `linkedin session logout` deletes the cached profiles and activity counters AND purges any session left behind by version <= 1.2.0, then prints LinkedIn's server-side revoke URL (https://www.linkedin.com/psettings/sessions) — logout is LOCAL ONLY and does not invalidate a cookie at LinkedIn. No keychain lookup exists in the code: logout runs only the fixed delete command, and session status does not query the keychain at all. Every deletion is guarded: absolute path, inside $HOME, regular file, never a symlink, and carrying the marker this skill stamps into its own files — except the legacy session file at its one fixed path, which is deleted on those structural checks alone because its contents are never opened. Caching other people's crawled profile data is OFF by default (LINKEDIN_CACHE=1, 12h TTL). See the Permissions, Data Flow & Consent section."
@@ -49,13 +58,13 @@ metadata:
         scope: "Outbound HTTPS to https://www.linkedin.com only, confined to /voyager/api/ and enforced by an exact-origin check on every target, plus the loopback OpenClaw relay at 127.0.0.1:18792. The relay address is overridable but must be a literal loopback IP — no hostname is resolved and relay redirects are refused — with no escape hatch. No third party, no telemetry, no analytics endpoint is ever contacted."
       credentials:
         required: true
-        scope: "DELETE ONLY. This version reads, stores and replays no credential: your cookies stay inside the browser tab. The capability remains declared for one reason — `session logout` still deletes the OS-keychain entry and the 0600 file that versions <= 1.2.0 could create, so upgrading does not strand a password-equivalent cookie on your disk. The keychain is never queried for a value: logout runs only the delete command with its output discarded, and `session status` reports the keychain entry as not checked (it only tests whether the legacy FILE path exists, without opening it). logout deletes that legacy file without opening it either. No credential value is ever read into this process or printed."
+        scope: "DELETE ONLY for anything of LinkedIn's. This version reads, stores and replays no LinkedIn credential: your cookies stay inside the browser tab. The one secret it reads is your own gateway token (OPENCLAW_GATEWAY_TOKEN, else gateway.auth.token in ~/.openclaw/openclaw.json, with ~/.openclaw/.env when that entry is a ${NAME} reference): the local browser relay answers only callers that know it. A key derived from it, good for that relay only, goes to the loopback relay and nowhere else; the token itself is never sent, stored or printed. The capability remains declared for one reason — `session logout` still deletes the OS-keychain entry and the 0600 file that versions <= 1.2.0 could create, so upgrading does not strand a password-equivalent cookie on your disk. The keychain is never queried for a value: logout runs only the delete command with its output discarded, and `session status` reports the keychain entry as not checked (it only tests whether the legacy FILE path exists, without opening it). logout deletes that legacy file without opening it either. No LinkedIn credential value is ever read into this process or printed."
       shell:
         required: true
         scope: "Runs exactly one binary per platform, with a fixed argument list and no shell interpreter: secret-tool (Linux) or security (macOS). It is used ONLY by `session logout` to delete a keychain entry left by version <= 1.2.0 (`secret-tool clear` / `security delete-generic-password`), output discarded. No lookup form of either command is ever run, and this version never writes a keychain entry. No other command is executed, ever."
       file_read:
         required: true
-        scope: "Its own cache and activity counters under ~/.openclaw/workspace/memory/, plus an existence check (existsSync, not a read) on the legacy ~/.openclaw/credentials/linkedin-session.json path; logout deletes that file without opening it. It reads nothing else on your disk."
+        scope: "Its own cache and activity counters under ~/.openclaw/workspace/memory/, plus an existence check (existsSync, not a read) on the legacy ~/.openclaw/credentials/linkedin-session.json path; logout deletes that file without opening it. For the relay key it reads ~/.openclaw/openclaw.json (and ~/.openclaw/.env when the token there is a ${NAME} reference). It reads nothing else on your disk."
       file_write:
         required: true
         scope: "At most two files, both mode 0600, both under ~/.openclaw/workspace/memory: linkedin-activity.json (the daily counters) and linkedin-cache.json (crawled third-party profiles, written only when you set LINKEDIN_CACHE=1). Each is written to a 0600 sibling <name>.<pid>.tmp and renamed into place, and counter updates hold a short-lived 0600 linkedin-activity.json.lock that is removed when the update finishes. No credential file is written under any flag — that code path is gone. Nothing is written outside ~/.openclaw."
@@ -64,7 +73,7 @@ metadata:
         scope: "`session logout` deletes the cache and counters by default (--keep-data keeps them) and purges any credential a version <= 1.2.0 left in the keychain or in ~/.openclaw/credentials/linkedin-session.json. Every deletion goes through one guard that requires the path to be absolute, inside $HOME, a regular file, NOT a symlink, and to carry the openclaw-linkedin-hack marker this skill stamps into the files it creates — so it cannot be pointed at anything it did not write. The one exception is the legacy session file at the fixed path ~/.openclaw/credentials/linkedin-session.json: it holds a cookie, so it is never opened to look for the marker and is deleted on the structural checks alone. The same guard also removes the counters' short-lived lock file. No other deletion path exists."
       env_read:
         required: true
-        scope: "The LINKEDIN_* variables listed above. No secret is read from the environment, and none of them can widen a boundary: the relay must still be loopback and the target must still be the LinkedIn origin whatever they are set to."
+        scope: "The LINKEDIN_* variables listed above, and OPENCLAW_GATEWAY_TOKEN when it is set (see credentials: it only opens the local relay). None of them can widen a boundary: the relay must still be loopback and the target must still be the LinkedIn origin whatever they are set to."
 repository: https://github.com/globalcaos/tinkerclaw
 homepage: https://github.com/globalcaos/tinkerclaw
 ---
@@ -159,11 +168,11 @@ node {baseDir}/scripts/linkedin.mjs activity show
 
 Same family as:
 
-| Skill | Auth model | Stores secrets? |
-| ----- | ---------- | --------------- |
-| teams-hack / outlook-hack | MSAL refresh token from Teams localStorage | yes (`outlook-msal.json`) |
-| factorial-hack | live page `fetch` (httpOnly cookies never leave browser) | no |
-| **linkedin-hack** | in-tab fetch only (httpOnly cookies never leave browser) | no — the store was deleted in 1.2.1 |
+| Skill                     | Auth model                                               | Stores secrets?                     |
+| ------------------------- | -------------------------------------------------------- | ----------------------------------- |
+| teams-hack / outlook-hack | MSAL refresh token from Teams localStorage               | yes (`outlook-msal.json`)           |
+| factorial-hack            | live page `fetch` (httpOnly cookies never leave browser) | no                                  |
+| **linkedin-hack**         | in-tab fetch only (httpOnly cookies never leave browser) | no — the store was deleted in 1.2.1 |
 
 linkedin-hack now sits in the same column as factorial-hack: the session stays in the browser, and the price is that a shared tab has to be open. That is the trade we took deliberately — the offline jar bought convenience with a password-equivalent secret at rest, and LinkedIn rejected it in practice anyway.
 
@@ -182,18 +191,18 @@ Pacing (rewritten 2026-09-08): a **fixed, deterministic minimum interval** betwe
 
 **What a counter counts: records requested.** Each command is charged the `count` it asks LinkedIn for — its `--top` (default shown below), or 1 for a single-entity lookup. The full amount is **reserved before the first request goes out**; a fallback request reuses that reservation and a failed request is not refunded. A value outside the per-call range is **rejected**, not clamped. Reservations are made under a lock file and written by atomic rename, so two runs at once cannot both pass the check and overshoot a ceiling. You can **lower** any ceiling by editing `limits` in that file; a higher number there is ignored.
 
-| counter | ceiling / day | charged by | `--top` default / max |
-| ------- | ------------- | ---------- | --------------------- |
-| sessions | 15 | `session check` (1) | — |
-| profile_views | 40 | `me`, `profile`, `company` (1 each, cache hit free), `posts` profile lookup (1) | — |
-| search_results | 100 | `search people`, `search companies` | 10 / 25 (`--page` ≤ 40) |
-| connections_listed | 500 | `connections` | 100 / 100 (`--start` ≤ 10000) |
-| conversations_listed | 100 | `conversations` | 20 / 50 |
-| messages_read | 200 | `messages` | 30 / 50 |
-| feed_items | 100 | `feed` | 10 / 25 |
-| notifications_read | 100 | `notifications` | 15 / 50 |
-| posts_read | 100 | `posts` | 10 / 25 |
-| messages_sent | 25 | `message-send` (1) | — |
+| counter              | ceiling / day | charged by                                                                      | `--top` default / max         |
+| -------------------- | ------------- | ------------------------------------------------------------------------------- | ----------------------------- |
+| sessions             | 15            | `session check` (1)                                                             | —                             |
+| profile_views        | 40            | `me`, `profile`, `company` (1 each, cache hit free), `posts` profile lookup (1) | —                             |
+| search_results       | 100           | `search people`, `search companies`                                             | 10 / 25 (`--page` ≤ 40)       |
+| connections_listed   | 500           | `connections`                                                                   | 100 / 100 (`--start` ≤ 10000) |
+| conversations_listed | 100           | `conversations`                                                                 | 20 / 50                       |
+| messages_read        | 200           | `messages`                                                                      | 30 / 50                       |
+| feed_items           | 100           | `feed`                                                                          | 10 / 25                       |
+| notifications_read   | 100           | `notifications`                                                                 | 15 / 50                       |
+| posts_read           | 100           | `posts`                                                                         | 10 / 25                       |
+| messages_sent        | 25            | `message-send` (1)                                                              | —                             |
 
 Commands that would exceed a counter throw instead of calling Voyager, and book nothing.
 
@@ -281,25 +290,25 @@ There is no endpoint in this skill for connecting, following, liking, posting, e
 
 ## CLI Reference
 
-| Command | Description |
-| ------- | ----------- |
-| `session check` | `GET /voyager/api/me` inside the shared tab — confirms you are signed in. `session test` is kept as an alias |
-| `session status` | Posture (transport, pinned origin, relay), today's counters and ceilings, and whether the legacy session **file** is still on disk. Does not query the keychain. Prints no secret |
-| `session logout [--keep-data]` | Delete the cached profiles and counters **and** purge any session a version ≤ 1.2.0 stored; print LinkedIn's revoke URL. Local only. `--keep-data` keeps the cache and counters |
-| `me` | Mini-profile |
-| `profile <vanity>` | Profile + positions (+ education) |
-| `search people "q" [--top N≤25] [--page N≤40] [--network F\|S\|O]` | People search |
-| `search companies "q" [--top N≤25]` | Company search |
-| `connections [--top N≤100] [--start N≤10000]` | 1st-degree connections |
-| `company <vanity>` | Company page summary |
-| `posts <vanity> [--top N≤25]` | Member share feed (best-effort) |
-| `conversations [--top N≤50]` | Inbox list |
-| `messages <urn> [--top N≤50]` | Thread events |
-| `message-send <urn> --message "…" --i-mean-it <urn>` | Send. Consent is per action: `--i-mean-it` must repeat the exact URN. Without it, the draft is printed and nothing is sent |
-| `feed [--top N≤25]` | Home feed (best-effort) |
-| `notifications [--top N≤50]` | Notifications (best-effort) |
-| `activity show` | Counters + limits |
-| `activity bump <counter> [--by N]` | Manual counter bump. `N` must be positive — the guard cannot be wound backwards |
+| Command                                                            | Description                                                                                                                                                                       |
+| ------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `session check`                                                    | `GET /voyager/api/me` inside the shared tab — confirms you are signed in. `session test` is kept as an alias                                                                      |
+| `session status`                                                   | Posture (transport, pinned origin, relay), today's counters and ceilings, and whether the legacy session **file** is still on disk. Does not query the keychain. Prints no secret |
+| `session logout [--keep-data]`                                     | Delete the cached profiles and counters **and** purge any session a version ≤ 1.2.0 stored; print LinkedIn's revoke URL. Local only. `--keep-data` keeps the cache and counters   |
+| `me`                                                               | Mini-profile                                                                                                                                                                      |
+| `profile <vanity>`                                                 | Profile + positions (+ education)                                                                                                                                                 |
+| `search people "q" [--top N≤25] [--page N≤40] [--network F\|S\|O]` | People search                                                                                                                                                                     |
+| `search companies "q" [--top N≤25]`                                | Company search                                                                                                                                                                    |
+| `connections [--top N≤100] [--start N≤10000]`                      | 1st-degree connections                                                                                                                                                            |
+| `company <vanity>`                                                 | Company page summary                                                                                                                                                              |
+| `posts <vanity> [--top N≤25]`                                      | Member share feed (best-effort)                                                                                                                                                   |
+| `conversations [--top N≤50]`                                       | Inbox list                                                                                                                                                                        |
+| `messages <urn> [--top N≤50]`                                      | Thread events                                                                                                                                                                     |
+| `message-send <urn> --message "…" --i-mean-it <urn>`               | Send. Consent is per action: `--i-mean-it` must repeat the exact URN. Without it, the draft is printed and nothing is sent                                                        |
+| `feed [--top N≤25]`                                                | Home feed (best-effort)                                                                                                                                                           |
+| `notifications [--top N≤50]`                                       | Notifications (best-effort)                                                                                                                                                       |
+| `activity show`                                                    | Counters + limits                                                                                                                                                                 |
+| `activity bump <counter> [--by N]`                                 | Manual counter bump. `N` must be positive — the guard cannot be wound backwards                                                                                                   |
 
 ## Why there is no extraction step
 
@@ -318,18 +327,18 @@ skill.
 
 ## Failure Modes
 
-| Symptom | Likely cause | Fix |
-| ------- | ------------ | --- |
-| `401` / `403` | Session expired or challenged | Re-login in the browser, open the feed, re-share the tab |
-| `Shared tab is on …, not https://www.linkedin.com` | The tab navigated away, or the relay metadata was stale | Send that tab back to the feed and retry. Working as intended — it will not run in another origin |
-| `429` | LinkedIn rate limit | Stop for minutes; do not retry in a loop |
-| `Rate guard: daily …` | Daily ceiling hit | Wait for the next day (UTC). Limits in the activity file can only lower a ceiling |
-| `--top must be an integer between …` | Value outside the per-command range | Ask for less; page with `--start` / `--page` |
-| Empty search results | Voyager decorationId drift | CLI already falls back to `/search/hits`; re-check with `--raw` on profile if needed |
-| `… points off loopback` | Relay URL uses a hostname (even `localhost`) or a non-loopback IP | Use `127.0.0.1` |
-| `No https://www.linkedin.com tab in the relay` | No LinkedIn tab is shared | Share a feed tab via the OpenClaw extension |
-| Tab on `/login` | Session burned (often after a request burst) | Human re-login, open feed, re-share the tab |
-| `draft-only`, exit 2 | `--i-mean-it` missing, bare, or naming a different conversation | Intentional. Pass `--i-mean-it <the exact URN>` only when a human has approved that exact message to that exact thread |
+| Symptom                                            | Likely cause                                                      | Fix                                                                                                                    |
+| -------------------------------------------------- | ----------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `401` / `403`                                      | Session expired or challenged                                     | Re-login in the browser, open the feed, re-share the tab                                                               |
+| `Shared tab is on …, not https://www.linkedin.com` | The tab navigated away, or the relay metadata was stale           | Send that tab back to the feed and retry. Working as intended — it will not run in another origin                      |
+| `429`                                              | LinkedIn rate limit                                               | Stop for minutes; do not retry in a loop                                                                               |
+| `Rate guard: daily …`                              | Daily ceiling hit                                                 | Wait for the next day (UTC). Limits in the activity file can only lower a ceiling                                      |
+| `--top must be an integer between …`               | Value outside the per-command range                               | Ask for less; page with `--start` / `--page`                                                                           |
+| Empty search results                               | Voyager decorationId drift                                        | CLI already falls back to `/search/hits`; re-check with `--raw` on profile if needed                                   |
+| `… points off loopback`                            | Relay URL uses a hostname (even `localhost`) or a non-loopback IP | Use `127.0.0.1`                                                                                                        |
+| `No https://www.linkedin.com tab in the relay`     | No LinkedIn tab is shared                                         | Share a feed tab via the OpenClaw extension                                                                            |
+| Tab on `/login`                                    | Session burned (often after a request burst)                      | Human re-login, open feed, re-share the tab                                                                            |
+| `draft-only`, exit 2                               | `--i-mean-it` missing, bare, or naming a different conversation   | Intentional. Pass `--i-mean-it <the exact URN>` only when a human has approved that exact message to that exact thread |
 
 ## Architecture
 
@@ -358,11 +367,11 @@ Run them with `node --test tests/origin.test.mjs tests/cli.test.mjs` (Node 22+, 
 
 ## Sibling Skills
 
-| Skill | What it does |
-| ----- | ------------ |
-| [teams-hack](https://clawhub.ai/globalcaos/teams-hack) | Teams chat via Graph + MSAL refresh |
-| [outlook-hack](https://clawhub.ai/globalcaos/outlook-hack) | Outlook read/draft (send code-disabled) |
-| [factorial-hack](https://clawhub.ai/globalcaos/factorial-hack) | Factorial HR GraphQL in-page |
+| Skill                                                          | What it does                            |
+| -------------------------------------------------------------- | --------------------------------------- |
+| [teams-hack](https://clawhub.ai/globalcaos/teams-hack)         | Teams chat via Graph + MSAL refresh     |
+| [outlook-hack](https://clawhub.ai/globalcaos/outlook-hack)     | Outlook read/draft (send code-disabled) |
+| [factorial-hack](https://clawhub.ai/globalcaos/factorial-hack) | Factorial HR GraphQL in-page            |
 
 ## The Full Stack
 

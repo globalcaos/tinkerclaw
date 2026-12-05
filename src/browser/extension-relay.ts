@@ -7,6 +7,10 @@ import { isLoopbackAddress, isLoopbackHost } from "../gateway/net.js";
 import { declareInstrument, noteInstrumentFired } from "../infra/instrument-liveness.js";
 import { rawDataToString } from "../infra/ws.js";
 import {
+  createChromeExtensionUpdateRoute,
+  EXTENSION_UPDATE_PATH,
+} from "./chrome-extension-update.js";
+import {
   probeAuthenticatedOpenClawRelay,
   resolveRelayAcceptedTokensForPort,
   resolveRelayAuthTokenForPort,
@@ -215,6 +219,10 @@ function envMsOrDefault(name: string, fallback: number): number {
   return parsed;
 }
 
+// How long the tab list waits for a tab to say where it is now; after that its last known address
+// is listed, so one frozen tab or a sleeping extension never hides the others.
+const TARGET_INFO_TIMEOUT_MS = 400;
+
 const relayRuntimeByPort = new Map<number, RelayRuntime>();
 const relayInitByPort = new Map<number, Promise<ChromeExtensionRelayServer>>();
 
@@ -254,6 +262,8 @@ export function getChromeExtensionRelayAuthHeaders(url: string): Record<string, 
 export async function ensureChromeExtensionRelayServer(opts: {
   cdpUrl: string;
   bindHost?: string;
+  /** The folder of the Chrome extension, for browsers that update themselves from here. */
+  extensionFiles?: { dir: string; warn: (message: string) => void };
 }): Promise<ChromeExtensionRelayServer> {
   const info = parseBaseUrl(opts.cdpUrl);
   if (!isLoopbackHost(info.host)) {
@@ -573,6 +583,36 @@ export async function ensureChromeExtensionRelayServer(opts: {
       });
     };
 
+    // FORK 2026-12-03: a tab's own debugger session gets no Target.targetInfoChanged when the user
+    // moves on, so the cached address is the one the tab had when it was shared. Ask before listing.
+    const refreshTargetInfo = async (target: ConnectedTarget): Promise<void> => {
+      let timer: NodeJS.Timeout | undefined;
+      const timeout = new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), TARGET_INFO_TIMEOUT_MS);
+      });
+      const answer = (await Promise.race([
+        sendToExtension(browsers.get(target.owner), {
+          method: "Target.getTargetInfo",
+          sessionId: target.sessionId,
+        }).catch(() => null),
+        timeout,
+      ])) as { targetInfo?: { url?: unknown; title?: unknown } } | null;
+      clearTimeout(timer);
+      const current = connectedTargets.get(target.sessionId);
+      const { url, title } = answer?.targetInfo ?? {};
+      if (current?.targetId !== target.targetId || typeof url !== "string") {
+        return;
+      }
+      connectedTargets.set(target.sessionId, {
+        ...current,
+        targetInfo: {
+          ...current.targetInfo,
+          url,
+          title: typeof title === "string" ? title : current.targetInfo.title,
+        },
+      });
+    };
+
     const broadcastToCdpClients = (evt: CdpEvent) => {
       const msg = JSON.stringify(evt);
       for (const ws of cdpClients) {
@@ -746,6 +786,9 @@ export async function ensureChromeExtensionRelayServer(opts: {
       }
     };
 
+    const serveExtensionUpdate =
+      opts.extensionFiles && createChromeExtensionUpdateRoute(opts.extensionFiles);
+
     const server = createServer((req, res) => {
       const url = new URL(req.url ?? "/", info.baseUrl);
       const path = url.pathname;
@@ -809,6 +852,29 @@ export async function ensureChromeExtensionRelayServer(opts: {
         return;
       }
 
+      // FORK: the extension updates its own folder from here. Same rule as its /extension socket: a
+      // foreign origin is refused, loopback needs no token, anything else needs the relay token. The
+      // extension's origin itself cannot be required: Chrome sends no Origin header on a GET that an
+      // extension makes to a host it has permission for.
+      if (path === EXTENSION_UPDATE_PATH || path.startsWith(`${EXTENSION_UPDATE_PATH}/`)) {
+        if (origin && !isChromeExtensionOrigin) {
+          res.writeHead(403);
+          res.end("Forbidden: invalid origin");
+          return;
+        }
+        if (!isLoopbackAddress(req.socket?.remoteAddress)) {
+          const token = getRelayAuthTokenFromRequest(req, url);
+          if (!token || !relayAuthTokens.has(token)) {
+            res.writeHead(401);
+            res.end("Unauthorized");
+            return;
+          }
+        }
+        if (serveExtensionUpdate?.(req, res, path)) {
+          return;
+        }
+      }
+
       const hostHeader = req.headers.host?.trim() || `${info.host}:${info.port}`;
       const wsHost = `ws://${hostHeader}`;
       const cdpWsUrl = `${wsHost}/cdp`;
@@ -833,17 +899,20 @@ export async function ensureChromeExtensionRelayServer(opts: {
 
       const listPaths = new Set(["/json", "/json/", "/json/list", "/json/list/"]);
       if (listPaths.has(path) && (req.method === "GET" || req.method === "PUT")) {
-        const list = Array.from(connectedTargets.values()).map((t) => ({
-          id: t.targetId,
-          type: t.targetInfo.type ?? "page",
-          title: t.targetInfo.title ?? "",
-          description: t.targetInfo.title ?? "",
-          url: t.targetInfo.url ?? "",
-          webSocketDebuggerUrl: cdpWsUrl,
-          devtoolsFrontendUrl: `/devtools/inspector.html?ws=${cdpWsUrl.replace("ws://", "")}`,
-        }));
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify(list));
+        void (async () => {
+          await Promise.all(Array.from(connectedTargets.values(), refreshTargetInfo));
+          const list = Array.from(connectedTargets.values()).map((t) => ({
+            id: t.targetId,
+            type: t.targetInfo.type ?? "page",
+            title: t.targetInfo.title ?? "",
+            description: t.targetInfo.title ?? "",
+            url: t.targetInfo.url ?? "",
+            webSocketDebuggerUrl: cdpWsUrl,
+            devtoolsFrontendUrl: `/devtools/inspector.html?ws=${cdpWsUrl.replace("ws://", "")}`,
+          }));
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify(list));
+        })();
         return;
       }
 

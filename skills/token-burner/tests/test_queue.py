@@ -56,6 +56,12 @@ class PromptCommand(unittest.TestCase):
             self.assertEqual(argv[argv.index(flag) + 1], val)
         self.assertNotIn("x", argv)   # the prompt goes on stdin
 
+    def test_no_mcp_server_unless_the_job_asks(self):
+        argv = runner.prompt_argv(jobs.parse_job({"id": "a", "prompt": "x"}), config.Settings())
+        self.assertIn("--strict-mcp-config", argv)
+        argv = runner.prompt_argv(jobs.parse_job({"id": "a", "prompt": "x", "mcp": True}), config.Settings())
+        self.assertNotIn("--strict-mcp-config", argv)
+
 
 class Meter(unittest.TestCase):
     # Shape of the usage endpoint's reply; the values are invented.
