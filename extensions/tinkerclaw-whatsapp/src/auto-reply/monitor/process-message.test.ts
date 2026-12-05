@@ -121,6 +121,11 @@ vi.mock("./runtime-api.js", async (importOriginal) => {
   };
 });
 
+const thinkingStartMock = vi.hoisted(() => vi.fn());
+vi.mock("./thinking-reaction.js", () => ({
+  createThinkingReaction: () => ({ start: thinkingStartMock, stop: () => {} }),
+}));
+
 import { clearInternalHooks, registerInternalHook } from "openclaw/plugin-sdk/hook-runtime";
 import { processMessage } from "./process-message.js";
 
@@ -232,6 +237,17 @@ describe("processMessage group system prompt wiring", () => {
     await callProcessMessage();
 
     expect(buildContextMock.mock.calls[0][0].groupSystemPrompt).toBe("from config");
+  });
+
+  it("starts the thinking reaction, except in a chat listed in quietChats", async () => {
+    resolvePolicyMock.mockReturnValue(makePolicy(makeAccount()));
+    thinkingStartMock.mockClear();
+
+    await callProcessMessage({ cfg: { channels: { whatsapp: { quietChats: ["other@g.us"] } } } });
+    expect(thinkingStartMock).toHaveBeenCalledTimes(1);
+
+    await callProcessMessage({ cfg: { channels: { whatsapp: { quietChats: [GROUP_JID] } } } });
+    expect(thinkingStartMock).toHaveBeenCalledTimes(1);
   });
 
   it("fires message_received hooks with canonical WhatsApp correlation fields", async () => {

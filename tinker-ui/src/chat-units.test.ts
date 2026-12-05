@@ -101,6 +101,83 @@ describe("buildChatUnits", () => {
     expect(units.map((u) => u.key)).toEqual(["u:u1", "u:a1", "u:r1", "u:a2", THINKING_UNIT_KEY]);
   });
 
+  describe("with foldLive, the run a turn is writing folds as it grows", () => {
+    const live = (rows: Row[], over: Partial<ChatUnitDeps> = {}) =>
+      buildChatUnits(rows, deps({ foldLive: true, streamRunId: "run-1", ...over }));
+    const call = (uid: string, id: string): Row => ({
+      role: "assistant",
+      _uid: uid,
+      content: [{ type: "tool_use", id, name: "read", input: {} }],
+    });
+    const failed = (uid: string, id: string): Row => ({
+      role: "user",
+      _uid: uid,
+      content: [{ type: "tool_result", tool_use_id: id, content: "no such file", is_error: true }],
+    });
+    const uids = (html: string) => [...html.matchAll(/data-uid="(\w+)"/g)].map((m) => m[1]);
+    const steps = (): Row[] => [
+      user("u1", "hello"),
+      say("a1", "a first comment, longer than the second"),
+      call("a2", "t1"),
+      result("r1", "t1"),
+      say("a3", "a second comment"),
+      call("a4", "t2"),
+    ];
+
+    it("leaves the newest comment in view and puts every other step in one closed group", () => {
+      const units = live(steps());
+      expect(units.map((u) => u.key)).toEqual(["u:u1", "g:u:a1", "u:a3", THINKING_UNIT_KEY]);
+      expect(uids(units[1].html)).toEqual(["a1", "a2", "r1", "a4"]);
+      expect(units[1].html).toContain("Reasoning (1 step, 2 tool calls)");
+      expect(units[1].html).toContain('class="reasoning-content" hidden');
+    });
+
+    it("keeps the answer, a notice and a tool that failed after the newest comment in view", () => {
+      const rows = [
+        ...steps(),
+        failed("r2", "t2"),
+        { role: "system", _uid: "s1", content: "the model was changed" },
+        say("a5", "the answer"),
+      ];
+      const before = live(rows.slice(0, -1)).map((u) => u.key);
+      expect(before).toEqual(["u:u1", "g:u:a1", "u:a3", "u:a4", "u:s1", THINKING_UNIT_KEY]);
+      // The answer is now the newest text: the comment and the failure it got over join the group.
+      const after = live(rows).map((u) => u.key);
+      expect(after).toEqual(["u:u1", "g:u:a1", "u:s1", "u:a5", THINKING_UNIT_KEY]);
+    });
+
+    it("is the group the turn ends in, so one the reader opened stays open", () => {
+      const rows = steps();
+      const open = live(rows, { expandedTools: new Set(["rg-a1"]) });
+      expect(open[1].html).toContain('class="reasoning-content">');
+      rows.push(result("r2", "t2"), say("a5", "the answer, longer than every comment before it"));
+      const ended = buildChatUnits(rows, deps({ expandedTools: new Set(["rg-a1"]) }));
+      expect(ended.map((u) => u.key)).toEqual(["u:u1", "g:u:a1", "u:a5", THINKING_UNIT_KEY]);
+      expect(ended[1].html).toContain('data-tid="rg-a1"');
+      expect(ended[1].html).toContain('class="reasoning-content">');
+    });
+
+    it("judges the run again when the turn ends: the live verdict is not kept", () => {
+      const rows = [...steps(), result("r2", "t2"), say("a5", "done")];
+      live(rows, { streamRunId: null });
+      expect(rows.some((r) => "_narration" in r)).toBe(false);
+      // The first comment is the run's largest text: an ended run shows it, as without foldLive.
+      const ended = buildChatUnits(rows, deps()).map((u) => u.key);
+      expect(ended).toEqual(["u:u1", "g:u:a2", "u:a1", "u:a5", THINKING_UNIT_KEY]);
+    });
+
+    it("touches no run but the last, and nothing when it is off", () => {
+      const rows = [...turn(), ...steps().map((r) => ({ ...r, _uid: `n${String(r._uid)}` }))];
+      const plain = buildChatUnits(structuredClone(rows), deps({ streamRunId: "run-1" }));
+      const off = buildChatUnits(
+        structuredClone(rows),
+        deps({ streamRunId: "run-1", foldLive: false }),
+      );
+      expect(off).toEqual(plain);
+      expect(live(rows).slice(0, 3)).toEqual(plain.slice(0, 3));
+    });
+  });
+
   it("keys a row by Task 8's identity, then its client _uid, then its position", () => {
     expect(chatRowKey({ __openclaw: { id: "abc" }, _uid: "m1" }, 3)).toBe("oc:abc");
     expect(chatRowKey({ __openclaw: { externalId: "cli-9" }, _uid: "m1" }, 3)).toBe("ext:cli-9");

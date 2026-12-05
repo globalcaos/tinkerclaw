@@ -154,8 +154,15 @@ export default definePluginEntry({
     // The embedded runner: work out the short list before the prompt is built. Only `enforce` adds anything to it.
     api.on("before_prompt_build", async (event, ctx) => {
       runtime.notePrompt(ctx.sessionKey, event.prompt);
+      // 2026-12-04: a chat on the reserved model designs and hands the typing to a builder (src/architect.ts).
+      const architect = runtime.architectNote({
+        ...(ctx.modelId ? { modelId: ctx.modelId } : {}),
+        source: sourceOfSessionKey(ctx.sessionKey),
+        ...(ctx.trigger ? { trigger: ctx.trigger } : {}),
+      });
+      const alone = architect ? { prependContext: architect } : undefined;
       const seam = runtime.shortlist();
-      if (!seam) return undefined;
+      if (!seam) return alone;
       try {
         const runId = ctx.runId ?? `run:${ctx.sessionKey ?? "x"}:${Date.now()}`;
         const prev = previousUserTextOf(event.messages, event.prompt ?? "");
@@ -170,9 +177,11 @@ export default definePluginEntry({
           ...(ctx.inputProvenanceKind ? { provenanceKind: ctx.inputProvenanceKind } : {}),
           ...(prev ? { previousUserText: prev } : {}),
         });
-        return out.text ? { prependContext: out.text } : undefined;
+        return out.text
+          ? { prependContext: architect ? `${architect}\n\n${out.text}` : out.text }
+          : alone;
       } catch {
-        return undefined;
+        return alone;
       }
     });
 

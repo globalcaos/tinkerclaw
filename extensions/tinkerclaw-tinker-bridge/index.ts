@@ -49,8 +49,19 @@ import {
 import { publishRewindSeam } from "./src/rewind-seam.js";
 import { createClaudeCodeStreamFn } from "./src/stream.js";
 import { claudeCodeThinkingProfile } from "./src/thinking-budget.js";
+import { resolveWorkerIdleMs, setWorkerIdleMs } from "./src/worker-idle.js";
+import {
+  configureWorkerEndpoint,
+  handleJarvisMcpRequest,
+  handleWorkerRpcRequest,
+  JARVIS_MCP_PATH,
+  probeWorkerEndpoint,
+  resolveWorkerMcpMode,
+  WORKER_RPC_PATH,
+} from "./src/worker-mcp.js";
 import { getPool } from "./src/worker-pool.js";
 import { resolveBridgeTransport, setBridgeTransport } from "./src/worker-transport.js";
+import { setWorkerMcpMode } from "./src/worker.js";
 
 type TinkerBridgeConfig = {
   binary?: string;
@@ -60,6 +71,10 @@ type TinkerBridgeConfig = {
   transport?: "pipe" | "file";
   /** FORK 2026-10-25 (src/fractal-guard.ts): "enforce" (default) | "watch" | "off". */
   fractalGuard?: string;
+  /** FORK 2026-11-29 (src/worker-mcp.ts): "http" (default) | "stdio". */
+  workerMcp?: string;
+  /** FORK 2026-11-29 (src/worker-idle.ts): ms with no turn before a chat worker stops; 0 = never. */
+  idleMs?: number;
 };
 
 export default definePluginEntry({
@@ -159,6 +174,49 @@ export default definePluginEntry({
     // (restart-reattach.ts). Workers a file-transport gateway left are adopted whichever transport
     // is configured now, so switching back to "pipe" strands nothing.
     setBridgeTransport(resolveBridgeTransport(pluginConfig.transport));
+    // FORK 2026-11-29 (src/worker-mcp.ts): the gateway serves each worker's `jarvis` tools and its
+    // plan calls on loopback, so no worker starts the two-process stdio helper. The endpoint is
+    // probed before a worker is told to use it; until it answers, workers start the old way.
+    const workerMcpMode = resolveWorkerMcpMode(pluginConfig.workerMcp);
+    setWorkerMcpMode(workerMcpMode);
+    setWorkerIdleMs(resolveWorkerIdleMs(pluginConfig.idleMs));
+    if (workerMcpMode === "http") {
+      api.registerHttpRoute({
+        path: JARVIS_MCP_PATH,
+        auth: "plugin",
+        match: "exact",
+        handler: handleJarvisMcpRequest,
+      });
+      api.registerHttpRoute({
+        path: WORKER_RPC_PATH,
+        auth: "plugin",
+        match: "exact",
+        handler: handleWorkerRpcRequest,
+      });
+      // gateway_start runs only in the gateway, with the port it listens on. The auth helper is
+      // loaded here, not at register(): its module graph includes the protocol validators, which
+      // the gateway has loaded already and a CLI command that loads plugins should not pay for.
+      api.on("gateway_start", async (event) => {
+        try {
+          const { resolveGatewayAuth } = await import("openclaw/plugin-sdk/gateway-runtime");
+          const auth = resolveGatewayAuth({
+            authConfig: api.config.gateway?.auth,
+            env: process.env,
+          });
+          configureWorkerEndpoint({
+            port: event.port,
+            authMode: auth.mode,
+            token: auth.token,
+            password: auth.password,
+          });
+          void probeWorkerEndpoint();
+        } catch (err) {
+          api.logger.warn(
+            `[jarvis-mcp] worker endpoint not configured, workers start the stdio helper: ${String(err)}`,
+          );
+        }
+      });
+    }
     // FORK 2026-10-22: Rewind (amygdala2.rewind) moves a tab to a truncated copy of its claude-cli session through this.
     publishRewindSeam();
     // FORK 2026-11-03: EVICT on the claude-code lane (sessions.compact { keepFraction }) moves a chat to an evicted fork.

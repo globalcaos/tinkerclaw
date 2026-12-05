@@ -99,6 +99,7 @@ import { createRecipeRpcs } from "./recipe-rpcs.js";
 import { resolveOwnRecipesDir } from "./recipe-runner.js";
 import { RecipeStore } from "./recipe-store.js";
 import { type EmbedFn } from "./semantic-matcher.js";
+import { registerSideRunOwnerTurns } from "./side-run-owner-turns.js";
 import { slaveContractFor } from "./slave-contract.js";
 import { pruneTerminalRuns } from "./subagent-run-prune.js";
 import { TopologyStore } from "./topology.js";
@@ -300,6 +301,9 @@ async function embedThroughPrefrontalRpc(
 }
 
 export default function register(api: OpenClawPluginApi) {
+  // FORK 2026-11-29: the side-run governor holds side runs while an owner turn is being prepared.
+  // oxlint-disable-next-line typescript-eslint/no-explicit-any
+  registerSideRunOwnerTurns(api as any);
   // oxlint-disable-next-line typescript-eslint/no-explicit-any
   const config = api.config as Record<string, any>;
   // The gateway runs at most subagents.maxConcurrent subagents at once and REFUSES a spawn once a
@@ -1253,6 +1257,49 @@ export default function register(api: OpenClawPluginApi) {
   }
   log.info?.(`[prefrontal] plan RPCs registered at planRootDir=${planRootDir}`);
 
+  // FORK 2026-11-29: the matcher below waited up to RANK_WAIT_MS for the run's ranking (a Jev call), in front of the
+  // prompt. Start it at model resolve instead, beside the run's set-up stages, when the request is already known
+  // (recipe-advice.ts startRankingEarly). The prompt-build hook then finds it done, or nearer done, and asks again
+  // only if its prompt differs from the one this saw.
+  const earlyRankPrompts = new Map<string, string>();
+  api.on(
+    "before_model_resolve",
+    // oxlint-disable-next-line typescript-eslint/no-explicit-any
+    async (event: any, ctx: any) => {
+      try {
+        const runId: string = ctx?.runId ?? "";
+        const sessionKey: string = ctx?.sessionKey ?? "";
+        const trigger: string = ctx?.trigger ?? "";
+        const prompt: string = typeof event?.prompt === "string" ? event.prompt : "";
+        // The matcher hook's own gate, in the same order.
+        if (!runId || !sessionKey || sessionKey.includes(":subagent:")) {
+          return undefined;
+        }
+        if (trigger === "heartbeat" || trigger === "cron") {
+          return undefined;
+        }
+        if (!prompt.trim() || isSlashCommandPrompt(prompt)) {
+          return undefined;
+        }
+        const advice = await loadAdvice();
+        if (!advice || !advice.isInteractiveSession(sessionKey)) {
+          return undefined;
+        }
+        if (advice.startRankingEarly({ runId, sessionKey, prompt, trigger })) {
+          earlyRankPrompts.set(runId, prompt);
+          while (earlyRankPrompts.size > 128) {
+            earlyRankPrompts.delete(earlyRankPrompts.keys().next().value as string);
+          }
+        }
+      } catch (err) {
+        log.warn?.(
+          `[recipe-matcher] early ranking failed (prompt build asks as before): ${String(err)}`,
+        );
+      }
+      return undefined;
+    },
+  );
+
   // ── Kit-matcher: auto-seed a plan at turn start (FORK 2026-05-16) ──
   // The "smart router" matching half. Fires on every real user turn to the
   // main session, scores the prompt against the local kit catalog, and
@@ -1328,6 +1375,10 @@ export default function register(api: OpenClawPluginApi) {
 
         // FORK 2026-10-06 (Broca retrieval v2, phase E): a prompt the gateway or an agent put in the chat is owed no
         // recipe match, no plan and no advice. The ranking the short-list seam reads is fetched here, once per run.
+        const earlyPrompt = ctx?.runId ? earlyRankPrompts.get(ctx.runId) : undefined;
+        if (ctx?.runId) {
+          earlyRankPrompts.delete(ctx.runId);
+        }
         const turn = advice
           ? await advice.rankForTurn({
               runId: ctx?.runId,
@@ -1336,6 +1387,7 @@ export default function register(api: OpenClawPluginApi) {
               trigger,
               provenanceKind: ctx?.inputProvenanceKind,
               messages: event?.messages,
+              ...(earlyPrompt !== undefined ? { earlyPrompt } : {}),
             })
           : { owed: true as const };
         if (!turn.owed) {

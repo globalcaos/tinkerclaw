@@ -1322,6 +1322,10 @@
       "types": "./dist/plugin-sdk/fork-prompt-envelope.d.ts",
       "default": "./dist/plugin-sdk/fork-prompt-envelope.js"
     },
+    "./plugin-sdk/fork-side-runs": {
+      "types": "./dist/plugin-sdk/fork-side-runs.d.ts",
+      "default": "./dist/plugin-sdk/fork-side-runs.js"
+    },
     "./extension-api": "./dist/extensionAPI.js",
     "./cli-entry": "./openclaw.mjs"
   },

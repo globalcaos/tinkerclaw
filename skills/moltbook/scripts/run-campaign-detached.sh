@@ -58,10 +58,14 @@ case "${1:-status}" in
 
     model_flag=""
     [ -n "${CAMPAIGN_MODEL:-}" ] && model_flag="--model '$CAMPAIGN_MODEL'"
+    # No MCP server unless CAMPAIGN_MCP=1: the campaign talks to Moltbook's API, and the user
+    # config's servers would otherwise start a stdio helper each.
+    mcp_flag="--strict-mcp-config"
+    [ "${CAMPAIGN_MCP:-}" = 1 ] && mcp_flag=""
 
     systemd-run --user --unit="$UNIT" --collect "${envs[@]}" \
       --property=WorkingDirectory="$WORKDIR" \
-      /bin/bash -c "'$CLAUDE_BIN' -p \"\$(cat '$PROMPT')\" $model_flag --effort '$EFFORT' \
+      /bin/bash -c "'$CLAUDE_BIN' -p \"\$(cat '$PROMPT')\" $model_flag $mcp_flag --effort '$EFFORT' \
         --permission-mode bypassPermissions \
         --disallowedTools 'Bash(git push:*)' 'Bash(git commit:*)' 'Bash(rm -rf:*)' 'Bash(openclaw gateway:*)' 'Bash(systemctl --user restart:*)' \
         --output-format json > '$OUT/campaign-manual-run-$DAY.out.json' 2> '$OUT/campaign-manual-run-$DAY.err'"

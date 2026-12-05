@@ -10,7 +10,7 @@ describe("browser extension install", () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-ext-"));
     const { installChromeExtension } = await import("./browser-cli-extension.js");
 
-    // No sourceDir on purpose: this exercises bundledExtensionRootDir(), which is the whole
+    // No sourceDir on purpose: this exercises bundledChromeExtensionDir(), which is the whole
     // reason the command moved to extensions/browser/src/cli/ on 2026-08-03. Its old home
     // under src/cli/ measured the relative walk from a directory that no longer hosts the
     // command, imported ../browser/trash.js (which had moved into this package), had zero

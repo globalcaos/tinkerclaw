@@ -362,7 +362,7 @@ describe("Chrome extension relay", () => {
   // the code. A repo test must assert a repo invariant.
   //
   // The bundled copy is the thing we actually ship: browser-cli-extension.ts's
-  // bundledExtensionRootDir(). Repointed 2026-08-03 — there were two trees and the CLI
+  // bundledChromeExtensionDir(). Repointed 2026-08-03 — there were two trees and the CLI
   // installed the stale one (assets/chrome-extension, v0.1.0, localhost-only permissions,
   // so it could not relay a real site). That tree is now deleted.
   //
@@ -375,18 +375,22 @@ describe("Chrome extension relay", () => {
   const BUNDLED_REL = "extensions/tinkerclaw-browser-relay/chrome-extension";
   const bundledDir = resolve(srcRoot, "..", BUNDLED_REL);
   const CLI_REL = "../extensions/browser/src/cli/browser-cli-extension.ts";
+  // The path itself moved here 2026-12-03: the relay serves extension updates from the same folder.
+  const LOCATOR_REL = "../extensions/browser/src/browser/chrome-extension-files.ts";
 
   it("the bundled extension the CLI installs from exists, and there is only one", () => {
     expect(existsSync(bundledDir)).toBe(true);
     // Derive rather than trust the literal: resolve the walk the CLI actually computes and
     // assert it lands on the bundled tree. A literal substring match would have passed even
     // while the walk was measured from the wrong directory.
-    const cliPath = resolve(srcRoot, CLI_REL);
-    expect(existsSync(cliPath)).toBe(true);
-    const cli = readFileSync(cliPath, "utf-8");
-    const rel = cli.match(/path\.resolve\(\s*here,\s*"([^"]+)"\s*\)/)?.[1];
+    expect(readFileSync(resolve(srcRoot, CLI_REL), "utf-8")).toContain(
+      "?? bundledChromeExtensionDir()",
+    );
+    const locatorPath = resolve(srcRoot, LOCATOR_REL);
+    const locator = readFileSync(locatorPath, "utf-8");
+    const rel = locator.match(/const source = path\.resolve\(\s*here,\s*"([^"]+)"\s*\)/)?.[1];
     expect(rel).toBeTruthy();
-    expect(resolve(dirname(cliPath), rel as string)).toBe(bundledDir);
+    expect(resolve(dirname(locatorPath), rel as string)).toBe(bundledDir);
     // And the twins must stay dead — a second tree is how the CLI came to ship a fossil, and
     // a second CLI copy is how the install command came to live in a file nothing imported.
     expect(existsSync(resolve(srcRoot, "../assets/chrome-extension"))).toBe(false);

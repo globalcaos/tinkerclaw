@@ -60,7 +60,9 @@ export {
   thalamusRoute,
   classifyTaskDomain,
   domainStrengthFor,
+  isReservedKey,
   type FrontierRung,
+  type RouteSuggestion,
 } from "../shared/thalamus-frontier.js";
 export {
   isSecondOpinionOnlyKey,

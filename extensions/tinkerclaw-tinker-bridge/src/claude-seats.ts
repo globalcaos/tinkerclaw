@@ -18,8 +18,10 @@
 // yet is unknown; it is used only when every known seat is blocked.
 
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { ensureAuthProfileStore, resolveApiKeyForProfile } from "openclaw/plugin-sdk/agent-runtime";
+import { liveClaudeLoginId } from "openclaw/plugin-sdk/fork-rate-limit-reset";
 import { resolveStateDir } from "openclaw/plugin-sdk/state-paths";
 
 export const PRIMARY_SEAT = "primary";
@@ -177,6 +179,42 @@ export function listSeats(): string[] {
 /** The seat a new worker should use now. */
 export function seatForSpawn(now = Date.now()): string {
   return chooseSeat(listSeats(), loadStates(), now);
+}
+
+// ── the primary seat's own login, which a keeper outside the gateway may swap ────────────────────
+//
+// FORK 2026-12-04. An install can switch `primary` between subscriptions BELOW the bridge: the Pi's seat keeper
+// (claude-seat-vault.py, unit claude-seat-keep) writes another account's login into ~/.claude. The bridge's seat
+// name stays `primary`, so nothing here noticed: one account hit its 5-hour cap, and even after a switch
+// a warm worker keeps its cached token (Claude Code re-reads the login file only when that token fails or nears
+// expiry, and a usage-limit error is neither), so the chat kept hitting the capped account.
+
+/**
+ * The keeper's folder; same variable and default as the keeper itself. It may not exist (an install with no keeper).
+ * Under vitest only a folder the test names counts: a test never asks the operator's keeper to switch accounts.
+ */
+export function seatVaultDir(): string | undefined {
+  if (process.env.CLAUDE_SEAT_VAULT) return process.env.CLAUDE_SEAT_VAULT;
+  if (process.env.VITEST) return undefined;
+  return path.join(os.homedir(), ".config", "claude-seats");
+}
+
+/** Which account the CLI's own login is on now; undefined when unknown, which never forces a respawn. */
+export const liveLoginId = liveClaudeLoginId;
+
+/**
+ * Ask the seat keeper to look now (it polls this file's mtime every 15 s). True when an install has a keeper and
+ * the request was written; false when there is none, and nothing else happens. Never throws.
+ */
+export function askSeatKeeper(): boolean {
+  try {
+    const dir = seatVaultDir();
+    if (!dir || !fs.statSync(dir).isDirectory()) return false;
+    fs.writeFileSync(path.join(dir, "check-now"), `${new Date().toISOString()}\n`, { mode: 0o600 });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** The token for a non-primary seat, or undefined (the worker then stays on primary). */

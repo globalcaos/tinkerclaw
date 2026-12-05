@@ -1127,14 +1127,28 @@ function sanitizeDebugText(text: string): string {
   return sanitized.replace(/\s+/g, " ").trim();
 }
 
-async function persistPluginStatusLines(params: {
+type PluginStatusLinesParams = {
   api: OpenClawPluginApi;
   agentId: string;
   sessionKey?: string;
   statusLine?: string;
   debugSummary?: string | null;
   searchDebug?: ActiveMemorySearchDebug;
-}): Promise<void> {
+};
+
+// 2026-11-29: the status line is not part of the prompt, and saving it rewrites the whole session store
+// (12.6 MB on the Pi, 300-450 ms of the hook there before the clone fixes, 50-240 ms after). The prompt hook
+// queues it and returns; the queue keeps the writes in the order they were asked for, and the session command
+// waits for its own write through the same queue.
+let statusWrites: Promise<void> = Promise.resolve();
+
+function persistPluginStatusLines(params: PluginStatusLinesParams): Promise<void> {
+  const next = statusWrites.then(() => writePluginStatusLines(params));
+  statusWrites = next.catch(() => undefined);
+  return next;
+}
+
+async function writePluginStatusLines(params: PluginStatusLinesParams): Promise<void> {
   const sessionKey = params.sessionKey?.trim();
   if (!sessionKey) {
     return;
@@ -1765,7 +1779,7 @@ async function maybeResolveActiveRecall(params: {
       : []),
   ].join(" ");
   if (cached) {
-    await persistPluginStatusLines({
+    void persistPluginStatusLines({
       api: params.api,
       agentId: params.agentId,
       sessionKey: params.sessionKey,
@@ -1827,7 +1841,7 @@ async function maybeResolveActiveRecall(params: {
           `${logPrefix} done status=${result.status} elapsedMs=${String(result.elapsedMs)} summaryChars=0`,
         );
       }
-      await persistPluginStatusLines({
+      void persistPluginStatusLines({
         api: params.api,
         agentId: params.agentId,
         sessionKey: params.sessionKey,
@@ -1865,7 +1879,7 @@ async function maybeResolveActiveRecall(params: {
         `${logPrefix} done status=${result.status} elapsedMs=${String(result.elapsedMs)} summaryChars=${String(result.summary?.length ?? 0)}`,
       );
     }
-    await persistPluginStatusLines({
+    void persistPluginStatusLines({
       api: params.api,
       agentId: params.agentId,
       sessionKey: params.sessionKey,
@@ -1889,7 +1903,7 @@ async function maybeResolveActiveRecall(params: {
           `${logPrefix} done status=${result.status} elapsedMs=${String(result.elapsedMs)} summaryChars=0`,
         );
       }
-      await persistPluginStatusLines({
+      void persistPluginStatusLines({
         api: params.api,
         agentId: params.agentId,
         sessionKey: params.sessionKey,
@@ -1907,7 +1921,7 @@ async function maybeResolveActiveRecall(params: {
       elapsedMs: Date.now() - startedAt,
       summary: null,
     };
-    await persistPluginStatusLines({
+    void persistPluginStatusLines({
       api: params.api,
       agentId: params.agentId,
       sessionKey: params.sessionKey,
@@ -2036,7 +2050,7 @@ export default definePluginEntry({
         const effectiveAgentId =
           resolvedAgentId || resolveStatusUpdateAgentId({ sessionKey: resolvedSessionKey });
         if (await isSessionActiveMemoryDisabled({ api, sessionKey: resolvedSessionKey })) {
-          await persistPluginStatusLines({
+          void persistPluginStatusLines({
             api,
             agentId: effectiveAgentId,
             sessionKey: resolvedSessionKey,
@@ -2044,7 +2058,7 @@ export default definePluginEntry({
           return undefined;
         }
         if (!isEnabledForAgent(config, effectiveAgentId)) {
-          await persistPluginStatusLines({
+          void persistPluginStatusLines({
             api,
             agentId: effectiveAgentId,
             sessionKey: resolvedSessionKey,
@@ -2052,7 +2066,7 @@ export default definePluginEntry({
           return undefined;
         }
         if (!isEligibleInteractiveSession(ctx)) {
-          await persistPluginStatusLines({
+          void persistPluginStatusLines({
             api,
             agentId: effectiveAgentId,
             sessionKey: resolvedSessionKey,
@@ -2066,7 +2080,7 @@ export default definePluginEntry({
             mainKey: api.config.session?.mainKey,
           })
         ) {
-          await persistPluginStatusLines({
+          void persistPluginStatusLines({
             api,
             agentId: effectiveAgentId,
             sessionKey: resolvedSessionKey,
@@ -2114,6 +2128,8 @@ export default definePluginEntry({
 });
 
 export const __testing = {
+  /** The status-line writes the prompt hook queued, finished. */
+  flushStatusWrites: () => statusWrites,
   buildCacheKey,
   getCachedResult,
   resetActiveRecallCacheForTests() {

@@ -609,8 +609,8 @@ function walk(root, rel, out) {
 }
 
 /**
- * Compare the gateway's build output of two trees (dist/, dist-runtime/). Same inode = same file
- * (the minion and laptop builds hard-link what did not change). Returns {differs: [...], files, hashed}.
+ * Compare the gateway's build output of two trees (dist/, dist-runtime/). Same inode = same file;
+ * any other pair of the same size is hashed. Returns {differs: [...], files, hashed}.
  */
 export function compareBuilds(liveRoot, newRoot, dirs = ["dist", "dist-runtime"], limit = 20) {
   const differs = [];

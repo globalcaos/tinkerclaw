@@ -18,6 +18,10 @@
 // RESET TIME. The provider's own text through `resolveRetryAfterSeconds` ("Try again in ~262 min", "resets 3:10pm
 // (Europe/Madrid)", an ISO instant); none stated → 30 minutes. A later limit never SHORTENS an earlier, longer one.
 //
+// WHOSE LIMIT (2026-12-04). A Claude limit, the whole supply's or one model's (`model:fable`), is the ACCOUNT's. Each is
+// filed with the account that hit it and counts only while the machine is on that account: after a switch Claude is open
+// at once, whoever made the switch, and after a switch back it is closed again. Unknown on either side = it counts.
+//
 // SAME CONTRACT AS orca-bias-store.ts: a file written through a temp file and a rename, read through an
 // (mtimeMs, size) cache, never throws, a miss is "nothing cooling".
 //
@@ -30,6 +34,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { resolveRetryAfterSeconds } from "../agents/rate-limit-reset.js";
 import { modelLimitFamily, supplyOf, type SupplyId } from "../shared/thalamus-supply.js";
+import { liveClaudeLoginId } from "./claude-login.js";
 
 /** How long a supply cools when the error states no reset time (the architect: 30 minutes). */
 export const DEFAULT_COOLING_MS = 30 * 60 * 1000;
@@ -61,7 +66,21 @@ export type CoolingEntry = {
   stated: boolean;
   /** A short clip of the error, for the log and the card. */
   detail?: string;
+  /** Claude only: the account that hit it (`liveClaudeLoginId`). */
+  account?: string;
 };
+
+/** The account a new entry is filed on; Claude's entries only. */
+function accountFor(key: string, named: string | undefined): string | undefined {
+  return key === "anthropic" || key.startsWith("model:")
+    ? (named ?? liveClaudeLoginId())
+    : undefined;
+}
+
+/** An earlier entry still speaks for this account: the same one, or either is unknown. */
+function sameAccount(a: string | undefined, b: string | undefined): boolean {
+  return a === undefined || b === undefined || a === b;
+}
 
 export type CoolingFile = Partial<Record<SupplyId, CoolingEntry>>;
 
@@ -102,6 +121,7 @@ function parseFile(raw: unknown): CoolingFile {
       ...(typeof e.source === "string" ? { source: e.source } : {}),
       stated: e.stated === true,
       ...(typeof e.detail === "string" ? { detail: e.detail } : {}),
+      ...(typeof e.account === "string" ? { account: e.account } : {}),
     };
   }
   return out;
@@ -137,8 +157,13 @@ export type ThalamusCooling = {
   entries: CoolingFile;
 };
 
-/** The supplies cooling at `nowMs`. Expired entries are ignored, never returned. */
-export function readThalamusCooling(opts?: { file?: string; nowMs?: number }): ThalamusCooling {
+/** The supplies cooling at `nowMs`. Expired entries, and limits of an account not in use, are never returned. */
+export function readThalamusCooling(opts?: {
+  file?: string;
+  nowMs?: number;
+  /** The Claude account in use; default: read from Claude Code's config when an entry names one. */
+  liveAccount?: string;
+}): ThalamusCooling {
   const file = thalamusCoolingFilePath(opts?.file);
   const nowMs = opts?.nowMs ?? Date.now();
   const empty: ThalamusCooling = { set: new Set(), until: new Map(), entries: {} };
@@ -147,7 +172,10 @@ export function readThalamusCooling(opts?: { file?: string; nowMs?: number }): T
   }
   const all = readFileCached(file);
   for (const [supply, e] of Object.entries(all) as [SupplyId, CoolingEntry][]) {
-    if (e.until > nowMs) {
+    if (
+      e.until > nowMs &&
+      (e.account === undefined || sameAccount(e.account, opts?.liveAccount ?? liveClaudeLoginId()))
+    ) {
       empty.set.add(supply);
       empty.until.set(supply, e.until);
       empty.entries[supply] = e;
@@ -166,6 +194,8 @@ export function recordModelLimit(input: {
   raw: string;
   untilMs?: number;
   source?: string;
+  /** The Claude account that hit it; default: the one in use. */
+  account?: string;
   nowMs?: number;
   file?: string;
 }): { key: string; entry: CoolingEntry } | undefined {
@@ -181,8 +211,9 @@ export function recordModelLimit(input: {
     const until = stated ? (input.untilMs as number) : nowMs + DEFAULT_COOLING_MS;
     const current = readFileCached(file);
     const prior = current[key as SupplyId];
+    const account = accountFor(key, input.account);
     const entry: CoolingEntry =
-      prior && prior.until > until
+      prior && prior.until > until && sameAccount(prior.account, account)
         ? prior
         : {
             until,
@@ -191,6 +222,7 @@ export function recordModelLimit(input: {
             ...(input.source ? { source: input.source } : {}),
             stated,
             detail: input.raw.replace(/\s+/g, " ").trim().slice(0, 160),
+            ...(account ? { account } : {}),
           };
     const next: CoolingFile = {};
     for (const [s, e] of Object.entries(current) as [SupplyId, CoolingEntry][]) {
@@ -217,6 +249,10 @@ export type SupplyLimitInput = {
   error?: string;
   /** The HTTP status of the failure, when known (a 426 cools the supply whatever the reason). */
   status?: number;
+  /** The reset the caller already parsed; default: read from `error`. */
+  untilMs?: number;
+  /** The Claude account that hit it; default: the one in use. */
+  account?: string;
   nowMs?: number;
   file?: string;
 };
@@ -243,13 +279,17 @@ export function recordSupplyLimit(
       return undefined;
     }
     const nowMs = input.nowMs ?? Date.now();
-    const seconds = resolveRetryAfterSeconds(input.error, nowMs);
+    const seconds =
+      input.untilMs !== undefined && input.untilMs > nowMs
+        ? (input.untilMs - nowMs) / 1000
+        : resolveRetryAfterSeconds(input.error, nowMs);
     const until = nowMs + (seconds !== undefined ? seconds * 1000 : DEFAULT_COOLING_MS);
     const current = readFileCached(file);
     const prior = current[supply];
-    // A later limit never shortens an earlier, longer one.
+    const account = accountFor(supply, input.account);
+    // A later limit never shortens an earlier, longer one of the same account.
     const entry: CoolingEntry =
-      prior && prior.until > until
+      prior && prior.until > until && sameAccount(prior.account, account)
         ? prior
         : {
             until,
@@ -260,6 +300,7 @@ export function recordSupplyLimit(
             ...(input.error
               ? { detail: input.error.replace(/\s+/g, " ").trim().slice(0, 160) }
               : {}),
+            ...(account ? { account } : {}),
           };
     const next: CoolingFile = {};
     for (const [s, e] of Object.entries(current) as [SupplyId, CoolingEntry][]) {

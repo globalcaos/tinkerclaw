@@ -6,6 +6,7 @@ HOW: the file is sent as it is (it is already age-encrypted to the keeper's reci
      `owned_import`; the keeper accepts that op from uid 0 only, checks the file opens with its own key, stores the
      ciphertext under /var/lib/keeper/owned/ and answers the name and the length. This tool never decrypts anything and
      prints no value. The original file is left where it is: removing it is the owner's word.
+     `list` is op `owned_list`: each entry's name and whether it was shown today, no note and no value.
 RUN (root): python3 -I /opt/keeper/keeper-owned.py import "test vm" /root/test-vm-login.age --note "test VM login"
             python3 -I /opt/keeper/keeper-owned.py list
 """
@@ -27,8 +28,7 @@ def main(argv=None, call=None):
     ap.add_argument("--note", default="")
     a = ap.parse_args(argv)
     if a.cmd == "list":
-        st = call({"op": "status"})
-        owned = (st.get("owned") or {}).get("entries", [])
+        owned = call({"op": "owned_list"})["owned"]["entries"]
         for e in owned:
             print("%-32s %s" % (e["name"], "shown today" if e.get("shown_today") else "-"))
         print("%d owned entr%s" % (len(owned), "y" if len(owned) == 1 else "ies"))

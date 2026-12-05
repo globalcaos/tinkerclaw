@@ -35,6 +35,10 @@ def claude_path(s):
 
 def prompt_argv(job, s):
     argv = [claude_path(s), "-p", "--output-format", "json", "--no-session-persistence"]
+    # No MCP server unless the job asks ("mcp": true): the user config's servers, a stdio helper per
+    # server, start with every prompt job otherwise.
+    if job.get("mcp") is not True:
+        argv.append("--strict-mcp-config")
     for flag, val in (("--model", job.get("model") or s.model), ("--effort", job.get("effort") or s.effort),
                       ("--permission-mode", job.get("permission_mode")), ("--append-system-prompt", job.get("system"))):
         if val:

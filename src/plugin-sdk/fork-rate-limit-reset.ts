@@ -9,11 +9,13 @@
  *
  * Narrow on purpose: the two pure readers, nothing that schedules or reaches the gateway.
  *
- * FORK 2026-11-13: plus the one writer a limit needs. The CLI's Fable-limit line names a cap of one model;
+ * FORK 2026-11-13: plus the writers a limit needs. The CLI's Fable-limit line names a cap of one model;
  * the bridge records it in Thalamus's cooling store so the next auto turn goes to the best model still open.
  */
 
 export { parseRateLimitReset } from "../auto-reply/reply/rate-limit-retry.js";
 export { isLongUsageWindow, usageWindowOf } from "../shared/usage-window.js";
 export { modelLimitFamily } from "../shared/thalamus-supply.js";
-export { recordModelLimit } from "../infra/thalamus-cooling.js";
+export { recordModelLimit, recordSupplyLimit } from "../infra/thalamus-cooling.js";
+// FORK 2026-12-04: a Claude limit belongs to the account that hit it; the bridge and the store read the same one.
+export { liveClaudeLoginId } from "../infra/claude-login.js";

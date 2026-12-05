@@ -12,15 +12,21 @@ CHANGE: a new store kind is a new adapter plus a line in STORES; a new class rul
 Usage: scan.py --root DIR [--root FILE ...] --out DIR [--state FILE] [--full] [--raw-limit-mb N] [--max-decompressed-mb N]
 
 Adapters
-  jsonl   each line parsed as JSON; every string leaf is scanned; location = file@byte-of-record#key.path
-  json    one document, same leaves (documents over 64 MB are scanned as text)
-  text    blocks of whole lines; location = file@byte
+  jsonl   each line parsed as JSON; every string leaf is scanned; location = file@byte-of-record#key.path. A line over
+          LINE_CAP is not parsed: it is read as text in windows, location = file@byte
+  json    one document, same leaves. A document over JSON_DOC_LIMIT is not parsed: it is read as text in windows, as it
+          is written and again with its JSON escapes decoded, location = file@byte
+  text    windows of TEXT_BLOCK bytes with CTX bytes of context on both sides; location = file@byte
   sqlite  raw bytes of the main file (view raw), raw bytes of the -wal file (view wal), and every TEXT-like column of
           every ordinary table (view col). Opened read-only; with an unreadable -wal the WAL rows are not applied
-          (counted as wal_not_applied) and the raw views still cover them.
+          (counted as wal_not_applied) and the raw views still cover them. A value over CELL_CAP is read in windows
   gz      decompressed as a stream, then jsonl or text; capped by --max-decompressed-mb
 
-Change tracking (state file): a file is skipped when size and mtime are unchanged; a file over 2 KB that changed but
+Memory (turn 27, after the first night was killed at MemoryMax=600M on a 153 MB one-line file): bounded by the window
+sizes, not by file, line or value size, nor by the number of files or findings. Two exceptions, both read whole: a
+value in a WITHOUT ROWID table, and one in a database that is not UTF-8.
+
+Change tracking (state file, a SQLite database): a file is skipped when size and mtime are unchanged; a file over 2 KB that changed but
 kept its first 64 KB and the 64 KB before the last scanned line is scanned from there (appended); anything else is
 scanned whole. A database is skipped when its size, mtime, -wal size, -wal mtime and header change counter are
 unchanged. The sqlite data_version is recorded but is a per-connection counter: it only helps inside one process.
@@ -33,6 +39,7 @@ L3 in a git store or archive.
 """
 import argparse
 import bisect
+from array import array
 import datetime
 import fnmatch
 import gzip
@@ -50,9 +57,13 @@ import detect  # noqa: E402
 import safeout  # noqa: E402
 
 BATCH_CHARS = 64 * 1024
-TEXT_BLOCK = 4 * 1024 * 1024
+TEXT_BLOCK = 4 * 1024 * 1024  # the part of a window a finding must start in: bytes of a stream, characters of a string
+CTX = 64 * 1024  # context read on both sides of that part: longer than any match of the rules
+LINE_CAP = TEXT_BLOCK  # a longer jsonl line is not parsed as a record: parsing can need many times its size
+CELL_CAP = TEXT_BLOCK  # a longer database value is read through SQLite's incremental blob reader
 RAW_OVERLAP = 4096
 SMALL_FILE = 2048
+KEY_PATH_MAX = 180  # with safe_path's 400 characters a location stays under the 600 safeout allows
 WINDOW = 64 * 1024
 JSON_DOC_LIMIT = 8 * 1024 * 1024  # a larger JSON document is read as text blocks: parsing 500 MB would need several GB of objects
 SQLITE_MAGIC = b"SQLite format 3\x00"
@@ -102,20 +113,50 @@ def now_iso():
 
 
 # ------------------------------------------------------------------ state
+class _Table:
+    """path -> entry (a small JSON object), one table of the state database."""
+
+    def __init__(self, con, name):
+        self.con, self.name = con, name
+        con.execute("CREATE TABLE IF NOT EXISTS %s(path BLOB PRIMARY KEY, entry TEXT NOT NULL) WITHOUT ROWID" % name)
+
+    def get(self, path):
+        row = self.con.execute("SELECT entry FROM %s WHERE path = ?" % self.name, (os.fsencode(path),)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def __setitem__(self, path, entry):
+        self.con.execute("INSERT OR REPLACE INTO %s VALUES (?, ?)" % self.name, (os.fsencode(path), json.dumps(entry, separators=(",", ":"))))
+
+    def __len__(self):
+        return self.con.execute("SELECT count(*) FROM %s" % self.name).fetchone()[0]
+
+
 class State:
+    """What was already read, per file and per database. A database, so memory does not grow with the number of files;
+    save() commits, and a killed run keeps what was committed. A file that is not a database is started over."""
+
     def __init__(self, path):
         self.path = path
         try:
-            with open(path, encoding="utf-8") as f:
-                self.data = json.load(f)
-        except (OSError, ValueError):
-            self.data = {"version": 1, "files": {}, "dbs": {}}
+            self._open()
+        except sqlite3.OperationalError:  # locked, disk full: not a reason to throw the record away
+            raise
+        except sqlite3.DatabaseError:
+            self.con.close()
+            os.remove(path)
+            self._open()
+
+    def _open(self):
+        os.close(os.open(self.path, os.O_WRONLY | os.O_CREAT, 0o600))
+        self.con = sqlite3.connect(self.path, timeout=30)
+        self.files, self.dbs = _Table(self.con, "files"), _Table(self.con, "dbs")
+        self.con.commit()
 
     def save(self):
-        tmp = self.path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(self.data, f, separators=(",", ":"))
-        os.replace(tmp, self.path)
+        self.con.commit()
+
+    def close(self):
+        self.con.close()
 
 
 def hash_window(f, start, end):
@@ -142,7 +183,8 @@ class Run:
         self.files = {k: 0 for k in ("full", "appended", "touched", "skipped", "binary", "error", "gz", "sqlite", "sqlite_skipped", "wal_not_applied", "truncated_gz")}
         self.bytes_read = 0
         self.text_chars = 0
-        self.distinct = {}
+        self.distinct = sqlite3.connect("", isolation_level=None)  # a temporary database on disk: it grows with findings
+        self.distinct.execute("CREATE TABLE d(rule TEXT, digest TEXT, PRIMARY KEY (rule, digest)) WITHOUT ROWID")
         self.total = 0
         self.store_stats = {}  # store -> files, bytes read, decoded text characters, milliseconds
         self.current_store = "-"
@@ -151,7 +193,6 @@ class Run:
         self.size_total = 0
         self.t0 = time.time()
         self.last_progress = 0.0
-        self.last_save = time.time()
 
     def bump(self, group, key, n=1):
         d = self.counts[group]
@@ -169,7 +210,7 @@ class Run:
         self.bump("by_class", cls)
         self.bump("by_view", view)
         if digest:
-            self.distinct.setdefault(rule, set()).add(digest)
+            self.distinct.execute("INSERT OR IGNORE INTO d VALUES (?, ?)", (rule, digest))
         self.total += 1
 
 
@@ -185,10 +226,24 @@ class Batch:
         if not text:
             return
         self.run.text_chars += len(text)
+        if len(text) > TEXT_BLOCK:
+            self.flush()
+            self.long(text, location, writer)
+            return
         self.pieces.append((text, location, writer))
         self.size += len(text) + 1
         if self.size >= BATCH_CHARS:
             self.flush()
+
+    def long(self, text, location, writer):
+        """A piece longer than a window: scanned TEXT_BLOCK characters at a time with context, each match once."""
+        for own in range(0, len(text), TEXT_BLOCK):
+            first = max(0, own - CTX)
+            piece = text[first:own + TEXT_BLOCK + CTX]
+            for span in detect.detect(piece, self.run.det):
+                if own <= first + span["start"] < own + TEXT_BLOCK:
+                    self.run.finding(span["rule"], piece[span["start"]:span["end"]], render_location(location),
+                                     render_writer(writer), self.view, self.store, self.kind)
 
     def flush(self):
         if not self.pieces:
@@ -206,11 +261,17 @@ class Batch:
         self.pieces, self.size = [], 0
 
 
+def key_path(parts):
+    """safeout's key path, cut when it is very long: one deep record must not stop the whole hunt."""
+    path = safeout.key_path(parts)
+    return path if len(path) <= KEY_PATH_MAX else path[:KEY_PATH_MAX - 6] + ".<cut>"
+
+
 def render_location(loc):
     """A location is a string, or a tuple (path, byte, key parts) that is rendered only when something is found."""
     if isinstance(loc, tuple):
         sp, off, parts = loc
-        return "%s@%d#%s" % (sp, off, safeout.key_path(parts))
+        return "%s@%d#%s" % (sp, off, key_path(parts))
     return loc
 
 
@@ -242,12 +303,159 @@ def writer_of(rec):
     return (rec.get("type"), b)
 
 
+# ------------------------------------------------------------------ windows: text of any length in bounded memory
+def _border(buf, i):
+    """The last UTF-8 character border at or before byte i of buf (at most 3 bytes back: other bytes are cut as is)."""
+    i = min(i, len(buf))
+    j = i
+    while 0 < j < len(buf) and i - j < 3 and buf[j] & 0xC0 == 0x80:
+        j -= 1
+    return j
+
+
+def windows(chunks):
+    """Cut a stream of byte chunks into windows -> (offset, head, own, tail). The `own` parts tile the stream; head and
+    tail hold up to CTX bytes before and after, so a value across a cut is seen whole. offset is where own starts."""
+    chunks = iter(chunks)
+    buf, at, skip, ended = b"", 0, 0, False  # buf[0] is byte `at` of the stream; own starts at buf[skip]
+    while True:
+        while not ended and len(buf) < skip + TEXT_BLOCK + CTX:
+            piece = next(chunks, b"")
+            buf, ended = (buf + piece, False) if piece else (buf, True)
+        if len(buf) <= skip:
+            return
+        if ended and len(buf) <= skip + TEXT_BLOCK + CTX:
+            yield at + skip, buf[:skip], buf[skip:], b""
+            return
+        cut = _border(buf, skip + TEXT_BLOCK)
+        yield at + skip, buf[:skip], buf[skip:cut], buf[cut:_border(buf, cut + CTX)]
+        keep = _border(buf, max(0, cut - CTX))
+        buf, at, skip = buf[keep:], at + keep, cut - keep
+
+
+_ESCAPE = re.compile(r'\\(?:(["\\/])|([bfnrt])|u([dD][89abAB][0-9a-fA-F]{2})\\u([dD][c-fC-F][0-9a-fA-F]{2})|u([0-9a-fA-F]{4}))')
+_CONTROL = {"b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
+
+
+def unescape(text):
+    """JSON escapes decoded -> (decoded, a function from a position in it to the position in `text`). For a JSON line
+    read as text: a newline written as backslash-n would otherwise glue an n onto the key after it, and no pattern
+    would see where the key starts."""
+    parts, new, old, at, size = [], array("q", [0]), array("q", [0]), 0, 0  # packed: a window can hold 2M escapes
+    for m in _ESCAPE.finditer(text):
+        plain, control, high, low, code = m.groups()
+        if high:
+            char = chr(0x10000 + ((int(high, 16) - 0xD800) << 10) + int(low, 16) - 0xDC00)
+        elif code:
+            point = int(code, 16)
+            char = "\ufffd" if 0xD800 <= point <= 0xDFFF else chr(point)
+        else:
+            char = plain or _CONTROL[control]
+        if m.start() > at:
+            parts.append(text[at:m.start()])
+        parts.append(char)
+        size += m.start() - at + 1
+        at = m.end()
+        new.append(size)
+        old.append(at)
+    parts.append(text[at:])
+
+    def back(i):
+        k = bisect.bisect_right(new, i) - 1
+        return old[k] + i - new[k]
+
+    return "".join(parts), back
+
+
+def _reading(text, det, decoded):
+    """-> (rule, value, start, end) of every match, start and end as positions in `text`. decoded: `text` is JSON, and
+    the patterns see it with its escapes decoded."""
+    seen, back = unescape(text) if decoded else (text, None)
+    for span in detect.detect(seen, det):
+        a, b = span["start"], span["end"]
+        yield span["rule"], seen[a:b], back(a) if back else a, back(b) if back else b
+
+
+def _both_readings(text, det):
+    """The matches of JSON text as it is written, and those only its decoded form shows, in order of their start. A
+    decoded match that a raw one already gives (same rule and value, same place) is not repeated."""
+    raw = list(_reading(text, det, False))
+    if "\\" not in text:
+        return raw
+    given = {}  # (rule, value) -> starts and ends of its raw matches, in order
+    for rule, value, a, b in raw:
+        starts, ends = given.setdefault((rule, value), ([], []))
+        starts.append(a)
+        ends.append(b)
+    more = []
+    for rule, value, a, b in _reading(text, det, True):
+        starts, ends = given.get((rule, value), ((), ()))
+        i = bisect.bisect_left(starts, b) - 1
+        if i < 0 or ends[i] <= a:
+            more.append((rule, value, a, b))
+    return sorted(raw + more, key=lambda m: m[2])
+
+
+def window_findings(chunks, det, json_escapes=False, raw_too=False):
+    """-> (rule, value, byte) for every match in a stream of UTF-8 text given as byte chunks, each match once. byte
+    counts from the start of the stream. A match belongs to the window whose own part holds its first character.
+    json_escapes: the stream is JSON text, and the patterns see it decoded. raw_too (with json_escapes): they see it
+    as it is written as well, so nothing a plain reading finds is lost."""
+    for offset, head, own, tail in windows(chunks):
+        first = len(head.decode("utf-8", "replace"))
+        ascii_own = own.isascii()
+        end = first + (len(own) if ascii_own else len(own.decode("utf-8", "replace")))
+        text = (head + own + tail).decode("utf-8", "replace")
+        found = _both_readings(text, det) if json_escapes and raw_too else _reading(text, det, json_escapes)
+        char, byte = first, offset
+        for rule, value, start, _ in found:
+            if first <= start < end:
+                byte += start - char if ascii_own else len(text[char:start].encode("utf-8", "replace"))
+                char = start
+                yield rule, value, byte
+
+
+def scan_stream(run, chunks, start, where, store, kind, view, json_escapes=False, raw_too=False):
+    """One stretch of text of any length. where(byte) renders a finding's location, byte counted as the stream's own
+    offset plus `start`. -> the number of bytes read."""
+    n = 0
+
+    def counted():
+        nonlocal n
+        for piece in chunks:
+            n += len(piece)
+            yield piece
+
+    for rule, value, byte in window_findings(counted(), run.det, json_escapes, raw_too):
+        run.finding(rule, value, where(start + byte), "-", view, store, kind)
+    return n
+
+
+def _rest_of_line(fh, piece):
+    """The chunks of a long line: its first `piece`, then up to the newline or the end of the file."""
+    while piece:
+        yield piece
+        if piece.endswith(b"\n"):
+            return
+        piece = fh.readline(TEXT_BLOCK)
+
+
 # ------------------------------------------------------------------ adapters
 def scan_jsonl(run, fh, path, start, store, kind, view="jsonl"):
     batch = Batch(run, store, kind, view)
     offset = start
     sp = safeout.safe_path(path)
-    for raw in fh:
+    while True:
+        raw = fh.readline(LINE_CAP + 1)
+        if not raw:
+            break
+        if len(raw) > LINE_CAP and not raw.endswith(b"\n"):  # too long to parse: read as text, in windows
+            batch.flush()
+            n = scan_stream(run, _rest_of_line(fh, raw), offset, lambda byte: "%s@%d" % (sp, byte), store, kind,
+                            "text" if view == "jsonl" else view, json_escapes=True)
+            offset += n
+            run.bytes_read += n
+            continue
         rec_start = offset
         offset += len(raw)
         run.bytes_read += len(raw)
@@ -263,23 +471,13 @@ def scan_jsonl(run, fh, path, start, store, kind, view="jsonl"):
     return offset
 
 
-def scan_text(run, fh, path, start, store, kind, view="text"):
+def scan_text(run, fh, path, start, store, kind, view="text", json_doc=False):
+    """json_doc: a JSON document too big to parse, read both as written and with its escapes decoded."""
     sp = safeout.safe_path(path)
-    pos = start
-    while True:
-        block = fh.read(TEXT_BLOCK)
-        if not block:
-            break
-        if not block.endswith(b"\n"):
-            block += fh.readline()
-        run.bytes_read += len(block)
-        text = block.decode("utf-8", "replace")
-        ascii_only = block.isascii()
-        for span in detect.detect(text, run.det):
-            byte = span["start"] if ascii_only else len(text[: span["start"]].encode("utf-8", "replace"))
-            run.finding(span["rule"], text[span["start"]:span["end"]], "%s@%d" % (sp, pos + byte), "-", view, store, kind)
-        pos += len(block)
-    return pos
+    n = scan_stream(run, iter(lambda: fh.read(TEXT_BLOCK), b""), start, lambda byte: "%s@%d" % (sp, byte), store, kind, view,
+                    json_escapes=json_doc, raw_too=json_doc)
+    run.bytes_read += n
+    return start + n
 
 
 def scan_raw(run, path, view, store, kind, limit_mb=0):
@@ -313,6 +511,21 @@ def q(name):
     return '"%s"' % name.replace('"', '""')
 
 
+def _cell(run, con, table, column, rowid, location, store, kind):
+    """A value longer than CELL_CAP, read in windows through SQLite's incremental blob reader."""
+    try:
+        blob = con.blobopen(table, column, rowid, readonly=True)
+    except sqlite3.Error:  # a generated column cannot be opened: read it whole
+        row = con.execute("SELECT %s FROM %s WHERE rowid = ?" % (q(column), q(table)), (rowid,)).fetchone()
+        v = row[0] if row else None
+        batch = Batch(run, store, kind, "col")
+        batch.add(v.decode("utf-8", "replace") if isinstance(v, bytes) else v, location)
+        batch.flush()
+        return
+    with blob:
+        run.text_chars += scan_stream(run, iter(lambda: blob.read(TEXT_BLOCK), b""), 0, lambda _: location, store, kind, "col")
+
+
 def scan_sqlite(run, path, store, kind, state_entry, limit_mb):
     wal = path + "-wal"
     shm = path + "-shm"
@@ -330,6 +543,7 @@ def scan_sqlite(run, path, store, kind, state_entry, limit_mb):
         info["data_version"] = con.execute("PRAGMA data_version").fetchone()[0]
         tables = con.execute("SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchall()
         sp = safeout.safe_path(path)
+        in_windows = hasattr(con, "blobopen") and con.execute("PRAGMA encoding").fetchone()[0] == "UTF-8"
         for name, sql in tables:
             if sql and sql.lstrip().upper().startswith("CREATE VIRTUAL"):
                 continue  # its shadow tables are ordinary tables; the raw view covers the rest
@@ -338,10 +552,20 @@ def scan_sqlite(run, path, store, kind, state_entry, limit_mb):
             if not text_cols:
                 continue
             colsql = ", ".join(q(c) for c in text_cols)
-            try:
-                cur = con.execute("SELECT rowid, %s FROM %s" % (colsql, q(name)))
-            except sqlite3.OperationalError:
-                cur = con.execute("SELECT NULL, %s FROM %s" % (colsql, q(name)))
+            cur, capped = None, False
+            if in_windows and "rowid" not in {c.lower() for c, _ in cols}:
+                # a long value comes back as NULL with a flag, and is read in windows below
+                capsql = ", ".join("CASE WHEN octet_length(%s) > %d THEN NULL ELSE %s END, octet_length(%s) > %d"
+                                   % (q(c), CELL_CAP, q(c), q(c), CELL_CAP) for c in text_cols)
+                try:
+                    cur, capped = con.execute("SELECT rowid, %s FROM %s" % (capsql, q(name))), True
+                except sqlite3.OperationalError:  # a WITHOUT ROWID table, or SQLite before 3.43: whole values
+                    pass
+            if cur is None:
+                try:
+                    cur = con.execute("SELECT rowid, %s FROM %s" % (colsql, q(name)))
+                except sqlite3.OperationalError:
+                    cur = con.execute("SELECT NULL, %s FROM %s" % (colsql, q(name)))
             batch = Batch(run, store, kind, "col")
             tname = safeout.ident(name)
             n = 0
@@ -350,7 +574,12 @@ def scan_sqlite(run, path, store, kind, state_entry, limit_mb):
                 n += 1
                 rowid = row[0] if isinstance(row[0], int) else 0
                 max_rowid = max(max_rowid, rowid)
-                for c, v in zip(text_cols, row[1:]):
+                values, big = (row[1::2], row[2::2]) if capped else (row[1:], ())
+                for i, (c, v) in enumerate(zip(text_cols, values)):
+                    if big and big[i]:
+                        batch.flush()
+                        _cell(run, con, name, c, row[0], "%s#%s.%s@%d" % (sp, tname, safeout.ident(c), rowid), store, kind)
+                        continue
                     if isinstance(v, bytes):
                         v = v.decode("utf-8", "replace")
                     if isinstance(v, str):
@@ -378,32 +607,23 @@ def scan_gz(run, path, store, kind, max_mb):
     cap = max_mb * 1048576
 
     class Capped:
+        """The decompressed stream up to the cap: the piece that crosses it, and all after it, are not given."""
+
         def __init__(self, f):
-            self.f, self.n = f, 0
+            self.f, self.n, self.over = f, 0, False
 
-        def __iter__(self):
-            return self
-
-        def __next__(self):
-            line = self.f.readline()
-            if not line:
-                raise StopIteration
-            self.n += len(line)
-            if self.n > cap:
+        def _count(self, data):
+            self.n += len(data)
+            if self.n > cap and not self.over:
+                self.over = True
                 run.files["truncated_gz"] += 1
-                raise StopIteration
-            return line
+            return b"" if self.over else data
 
         def read(self, n=-1):
-            data = self.f.read(n)
-            self.n += len(data)
-            if self.n > cap:
-                run.files["truncated_gz"] += 1
-                return b""
-            return data
+            return b"" if self.over else self._count(self.f.read(n))
 
-        def readline(self):
-            return self.f.readline()
+        def readline(self, limit=-1):
+            return b"" if self.over else self._count(self.f.readline(limit))
 
     with gzip.open(path, "rb") as g:
         c = Capped(g)
@@ -503,7 +723,7 @@ def _scan_path(run, state, path, full, raw_limit_mb, max_gz_mb):
     key = os.path.realpath(path)
     if is_db:
         sig = db_signature(path)
-        entry = state.data["dbs"].get(key)
+        entry = state.dbs.get(key)
         if not full and entry and all(entry.get(k) == sig[k] for k in sig):
             run.files["sqlite_skipped"] += 1
             return
@@ -513,16 +733,16 @@ def _scan_path(run, state, path, full, raw_limit_mb, max_gz_mb):
             run.files["error"] += 1
             return
         sig.update(info)
-        state.data["dbs"][key] = sig
+        state.dbs[key] = sig
         run.files["sqlite"] += 1
         return
-    entry = state.data["files"].get(key)
+    entry = state.files.get(key)
     mode, start = decide(path, st, entry, full)
     if mode == "skip":
         run.files["skipped"] += 1
         return
     if mode == "touched":
-        state.data["files"][key] = {**entry, "mtime_ns": st.st_mtime_ns}
+        state.files[key] = {**entry, "mtime_ns": st.st_mtime_ns}
         run.files["touched"] += 1
         return
     try:
@@ -537,12 +757,12 @@ def _scan_path(run, state, path, full, raw_limit_mb, max_gz_mb):
                 elif path.endswith(".json") and st.st_size <= JSON_DOC_LIMIT:
                     scan_json_doc(run, fh, path, store, kind)
                 else:
-                    scan_text(run, fh, path, start, store, kind)
+                    scan_text(run, fh, path, start, store, kind, json_doc=path.endswith(".json"))
             end = last_newline_end(path, st.st_size)
     except (OSError, ValueError):
         run.files["error"] += 1
         return
-    state.data["files"][key] = new_entry(path, st, end) if not (kind_sniffed == "gz" or path.endswith(".gz")) else {"size": st.st_size, "mtime_ns": st.st_mtime_ns}
+    state.files[key] = new_entry(path, st, end) if not (kind_sniffed == "gz" or path.endswith(".gz")) else {"size": st.st_size, "mtime_ns": st.st_mtime_ns}
     run.files[mode] += 1
 
 
@@ -581,7 +801,7 @@ def scan_json_doc(run, fh, path, store, kind):
         batch.flush()
         return
     for parts, s in leaves(doc):
-        batch.add(s, "%s@0#%s" % (sp, safeout.key_path(parts)))
+        batch.add(s, "%s@0#%s" % (sp, key_path(parts)))
     batch.flush()
 
 
@@ -594,7 +814,8 @@ def default_roots():
 
 
 def write_progress(run, state, force=False):
-    """progress.json: integers and identifiers only. Also saves the state every few minutes so a killed run can resume."""
+    """progress.json: integers and identifiers only. Also commits the state, after the ledger is on disk, so a killed run
+    resumes where it was and no file recorded as read has lost its findings."""
     now = time.time()
     if not force and now - run.last_progress < 5:
         return
@@ -607,11 +828,10 @@ def write_progress(run, state, force=False):
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(payload, f)
     os.replace(tmp, os.path.join(run.out_dir, "progress.json"))
-    if now - run.last_save > 300 or force:
-        if not run.ledger.closed:
-            run.ledger.flush()
-        state.save()
-        run.last_save = now
+    if not run.ledger.closed:
+        run.ledger.flush()
+        os.fsync(run.ledger.fileno())
+    state.save()
 
 
 def count_total(roots, skip):
@@ -626,7 +846,7 @@ def count_total(roots, skip):
 
 def write_reports(run, elapsed):
     counts = {k: v for k, v in run.counts.items()}
-    distinct = {r: len(s) for r, s in run.distinct.items()}
+    distinct = dict(run.distinct.execute("SELECT rule, count(*) FROM d GROUP BY rule"))
     summary = {"findings": run.total, "bytes_read": run.bytes_read, "text_chars_decoded": run.text_chars, "seconds": int(elapsed), **{"files_" + k: v for k, v in run.files.items()}}
     counts["store_files"] = {k: v["files"] for k, v in run.store_stats.items()}
     counts["store_bytes_read"] = {k: v["bytes"] for k, v in run.store_stats.items()}
@@ -646,7 +866,9 @@ def write_reports(run, elapsed):
     return summary
 
 
-def main(argv=None):
+def main(argv=None, result=None):
+    """-> exit code. `result`, when a dict, gets result["interrupted"]: True when the run was stopped before the end
+    (what it found is written and what it read is recorded, so the next run goes on from there)."""
     ap = argparse.ArgumentParser(description="Report-only secret scan of the stores.")
     ap.add_argument("--root", action="append", default=[], help="a directory or file; repeatable; default: the stores of census section 3")
     ap.add_argument("--out", required=True)
@@ -658,15 +880,15 @@ def main(argv=None):
     ap.add_argument("--no-precount", action="store_true", help="do not walk the roots once first to know the total size for progress")
     a = ap.parse_args(argv)
     os.makedirs(a.out, exist_ok=True)
-    state_path = a.state or os.path.join(a.out, "state.json")
+    state_path = a.state or os.path.join(a.out, "state.sqlite")
     state = State(state_path)
     roots = [os.path.abspath(r) for r in (a.root or default_roots())]
-    skip = {os.path.abspath(a.out), os.path.abspath(state_path), os.path.abspath(state_path) + ".tmp"}
+    skip = {os.path.abspath(a.out), os.path.abspath(state_path)}  # walk() skips the database's -journal itself
     run = Run(a.out, detect.load_detectors(), fake_marker=a.fake_marker)
     t0 = time.time()
     if not a.no_precount:
         run.size_total = count_total(roots, skip)
-    signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))  # a stop writes what was found so far
+    on_term = signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))  # a stop writes what was found so far
     interrupted = False
     try:
         for path in walk(roots, skip):
@@ -678,12 +900,19 @@ def main(argv=None):
         interrupted = True
     except safeout.Unsafe as e:
         run.ledger.close()
+        run.distinct.close()
+        state.close()
         sys.stderr.write("STOPPED: a line that is not on the whitelist reached the output (%s)\n" % e.__class__.__name__)
         return 3
+    finally:
+        signal.signal(signal.SIGTERM, on_term)
     run.ledger.close()
     summary = write_reports(run, time.time() - t0)
     write_progress(run, state, force=True)
-    state.save()
+    run.distinct.close()
+    state.close()
+    if result is not None:
+        result["interrupted"] = interrupted
     if interrupted:
         summary["interrupted"] = 1
     o = safeout.Out(sys.stdout)

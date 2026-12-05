@@ -88,7 +88,7 @@ For product detail pages (full spec tables, per-store stock widget) or if the sc
 
 - **Reads only.** No login, no basket, no order. Every request goes to `https://www.obramat.es`.
 - **Cookies are secrets.** They are the user's live session. The jar is written only by `refresh_cookies.js`, only after the user shares a tab, only with obramat.es cookies, mode 0600, into a git-ignored `state/` directory. Scripts never print cookie values. None ship with the skill.
-- The relay is contacted on loopback (`127.0.0.1`) only.
+- The relay is contacted on loopback (`127.0.0.1`) only. It answers callers that know your gateway, so `refresh_cookies.js` reads the gateway token (`OPENCLAW_GATEWAY_TOKEN`, else `~/.openclaw/openclaw.json`) and sends the relay a key derived from it, never the token itself.
 - Replay from a different IP likely fails; run the scripts on the machine that captured the cookies.
 
 ## Notes

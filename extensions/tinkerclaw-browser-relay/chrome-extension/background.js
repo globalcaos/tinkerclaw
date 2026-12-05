@@ -14,6 +14,8 @@
  * Relay sends forwardCDPCommand requests; extension forwards them via chrome.debugger API.
  * Extension sends forwardCDPEvent messages for debugger events back to relay.
  */
+import { pageText } from "./messages.js";
+import { startUpdates, watchDriving } from "./updates.js";
 
 const DEFAULT_PORT = 18792;
 const DEFAULT_HOST = "127.0.0.1";
@@ -183,10 +185,22 @@ function setBadge(tabId, kind) {
   void chrome.action.setBadgeTextColor({ tabId, color: "#FFFFFF" }).catch(() => {});
 }
 
+// A newer version of this extension waits for the user (updates.js): an arrow on the icon, and the
+// tooltip says where to go. Tabs that are shared keep their own "ON" badge and tooltip.
+let updateWaiting = false;
+
+function showUpdateWaiting(waiting) {
+  updateWaiting = waiting;
+  updateGlobalBadge();
+  void chrome.action.setTitle({
+    title: waiting ? pageText().iconTitle : chrome.runtime.getManifest().action.default_title,
+  });
+}
+
 function updateGlobalBadge() {
   const count = tabs.size;
-  chrome.action.setBadgeText({ text: count > 0 ? String(count) : "" });
-  chrome.action.setBadgeBackgroundColor({ color: "#c19a6b" });
+  chrome.action.setBadgeText({ text: (updateWaiting ? "\u2191" : "") + (count > 0 ? count : "") });
+  chrome.action.setBadgeBackgroundColor({ color: updateWaiting ? "#2563EB" : "#c19a6b" });
   void chrome.action.setBadgeTextColor({ color: "#FFFFFF" }).catch(() => {});
 }
 
@@ -310,6 +324,21 @@ async function findRelayPort(host, basePort) {
 // WebSocket relay connection
 // ---------------------------------------------------------------------------
 
+/** Host, port and token of the relay set in the options. */
+async function resolveRelay() {
+  const host = await getRelayHost();
+  const basePort = await getRelayPort();
+  const port = await findRelayPort(host, basePort);
+  const token = await getRelayToken(host);
+  if (!token && !isLoopbackHostName(host)) {
+    throw new Error(
+      `Relay host ${host} is not loopback, so the relay requires a token. ` +
+        "Open the extension options and paste the gateway token.",
+    );
+  }
+  return { host, port, token };
+}
+
 async function ensureRelayConnection() {
   if (relayWs && relayWs.readyState === WebSocket.OPEN) {
     return;
@@ -319,16 +348,7 @@ async function ensureRelayConnection() {
   }
 
   relayConnectPromise = (async () => {
-    const host = await getRelayHost();
-    const basePort = await getRelayPort();
-    const port = await findRelayPort(host, basePort);
-    const token = await getRelayToken(host);
-    if (!token && !isLoopbackHostName(host)) {
-      throw new Error(
-        `Relay host ${host} is not loopback, so the relay requires a token. ` +
-          "Open the extension options and paste the gateway token.",
-      );
-    }
+    const { host, port, token } = await resolveRelay();
     const httpBase = `http://${host}:${port}`;
     // The relay accepts several browsers at once; browserId lets it recognise this one when
     // the service worker reconnects, so the shared tabs keep their ids.
@@ -525,13 +545,15 @@ async function onRelayMessage(text) {
   // CDP command from relay to forward via chrome.debugger
   if (msg && typeof msg.id === "number" && msg.method === "forwardCDPCommand") {
     try {
-      const result = await handleForwardCdpCommand(msg);
+      const result = await driving.during(msg.params?.method, () => handleForwardCdpCommand(msg));
       sendToRelay({ id: msg.id, result });
     } catch (err) {
       sendToRelay({ id: msg.id, error: err instanceof Error ? err.message : String(err) });
     }
   }
 }
+
+const driving = watchDriving();
 
 // ---------------------------------------------------------------------------
 // Tab/session lookups
@@ -1225,3 +1247,5 @@ chrome.storage.onChanged.addListener((changes, area) => {
     }
   }
 });
+
+startUpdates({ resolveRelay, isDriven: driving.isDriven, onWaiting: showUpdateWaiting });

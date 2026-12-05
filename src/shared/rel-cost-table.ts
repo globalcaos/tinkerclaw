@@ -338,6 +338,7 @@ export const REL_COST_TABLE: { modelMatch: RegExp; relCost: number }[] = [
   { modelMatch: /muse-glimmer/i, relCost: 1.2 }, // live endpoints 2026-11-26: $0.30/$1.20 DeepInfra, our route
   { modelMatch: /inkling-small/i, relCost: 1.2 }, // $0.450/$1.200
   { modelMatch: /inkling/i, relCost: 4.05 }, // $0.950/$4.050
+  { modelMatch: /hy4-flash/i, relCost: 0.281 }, // $0.07/$0.281, DeepInfra and OpenRouter alike, 2026-12-04. Above the Hy4 rows, which would match it too
   { modelMatch: /hy4-preview/i, relCost: 2.501 }, // $0.834/$2.501 DeepInfra list, re-checked 2026-11-05 (it used to fall through to the Hy3 row below, 4.7x too cheap)
   { modelMatch: /tencent\/hy4/i, relCost: 1.2505 }, // $0.417/$1.2505 Tencent, cheapest seat (re-checked 2026-11-26), listed 2026-11-04. DeepInfra serves the final since 11-21 at $0.834/$2.501
   { modelMatch: /tencent|hy3/i, relCost: 0.528 }, // $0.132/$0.528 — re-checked 2026-09-19 live endpoints (Tencent took cheapest back; DeepInfra $0.435 is gone). OR list still $0.132/$0.528 (weekday 00-16 UTC window).

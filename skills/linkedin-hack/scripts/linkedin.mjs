@@ -666,6 +666,56 @@ function assertRelayIsLocal() {
   }
 }
 
+// --- resolveConfigRef: begin (keep identical in every copy) ---
+function resolveConfigRef(v) {
+  const m = typeof v === "string" ? /^\$\{([A-Z_][A-Z0-9_]*)\}$/.exec(v) : null;
+  if (!m) return v;
+  if (process.env[m[1]]) return process.env[m[1]];
+  try {
+    const fs = process.getBuiltinModule("node:fs");
+    const p = process
+      .getBuiltinModule("node:path")
+      .join(process.getBuiltinModule("node:os").homedir(), ".openclaw", ".env");
+    for (const line of fs.readFileSync(p, "utf8").split("\n")) {
+      const k = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/.exec(line);
+      if (k && k[1] === m[1] && k[2]) return k[2].replace(/^(['"])(.*)\1$/, "$2");
+    }
+  } catch {}
+  return undefined;
+}
+// --- resolveConfigRef: end ---
+// --- relayHeaders: begin (keep identical in every copy) ---
+// The header for a browser relay on this machine; {} for any other address or when no gateway token is found. What is
+// sent is a key derived for this one port, so the gateway token itself never leaves this process.
+function relayHeaders(relayUrl) {
+  try {
+    const { hostname, port } = new URL(relayUrl);
+    if (!/^(127\.\d+\.\d+\.\d+|localhost|\[::1\])$/.test(hostname)) {
+      return {};
+    }
+    let token = process.env.OPENCLAW_GATEWAY_TOKEN;
+    if (!token) {
+      const p = process
+        .getBuiltinModule("node:path")
+        .join(process.getBuiltinModule("node:os").homedir(), ".openclaw", "openclaw.json");
+      const config = JSON.parse(process.getBuiltinModule("node:fs").readFileSync(p, "utf8"));
+      token = resolveConfigRef(config?.gateway?.auth?.token);
+    }
+    if (!token) {
+      return {};
+    }
+    const key = process
+      .getBuiltinModule("node:crypto")
+      .createHmac("sha256", token)
+      .update(`openclaw-extension-relay-v1:${port}`)
+      .digest("hex");
+    return { "x-openclaw-relay-token": key };
+  } catch {
+    return {};
+  }
+}
+// --- relayHeaders: end ---
+
 // THE origin check. Everything with a URL goes through here — Voyager targets, tab
 // navigation, and the relay's own target list. Exact-origin, so `https://linkedin.com`,
 // `https://www.linkedin.com.evil.example`, `http://www.linkedin.com` and
@@ -693,7 +743,7 @@ function isLinkedInUrl(url) {
 
 async function openCdp() {
   assertRelayIsLocal();
-  const ws = new WebSocket(RELAY_CDP);
+  const ws = new WebSocket(RELAY_CDP, { headers: relayHeaders(RELAY_CDP) });
   await new Promise((res, rej) => {
     ws.addEventListener("open", () => res(), { once: true });
     ws.addEventListener("error", (e) => rej(e.error || e), { once: true });
@@ -704,7 +754,10 @@ async function openCdp() {
 async function relayTargets() {
   assertRelayIsLocal();
   // No redirects: a 3xx from the relay must not move the request off loopback.
-  const r = await fetch(`${RELAY_HTTP}/json/list`, { redirect: "error" });
+  const r = await fetch(`${RELAY_HTTP}/json/list`, {
+    redirect: "error",
+    headers: relayHeaders(RELAY_HTTP),
+  });
   if (!r.ok) throw new Error(`relay /json/list ${r.status}`);
   return (await r.json()) || [];
 }

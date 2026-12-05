@@ -1,6 +1,6 @@
 ---
 name: reverse-engineer
-version: 1.0.0
+version: 1.0.1
 description: "Work out how a shipped program works when there is no source to read: an Electron or JavaScript app, a minified web bundle, an Android APK, a .NET assembly, a Go or Rust binary, a ZIP or installer, a firmware image, a native executable. Calls the official REA command line (npm package rea-agents, pinned) and reports what the artifact shows, with the evidence and the unknowns. Use when the owner asks how an app or one of its features works under the hood, what a binary or package contains, which API an app or a site talks to, or what changed between two versions of a shipped artifact. Not for a normal source repository: read the source."
 metadata:
   openclaw:
@@ -173,4 +173,5 @@ Everything lands in user space under `~/.local/opt/rea/` (no sudo, about 1.3 GB;
 
 ## Changelog
 
+- 1.0.1 — The same files as 1.0.0, submitted again because the registry scan did not finish.
 - 1.0.0 — First release.

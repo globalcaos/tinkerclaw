@@ -74,7 +74,9 @@ describe("select-to-read buttons (2026-12-01)", () => {
     getSelection()!.removeAllRanges();
     getSelection()!.addRange(r);
     document.dispatchEvent(new Event("selectionchange"));
-    await tick(260);
+    // The reader decides 200 ms after the LAST selection event, and the simulated page sends its own one later,
+    // so wait for the decision: a fixed 260 ms was too short on a busy machine (2026-12-04).
+    await vi.waitFor(() => expect(reader.selState()).not.toBeNull(), { timeout: 5000 });
   });
 
   it("shows play under a selection; pressing it reads from the selected word with all four controls", async () => {
@@ -269,7 +271,7 @@ describe("select-to-read buttons (2026-12-01)", () => {
     getSelection()!.removeAllRanges();
     getSelection()!.addRange(r);
     document.dispatchEvent(new Event("selectionchange"));
-    await tick(260);
+    await vi.waitFor(() => expect(reader.selState()?.shown).toBe(false), { timeout: 5000 });
     expect($("sel-read").hidden).toBe(true);
     expect(reader.selState()).toMatchObject({
       shown: false,

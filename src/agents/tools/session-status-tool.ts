@@ -503,7 +503,11 @@ export function createSessionStatusTool(opts?: {
               : {
                   provider: selection.provider,
                   model: selection.model,
-                  isDefault: selection.isDefault,
+                  // FORK 2026-12-04: naming the configured default (Opus) is a PIN, not Auto.
+                  // isDefault used to clear modelOverride; the status card then printed Opus
+                  // while the store had none, and Thalamus sent the next turn to Grok.
+                  // Only model=default (kind reset) drops the pin.
+                  isDefault: false,
                 },
           markLiveSwitchPending: true,
         });

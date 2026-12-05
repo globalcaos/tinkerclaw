@@ -1,6 +1,6 @@
 ---
 name: jarvis-voice
-version: 3.3.0
+version: 3.3.1
 description: "Turn your AI into JARVIS. Voice, wit, and personality — the complete package. Humor cranked to maximum. Speaks English, Spanish, Catalan, French, German, Italian and Portuguese in one matched metallic voice, offline."
 metadata:
   {
@@ -361,6 +361,7 @@ read, and which you can disable with `touch ~/.openclaw/jarvis-voice.mute` at an
 
 ## Changelog
 
+- **3.3.1** — The same files as 3.3.0, submitted again because the registry scan did not finish.
 - **3.3.0** — Six more languages in the same metallic voice: Spanish, Catalan, French, German, Italian and Portuguese, with pitch, pace and loudness measured against the English one. `--lang` picks the voice, `--out` renders to a file (Opus for WhatsApp). The first syllable is no longer lost on a sleeping sound card, and a render that fails leaves a dated reason in a log. The Tinker UI mute toggle is obeyed. Optional language detection is off unless you switch it on.
 - **3.2.1** — English only, mute and channel gates, nothing posted to the chat by the script.
 

@@ -635,8 +635,9 @@ describe("CN supplier × model matrix", () => {
     expect(labs.size).toBeGreaterThanOrEqual(10);
     // Readability is the other half of the brief: a table nobody scans answers nothing.
     // Bound = MAX_ROWS in fetch_cn_provider_prices.mjs (20 -> 21 on 2026-11-16 when the pins outgrew 20;
-    // this test kept 20 until the roster filled the cap on 2026-12-01). Change both together.
-    expect(Object.keys(CN_PROVIDER_PRICES.models).length).toBeLessThanOrEqual(21);
+    // this test kept 20 until the roster filled the cap on 2026-12-01; 21 -> 22 on 2026-12-03, GLM 5.4
+    // arrived beside the pinned GLM 5.3; 22 -> 23 on 2026-12-04, MiniMax M4 beside the pinned M3.1 Flash). Change both together.
+    expect(Object.keys(CN_PROVIDER_PRICES.models).length).toBeLessThanOrEqual(23);
     // Every row must say WHY it is in the table, so a retired model is a visible edit.
     for (const m of Object.values(CN_PROVIDER_PRICES.models)) {
       expect(m.why.length).toBeGreaterThan(0);

@@ -7,7 +7,7 @@
 #      machine later = run this there and change KEEPER_SOCKET / KEEPER_PROXY in the clients.
 # What it does:
 #   1. group keeper-clients; adds OWNER and keeper to it
-#   2. root-owned code copy /opt/keeper (keeperd.py, ssh_agent.py, sockacl.py, programs.py, keeper-program.py, door.py, webauthn.py, owned.py, keeper-owned.py, import_*.py, detect.py, rules/detectors.json, bin/age): the daemon never runs
+#   2. root-owned code copy /opt/keeper (keeperd.py, ssh_agent.py, sockacl.py, programs.py, keeper-program.py, door.py, webauthn.py, owned.py, keeper-owned.py, registry*.py, keeper-registry.py, keeper-pwcheck.py (root helper, its own socket unit), import_*.py, detect.py, rules/detectors.json, bin/age): the daemon never runs
 #      code or a binary that OWNER can write (the source tree and ~/.local/bin are OWNER's)
 #   3. /etc/keeper/keeperd.json, catalogue.json (0644 root), client-tokens (0640 root:keeper-clients + read ACL, one fresh
 #      random token for "jarvis") -- each only when absent
@@ -98,7 +98,14 @@ install -m 0755 "$EXT/keeper/import_ssh.py" "$OPT/import_ssh.py"  # root runs it
 install -m 0755 "$EXT/keeper/door.py" "$OPT/door.py"  # the Door (turn 10); enrol-start runs as the keeper user
 install -m 0644 "$EXT/keeper/webauthn.py" "$OPT/webauthn.py"
 install -m 0644 "$EXT/keeper/owned.py" "$OPT/owned.py"  # turn 24: values the owner keeps, shown at the Door only
+install -m 0644 "$EXT/keeper/keeper_client.py" "$OPT/keeper_client.py"  # the socket client keeper-owned.py and keeper-registry.py import
+own root:root "$OPT/keeper_client.py"
 install -m 0755 "$EXT/keeper/keeper-owned.py" "$OPT/keeper-owned.py"  # turn 24: root imports a sealed file as an owned entry
+install -m 0644 "$EXT/keeper/registry.py" "$OPT/registry.py"  # turn 25: the cards of the secret registry
+install -m 0644 "$EXT/keeper/registry_door.py" "$OPT/registry_door.py"  # turn 25: its page and routes at the Door
+install -m 0755 "$EXT/keeper/keeper-registry.py" "$OPT/keeper-registry.py"  # turn 25: root imports cards
+install -m 0755 "$EXT/install/keeper-pwcheck.py" "$OPT/keeper-pwcheck.py"  # turn 25: root answers yes or no to the password
+for f in "$OPT/registry.py" "$OPT/registry_door.py" "$OPT/keeper-registry.py" "$OPT/keeper-pwcheck.py"; do own root:root "$f"; done
 install -m 0644 "$EXT/scrubber/detect.py" "$OPT/detect.py"
 install -m 0644 "$EXT/rules/detectors.json" "$OPT/rules/detectors.json"
 install -m 0755 "$AGE_DIR/age" "$OPT/bin/age.new"
@@ -174,11 +181,18 @@ install -d -m 0711 "$ROOT/var/lib/keeper-programs"; own keeper:keeper "$ROOT/var
 UNIT="$ROOT/etc/systemd/system/keeper.service"
 install -d -m 0755 "$(dirname "$UNIT")"
 install -m 0644 "$EXT/keeper/keeper.service" "$UNIT"
+# turn 25: the password helper. Socket-activated, root; the account it checks is OWNER's, fixed here and not by callers.
+PWDIR="$(dirname "$UNIT")"
+install -m 0644 "$EXT/install/keeper-pwcheck.socket" "$PWDIR/keeper-pwcheck.socket"
+sed "s/@OWNER@/$OWNER/g" "$EXT/install/keeper-pwcheck.service" > "$PWDIR/keeper-pwcheck.service"
+chmod 0644 "$PWDIR/keeper-pwcheck.service"; own root:root "$PWDIR/keeper-pwcheck.service"
 if [ "$DRY" = 1 ]; then
   say "dry run done under $ROOT"
   exit 0
 fi
 systemctl daemon-reload
+systemctl enable --now keeper-pwcheck.socket
+systemctl try-restart keeper-pwcheck.service  # a running helper picks up the new code
 systemctl enable --now keeper.service
 systemctl restart keeper.service
 for i in $(seq 1 30); do [ -S /run/keeper/keeper.sock ] && break; sleep 0.5; done

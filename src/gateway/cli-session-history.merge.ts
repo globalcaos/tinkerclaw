@@ -1,6 +1,10 @@
 import { stripInternalRuntimeContext } from "../agents/internal-runtime-context.js";
 import { stripInboundMetadata } from "../auto-reply/reply/strip-inbound-meta.js";
-import { normalizeOptionalString, readStringValue } from "../shared/string-coerce.js";
+import {
+  normalizeOptionalLowercaseString,
+  normalizeOptionalString,
+  readStringValue,
+} from "../shared/string-coerce.js";
 
 const DEDUPE_TIMESTAMP_WINDOW_MS = 5 * 60 * 1000;
 
@@ -297,6 +301,27 @@ function resolveProvenanceChildSessionKey(message: unknown): string | undefined 
   return normalizeOptionalString((p as { sourceSessionKey?: unknown }).sourceSessionKey);
 }
 
+/**
+ * FORK 2026-12-03 (a hosted agent's GPT answers were missing from its chat) — the provider ids of
+ * the answers a claude-cli transcript can hold: the tinker-bridge (claude-code), the CLI backend
+ * (claude-cli) and the id a CLI-run turn keeps under its runtime alias (anthropic). The gateway's
+ * own rows (openclaw) stay with them, and so do rows without a provider.
+ */
+const CLI_TRANSCRIPT_PROVIDERS = new Set(["claude-code", "claude-cli", "anthropic", "openclaw"]);
+
+/**
+ * True for an answer of another model (GPT, Grok, Gemini, …). Its turn ran outside claude-cli, so no
+ * import is a copy of it, however close in time or equal in text. The coverage filters and the
+ * dedup judged by time and text alone: in a chat that used Claude and GPT within five minutes, the
+ * GPT answers were on disk and not in chat.history.
+ */
+export function isOtherModelAnswer(message: unknown): boolean {
+  const provider = normalizeOptionalLowercaseString(
+    (message as { provider?: unknown } | null)?.provider,
+  );
+  return provider !== undefined && !CLI_TRANSCRIPT_PROVIDERS.has(provider);
+}
+
 function isEquivalentImportedMessage(existing: unknown, imported: unknown): boolean {
   const importedChild = resolveEnvelopeChildSessionKey(imported);
   if (importedChild !== undefined) {
@@ -318,7 +343,7 @@ function isEquivalentImportedMessage(existing: unknown, imported: unknown): bool
 
   const existingRole = resolveComparableRole(existing);
   const importedRole = resolveComparableRole(imported);
-  if (!existingRole || existingRole !== importedRole) {
+  if (!existingRole || existingRole !== importedRole || isOtherModelAnswer(existing)) {
     return false;
   }
 
@@ -430,10 +455,10 @@ function groupHasWithin(group: TimedGroup | undefined, ts: number | undefined): 
  *   - an import with an externalId: some row has that externalId;
  *   - an import whose envelope names a child: some row whose provenance names that child, within
  *     the timestamp window (or either side untimed);
- *   - otherwise: some row of the same role and the same comparable text that is long, or within
- *     the window (or untimed); or, for an assistant import of 50+ characters, some assistant row
- *     whose text is strictly longer and starts with it (assistant texts bucketed by their first 50
- *     characters, which such a row must share).
+ *   - otherwise: some row of the same role (never another model's answer) and the same comparable
+ *     text that is long, or within the window (or untimed); or, for an assistant import of 50+
+ *     characters, some assistant row whose text is strictly longer and starts with it (assistant
+ *     texts bucketed by their first 50 characters, which such a row must share).
  * The same extraction functions (memoised) feed both, so the answer is the scan's.
  */
 class EquivalenceIndex {
@@ -464,7 +489,7 @@ class EquivalenceIndex {
       addToGroup(this.byChild, child, ts);
     }
     const role = resolveComparableRole(message);
-    if (!role || !this.textRoles.has(role)) {
+    if (!role || !this.textRoles.has(role) || isOtherModelAnswer(message)) {
       return;
     }
     const text = extractComparableText(message);
@@ -605,7 +630,8 @@ function compareHistoryMessages(a: HistoryMergeEntry, b: HistoryMergeEntry): num
 //      This excludes pre-compaction history that the local session never saw.
 //   2. Assistant-slot coverage: if local already has an assistant message within
 //      ASSISTANT_SLOT_COVER_MS of an imported assistant message, the import is a
-//      redundant spawn response — suppress it even when the texts differ.
+//      redundant spawn response — suppress it even when the texts differ. Another
+//      model's answer covers nothing (isOtherModelAnswer).
 //      User-role messages are intentionally left to text-dedup only (we still
 //      want to pull in cc-bridge gateway injections like "Continue from where you
 //      left off." for context continuity).
@@ -736,7 +762,7 @@ export function mergeImportedChatHistoryMessages(params: {
     // "covers" means.
     const localAssistantTs: number[] = [];
     for (const msg of params.localMessages) {
-      if (resolveComparableRole(msg) === "assistant") {
+      if (resolveComparableRole(msg) === "assistant" && !isOtherModelAnswer(msg)) {
         const text = extractComparableText(msg);
         if (text === undefined || text.trim().length === 0) {
           continue;

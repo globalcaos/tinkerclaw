@@ -21,7 +21,7 @@ import {
   type ResolvedWhatsAppInboundPolicy,
 } from "../../inbound-policy.js";
 // FORK 2026-05-04: persona-aware heartbeat emojis ([🤔, persona-icon]).
-import { resolveThinkingEmojis } from "../../outbound-prefix.js";
+import { isQuietChat, resolveThinkingEmojis } from "../../outbound-prefix.js";
 import { newConnectionId } from "../../reconnect.js";
 import { formatError } from "../../session.js";
 import {
@@ -379,7 +379,11 @@ export async function processMessage(params: {
     intervalMs: thinkingReactionConfig?.intervalMs,
     finalEmoji: "",
   });
-  thinkingReaction.start();
+  // A quiet chat gets no heartbeat: every emoji change notifies the other person (2026-12-03).
+  // stop() does nothing when start() never ran.
+  if (!isQuietChat(params.cfg, [params.msg.from, params.msg.chatId])) {
+    thinkingReaction.start();
+  }
 
   const correlationId = params.msg.id ?? newConnectionId();
   params.replyLogger.info(

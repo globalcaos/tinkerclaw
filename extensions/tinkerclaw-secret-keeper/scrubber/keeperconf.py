@@ -116,20 +116,39 @@ def load(path=None):
     cfg["git_repos"] = [expand(r) for r in cfg["git_repos"]]
     cfg["databases_enforce"] = [expand(r) for r in cfg["databases_enforce"]]
     cfg["ledger"] = os.path.join(cfg["state_dir"], "ledger.tsv")
-    cfg["state_file"] = os.path.join(cfg["state_dir"], "scrubber-state.json")
+    cfg["state_file"] = os.path.join(cfg["state_dir"], "scrubber-state.json")  # the state until turn 28, imported once
+    cfg["state_db"] = os.path.join(cfg["state_dir"], "scrubber-state.db")
     cfg["path"] = path
     return cfg
 
 
 class Excluder:
-    """excluded(cfg, path) for one config, with the patterns compiled into one expression: the same answer for every
-    path (test_sweep.py proves it on a corpus), at two regex matches instead of about 34 fnmatch calls per path. The
-    walk's exclusion test was 11 s of CPU per pass over the 219,178 live paths (turn 16)."""
+    """excluded(cfg, path) for one config: the same answer for every path (test_sweep.py proves it on a corpus and on
+    random paths), much cheaper. The walk's exclusion test was 11 s of CPU per pass over the 219,178 live paths
+    (turn 16) and, as one expression of every pattern, still 3.2 s of a 4.6 s walk of 314,462 paths (turn 28).
+
+    A pattern "*X*", "*X" or "*A*B" with plain X, A and B needs no expression: it is X somewhere in the path, X at its
+    end, or B at its end with A before it. Whatever matches such a pattern against the file name matches it against the
+    whole path too, because the name is the path's end. Every other pattern stays an expression, tried on both."""
 
     def __init__(self, cfg):
         self.own = [o.rstrip("/") for o in (cfg["spool"], cfg["state_dir"], cfg["backups_dir"])]
-        pats = NEVER + list(cfg.get("never") or [])
-        self.rx = re.compile("|".join("(?:%s)" % fnmatch.translate(os.path.normcase(p)) for p in pats)) if pats else None
+        self.inside, self.around, ends, rest = [], [], [], []
+        for pat in (os.path.normcase(p) for p in NEVER + list(cfg.get("never") or [])):
+            core = pat.strip("*")
+            parts = core.split("*")
+            if not pat.startswith("*") or "?" in core or "[" in core:
+                rest.append(pat)
+            elif len(parts) == 1 and pat.endswith("*"):
+                self.inside.append(core)
+            elif len(parts) == 1:
+                ends.append(core)
+            elif len(parts) == 2 and not pat.endswith("*"):
+                self.around.append((parts[0], parts[1]))
+            else:
+                rest.append(pat)
+        self.ends = tuple(ends)
+        self.rx = re.compile("|".join("(?:%s)" % fnmatch.translate(p) for p in rest)) if rest else None
 
     def __call__(self, path):
         p = path
@@ -138,10 +157,16 @@ class Excluder:
         for own in self.own:
             if p == own or p.startswith(own + "/"):
                 return True
-        if self.rx is None:
-            return False
         p = os.path.normcase(p)
-        return bool(self.rx.match(p) or self.rx.match(os.path.basename(p)))
+        if p.endswith(self.ends):
+            return True
+        for x in self.inside:
+            if x in p:
+                return True
+        for a, b in self.around:
+            if p.endswith(b) and a in p[:-len(b)]:
+                return True
+        return self.rx is not None and bool(self.rx.match(p) or self.rx.match(os.path.basename(p)))
 
 
 def excluded(cfg, path):

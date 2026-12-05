@@ -14,8 +14,10 @@ public struct SharedContentPayload: Sendable, Equatable {
 
 public enum ShareToAgentDeepLink {
     public static func buildURL(from payload: SharedContentPayload, instruction: String? = nil) -> URL? {
+        // buildMessage always adds its heading and instruction, so emptiness is judged on the payload.
+        guard self.clean(payload.title) != nil || self.clean(payload.text) != nil || payload.url != nil
+        else { return nil }
         let message = self.buildMessage(from: payload, instruction: instruction)
-        guard !message.isEmpty else { return nil }
 
         var components = URLComponents()
         components.scheme = "openclaw"

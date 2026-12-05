@@ -5,14 +5,14 @@ import time
 import unittest
 
 import scrubberd
-from test_scrubberd import KEY1, KEY2, Base, msg
+from test_scrubberd import KEY1, KEY2, Base, msg, read_state
 
 
 class TestStores(Base):
     classes = {"transcripts": "enforce", "logs": "enforce", "databases": "off", "archives": "off", "forensics": "enforce"}  # turn 22
 
     def sstate(self):
-        return json.load(open(os.path.join(self.tmp, "state", "scrubber-state.json")))
+        return read_state(os.path.join(self.tmp, "state"))
 
     def one_line_json(self, path, key):
         os.makedirs(os.path.dirname(path), exist_ok=True)

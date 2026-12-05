@@ -31,6 +31,7 @@ import {
 } from "openclaw/plugin-sdk/core";
 import { declareInstrument, noteInstrumentFired } from "openclaw/plugin-sdk/fork-instrumentation";
 import { isSlashCommandPrompt } from "openclaw/plugin-sdk/fork-prompt-envelope";
+import { acquireSideRun } from "openclaw/plugin-sdk/fork-side-runs";
 
 /** Same marker as `isAgentTabMessage` in src/gateway/tab-chain-contract.ts, at the start of any line,
  *  after the gateway's own envelope: the `</turn_context>` block and the `[Sun 2026-11-29 18:11 GMT+1] `
@@ -729,6 +730,51 @@ function recordSharedBankSeed(seed: SharedBankSeed): void {
 // pack rebuild, and rebuilds are already throttled to 20 events / 30 min.
 let ccStoreStamp = "";
 
+/** Delay before the background load; 0 switches it off. */
+const CC_PREWARM_DELAY_MS = (() => {
+  const v = Number(process.env.OPENCLAW_TOTAL_RECALL_PREWARM_MS ?? 20_000);
+  return Number.isFinite(v) && v >= 0 ? v : 20_000;
+})();
+let ccPrewarmScheduled = false;
+
+function scheduleCcStorePrewarm(logger: {
+  info: (m: string) => void;
+  warn: (m: string) => void;
+}): void {
+  if (ccPrewarmScheduled || CC_PREWARM_DELAY_MS === 0) {
+    return;
+  }
+  ccPrewarmScheduled = true;
+  const t = setTimeout(() => {
+    void (async () => {
+      if (storeCache.has(CC_EXPERIENCE_SESSION_KEY)) {
+        return;
+      }
+      const lease = await acquireSideRun({ kind: "prewarm", id: "total-recall:cc-experience" });
+      if (!lease) {
+        return;
+      }
+      try {
+        if (storeCache.has(CC_EXPERIENCE_SESSION_KEY)) {
+          return;
+        }
+        const startedAt = Date.now();
+        const n = getCcExperienceStore().count();
+        logger.info(
+          `[total-recall] cc-experience store prewarmed events=${n} ms=${Date.now() - startedAt}`,
+        );
+      } catch (err) {
+        logger.warn(
+          `[total-recall] cc-experience prewarm failed (the first prompt loads it): ${String(err)}`,
+        );
+      } finally {
+        lease.release();
+      }
+    })();
+  }, CC_PREWARM_DELAY_MS);
+  t.unref?.();
+}
+
 function getCcExperienceStore(): EventStore {
   const p = join(ENGRAM_BASE_DIR, "events", `${CC_EXPERIENCE_SESSION_KEY}.jsonl`);
   let stamp = "absent";
@@ -1413,6 +1459,12 @@ export default definePluginEntry({
     } catch (err) {
       api.logger.warn(`[total-recall] failed to write shared state: ${err}`);
     }
+
+    // FORK 2026-11-29: the first prompt after a restart loaded the CC-experience store whole inside this hook
+    // (146 MB on the Pi; the 1.7-2.5 s outliers of total-recall's prompt hook, 2026-11-28). Load it before that
+    // prompt, in the background, when the side-run governor sees no owner turn being prepared and no pressure. A
+    // prompt that comes first loads it itself, as before; the prewarm then finds it loaded and does nothing.
+    scheduleCcStorePrewarm(api.logger);
 
     // -------------------------------------------------------------------
     // Hook 1: before_prompt_build (priority 50)

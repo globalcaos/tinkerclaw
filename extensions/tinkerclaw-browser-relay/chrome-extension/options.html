@@ -1,6 +1,7 @@
 <!doctype html>
 <html>
   <head>
+    <meta charset="utf-8" />
     <title>Tinkerclaw Browser Relay</title>
     <style>
       * {
@@ -97,13 +98,14 @@
         margin-top: 12px;
         padding: 10px;
         border-radius: 6px;
-        font-size: 12px;
+        font-size: 13px;
+        line-height: 1.5;
         display: none;
       }
       .status.ok {
         display: block;
         background: rgba(107, 142, 35, 0.15);
-        color: #6b8e23;
+        color: #a9c766;
         border: 1px solid rgba(107, 142, 35, 0.3);
       }
       .status.err {
@@ -136,9 +138,26 @@
       }
       .hint {
         margin: 8px 0 0 0;
-        color: #9a8e7a;
-        font-size: 11px;
+        color: #b3a791;
+        font-size: 12px;
         line-height: 1.5;
+      }
+      .link {
+        margin-top: 12px;
+        padding: 0;
+        border: none;
+        background: none;
+        color: #c19a6b;
+        font-size: 13px;
+        text-decoration: underline;
+        cursor: pointer;
+      }
+      .btn:disabled {
+        opacity: 0.6;
+        cursor: default;
+      }
+      [hidden] {
+        display: none !important;
       }
     </style>
   </head>
@@ -152,12 +171,25 @@
     </div>
 
     <div class="card">
+      <h2 id="update-title">Updates</h2>
+      <p class="hint" id="update-version"></p>
+      <div id="update-status" class="status info"></div>
+      <div class="actions">
+        <button class="btn btn-primary" id="update-btn" hidden></button>
+      </div>
+      <div id="update-folder-help" hidden>
+        <button class="link" id="update-which"></button>
+        <p class="hint" id="update-which-hint"></p>
+      </div>
+    </div>
+
+    <div class="card">
       <h2>Relay Host</h2>
       <label>Where the gateway relay runs (default 127.0.0.1)</label>
       <input type="text" id="host" placeholder="127.0.0.1" spellcheck="false" />
       <p class="hint">
-        Use a LAN address (e.g. 192.168.1.100) or an SSH tunnel endpoint to drive this browser
-        from a gateway on another machine. A non-loopback host always needs the token below.
+        Use a LAN address (e.g. 192.168.1.100) or an SSH tunnel endpoint to drive this browser from
+        a gateway on another machine. A non-loopback host always needs the token below.
       </p>
     </div>
 
@@ -172,6 +204,6 @@
       <div id="status"></div>
     </div>
 
-    <script src="options.js"></script>
+    <script type="module" src="options.js"></script>
   </body>
 </html>

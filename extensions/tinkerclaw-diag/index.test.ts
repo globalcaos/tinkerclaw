@@ -52,6 +52,7 @@ describe("tinkerclaw-diag registration", () => {
       "diag.heapSample": "operator.admin",
       "diag.stalls": "operator.read",
       "diag.caches": "operator.read",
+      "diag.sideRuns": "operator.read",
     });
     expect(services.map((s) => s.id)).toEqual(["diag-event-loop"]);
   });

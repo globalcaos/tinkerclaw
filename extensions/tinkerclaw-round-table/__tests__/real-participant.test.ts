@@ -115,6 +115,21 @@ describe("normalizeVote", () => {
   it("defaults to accept when ambiguous (consensus-biased, matches prior simulated behavior)", () => {
     expect(normalizeVote("hmm, interesting")).toBe("accept");
   });
+  it("reads whole words, so a refusal is not an accept", () => {
+    expect(normalizeVote("This is unacceptable, I reject it.")).toBe("reject");
+    expect(normalizeVote("This is unacceptable.")).toBe("reject");
+    expect(normalizeVote("I cannot accept this plan.")).toBe("reject");
+    expect(normalizeVote("I do not accept it. Amend step 2.")).toBe("reject");
+  });
+  it("takes the vote line over words in the reasoning", () => {
+    expect(normalizeVote("**REJECT**\nI would accept it with a budget.")).toBe("reject");
+    expect(normalizeVote("\nVote: AMEND\nI accept most of it.")).toBe("amend");
+    expect(normalizeVote("ACCEPT\nNobody should reject this.")).toBe("accept");
+  });
+  it("does not count a failed call as an accept", () => {
+    expect(normalizeVote("[openai/o3/critic] (error)")).toBe("amend");
+    expect(normalizeVote("[openai/o3/critic] (no response)")).toBe("amend");
+  });
 });
 
 describe("createRealParticipant", () => {

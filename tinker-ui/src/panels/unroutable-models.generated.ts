@@ -307,6 +307,14 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
     note: "We route GPT only through OpenAI: the ChatGPT seat or the OpenAI API. Neither serves it here yet.",
   },
   {
+    id: "aa:qwen4-35b-a3b",
+    name: "qwen4-35b-a3b",
+    score: 24.71,
+    reason: "no-host",
+    url: "https://artificialanalysis.ai/models/qwen4-35b-a3b",
+    note: "Nobody serves it yet: neither DeepInfra nor OpenRouter lists it. Wait for a host, or run it ourselves if its weights are public.",
+  },
+  {
     id: "aa:ling-3-0-flash-vl",
     name: "Ling-3.0-flash-VL",
     score: 24.57,
@@ -740,7 +748,7 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
   },
   {
     id: "aa:o4-mini",
-    name: "o4 Mini (batch)",
+    name: "o4-mini",
     score: 16.65,
     reason: "vendor",
     url: "https://platform.openai.com/docs/models",
@@ -1028,7 +1036,7 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
   },
   {
     id: "aa:o3-mini",
-    name: "o3 Mini (batch)",
+    name: "o3-mini",
     score: 12.47,
     reason: "vendor",
     url: "https://platform.openai.com/docs/models",
@@ -1259,6 +1267,14 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
     note: "Nobody serves it yet: neither DeepInfra nor OpenRouter lists it. Wait for a host, or run it ourselves if its weights are public.",
   },
   {
+    id: "aa:minicpm5-15b-a2-5b",
+    name: "MiniCPM5-15B-A2.5B",
+    score: 10.85,
+    reason: "no-host",
+    url: "https://artificialanalysis.ai/models/minicpm5-15b-a2-5b",
+    note: "Nobody serves it yet: neither DeepInfra nor OpenRouter lists it. Wait for a host, or run it ourselves if its weights are public.",
+  },
+  {
     id: "aa:g9v3-3b",
     name: "G9v3-3B",
     score: 10.84,
@@ -1399,8 +1415,8 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
     name: "DeepSeek V3 0324",
     score: 9.72,
     reason: "deepinfra",
-    url: "https://deepinfra.com/deepseek-ai/DeepSeek-V3.1",
-    note: "DeepInfra serves it as deepseek-ai/DeepSeek-V3.1, but it is not set up here yet. Add it to the DeepInfra provider.",
+    url: "https://deepinfra.com/deepseek-ai/DeepSeek-V3",
+    note: "DeepInfra serves it as deepseek-ai/DeepSeek-V3, but it is not set up here yet. Add it to the DeepInfra provider.",
   },
   {
     id: "aa:ling-2-6-flash",
@@ -3295,8 +3311,8 @@ export const UNROUTABLE_MODELS: UnroutableModel[] = [
     name: "Gemma 4 31B (Reasoning)",
     score: 4.38,
     reason: "deepinfra",
-    url: "https://deepinfra.com/google/gemma-4-31B-it-Ultra",
-    note: "DeepInfra serves it as google/gemma-4-31B-it-Ultra, but it is not set up here yet. Add it to the DeepInfra provider.",
+    url: "https://deepinfra.com/google/gemma-4-31B-it",
+    note: "DeepInfra serves it as google/gemma-4-31B-it, but it is not set up here yet. Add it to the DeepInfra provider.",
   },
   {
     id: "aa:mistral-small-4",

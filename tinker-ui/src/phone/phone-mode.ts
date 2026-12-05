@@ -47,6 +47,8 @@ export interface PhoneModeDeps {
   isZenTab?(id: string): boolean;
   /** FORK 2026-11-03 — the desktop tab's look: icon apart from the words, frozen name, job, waiting. */
   tabLook?(id: string): TabLook | null;
+  /** An escaped label with the drawing of the install's emblem in place of its emoji (look.ts). */
+  label?(html: string): string;
 }
 
 export type TabLook = {
@@ -58,14 +60,18 @@ export type TabLook = {
 };
 
 /** Icon (with the job gear or waiting hourglass behind it) and words, as the desktop tab draws them. */
-export function tabLookHtml(look: TabLook, escape: (s: string) => string): string {
+export function tabLookHtml(
+  look: TabLook,
+  escape: (s: string) => string,
+  label: (html: string) => string = (html) => html,
+): string {
   const behind = look.job
     ? `<span class="tab-job-gear" aria-label="background job">⚙</span>`
     : look.pending
       ? `<span class="tab-wait-glass" aria-label="waiting for the model">⏳</span>`
       : "";
   return (
-    `<span class="tab-icon">${behind}<span class="tab-icon-glyph">${escape(look.icon)}</span></span>` +
+    `<span class="tab-icon">${behind}<span class="tab-icon-glyph">${label(escape(look.icon))}</span></span>` +
     `<span class="phone-title-words">${escape(look.words)}</span>`
   );
 }
@@ -390,7 +396,7 @@ export function initPhoneMode(
       const look = activeTab ? deps.tabLook?.(activeTab.id) : null;
       if (activeTab && deps.isZenTab?.(activeTab.id))
         titleEl.innerHTML = zenTitleHtml(activeTab.title, esc);
-      else if (look) titleEl.innerHTML = tabLookHtml(look, esc);
+      else if (look) titleEl.innerHTML = tabLookHtml(look, esc, deps.label);
       else titleEl.textContent = activeTab?.title ?? "Chat";
       titleEl.classList.toggle("phone-frozen", Boolean(look?.frozen));
     }
@@ -433,7 +439,7 @@ export function initPhoneMode(
       rows +=
         `<div class="phone-sheet-row${rowCls}" role="option" aria-selected="${isActive}" data-phone-tab="${esc(t.id)}">` +
         `<span class="phone-run-dot${running ? " on" : ""}"${c ? ` style="--run:${esc(c)}"` : ""} aria-hidden="true"></span>` +
-        `<span class="phone-sheet-title">${deps.isZenTab?.(t.id) ? zenTitleHtml(t.title, esc) : look ? tabLookHtml(look, esc) : esc(t.title)}</span>` +
+        `<span class="phone-sheet-title">${deps.isZenTab?.(t.id) ? zenTitleHtml(t.title, esc) : look ? tabLookHtml(look, esc, deps.label) : esc(t.title)}</span>` +
         // FORK 2026-11-03 — unread is a green glow under the icon now; the dot stays only where no icon is drawn.
         (unread && !look
           ? `<span class="phone-unread-dot" aria-label="unread result"></span>`
@@ -621,7 +627,8 @@ export function initPhoneMode(
       deps.resetSession?.();
       return;
     }
-    if (active && leftOpen && t.closest(".nav-btn")) {
+    // The projects' list (projects.ts) opens inside the drawer; a project picked in it is a destination.
+    if (active && leftOpen && t.closest(".nav-btn:not(#projects-btn), .project-open")) {
       closeAll();
     }
   };

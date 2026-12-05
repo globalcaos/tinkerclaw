@@ -18,6 +18,7 @@ import {
 // the same module so cloners can change the icon/name in one place.
 import {
   applyOutboundPrefix,
+  isQuietChat,
   resolveDoneSeparator,
   resolveOutboundPrefix,
 } from "../outbound-prefix.js";
@@ -159,7 +160,10 @@ export async function deliverWebReply(params: {
     // that the turn is over. Configurable: set
     // `channels.whatsapp.doneSeparator: ""` to disable, or to any other
     // string to replace the default.
-    const doneSeparator = resolveDoneSeparator(getRuntimeConfig(), msg.accountId);
+    const runtimeConfig = getRuntimeConfig();
+    const doneSeparator = isQuietChat(runtimeConfig, [msg.from, msg.chatId])
+      ? ""
+      : resolveDoneSeparator(runtimeConfig, msg.accountId);
     if (doneSeparator) {
       try {
         await sendWithRetry(() => msg.reply(doneSeparator), "done-separator");

@@ -52,6 +52,18 @@
         "enum": ["pipe", "file"],
         "description": "How the gateway talks to each claude worker. \"pipe\" (default): systemd-run --pipe; a gateway restart cuts the turn. \"file\": a FIFO and output files the worker owns; a restart freezes the worker at an API-call boundary and the next gateway resumes the turn. The env var TINKERCLAW_BRIDGE_TRANSPORT overrides it."
       },
+      "workerMcp": {
+        "type": "string",
+        "enum": ["http", "stdio"],
+        "default": "http",
+        "description": "How each claude worker reaches the agent's tools (the `jarvis` MCP server). \"http\" (default): the gateway serves them on loopback at /tinker-bridge/mcp, each worker with its own token, and no helper process starts; if that route fails its probe, workers start the old way and the log says why. \"stdio\": every worker starts the `mcp tools` helper from Claude Code's user config, as before. The env var TINKERCLAW_WORKER_MCP overrides it."
+      },
+      "idleMs": {
+        "type": "integer",
+        "minimum": 0,
+        "default": 900000,
+        "description": "A chat worker with no turn for this long stops and gives its memory back; the next prompt starts it again on the same conversation. 0 = never stop a chat worker for idle. A worker mid-turn or with background tasks it started is never stopped. Values under 60000 are raised to 60000. The env var TINKERCLAW_WORKER_IDLE_MS overrides it."
+      },
       "fractalGuard": {
         "type": "string",
         "enum": ["enforce", "watch", "off"],

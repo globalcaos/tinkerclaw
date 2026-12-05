@@ -13,7 +13,12 @@ const GiB = 2 ** 30;
 // FORK 2026-10-19: the pool also sweeps on a timer and sheds idle workers under memory pressure.
 // The policy tests that predate those rules turn both off (no timer, plenty of free memory), so
 // only the rule under test acts and the machine's real free memory never decides a result.
-const QUIET = { sweepIntervalMs: 0, freeMemBytes: () => 64 * GiB, chooseSeat: () => "primary" };
+const QUIET = {
+  sweepIntervalMs: 0,
+  freeMemBytes: () => 64 * GiB,
+  chooseSeat: () => "primary",
+  liveLogin: () => undefined,
+};
 
 // A minimal stand-in for ClaudeCodeWorker. The pool only needs sessionKey,
 // isAlive(), isBusy(), kill(), sessionId and on("exit"). No real claude
@@ -765,5 +770,78 @@ describe("SessionWorkerPool Claude seat", () => {
       return { created };
     })();
     expect(created[0].claudeSeat).toBeUndefined();
+  });
+});
+
+// FORK 2026-12-04: the seat keeper swaps the primary login below the bridge (a 5-hour cap on one account). A warm
+// worker keeps its cached token, so the pool respawns it once idle, as for a seat change; an unknown login never does.
+describe("SessionWorkerPool primary login moved to another account", () => {
+  function makePool(login: { now: string | undefined }) {
+    const created: Array<{ worker: FakeWorker; params: WorkerSpawnParams }> = [];
+    const pool = new SessionWorkerPool({
+      ...QUIET,
+      liveLogin: () => login.now,
+      createWorker: (params) => {
+        const worker = new FakeWorker(params);
+        created.push({ worker, params });
+        return worker as unknown as ReturnType<SessionWorkerPool["getOrCreate"]>;
+      },
+    });
+    return { pool, created };
+  }
+
+  it("respawns an idle worker after the switch and keeps it while the login stays", () => {
+    const login = { now: "uuid-first" as string | undefined };
+    const { pool, created } = makePool(login);
+    pool.getOrCreate(makeParams("A"));
+    pool.getOrCreate(makeParams("A"));
+    expect(created).toHaveLength(1);
+    login.now = "uuid-second";
+    pool.getOrCreate(makeParams("A"));
+    expect(created[0].worker.killed).toBe(true);
+    expect(created).toHaveLength(2);
+    expect(created[1].params.claudeSeat).toBeUndefined();
+    pool.getOrCreate(makeParams("A"));
+    expect(created).toHaveLength(2);
+  });
+
+  it("keeps a busy worker until its turn ends", () => {
+    const login = { now: "uuid-first" as string | undefined };
+    const { pool, created } = makePool(login);
+    const first = pool.getOrCreate(makeParams("A")) as unknown as FakeWorker;
+    first.setBusy(true);
+    login.now = "uuid-second";
+    expect(pool.getOrCreate(makeParams("A"))).toBe(first as unknown);
+    expect(first.killed).toBe(false);
+    first.setBusy(false);
+    pool.getOrCreate(makeParams("A"));
+    expect(first.killed).toBe(true);
+    expect(created).toHaveLength(2);
+  });
+
+  it("an adopted worker counts from the account at its adoption, and loginOf names it", () => {
+    const login = { now: "uuid-first" as string | undefined };
+    const { pool, created } = makePool(login);
+    const left = new FakeWorker(makeParams("A"));
+    pool.adopt(left as unknown as Parameters<SessionWorkerPool["adopt"]>[0], {});
+    expect(pool.loginOf("A")).toBe("uuid-first");
+    login.now = "uuid-second";
+    expect(pool.loginOf("A")).toBe("uuid-first");
+    pool.getOrCreate(makeParams("A"));
+    expect(left.killed).toBe(true);
+    expect(created).toHaveLength(1);
+    expect(pool.loginOf("A")).toBe("uuid-second");
+  });
+
+  it("an unreadable login on either side never forces a respawn", () => {
+    const login = { now: undefined as string | undefined };
+    const { pool, created } = makePool(login);
+    pool.getOrCreate(makeParams("A"));
+    login.now = "uuid-second";
+    pool.getOrCreate(makeParams("A"));
+    expect(created).toHaveLength(1);
+    login.now = undefined;
+    pool.getOrCreate(makeParams("A"));
+    expect(created).toHaveLength(1);
   });
 });
