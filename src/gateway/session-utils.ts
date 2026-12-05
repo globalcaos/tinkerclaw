@@ -81,7 +81,7 @@ import {
   isWorkspaceRelativeAvatarPath,
   resolveAvatarMime,
 } from "../shared/avatar-policy.js";
-import { fortuneForKey } from "../shared/fortune-cookies.js";
+import { provisionalChatName } from "../shared/fortune-cookies.js";
 import { sessionVisibleToOperator } from "../shared/hivemind-seats.ts";
 import {
   normalizeLowercaseStringOrEmpty,
@@ -2040,7 +2040,7 @@ export function listSessionsFromStore(params: {
       // cookiePhraseUserSet=true; the lazy-mint must leave it untouched so the
       // name is durable server-side (survives any restart/browser/device).
       if (entry.cookiePhraseUserSet) continue;
-      const canonicalPhrase = fortuneForKey(key);
+      const canonicalPhrase = provisionalChatName(key, cfg.ui?.newChatName);
       if (entry.cookiePhrase === canonicalPhrase) continue;
       entry.cookiePhrase = canonicalPhrase;
       taken.add(canonicalPhrase);

@@ -17,6 +17,16 @@ describe("runtime postbuild static assets", () => {
     );
   });
 
+  it("ships every file of the browser relay's Chrome extension", async () => {
+    const dir = "extensions/tinkerclaw-browser-relay/chrome-extension";
+    const entries = await fs.readdir(dir, { recursive: true, withFileTypes: true });
+    const files = entries
+      .filter((entry) => entry.isFile())
+      .map((entry) => `dist/${path.join(entry.parentPath, entry.name).split(path.sep).join("/")}`);
+    expect(files).toContain(`dist/${dir}/manifest.json`);
+    expect(listStaticExtensionAssetOutputs()).toEqual(expect.arrayContaining(files));
+  });
+
   it("copies declared static assets into dist", async () => {
     const rootDir = createTempDir("openclaw-runtime-postbuild-");
     const src = "extensions/acpx/src/runtime-internals/mcp-proxy.mjs";

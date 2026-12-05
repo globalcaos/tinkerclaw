@@ -338,6 +338,13 @@ export function isGoogleGemini3FlashModel(modelId: string): boolean {
   return /(?:^|\/)gemini-(?:3(?:\.\d+)?-flash|flash(?:-lite)?-latest)(?:-|$)/.test(normalized);
 }
 
+// FORK 2026-12-03: Gemini 3.7 and 3.8 Flash refuse MINIMAL with a 400 ("Thinking level MINIMAL is not
+// supported for this model"); LOW is the lowest level they take. 3.5, 3.6 and 3-preview accept MINIMAL.
+function resolveGoogleGemini3FlashLowestLevel(modelId: string): GoogleThinkingLevel {
+  const normalized = normalizeLowercaseStringOrEmpty(modelId);
+  return /(?:^|\/)gemini-3\.[78]-flash(?:-|$)/.test(normalized) ? "LOW" : "MINIMAL";
+}
+
 export function isGoogleGemini3ThinkingLevelModel(modelId: string): boolean {
   return isGoogleGemini3ProModel(modelId) || isGoogleGemini3FlashModel(modelId);
 }
@@ -380,7 +387,7 @@ export function resolveGoogleGemini3ThinkingLevel(params: {
   switch (params.thinkingLevel) {
     case "off":
     case "minimal":
-      return "MINIMAL";
+      return resolveGoogleGemini3FlashLowestLevel(params.modelId);
     case "low":
       return "LOW";
     case "medium":
@@ -401,7 +408,7 @@ export function resolveGoogleGemini3ThinkingLevel(params: {
     return undefined;
   }
   if (params.thinkingBudget <= 0) {
-    return "MINIMAL";
+    return resolveGoogleGemini3FlashLowestLevel(params.modelId);
   }
   if (params.thinkingBudget <= 2048) {
     return "LOW";

@@ -44,6 +44,7 @@ import {
   PREPARING_PARTICIPANT_ID,
   registerRestartDrainParticipant,
 } from "../../infra/restart-drain.js";
+import { dispatchWhenSideRunGranted } from "../../infra/side-run-governor.js";
 import { logLargePayload } from "../../logging/diagnostic-payload.js";
 import {
   appendLocalMediaParentRoots,
@@ -3795,7 +3796,12 @@ export const chatHandlers: GatewayRequestHandlers = {
       // narrowing it. Undefined means nothing was reported: the prompt started its own run, or the
       // report arrived after the final was built, and the UI keeps today's behaviour either way.
       let promptDisposition: PromptDisposition | undefined;
-      void dispatchInboundMessage({
+      // FORK 2026-11-29: a side run's prompt (the page's Fractal turn) waits for the side-run governor's slot.
+      const dispatchPrompt: typeof dispatchInboundMessage = (opts) =>
+        dispatchWhenSideRunGranted(clientRunId, activeRunAbort.controller.signal, () =>
+          dispatchInboundMessage(opts),
+        );
+      void dispatchPrompt({
         ctx,
         cfg,
         dispatcher,

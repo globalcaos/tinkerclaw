@@ -7,6 +7,7 @@ import {
   LIMIT_RESUME_BOOT_SETTLE_MS,
   LIMIT_RESUME_DELAY_MS,
   LIMIT_RESUME_MESSAGE,
+  loadGatewayCall,
   promptAfter,
   promptedSinceOnDisk,
   planLimitResume,
@@ -15,6 +16,10 @@ import {
   rerouteMessage,
   rearmLimitResumes,
   scheduleLimitResume,
+  SEAT_REROUTE_MESSAGE,
+  SEAT_SWITCH_CHECK_MS,
+  SEAT_SWITCH_MESSAGE,
+  SEAT_SWITCH_TRIES,
   setLimitResumeDeps,
 } from "./limit-resume.js";
 
@@ -390,4 +395,185 @@ describe("a limit on one model reroutes the chat at once", () => {
     expect(plan?.reroute).toBeUndefined();
     expect(plan?.fireAt).toBe(at("2026-10-09T18:32:00Z"));
   });
+});
+
+// FORK 2026-12-04 — a 5-hour cap on one account (18:48, "resets 8:50pm") left every chat waiting while another
+// account had room. Now the keeper is asked at once and the chat wakes as soon as the login has moved.
+describe("a seat-wide limit asks the seat keeper and wakes the chat on the new account", () => {
+  const FIVE_HOUR = "You've hit your 5-hour limit · resets 8:50pm (Europe/Madrid)";
+  const ERROR_AT = at("2026-12-04T17:48:42Z");
+  let dir: string;
+  let sent: Array<{ sessionKey: string; message: string; idempotencyKey: string }>;
+  let prompted: boolean;
+  let login: string | undefined;
+  let keeper: boolean;
+  let asked: number;
+  let claudeOpen: boolean;
+  let pinned: boolean;
+  const cooling = (): Record<string, { until: number; account?: string }> =>
+    fs.existsSync(path.join(dir, "cooling.json"))
+      ? JSON.parse(fs.readFileSync(path.join(dir, "cooling.json"), "utf8"))
+      : {};
+
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "seat-switch-"));
+    process.env.OPENCLAW_TINKER_BRIDGE_LIMIT_RESUME = path.join(dir, "limit-resume.json");
+    process.env.OPENCLAW_THALAMUS_COOLING_FILE = path.join(dir, "cooling.json");
+    claudeOpen = true;
+    pinned = true;
+    sent = [];
+    prompted = false;
+    login = "uuid-first";
+    keeper = true;
+    asked = 0;
+    setLimitResumeDeps({
+      send: async (req) => {
+        sent.push(req);
+      },
+      promptedSince: () => prompted,
+      liveLogin: () => login,
+      askKeeper: () => {
+        asked++;
+        return keeper;
+      },
+      claudeOpen: async () => claudeOpen,
+      pinned: async () => pinned,
+    });
+    vi.useFakeTimers({ now: ERROR_AT });
+  });
+
+  afterEach(() => {
+    __resetLimitResumeTimersForTest();
+    setLimitResumeDeps(null);
+    vi.useRealTimers();
+    delete process.env.OPENCLAW_TINKER_BRIDGE_LIMIT_RESUME;
+    delete process.env.OPENCLAW_THALAMUS_COOLING_FILE;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("asks the keeper and wakes the chat at the first check that finds another account", async () => {
+    const plan = scheduleLimitResume({ sessionKey: CHAT, raw: FIVE_HOUR });
+    expect(asked).toBe(1);
+    expect(plan).toMatchObject({
+      fireAt: ERROR_AT + SEAT_SWITCH_CHECK_MS,
+      resetAt: at("2026-12-04T19:50:00Z"),
+      seatSwitch: { from: "uuid-first", tries: 1 },
+    });
+    login = "uuid-second";
+    await vi.advanceTimersByTimeAsync(SEAT_SWITCH_CHECK_MS);
+    expect(sent).toHaveLength(1);
+    expect(sent[0].message).toBe(SEAT_SWITCH_MESSAGE);
+    expect(sent[0].message.startsWith("⟦AGENT:🔀 Account switched⟧")).toBe(true);
+    expect(readLimitResumes()).toEqual([]);
+  });
+
+  it("checks again while the login stays, and wakes on the check that sees the move", async () => {
+    scheduleLimitResume({ sessionKey: CHAT, raw: FIVE_HOUR });
+    await vi.advanceTimersByTimeAsync(2 * SEAT_SWITCH_CHECK_MS);
+    expect(sent).toEqual([]);
+    expect(readLimitResumes()[0].seatSwitch?.tries).toBe(3);
+    login = "uuid-second";
+    await vi.advanceTimersByTimeAsync(SEAT_SWITCH_CHECK_MS);
+    expect(sent.map((s) => s.message)).toEqual([SEAT_SWITCH_MESSAGE]);
+  });
+
+  it("no account with room, a chat pinned by hand: the plain wake waits for the reset", async () => {
+    scheduleLimitResume({ sessionKey: CHAT, raw: FIVE_HOUR });
+    await vi.advanceTimersByTimeAsync(SEAT_SWITCH_TRIES * SEAT_SWITCH_CHECK_MS);
+    expect(sent).toEqual([]);
+    const [record] = readLimitResumes();
+    expect(record.seatSwitch).toBeUndefined();
+    expect(record.fireAt).toBe(at("2026-12-04T19:52:00Z"));
+    await vi.advanceTimersByTimeAsync(at("2026-12-04T19:52:00Z") - Date.now());
+    expect(sent.map((s) => s.message)).toEqual([LIMIT_RESUME_MESSAGE]);
+  });
+
+  it("files the limit with the account that hit it and the reset it states", () => {
+    scheduleLimitResume({ sessionKey: CHAT, raw: FIVE_HOUR });
+    expect(cooling().anthropic).toMatchObject({
+      until: at("2026-12-04T19:50:00Z"),
+      account: "uuid-first",
+    });
+  });
+
+  it("a turn that outlived the switch wakes in seconds, and its limit is filed on the old account", async () => {
+    login = "uuid-second";
+    const plan = scheduleLimitResume({
+      sessionKey: CHAT,
+      raw: FIVE_HOUR,
+      login: "uuid-first",
+    });
+    expect(asked).toBe(0);
+    expect(cooling().anthropic.account).toBe("uuid-first");
+    expect(plan?.fireAt).toBe(ERROR_AT + REROUTE_DELAY_MS);
+    await vi.advanceTimersByTimeAsync(REROUTE_DELAY_MS);
+    expect(sent.map((s) => s.message)).toEqual([SEAT_SWITCH_MESSAGE]);
+  });
+
+  it("after the move it waits for a usage reading of the new account, then wakes once", async () => {
+    claudeOpen = false;
+    scheduleLimitResume({ sessionKey: CHAT, raw: FIVE_HOUR });
+    login = "uuid-second";
+    await vi.advanceTimersByTimeAsync(SEAT_SWITCH_CHECK_MS);
+    expect(sent).toEqual([]);
+    expect(readLimitResumes()[0].seatSwitch?.movedAt).toBe(ERROR_AT + SEAT_SWITCH_CHECK_MS);
+    claudeOpen = true;
+    await vi.advanceTimersByTimeAsync(REROUTE_DELAY_MS);
+    expect(sent.map((s) => s.message)).toEqual([SEAT_SWITCH_MESSAGE]);
+  });
+
+  it("no account with room, a chat on Auto: on to another supply once, then it waits for the reset", async () => {
+    pinned = false;
+    scheduleLimitResume({ sessionKey: CHAT, raw: FIVE_HOUR });
+    await vi.advanceTimersByTimeAsync(SEAT_SWITCH_TRIES * SEAT_SWITCH_CHECK_MS);
+    expect(sent.map((s) => s.message)).toEqual([SEAT_REROUTE_MESSAGE]);
+    expect(cooling().anthropic.until).toBe(at("2026-12-04T19:50:00Z"));
+    scheduleLimitResume({ sessionKey: CHAT, raw: FIVE_HOUR });
+    await vi.advanceTimersByTimeAsync(SEAT_SWITCH_TRIES * SEAT_SWITCH_CHECK_MS);
+    expect(sent).toHaveLength(1);
+    expect(readLimitResumes()[0].fireAt).toBe(at("2026-12-04T19:52:00Z"));
+  });
+
+  it("an install with no keeper waits for the reset exactly as before", () => {
+    keeper = false;
+    const plan = scheduleLimitResume({ sessionKey: CHAT, raw: FIVE_HOUR });
+    expect(asked).toBe(1);
+    expect(plan?.seatSwitch).toBeUndefined();
+    expect(plan?.fireAt).toBe(at("2026-12-04T19:52:00Z"));
+  });
+
+  it("a worker lane asks the keeper too, but no wake is armed for it", () => {
+    expect(
+      scheduleLimitResume({ sessionKey: "agent:main:subagent:abc", raw: FIVE_HOUR }),
+    ).toBeNull();
+    expect(asked).toBe(1);
+    expect(readLimitResumes()).toEqual([]);
+  });
+
+  it("a prompt after the error ends it: no wake and no further check", async () => {
+    scheduleLimitResume({ sessionKey: CHAT, raw: FIVE_HOUR });
+    prompted = true;
+    await vi.advanceTimersByTimeAsync(SEAT_SWITCH_CHECK_MS);
+    expect(sent).toEqual([]);
+    expect(readLimitResumes()).toEqual([]);
+  });
+
+  it("a model's own cap (Fable) is a reroute, not an account switch", () => {
+    process.env.OPENCLAW_THALAMUS_COOLING_FILE = path.join(dir, "cooling.json");
+    try {
+      const plan = scheduleLimitResume({
+        sessionKey: CHAT,
+        raw: "You've hit your Fable limit · resets Dec 10, 5pm (Europe/Madrid)",
+      });
+      expect(plan?.reroute).toBe("fable");
+      expect(asked).toBe(0);
+    } finally {
+      delete process.env.OPENCLAW_THALAMUS_COOLING_FILE;
+    }
+  });
+});
+
+// Every test above sends through its own function, so a client that did not exist passed them all for weeks.
+it("the gateway client the wake is sent through is really there", async () => {
+  expect(typeof (await loadGatewayCall())).toBe("function");
 });

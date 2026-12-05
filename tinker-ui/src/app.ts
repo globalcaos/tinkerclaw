@@ -103,6 +103,15 @@ import {
   recordClientRow,
   updateClientRow,
 } from "./client-rows.js";
+import {
+  COMPOSER_FILE_MAX_BYTES,
+  attachmentForSend,
+  composerFilePromptText,
+  composerFileTooBig,
+  composerFilesWouldExceed,
+  formatComposerFileSize,
+  type ComposerFile,
+} from "./composer-files.js";
 import { cardCarryLength } from "./cut-card.js";
 // FORK 2026-08-24: the single predicate that decides whether an assistant bubble is an
 // error report and whether that error is one the system can ride out. Both render paths and
@@ -133,6 +142,7 @@ import {
   planFinalWrite,
   runTextBubbles,
 } from "./final-supersede.js";
+import { mountFortuneButton } from "./fortune-button.js";
 import {
   fractalCardHtml,
   fractalCheckFromRow,
@@ -274,11 +284,18 @@ import {
   type SegmentCursor,
 } from "./live-continuation.js";
 import {
+  browserSpeechRecognition,
+  prepareComposerDictation,
+  startLocalDictation,
+} from "./local-dictation.js";
+import {
   localHelperAvailable,
   openWithLocalApp,
   playWithLocalHelper,
   prefetchWav,
 } from "./local-helper.js";
+import { closingAnswer, readLookSetting } from "./look-settings.js";
+import { startLook } from "./look.js";
 import { FS_PATH_CODE_RE, openExternalLinksInNewTab } from "./md-links.js";
 import { drawSecretHandlesAsChips } from "./md-secret-chip.js";
 // FORK 2026-10-02: models seen live in the last 30 min stay pinned in the collapsed SMART
@@ -471,6 +488,13 @@ import { fetchHiveMe, initHiveUsersPanel, renderHiveUsersTab } from "./panels/hi
 import { groupByOwner, type HiveMe } from "./panels/hive-owner-groups.ts";
 import { fetchTokenReport, tokenUsageGroup } from "./panels/token-users.ts";
 import { syncPinDock, wirePinDock } from "./pin-dock.js";
+import {
+  markProjectTab,
+  type Project,
+  type ProjectMark,
+  readProjectsSetting,
+} from "./projects-settings.js";
+import { startProjects } from "./projects.js";
 import { providerSafeguardOutcome, renderProviderSafeguard } from "./provider-safeguard.js";
 import { applyRedactedRows, makeRedactionGate } from "./redaction-refresh.js";
 import {
@@ -485,6 +509,8 @@ import {
   rowTimeMs,
   type ExchangeDeps,
 } from "./rewound-exchanges.js";
+import { mountSettingsButton } from "./settings-button.js";
+import { createAnswerLines } from "./voice-answers.js";
 import {
   nudgeVoice,
   playAudioToEnd,
@@ -492,23 +518,19 @@ import {
   prepareOnPhone,
   speakInBrowser,
   speakOnPhone,
+  speakWithBrowserVoice,
   holdVoiceQueue,
   startVoicePolling,
   stopVoiceQueue,
+  useBrowserVoice,
   voiceEpoch,
   type VoiceLine,
 } from "./voice-in-browser.js";
+import { readBrowserVoiceSetting } from "./voice-pick.js";
+import { mountVoicePicker } from "./voice-picker.js";
 import { initVoiceReader } from "./voice-reader.js";
-import {
-  RECORDER_BITS_PER_SECOND,
-  RECORDING_MAX_BYTES,
-  baseAudioMime,
-  formatRecordingDuration,
-  formatRecordingSize,
-  pickRecorderMime,
-  recordingFileName,
-  recordingPromptText,
-} from "./voice-recorder.js";
+import { formatRecordingDuration } from "./voice-recorder.js";
+import { onFirstGesture, speechAllowed } from "./voice-speech.js";
 import { getVoiceVolumePercent, setVoiceVolumePercent } from "./voice-volume.js";
 // FORK 2026-10-06 — multi-user mode (hive door): who this page belongs to, null in single-user mode.
 let hiveMe: HiveMe | null = null;
@@ -1130,6 +1152,30 @@ function readStoredGatewayToken(): string {
   }
 }
 const TOKEN = readStoredGatewayToken() || (typeof __cfg.token === "string" ? __cfg.token : "");
+// FORK 2026-12-03: the install's voice (plugin config `voice`, voice-pick.ts). Null = the gateway's voice, as before.
+const browserVoiceSetting = readBrowserVoiceSetting(__cfg.voice, navigator.language);
+// FORK 2026-12-03: the plain name this install gives new chats (config `ui.newChatName`). Empty = a fortune each.
+const newChatName =
+  typeof __cfg.newChatName === "string" ? __cfg.newChatName.trim() : DEFAULT_NEW_CHAT_NAME;
+// FORK 2026-12-03: the install's look (plugin config `look`, look.ts). Null = switched off: the ⚙ has no look to offer.
+const lookSetting = readLookSetting(__cfg.look);
+const look = lookSetting && startLook(lookSetting, (text) => void sendFromComposer(text));
+/** The page's own words, in the look's language when there is one. */
+const uiText = (english: string): string => look?.text(english) ?? english;
+/** A label escaped for HTML, with the drawing of the install's emblem in place of its emoji. */
+const uiLabel = (html: string): string => look?.label(html) ?? html;
+/** Tells the look what the chat on screen is doing. */
+function refreshLook(): void {
+  look?.refresh({
+    chat: chatTail(sessionKey),
+    busy: viewedTurnInFlight(),
+    answer: () => closingAnswer(pageView(), extractUserText),
+  });
+  projects?.refresh(
+    tabs.find((t) => t.id === activeTabId),
+    chatMessageCount,
+  );
+}
 if (!TOKEN && !window.location.pathname.includes("/login")) {
   allowLeave(); // a planned leave: the leave guard does not ask
   window.location.replace(`${(import.meta.env.BASE_URL ?? "/tinker/").replace(/\/?$/, "/")}login`);
@@ -1137,6 +1183,17 @@ if (!TOKEN && !window.location.pathname.includes("/login")) {
 /** Every /tinker/api/* address asks for the token or the login cookie (extensions/tinkerclaw-tinker/index.ts). */
 const houseHeaders = (): Record<string, string> =>
   TOKEN ? { Authorization: `Bearer ${TOKEN}` } : {};
+// FORK 2026-12-04: the install's projects (plugin config `projects`, projects.ts). Null = none: the page is as it was.
+const projectsSetting = readProjectsSetting(__cfg.projects);
+const projects =
+  projectsSetting &&
+  startProjects(projectsSetting, {
+    text: uiText,
+    headers: houseHeaders,
+    openChat: (project, draft) => openNewTab({ project, draft }),
+    saveTabs,
+    renderTabs,
+  });
 // In dev mode (vite), connect WS directly to the gateway; in prod the plugin serves from the gateway itself
 const GW_WS = import.meta.env.DEV
   ? `ws://localhost:18789`
@@ -1224,8 +1281,10 @@ const OWN_BUNDLE: string | null =
     ?.match(/assets\/index-[A-Za-z0-9_-]+\.js/)?.[0] ?? null;
 function composerInUse(): boolean {
   return (
-    document.activeElement?.id === "chat-textarea" &&
-    Date.now() - lastComposerInputAt < COMPOSER_QUIET_MS
+    // FORK 2026-12-04: the window with a project's instructions holds text that is nowhere else yet.
+    document.getElementById("project-window") !== null ||
+    (document.activeElement?.id === "chat-textarea" &&
+      Date.now() - lastComposerInputAt < COMPOSER_QUIET_MS)
   );
 }
 /**
@@ -4464,6 +4523,8 @@ interface Tab {
   // from before it (history-paging.ts archiveRowsAfterClear). Persisted with the tab: Main keeps
   // its key across /clear, so after a reload its archives would otherwise page back in again.
   cleared?: { key: string; at: number };
+  // FORK 2026-12-04: the project this chat was opened from (projects.ts). Persisted with the tab.
+  project?: ProjectMark;
 }
 
 // FORK 2026-05-24 (fourth pass) — bug task-mpjhzu3j-ma9ts:
@@ -4473,7 +4534,11 @@ interface Tab {
 // were extracted on 2026-05-24. Both client (this file, addTab + /clear)
 // and server (src/gateway/session-cookie-phrase.ts) import from the
 // same JSON now. See bible session-naming.md.
-import { FORTUNE_COOKIES, fortuneForKey, randomFortune } from "../../src/shared/fortune-cookies.js";
+import {
+  DEFAULT_NEW_CHAT_NAME,
+  FORTUNE_COOKIES,
+  provisionalChatName,
+} from "../../src/shared/fortune-cookies.js";
 // FORK 2026-09-02 (the architect): one rule, read by the selector AND the panel, so they
 // cannot drift. See src/shared/reseller-route-policy.ts for why it is a vendor-namespace
 // predicate rather than a list of banned model names.
@@ -4523,6 +4588,7 @@ import {
 } from "./panels/unroutable-models.js";
 import { afterForeground, pageReadJoin, reconnectSpreadMs } from "./reconnect-pacing.js";
 import { pastedSecretRule, scrubDraftHistory, secretPasteWarning } from "./secret-paste.js";
+import { SECRETS_BUTTON_HTML, applySecretsButton, secretsButtonState } from "./secrets-button.js";
 import { type ChainOverlay, createChainOverlay, type TabAnchor } from "./tab-chains-overlay.js";
 // FORK 2026-09-23 — master/slave tab chains for the
 // conversation-loop skill; pure list + rope physics in tab-chains.ts, canvas in the overlay.
@@ -4551,6 +4617,7 @@ import {
 import {
   titleSourceTexts,
   refreshAnchorInstruction,
+  titleLanguageInstruction,
   resolveTitleKind,
   sameSubject,
   sendTitleAction,
@@ -5374,6 +5441,11 @@ function setTabWindow(st: TabState, key: string, w: HistoryWindow): void {
 function viewedUserRowOffset(): number {
   const st = activeTabId ? tabStates.get(activeTabId) : undefined;
   return sessionKey ? userRowOffset(messages, tabWindowOf(st, sessionKey)) : 0;
+}
+/** FORK 2026-12-04: the messages of the whole viewed chat, the user's and the agent's: a prompt and its answer are two. */
+function chatMessageCount(): number {
+  const prompts = viewedUserRowOffset() + messages.filter(isPromptRow).length;
+  return prompts * 2 - (viewedTurnInFlight() ? 1 : 0);
 }
 
 /** Save current globals into the active tab's TabState. */
@@ -11088,14 +11160,21 @@ function reloadAfterRedaction(sk: string): void {
   void loadChat({ force: true });
 }
 
+// FORK 2026-12-03: the same call asks `door: true`, which paints the Secrets button (secrets-button.ts); with no open
+// session it asks for the door alone.
 async function pollKeeperStatus(): Promise<void> {
   const sk = sessionKey;
-  if (!sk || isUnusedNewTab(sk)) return;
+  const withSession = !!sk && !isUnusedNewTab(sk);
   try {
-    const r = await req<{ ingest: boolean; cursor: number; redacted: number }>("keeper.status", {
-      sessionKey: sk,
-      cursor: keeperCursors.get(sk),
-    });
+    const r = await req<{ ingest: boolean; cursor: number; redacted: number }>(
+      "keeper.status",
+      withSession ? { sessionKey: sk, cursor: keeperCursors.get(sk), door: true } : { door: true },
+    );
+    applySecretsButton(
+      document.querySelector<HTMLAnchorElement>("#nav-secrets"),
+      secretsButtonState(r),
+    );
+    if (!withSession) return;
     keeperIngest = r.ingest === true;
     keeperCursors.set(sk, r.cursor);
     if (r.redacted > 0) {
@@ -11106,6 +11185,10 @@ async function pollKeeperStatus(): Promise<void> {
     }
   } catch {
     /* an older gateway without keeper.status: no warning state, no reload */
+    applySecretsButton(
+      document.querySelector<HTMLAnchorElement>("#nav-secrets"),
+      secretsButtonState(null),
+    );
   }
 }
 setInterval(() => void pollKeeperStatus(), 60_000);
@@ -11747,6 +11830,7 @@ function onFrame(f: unknown) {
               void amyUi.onConnected().then(() => renderAmygdalaPanel());
             }
             void jevChip.onConnected();
+            void pollKeeperStatus(); // FORK 2026-12-03: the Secrets button learns the keeper's page on connect
           });
           // FORK 2026-08-16 — the gateway is back, so replay anything it never provably received.
           // This is the exact moment the reported bug used to bite: a restart drops the socket,
@@ -11930,6 +12014,8 @@ function onFrame(f: unknown) {
             void paced.then(() => {
               if (!budgetPanelLoaded()) {
                 loadBudget();
+              } else {
+                void refreshModelCatalog();
               }
               if (!treemapLoaded()) {
                 refreshTreemap();
@@ -12808,8 +12894,10 @@ function onEvent(evt: unknown) {
     if (terminalScope) {
       endPromptsKeyedToRun(p, terminalScope);
     }
+    if (terminalScope) look?.turnEnded(chatTail(p.sessionKey), p.state === "final");
     if (terminalScope && p.state === "final") {
       buzzIfPhonePrompted(p.sessionKey);
+      if (answerLines?.note(p)) nudgeVoice(); // 2026-12-03: this browser speaks the answer's purple line
       // 2026-12-01: the Pi used up the watched chat's marker on this answer; arm it for the next one.
       if (phoneWatched && chatTail(p.sessionKey) === phoneWatched) notePhoneAwayTab(true);
     }
@@ -15472,7 +15560,7 @@ function onEvent(evt: unknown) {
             const wearsDefaultName =
               !targetTab.titleLocked &&
               !!targetTab.sessionKey &&
-              targetTab.title === fortuneForKey(targetTab.sessionKey);
+              targetTab.title === provisionalChatName(targetTab.sessionKey, newChatName);
             // FORK 2026-09-15 — u7-tab-naming: the ORIGIN of the current name decides. A manual
             // name is never touched here; an auto name is only re-asked on the interval (and
             // generateTabTitle keeps it unless the subject shifted); a fortune is named ASAP.
@@ -15860,6 +15948,7 @@ async function loadSessions(opts?: { loadChat?: boolean; forceChat?: boolean }) 
   // user/Gemini-set titles like "🔧 Fix auth bug" that happen to
   // not equal what fortuneForKey(key) currently expects.
   const fortuneSet = new Set(FORTUNE_COOKIES);
+  if (newChatName) fortuneSet.add(newChatName);
   for (const s of sessions) {
     if (!s || typeof (s as { key?: unknown }).key !== "string") continue;
     const sess = s as { key: string; cookiePhrase?: string; cookiePhraseUserSet?: boolean };
@@ -18264,6 +18353,7 @@ async function generateTabTitle(tab: Tab, opts: { reason?: TitleReason } = {}) {
       // FORK 2026-09-15 — u7-tab-naming: an auto refresh is anchored on the current name.
       isRefresh ? refreshAnchorInstruction(tab.title) : "",
       `Reply with ONLY the tab title text (max 48 chars, no quotes, no preamble, no explanation): one emoji relevant to the topic, then a space, then 2-4 words. No trailing punctuation. Examples: 🔧 Auth token refresh — 📊 Q3 revenue model — 🐛 Flaky CI retries.`,
+      titleLanguageInstruction(__cfg.titleLanguage),
       ``,
       `My recent messages (oldest to newest):`,
       bulletLines,
@@ -19730,39 +19820,30 @@ function notePromptTerminal(p: unknown): void {
 // any other caller: nothing can run between the raise here and the consume there.
 let composerSendArmed = false;
 
-// FORK 2026-11-03 — the RECORD button beside Send (rules in voice-recorder.ts). Press it, speak,
-// press it again (or press Send straight away): the recording waits in #rec-chip above the composer
-// and rides the next composer send as a chat.send attachment. The gateway transcribes it and gives
-// the agent the transcript plus the file path. The base64 is made when the recording stops, so
-// send() attaches it synchronously: send() must reach chat.send without an await in between.
-type PendingRecording = {
-  id: number;
-  url: string;
-  mime: string;
-  fileName: string;
-  durationMs: number;
-  bytes: number;
-  base64: string;
-};
+// FORK 2026-11-03 — the RECORD button beside Send. Press it, speak, press it again: the words go
+// into the box. Press it again to add another take, then Send once. Audio is not attached; drag and
+// drop a file if you want the sound itself. On the phone the app turns speech into text.
 let recorder: MediaRecorder | null = null;
-let recorderStream: MediaStream | null = null;
-let recorderChunks: Blob[] = [];
-let recorderBytes = 0;
 let recorderStartedAt = 0;
-let recorderStartDate = new Date();
 let recorderTick: ReturnType<typeof setInterval> | null = null;
 let recorderDone: Promise<void> | null = null;
-let recordingSeq = 0;
-let pendingRecording: PendingRecording | null = null;
-// One-shot, like composerSendArmed: set by the composer right before sendFromComposer, consumed as
-// send()'s first statement, so no other caller can pick it up.
-let recordingForNextSend: PendingRecording | null = null;
-// The recording a send is carrying right now, so a second press cannot send it twice.
-let recordingInFlightId = 0;
+let dictationSession: { started: boolean; stop(): Promise<string> } | null = null;
+let dictationLiveText = "";
+let dictationSnapshot = "";
+let dictationLang = "en-US";
 let recordingNotice = "";
-// FORK 2026-11-04 — inside the Jarvis phone app the APP records (JarvisRecorder.kt): the door is
-// plain http, where a WebView has no getUserMedia. The file comes back as base64 pieces on
-// "jarvis-native" events and lands in the same chip as a browser recording.
+// FORK 2026-12-04 — files waiting after a drop or paste (rules in composer-files.ts). Same one-shot
+// as the recording: set by the composer right before sendFromComposer, consumed as send()'s first
+// statement. The gateway already accepts non-image chat.send attachments; this is the missing UI.
+// The paperclip button is gone: drag a file onto the box, or paste it.
+let pendingFiles: ComposerFile[] = [];
+let filesForNextSend: ComposerFile[] | null = null;
+let filesInFlight = false;
+let fileSeq = 0;
+let fileNotice = "";
+let fileNoticeTimer: ReturnType<typeof setTimeout> | null = null;
+// FORK 2026-11-04 — inside the Jarvis phone app the APP turns speech into text (JarvisRecorder.kt):
+// the door is plain http, so the page cannot use getUserMedia. Words come back on "jarvis-native".
 type NativeRecorderApi = { recStart: () => void; recStop: () => void };
 function nativeRecorder(): NativeRecorderApi | null {
   const n = (window as Window & { JarvisNative?: Partial<NativeRecorderApi> }).JarvisNative;
@@ -19771,12 +19852,10 @@ function nativeRecorder(): NativeRecorderApi | null {
     : null;
 }
 let nativeRecording = false;
-let nativeChunks: string[] = [];
 let nativeDone: (() => void) | null = null;
 
 function finishNativeRecording() {
   nativeRecording = false;
-  nativeChunks = [];
   if (recorderTick) {
     clearInterval(recorderTick);
     recorderTick = null;
@@ -19789,59 +19868,53 @@ function finishNativeRecording() {
 
 window.addEventListener("jarvis-native", (ev) => {
   const d = (ev as CustomEvent).detail as Record<string, unknown> | null;
-  if (!d || (d.ev !== "rec" && d.ev !== "rec-chunk")) {
+  if (!d || d.ev !== "rec") {
     return;
   }
-  if (d.ev === "rec") {
-    if (d.state === "tick") {
-      recorderBytes = Number(d.bytes) || recorderBytes;
-    } else if (d.state === "error") {
-      console.error("[recorder] app recorder", d.message);
-      showRecordingNotice(String(d.message || "The app could not record."));
-      finishNativeRecording();
+  const state = String(d.state || "");
+  const spoken = String(d.text || "").trim();
+  if (state === "started") {
+    dictationSnapshot = ($("chat-textarea") as HTMLTextAreaElement | null)?.value ?? "";
+    dictationLiveText = "";
+    nativeRecording = true;
+    recorderStartedAt = Date.now();
+    recorderTick = setInterval(renderRecorder, 500);
+    renderRecorder();
+    return;
+  }
+  if (state === "partial" || state === "final") {
+    dictationLiveText = spoken;
+    applyDictationToComposer(spoken);
+    return;
+  }
+  if (state === "ended") {
+    if (spoken) {
+      commitDictationToComposer(spoken);
+    } else if (!dictationLiveText) {
+      showRecordingNotice("No words were recognised. Try again.");
     }
+    finishNativeRecording();
     return;
   }
-  const total = Number(d.total) || 0;
-  nativeChunks[Number(d.seq) || 0] = String(d.b64 || "");
-  if (total <= 0 || nativeChunks.filter((c) => c !== undefined).length < total) {
-    return;
+  if (state === "error") {
+    console.error("[recorder] app recorder", d.message);
+    showRecordingNotice(String(d.message || "The app could not record."));
+    finishNativeRecording();
   }
-  // Each piece is a multiple of 3 bytes (JarvisRecorder CHUNK_BYTES), so the base64 joins cleanly.
-  const base64 = nativeChunks.join("");
-  const mime = String(d.mime || "audio/ogg");
-  if (d.capped) {
-    showRecordingNotice("Recording stopped at the size limit (about 90 minutes).");
-  }
-  void fetch(`data:${mime};base64,${base64}`)
-    .then((r) => r.blob())
-    .then((blob) => {
-      pendingRecording = {
-        id: ++recordingSeq,
-        url: URL.createObjectURL(blob),
-        mime: baseAudioMime(mime),
-        fileName: recordingFileName(mime, recorderStartDate),
-        durationMs: Number(d.durationMs) || Date.now() - recorderStartedAt,
-        bytes: Number(d.bytes) || blob.size,
-        base64,
-      };
-    })
-    .catch((err) => {
-      console.error("[recorder] could not read the app recording", err);
-      showRecordingNotice("The recording could not be read.");
-    })
-    .finally(finishNativeRecording);
 });
 let recordingNoticeTimer: ReturnType<typeof setTimeout> | null = null;
 
 function recordingUnavailableReason(): string | null {
+  if (nativeRecorder()) {
+    return null;
+  }
   if (!window.isSecureContext) {
     return "The microphone only works on an https page or on localhost, and this page is plain http.";
   }
-  if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
-    return "This browser cannot record audio.";
+  if (browserSpeechRecognition()) {
+    return null;
   }
-  return null;
+  return "This browser cannot turn speech into text.";
 }
 
 function showRecordingNotice(text: string) {
@@ -19856,16 +19929,42 @@ function showRecordingNotice(text: string) {
   renderRecorder();
 }
 
+function composerDictationLang(): string {
+  const raw = (navigator.language || "en-US").trim();
+  return raw || "en-US";
+}
+
+function applyDictationToComposer(finals: string, interim = "") {
+  const ta = $("chat-textarea") as HTMLTextAreaElement | null;
+  if (!ta) {
+    return;
+  }
+  const prefix = dictationSnapshot.replace(/\s*$/, "");
+  const spoken = [finals, interim].filter(Boolean).join(" ").trim();
+  const next = spoken ? (prefix ? `${prefix}\n${spoken}` : spoken) : prefix;
+  if (ta.value === next) {
+    return;
+  }
+  ta.value = next;
+  ta.dispatchEvent(new Event("input"));
+}
+
+function commitDictationToComposer(spoken: string) {
+  dictationLiveText = spoken.trim();
+  applyDictationToComposer(dictationLiveText);
+  dictationSnapshot =
+    ($("chat-textarea") as HTMLTextAreaElement | null)?.value ?? dictationSnapshot;
+  dictationLiveText = "";
+}
+
 function renderRecorder() {
   const btn = $("rec-btn") as HTMLButtonElement | null;
+  const live = recorder !== null || nativeRecording || dictationSession !== null;
   if (btn) {
-    const live = recorder !== null || nativeRecording;
     btn.classList.toggle("recording", live);
     btn.title = live
-      ? "Stop recording. Send also stops it and sends."
-      : pendingRecording
-        ? "Record again (replaces the recording that has not been sent)"
-        : "Record. Everything said until you stop goes with your next message.";
+      ? "Stop this take. The words stay in the box. Press the mic again to add another take, then Send."
+      : "Speak into the box. Stop, speak again, then Send once.";
     btn.setAttribute("aria-label", btn.title);
     btn.innerHTML = live
       ? '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="4" y="4" width="8" height="8" rx="1.5"/></svg>'
@@ -19875,18 +19974,10 @@ function renderRecorder() {
   if (!chip) {
     return;
   }
-  if (recorder || nativeRecording) {
-    const ms = Date.now() - recorderStartedAt;
-    chip.innerHTML = `<span class="rec-dot"></span><span class="rec-label">Recording ${formatRecordingDuration(ms)} · ${formatRecordingSize(recorderBytes)}</span>`;
-    chip.hidden = false;
-  } else if (pendingRecording) {
-    const r = pendingRecording;
-    chip.innerHTML = `<span class="rec-label">🎙️ ${formatRecordingDuration(r.durationMs)} · ${formatRecordingSize(r.bytes)} · goes with your next message</span><audio controls preload="metadata" src="${r.url}"></audio><button type="button" class="rec-discard" title="Discard this recording" aria-label="Discard this recording">✕</button>`;
-    chip.hidden = false;
-  } else {
-    chip.innerHTML = "";
-    chip.hidden = true;
-  }
+  chip.innerHTML = live
+    ? `<span class="rec-dot"></span><span class="rec-label">Listening ${formatRecordingDuration(Date.now() - recorderStartedAt)}</span>`
+    : "";
+  chip.hidden = !live && !recordingNotice;
   if (recordingNotice) {
     chip.insertAdjacentHTML(
       "beforeend",
@@ -19896,42 +19987,108 @@ function renderRecorder() {
   }
 }
 
-function discardRecording(id?: number) {
-  if (!pendingRecording || (id !== undefined && pendingRecording.id !== id)) {
-    return;
+function showFileNotice(text: string) {
+  fileNotice = text;
+  if (fileNoticeTimer) {
+    clearTimeout(fileNoticeTimer);
   }
-  URL.revokeObjectURL(pendingRecording.url);
-  pendingRecording = null;
-  renderRecorder();
+  fileNoticeTimer = setTimeout(() => {
+    fileNotice = "";
+    renderComposerFiles();
+  }, 8000);
+  renderComposerFiles();
 }
 
-function blobToBase64(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const s = String(reader.result ?? "");
-      resolve(s.slice(s.indexOf(",") + 1));
-    };
-    reader.onerror = () => reject(reader.error);
-    reader.readAsDataURL(blob);
+function pendingFilesBytes() {
+  return pendingFiles.reduce((n, f) => n + f.bytes, 0);
+}
+
+function renderComposerFiles() {
+  const chip = $("file-chip");
+  if (!chip) {
+    return;
+  }
+  const rows = pendingFiles
+    .map(
+      (f) =>
+        `<span class="file-chip-item"><span class="file-chip-name">${escapeHtml(f.name)}</span> <span class="file-chip-size">${formatComposerFileSize(f.bytes)}</span><button type="button" class="file-discard" data-file-id="${f.id}" title="Remove ${escapeHtml(f.name)}" aria-label="Remove ${escapeHtml(f.name)}">✕</button></span>`,
+    )
+    .join("");
+  chip.innerHTML = rows;
+  if (fileNotice) {
+    chip.insertAdjacentHTML(
+      "beforeend",
+      `<span class="rec-notice">${escapeHtml(fileNotice)}</span>`,
+    );
+  }
+  chip.hidden = pendingFiles.length === 0 && !fileNotice;
+}
+
+function discardComposerFile(id?: number) {
+  pendingFiles = id === undefined ? [] : pendingFiles.filter((f) => f.id !== id);
+  renderComposerFiles();
+}
+
+function addComposerFiles(list: File[]) {
+  if (list.length === 0) {
+    return;
+  }
+  const why = composerFilesWouldExceed({
+    currentCount: pendingFiles.length,
+    addCount: list.length,
+    currentBytes: pendingFilesBytes(),
+    addBytes: list.reduce((n, f) => n + f.size, 0),
+  });
+  if (why) {
+    showFileNotice(why);
+    return;
+  }
+  for (const file of list) {
+    if (composerFileTooBig(file.size)) {
+      showFileNotice(`${file.name} is over ${formatComposerFileSize(COMPOSER_FILE_MAX_BYTES)}.`);
+      return;
+    }
+  }
+  void Promise.all(
+    list.map(
+      (file) =>
+        new Promise<void>((resolve) => {
+          const reader = new FileReader();
+          reader.onload = () => {
+            const s = String(reader.result ?? "");
+            pendingFiles.push({
+              id: ++fileSeq,
+              name: file.name || "file",
+              mime: file.type || "",
+              bytes: file.size,
+              base64: s.slice(s.indexOf(",") + 1),
+            });
+            resolve();
+          };
+          reader.onerror = () => {
+            showFileNotice(`${file.name} could not be read.`);
+            resolve();
+          };
+          reader.readAsDataURL(file);
+        }),
+    ),
+  ).then(() => {
+    fileNotice = "";
+    renderComposerFiles();
   });
 }
 
 async function startRecording(): Promise<void> {
-  if (recorder || nativeRecording) {
+  if (recorder || nativeRecording || dictationSession) {
     return;
   }
+  dictationLang = composerDictationLang();
   const native = nativeRecorder();
   if (native) {
-    if (pendingRecording && !window.confirm("Replace the recording you have not sent yet?")) {
-      return;
-    }
-    discardRecording();
+    dictationSnapshot = ($("chat-textarea") as HTMLTextAreaElement | null)?.value ?? "";
+    dictationLiveText = "";
     nativeRecording = true;
-    nativeChunks = [];
-    recorderBytes = 0;
     recorderStartedAt = Date.now();
-    recorderStartDate = new Date();
     recorderDone = new Promise<void>((resolve) => {
       nativeDone = resolve;
     });
@@ -19945,92 +20102,29 @@ async function startRecording(): Promise<void> {
     showRecordingNotice(why);
     return;
   }
-  if (pendingRecording && !window.confirm("Replace the recording you have not sent yet?")) {
-    return;
-  }
-  let stream: MediaStream;
-  try {
-    stream = await navigator.mediaDevices.getUserMedia({
-      audio: { echoCancellation: true, noiseSuppression: true },
-    });
-  } catch (err) {
-    console.error("[recorder] getUserMedia failed", err);
-    showRecordingNotice(
-      `The microphone could not start: ${(err as Error)?.message || String(err)}`,
-    );
-    return;
-  }
-  const mime = pickRecorderMime((m) => MediaRecorder.isTypeSupported(m));
-  let rec: MediaRecorder;
-  try {
-    rec = new MediaRecorder(stream, {
-      ...(mime ? { mimeType: mime } : {}),
-      audioBitsPerSecond: RECORDER_BITS_PER_SECOND,
-    });
-  } catch (err) {
-    console.error("[recorder] MediaRecorder failed", err);
-    stream.getTracks().forEach((t) => t.stop());
-    showRecordingNotice(`This browser cannot record: ${(err as Error)?.message || String(err)}`);
-    return;
-  }
-  discardRecording();
-  recorder = rec;
-  recorderStream = stream;
-  recorderChunks = [];
-  recorderBytes = 0;
+  dictationSnapshot = ($("chat-textarea") as HTMLTextAreaElement | null)?.value ?? "";
+  dictationLiveText = "";
   recorderStartedAt = Date.now();
-  recorderStartDate = new Date();
-  let finish: () => void = () => {};
-  recorderDone = new Promise<void>((resolve) => {
-    finish = resolve;
-  });
-  rec.ondataavailable = (ev) => {
-    if (ev.data && ev.data.size > 0) {
-      recorderChunks.push(ev.data);
-      recorderBytes += ev.data.size;
-      if (recorderBytes >= RECORDING_MAX_BYTES && rec.state === "recording") {
-        showRecordingNotice("Recording stopped at the size limit (about 90 minutes).");
-        rec.stop();
-      }
-    }
-  };
-  rec.onstop = async () => {
-    const durationMs = Date.now() - recorderStartedAt;
-    const type = rec.mimeType || mime || "audio/webm";
-    const blob = new Blob(recorderChunks, { type });
-    recorderStream?.getTracks().forEach((t) => t.stop());
-    recorder = null;
-    recorderStream = null;
-    recorderChunks = [];
+  recorderTick = setInterval(renderRecorder, 500);
+  renderRecorder();
+  const speech = await prepareComposerDictation(browserSpeechRecognition(), dictationLang);
+  const session = speech
+    ? startLocalDictation(speech, undefined, (finals, interim) => {
+        dictationLiveText = finals;
+        applyDictationToComposer(finals, interim);
+      })
+    : null;
+  if (!session?.started) {
     if (recorderTick) {
       clearInterval(recorderTick);
       recorderTick = null;
     }
-    try {
-      if (blob.size > 0) {
-        pendingRecording = {
-          id: ++recordingSeq,
-          url: URL.createObjectURL(blob),
-          mime: baseAudioMime(type),
-          fileName: recordingFileName(type, recorderStartDate),
-          durationMs,
-          bytes: blob.size,
-          base64: await blobToBase64(blob),
-        };
-      }
-    } catch (err) {
-      console.error("[recorder] could not read the recording", err);
-      showRecordingNotice(
-        `The recording could not be read: ${(err as Error)?.message || String(err)}`,
-      );
-    }
+    showRecordingNotice("This browser cannot turn speech into text.");
     renderRecorder();
-    finish();
-  };
-  // A chunk every second keeps the size count live for the cap.
-  rec.start(1000);
-  recorderTick = setInterval(renderRecorder, 500);
-  renderRecorder();
+    return;
+  }
+  dictationSession = session;
+  recorder = { state: "recording" } as MediaRecorder;
 }
 
 /** Stops a live recording and waits until it is ready to send. */
@@ -20038,19 +20132,31 @@ async function stopRecording(): Promise<void> {
   const done = recorderDone;
   if (nativeRecording) {
     nativeRecorder()?.recStop();
-    // The app streams the file back; never let Send hang on an answer that does not come.
     const timedOut = await Promise.race([
       (done ?? Promise.resolve()).then(() => false),
-      new Promise<boolean>((resolve) => setTimeout(() => resolve(true), 60_000)),
+      new Promise<boolean>((resolve) => setTimeout(() => resolve(true), 8_000)),
     ]);
     if (timedOut) {
-      showRecordingNotice("The app did not hand the recording back.");
+      showRecordingNotice("The app did not hand the words back.");
       finishNativeRecording();
     }
     return;
   }
-  if (recorder && recorder.state !== "inactive") {
-    recorder.stop();
+  if (dictationSession) {
+    const spoken = await dictationSession.stop();
+    dictationSession = null;
+    recorder = null;
+    if (recorderTick) {
+      clearInterval(recorderTick);
+      recorderTick = null;
+    }
+    if (spoken.trim()) {
+      commitDictationToComposer(spoken);
+    } else {
+      showRecordingNotice("No words were recognised. Try again.");
+    }
+    renderRecorder();
+    return;
   }
   if (done) {
     await done;
@@ -20115,8 +20221,8 @@ async function send(text: string, reuseClientMsgId?: string, resendOf?: string, 
   const fromComposer = composerSendArmed;
   composerSendArmed = false;
   // FORK 2026-11-03 — the record button's one-shot, taken here with the composer flag.
-  const recording = fromComposer ? recordingForNextSend : null;
-  recordingForNextSend = null;
+  const files = fromComposer ? filesForNextSend : null;
+  filesForNextSend = null;
   if (!text.trim()) {
     return;
   }
@@ -20564,6 +20670,9 @@ async function send(text: string, reuseClientMsgId?: string, resendOf?: string, 
         if (action) {
           console.log("[tabs] triggering title generation on send", titleTab.id);
           void generateTabTitle(titleTab, { reason: action });
+        } else if (turns === 1 && titleTab.project) {
+          // Not when the chat was opened: that would leave an empty session in the list for each one not used.
+          persistTabNameToServer(titleTab);
         }
       }
     } catch (err) {
@@ -20715,27 +20824,17 @@ async function send(text: string, reuseClientMsgId?: string, resendOf?: string, 
     idempotencyKey: clientMsgId,
     ...(effortPin ? { thinking: effortPin } : {}),
     ...(modelPin ? { model: modelPin } : autoReset ? { model: "auto" } : {}),
-    ...(recording
-      ? {
-          attachments: [
-            {
-              type: "audio",
-              mimeType: recording.mime,
-              fileName: recording.fileName,
-              content: recording.base64,
-            },
-          ],
-        }
-      : {}),
+    ...(() => {
+      const attachments = [...(files ? files.map(attachmentForSend) : [])];
+      return attachments.length ? { attachments } : {};
+    })(),
   })
     .then((ack: unknown) => {
       sendOk = true;
-      // The gateway has the recording; the chip can go.
-      if (recording) {
-        if (recordingInFlightId === recording.id) {
-          recordingInFlightId = 0;
-        }
-        discardRecording(recording.id);
+      // The gateway has the files; the chip can go.
+      if (files) {
+        filesInFlight = false;
+        discardComposerFile();
       }
       // FORK 2026-08-24 — ACK IS NOT DURABILITY. This used to call `removeFromOutbox` here, on the
       // belief (stated in the old comment) that a resolved `chat.send` meant the gateway had
@@ -20822,10 +20921,10 @@ async function send(text: string, reuseClientMsgId?: string, resendOf?: string, 
     })
     .catch((e) => {
       console.error(e);
-      if (recording && recordingInFlightId === recording.id) {
-        recordingInFlightId = 0;
-        showRecordingNotice(
-          "The recording did not reach the gateway. It is kept: press Send to try again.",
+      if (files && filesInFlight) {
+        filesInFlight = false;
+        showFileNotice(
+          "The files did not reach the gateway. They are kept: press Send to try again.",
         );
       }
       // FORK 2026-08-16 — the send did NOT land (the commonest cause is exactly the reported one:
@@ -21074,6 +21173,23 @@ async function abort() {
 /** FORK 2026-10-06 — the budget panel has its numbers (a reconnect leaves them to the 300 s poll). */
 function budgetPanelLoaded(): boolean {
   return modelConfigData !== null && _budgetData !== null && budgetUsageData !== null;
+}
+
+/**
+ * 2026-12-02: the model list alone, for a reconnect over a page that already holds one. The phone app
+ * drops its socket off screen and always comes back through that path, so a model added meanwhile
+ * (Grok 4.6) stayed out of its picker until a turn ended or the 5-minute poll ran.
+ */
+async function refreshModelCatalog(): Promise<void> {
+  try {
+    const mc = await req("config.models", {});
+    if (!mc || JSON.stringify(mc) === JSON.stringify(modelConfigData)) return;
+    modelConfigData = mc;
+    writePanelSnapshot(MODEL_CONFIG_SNAPSHOT_KEY, mc);
+    updateBudgetPanel();
+  } catch (err) {
+    bpWarn("config.models refresh after a reconnect failed, the last catalog stays", err);
+  }
 }
 
 async function loadBudget() {
@@ -24031,7 +24147,8 @@ function inFlightTurnModel(): RailModel | null {
  * still. The bounce's phase now follows the wall clock: every new copy starts where the old one was.
  */
 function thinkingDotsPhase(): number {
-  return -(Date.now() % 1400);
+  // 42 s holds whole turns of the dots (1.4 s) and of the moon that can stand in for them (6 s, look.css).
+  return -(Date.now() % 42_000);
 }
 
 function renderThinkingIndicator(): string {
@@ -25160,6 +25277,7 @@ function updateChat(skipScroll = false): ChatPositioning | null {
     askCardsInFold,
     runRail: chatRunRail,
     openGroupOnForm: openReasoningGroupOnForm,
+    foldLive: look?.foldSteps() === true && viewedTurnInFlight(),
   });
   // FORK: Preserve manually-opened fractal <details> across DOM rebuilds.
   // Without this, every streaming update collapses fractals the user expanded.
@@ -25440,6 +25558,7 @@ function updateChat(skipScroll = false): ChatPositioning | null {
   // FORK 2026-12-01: a repaint replaces the nodes of a changed row; the voice's highlight goes back on first,
   // so the positioning below can hold the element being read.
   reapplyVoiceMarks();
+  refreshLook();
   let positioned: ChatPositioning;
   if (settlePendingViewport(el)) {
     positioned = "remembered";
@@ -25483,7 +25602,7 @@ function updateDots() {
     .forEach((d) => (d.className = `status-dot gw-dot ${connected ? "dot-green" : "dot-red"}`));
   const l = $("gw-label");
   if (l) {
-    l.textContent = connected ? "Connected" : "Disconnected";
+    l.textContent = uiText(connected ? "Connected" : "Disconnected");
   }
   // FORK 2026-10-06 — the chat's own "Connecting to the gateway" indicator follows the same state.
   renderHistoryIndicators();
@@ -25857,7 +25976,7 @@ function renderTabs() {
             : run?.pending
               ? `<span class="tab-wait-glass" aria-label="waiting for the model">⏳</span>`
               : ""
-        }<span class="tab-icon-glyph">${escapeHtml(parts.icon)}</span></span><span class="tab-title">${escapeHtml(parts.words)}</span>`;
+        }<span class="tab-icon-glyph"${projects?.iconAttribute(tab) ?? ""}>${uiLabel(escapeHtml(parts.icon))}</span></span><span class="tab-title">${escapeHtml(parts.words)}</span>`;
     html += `<div class="${classes.join(" ")}"${glowStyle} data-tab-id="${tab.id}" data-hint="${escapeHtml(hint)}">
       ${titleHtml}${closeBtn}
     </div>`;
@@ -26331,15 +26450,15 @@ function renderAttachStrip(): void {
       : "";
     return (
       `<div class="attach-row" title="${escapeHtml(a.detail ?? a.label)}">` +
-      `<span class="attach-dot${attachmentDotFilled(a) ? " attach-dot--live" : ""}"></span>` +
-      `<span class="attach-label">${esc(a.label)}</span>` +
+      `<span class="attach-dot${attachmentDotFilled(a) ? " attach-dot--live" : ""}" style="--thinking-phase:${thinkingDotsPhase()}ms"></span>` +
+      `<span class="attach-label">${esc(uiText(a.label))}</span>` +
       pid +
       note +
       `<span class="attach-age" data-age-ms="${escapeHtml(String(a.ageMs))}">` +
       `${esc(formatAttachmentAge(live))}</span>` +
       `<button class="attach-stop" type="button" data-attach-id="${escapeHtml(a.id)}"` +
       `${busy || !a.stoppable ? " disabled" : ""} title="${escapeHtml(stopButtonTitle(a))}">` +
-      `${busy ? "stopping…" : esc(attachmentButtonLabel(a))}</button>` +
+      `${esc(uiText(busy ? "stopping…" : attachmentButtonLabel(a)))}</button>` +
       `</div>`
     );
   });
@@ -26492,13 +26611,22 @@ function initAttachStrip(): void {
     // Delegated on the STATIC host: the strip's innerHTML is rebuilt on every poll, so a listener
     // bound to a button would be destroyed with the row it was bound to and the control would go
     // dead silently — the #budget-panel slider precedent, documented at the init() markup.
-    el.addEventListener("click", (ev) => {
+    const stopUnder = (ev: Event) => {
       const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>("button.attach-stop");
       if (!btn || btn.disabled) {
         return;
       }
       void stopAttachment(btn.dataset.attachId ?? "");
+    };
+    // A mouse stops on the PRESS: the poll rebuilds the row, and a rebuild between press and release removes the pressed
+    // button, so the browser never sends the click. The stop redraws the row as "stopping…" at once, so no second one follows.
+    // The click stays for the keyboard and for touch, where a press may be the start of a scroll.
+    el.addEventListener("pointerdown", (ev) => {
+      if (ev.pointerType === "mouse" && ev.button === 0) {
+        stopUnder(ev);
+      }
     });
+    el.addEventListener("click", stopUnder);
   }
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") {
@@ -26629,7 +26757,7 @@ function createTab(): Tab {
   const tab: Tab = {
     id: generateTabId(),
     sessionKey,
-    title: fortuneForKey(sessionKey),
+    title: provisionalChatName(sessionKey, newChatName),
     isAttached: true,
     // FORK 2026-09-15 — u7-tab-naming: a cookie is a placeholder; name it at the first prompt.
     titleKind: "fortune",
@@ -26638,6 +26766,27 @@ function createTab(): Tab {
   tabStates.set(tab.id, freshTabState());
   saveTabs();
   return tab;
+}
+
+/** A new chat on screen with the cursor in its box: the "+" button, or a project with its name and a phrase to go on from. */
+function openNewTab(from?: { project: Project; draft: string }): void {
+  const tab = createTab();
+  if (from) {
+    markProjectTab(tab, from.project);
+    tabStates.get(tab.id)!.draft = from.draft;
+  }
+  unusedNewTabKeys.add(tab.sessionKey!);
+  renderTabs();
+  switchToTab(tab.id);
+  updateSessionsPanel();
+  // FORK 2026-06-24 (the architect): on a NEW tab, put the cursor straight in the
+  // prompt composer so you can start typing immediately. rAF so it wins any
+  // focus/render that switchToTab's async loadChat might do.
+  requestAnimationFrame(() => {
+    const box = $("chat-textarea") as HTMLTextAreaElement | null;
+    box?.focus();
+    box?.setSelectionRange(box.value.length, box.value.length);
+  });
 }
 
 function closeTab(tabId: string) {
@@ -26991,17 +27140,20 @@ function updateBtn() {
   const willDefer = sendWouldDefer();
   btn.disabled = !connected;
   btn.className = willDefer ? "queue" : "";
-  btn.textContent = willDefer ? "Queue" : "Send";
+  btn.textContent = uiText(willDefer ? "Queue" : "Send");
   // FORK 2026-08-28 — SAY WHAT THE PRESS ACTUALLY DOES. The whole state was text-plus-colour with
   // no title and no aria-label, and the word "Queue" reads as "this will be held back" — which is
   // why reporting it as queued while being processed was a fair complaint. It is not
   // held back: `chat.send` fires on every send, deferred or not (lifecycles.md L-PROMPT). The only
   // thing deferred is WHERE THE BUBBLE IS DRAWN, so that the running turn's own replies cannot land
   // above a prompt that came after them.
-  btn.title = willDefer
-    ? "Sends now. Your message is delivered immediately — only its bubble waits below the reply that is still being written."
-    : "Sends now.";
+  btn.title = uiText(
+    willDefer
+      ? "Sends now. Your message is delivered immediately — only its bubble waits below the reply that is still being written."
+      : "Sends now.",
+  );
   btn.setAttribute("aria-label", btn.title);
+  refreshLook();
 }
 
 // ─── Error Description ───
@@ -27624,6 +27776,9 @@ const AA_INTELLIGENCE_INDEX: Record<string, number> = {
   // relationship and was not what the architect asked to change.
   // 2026-11-26: DeepInfra listings for the final Hy4 (11-21) and both Inkling 2 models (11-13, 11-24).
   "deepinfra/tencent/Hy4": 34.5714,
+  // 2026-12-04: Hy4 Flash, open weights (tencent/Hy4-flash), sold by DeepInfra and OpenRouter at $0.07/$0.281.
+  "deepinfra/tencent/Hy4-flash": 24.3039,
+  "openrouter/tencent/hy4-flash": 24.3039,
   "deepinfra/thinkingmachines/Inkling-2-Small": 30.6792,
   "deepinfra/thinkingmachines/Inkling-2-Mini": 20.1315,
 };
@@ -27880,8 +28035,15 @@ function updateBudgetPanel() {
       (id) =>
         candidatePool.includes(id) || (!isResellerRoute(id) && knownProviders.has(providerOf(id))),
     );
+    // 2026-12-04: Grok 4.7 was taken out of the config (12-02): as the newest Grok it hid the stronger 4.6. Its baked
+    // score keeps it on the chart, so keep it off these lists while it scores below 4.6 (as unroutable_models.py does).
+    const heldOut = (id: string): boolean =>
+      id === "xai/grok-4.7" &&
+      !candidatePool.includes(id) &&
+      AA_INTELLIGENCE_INDEX[id] < AA_INTELLIGENCE_INDEX["xai/grok-4.6"];
+    const listedBakedIds = bakedIds.filter((id) => !heldOut(id));
     const latestIds = new Set(
-      latestOfFamily([...candidatePool, ...bakedIds, ...unroutableModels().map((m) => m.id)]),
+      latestOfFamily([...candidatePool, ...listedBakedIds, ...unroutableModels().map((m) => m.id)]),
     );
     const isLatest = (id: string): boolean =>
       id === primary || chain.includes(id) || latestIds.has(id);
@@ -27941,7 +28103,7 @@ function updateBudgetPanel() {
     // of each name joins (isLatest).
     const moreIds = modelCatalogIdsForPickerAndPanel([
       ...candidateIds,
-      ...bakedIds.filter(isLatest),
+      ...listedBakedIds.filter(isLatest),
     ])
       .filter((id) => !shown.has(id) && !passesPanelMin(id) && knownProviders.has(providerOf(id)))
       .sort(byPanelOrder);
@@ -31073,7 +31235,7 @@ function renderSessionRow(s: unknown, shortLabel: string): string {
     (rowJob ? `<span class="session-job-mark" aria-label="background job">⚙</span>` : "") +
     (unread ? `<span class="session-unread-dot" aria-label="unread result"></span>` : "");
   return `<div class="session-row${isActive ? " session-active" : ""}${openClass}${liveClass}${unreadClass}" data-session-key="${esc(s.key)}"${liveStyle}>
-    <span class="session-label" data-hint="${esc(label)}${rowJob ? ` · ⚙ ${esc(rowJob.label)}` : ""}">${marks}${esc(label)} ${channel}</span>
+    <span class="session-label" data-hint="${esc(label)}${rowJob ? ` · ⚙ ${esc(rowJob.label)}` : ""}">${marks}${uiLabel(esc(label))} ${channel}</span>
     <span class="session-stats">${tokens}${tokens && age ? " · " : ""}${age}</span>
     ${deleteBtnHtml}
   </div>`;
@@ -31325,6 +31487,22 @@ function markVoiceReading(line: VoiceLine | null): void {
   tryMark();
 }
 
+/**
+ * FORK 2026-12-03 (need: a hosted agent has no speaker and no voice script): the purple lines of the answers that end
+ * on this page, for the queue below. What is purple is asked of the page's own renderer, so what is spoken is what
+ * is highlighted. Null when the gateway makes the voice.
+ */
+const answerLines = browserVoiceSetting
+  ? createAnswerLines({
+      name: () => voiceSpeakerName,
+      purple: (text) => {
+        const t = document.createElement("template");
+        t.innerHTML = md(text);
+        return [...t.content.querySelectorAll(".jarvis-voice")].map((e) => e.textContent ?? "");
+      },
+    })
+  : null;
+
 function init() {
   if (initialized) {
     return;
@@ -31336,10 +31514,44 @@ function init() {
   // this machine's own speaker; the in-page <audio> is only the fallback without the plugin.
   // 2026-12-01: the phone app loads Tinker through its own relay on 127.0.0.1, which read as "the gateway's
   // machine", so the phone never polled and stayed silent from 11-30 evening. The app always polls.
-  if (pageIsRemote(location.hostname) || inPhoneApp()) {
+  const voiceQueue = {
+    base: "/tinker",
+    activeSession: () => sessionKey,
+    onLine: (line: VoiceLine | null) => {
+      // 2026-12-01 (a chat froze with a highlighted line and no ⏹): the ⏹ goes up before the highlight, and a
+      // failure in the highlight never leaves one without the other.
+      voiceReader?.queueLine(line !== null);
+      try {
+        markVoiceReading(line);
+      } catch (err) {
+        console.error("[voice] the spoken line's highlight failed", err);
+      }
+    },
+    // 2026-12-01: read only while the speaker button is on. A chat's waiting lines are read at once when it
+    // opens (a 3 s wait was tried the same morning and dropped), in order, with a short breath between them.
+    enabled: () => document.getElementById("tb-voice")?.classList.contains("tb-active") ?? true,
+    away: () => getChoice(voiceAwayChoice(), "off") === "on",
+    blocked: () => voiceReader?.active() ?? false,
+    gapMs: 400,
+  };
+  if (answerLines) {
+    // FORK 2026-12-03: this page's own answers, spoken by this browser, on whatever machine it runs. The wav folder is
+    // never asked. Until the reader's first click or key the browser refuses to speak: each chat then keeps its newest.
+    useBrowserVoice(browserVoiceSetting);
+    onFirstGesture(() => {
+      answerLines.keepNewest();
+      nudgeVoice();
+    });
     startVoicePolling({
-      base: "/tinker",
-      activeSession: () => sessionKey,
+      ...voiceQueue,
+      fetchImpl: answerLines.recent,
+      markHeard: answerLines.claim,
+      play: (_url, text) => speakWithBrowserVoice(text ?? ""),
+      enabled: () => speechAllowed() && voiceQueue.enabled(),
+    });
+  } else if (pageIsRemote(location.hostname) || inPhoneApp()) {
+    startVoicePolling({
+      ...voiceQueue,
       // 2026-11-28: in the phone app the phone makes the voice itself (speakOnPhone); elsewhere the line is
       // made in this browser (speakInBrowser). The Pi's wav, which an English line may announce before it
       // exists, is the fallback once it is there (and the only voice for a line in another language).
@@ -31362,22 +31574,6 @@ function init() {
         prepareInBrowser(line.text || null);
         if (!line.text) prefetchWav(u);
       },
-      onLine: (line) => {
-        // 2026-12-01 (a chat froze with a highlighted line and no ⏹): the ⏹ goes up before the highlight, and a
-        // failure in the highlight never leaves one without the other.
-        voiceReader?.queueLine(line !== null);
-        try {
-          markVoiceReading(line);
-        } catch (err) {
-          console.error("[voice] the spoken line's highlight failed", err);
-        }
-      },
-      // 2026-12-01: read only while the speaker button is on. A chat's waiting lines are read at once when it
-      // opens (a 3 s wait was tried the same morning and dropped), in order, with a short breath between them.
-      enabled: () => document.getElementById("tb-voice")?.classList.contains("tb-active") ?? true,
-      away: () => getChoice(voiceAwayChoice(), "off") === "on",
-      blocked: () => voiceReader?.active() ?? false,
-      gapMs: 400,
     });
   }
   restoreProviderErrors();
@@ -31401,6 +31597,8 @@ function init() {
       <button class="nav-btn" data-tab="recipes" data-hint="Recipes"><svg viewBox="0 0 24 24" style="stroke:#d4a574"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/><line x1="8" x2="16" y1="13" y2="13"/><line x1="8" x2="12" y1="17" y2="17"/><line x1="8" x2="10" y1="9" y2="9"/></svg></button>
       <!-- FORK 2026-11-03: what the token burner spends spare weekly tokens on (panels/token-burner-tab.ts). -->
       <button class="nav-btn" data-tab="token-burner" data-hint="Token burner"><svg viewBox="0 0 24 24" style="stroke:#e8603c"><path d="M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.07-2.14-.22-4.05 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.15.43-2.29 1-3a2.5 2.5 0 0 0 2.5 2.5z"/></svg></button>
+      <!-- FORK 2026-12-03: the keeper's own registry page, in a new window on its origin (secrets-button.ts). -->
+      ${SECRETS_BUTTON_HTML}
       <button class="nav-btn" data-tab="users" data-hint="Users" style="display:none"><svg viewBox="0 0 24 24" style="stroke:#e879f9"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg></button>
     </nav>
     <div class="topbar">
@@ -31505,9 +31703,12 @@ function init() {
            (No backticks in this comment - the enclosing innerHTML is a template literal; an inner
             backtick terminates it early and crashes the page to black on load.) -->
       <div class="attach-strip" id="attach-strip" hidden></div>
-      <!-- FORK 2026-11-03: the recording waiting for the next send (renderRecorder). Static host,
+      <!-- FORK 2026-11-03: listening state for the composer mic (renderRecorder). Static host,
            hidden when empty so the composer does not move. -->
       <div class="rec-chip" id="rec-chip" hidden></div>
+      <!-- FORK 2026-12-04: files waiting for the next send (renderComposerFiles). Same zero-height
+           rule as the recording chip. -->
+      <div class="rec-chip file-chip" id="file-chip" hidden></div>
       <div class="chat-input">
         <textarea id="chat-textarea" placeholder="Message..." rows="1"></textarea>
         <button type="button" id="rec-btn" class="rec-btn"></button>
@@ -31696,6 +31897,7 @@ function init() {
     getActiveTabId: () => activeTabId,
     isZenTab,
     isRunning: (id) => tabsRunningNow().has(id),
+    label: uiLabel,
     tabLook: (id) => {
       const tab = tabs.find((t) => t.id === id);
       if (!tab) return null;
@@ -31926,21 +32128,23 @@ function init() {
     }
   });
   // FORK 2026-11-03 — Enter and Send share this path because of the record button: a live
-  // recording is stopped first (Send while recording = stop and send), and a waiting recording
-  // goes with the typed text, or alone as a voice prompt (recordingPromptText).
+  // take is stopped first, and its words stay in the box. Press the mic again for another take.
+  // FORK 2026-12-04 — waiting files ride the same send (composerFilePromptText).
   const sendComposer = async (refocus: boolean) => {
-    if (recorder || nativeRecording) {
+    if (recorder || nativeRecording || dictationSession) {
       await stopRecording();
     }
-    const rec =
-      pendingRecording && pendingRecording.id !== recordingInFlightId ? pendingRecording : null;
-    if (!ta.value.trim() && !rec) {
+    const files = !filesInFlight && pendingFiles.length ? pendingFiles.slice() : null;
+    if (!ta.value.trim() && !files) {
       return;
     }
-    const text = rec ? recordingPromptText(ta.value, rec.durationMs) : ta.value;
-    if (rec) {
-      recordingForNextSend = rec;
-      recordingInFlightId = rec.id;
+    let text = ta.value;
+    if (files) {
+      text = composerFilePromptText(text, files);
+    }
+    if (files) {
+      filesForNextSend = files;
+      filesInFlight = true;
     }
     // FORK 2026-06-07 — do NOT clear the saved draft here. send() clears it ONLY on a
     // CONFIRMED send (and restores it on failure), so a failed send can't lose the draft.
@@ -31956,18 +32160,51 @@ function init() {
     void sendComposer(true);
   });
   $("rec-btn")!.addEventListener("click", () => {
-    if (recorder || nativeRecording) {
+    if (recorder || nativeRecording || dictationSession) {
       void stopRecording();
     } else {
       void startRecording();
     }
   });
-  $("rec-chip")!.addEventListener("click", (ev) => {
-    if ((ev.target as HTMLElement).closest(".rec-discard")) {
-      discardRecording();
+  renderRecorder();
+  $("file-chip")?.addEventListener("click", (ev) => {
+    const btn = (ev.target as HTMLElement).closest(".file-discard") as HTMLElement | null;
+    if (!btn) {
+      return;
+    }
+    const id = Number(btn.dataset.fileId);
+    if (Number.isFinite(id)) {
+      discardComposerFile(id);
     }
   });
-  renderRecorder();
+  const chatInput = ta.closest(".chat-input");
+  if (chatInput) {
+    chatInput.addEventListener("dragover", (ev) => {
+      if (ev.dataTransfer?.types.includes("Files")) {
+        ev.preventDefault();
+        ev.dataTransfer.dropEffect = "copy";
+      }
+    });
+    chatInput.addEventListener("drop", (ev) => {
+      const dropped = Array.from(ev.dataTransfer?.files ?? []);
+      if (!dropped.length) {
+        return;
+      }
+      ev.preventDefault();
+      addComposerFiles(dropped);
+    });
+  }
+  ta.addEventListener("paste", (ev) => {
+    const pasted = Array.from(ev.clipboardData?.files ?? []);
+    if (!pasted.length) {
+      return;
+    }
+    addComposerFiles(pasted);
+    if (!(ev.clipboardData?.getData("text") ?? "").trim()) {
+      ev.preventDefault();
+    }
+  });
+  renderComposerFiles();
   // FORK 2026-06-11 — tinkerui-slider: delegated listeners for the thinking slider,
   // now rendered INSIDE the Models side panel (#budget-panel) directly under the
   // active tab's model row (see renderThinkingSlider + updateBudgetPanel). `input`
@@ -33133,6 +33370,16 @@ function init() {
   // rendered on demand into the page as a position:absolute aside; styles
   // live in tinker-ui/src/styles/base.css under the `.exec-panel` rules.
   const execBtn = $("tb-exec")!;
+  if (newChatName) {
+    mountFortuneButton(execBtn.parentElement!, lookSetting?.lang ?? "en");
+  }
+  look?.mount();
+  projects?.mount(() => switchTab("chat"));
+  mountSettingsButton(execBtn.parentElement!, {
+    text: uiText,
+    fillLook: look?.fillMenu,
+    openConfig: () => switchTab("config"),
+  });
   let execPanelEl: HTMLElement | null = null;
   let execTasksTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -40949,7 +41196,7 @@ function init() {
         <label style="display:flex;align-items:center;gap:10px;font-size:11px;margin-top:8px" title="Off: a new answer waits until you look at its chat. On: the chat left open here speaks a new answer at once, even when you are not looking.">
           <input type="checkbox" id="cfg-voice-away" ${getChoice(voiceAwayChoice(), "off") === "on" ? "checked" : ""} style="accent-color:var(--accent)">
           <span>Speak new answers while I am away <span style="color:var(--muted)">(${inPhoneApp() ? "phone" : "web"})</span></span>
-        </label>
+        </label>${browserVoiceSetting ? `<div id="cfg-voice-picker"></div>` : ""}
       </div>
       <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px">
         <div class="alt-card"><h3>Status</h3>
@@ -41022,6 +41269,8 @@ function init() {
       const p = setVoiceVolumePercent(Number(volInput.value));
       if (volVal) volVal.textContent = `${p} %`;
     });
+    const voicePicker = body.querySelector<HTMLElement>("#cfg-voice-picker");
+    if (voicePicker && browserVoiceSetting) mountVoicePicker(voicePicker, browserVoiceSetting);
     // FORK 2026-12-01: one switch for the phone, one for the web (voiceAwayChoice). The phone's is read on
     // the Pi too (phone-badge.mjs): with it on, a locked phone speaks the answer instead of only buzzing.
     const awayBox = body.querySelector<HTMLInputElement>("#cfg-voice-away");
@@ -41457,7 +41706,7 @@ function init() {
       // fortuneForKey), so tab.title and the eventual cookiePhrase for
       // this new key converge automatically — the panel row won't flip
       // phrase when this tab is closed.
-      tab.title = fortuneForKey(newKey);
+      tab.title = provisionalChatName(newKey, newChatName);
       // FORK 2026-09-15 — u7-tab-naming: back to a placeholder; the old name's origin is gone.
       tab.titleKind = "fortune";
       tab.titledAtTurn = undefined;
@@ -42387,17 +42636,7 @@ function init() {
     }
   });
 
-  $("tab-add")!.addEventListener("click", () => {
-    const tab = createTab();
-    unusedNewTabKeys.add(tab.sessionKey!);
-    renderTabs();
-    switchToTab(tab.id);
-    updateSessionsPanel();
-    // FORK 2026-06-24 (the architect): on a NEW tab, put the cursor straight in the
-    // prompt composer so you can start typing immediately. rAF so it wins any
-    // focus/render that switchToTab's async loadChat might do.
-    requestAnimationFrame(() => ($("chat-textarea") as HTMLTextAreaElement | null)?.focus());
-  });
+  $("tab-add")!.addEventListener("click", () => openNewTab());
 
   $("tab-nav-left")!.addEventListener("click", () => {
     const scroll = $("tab-bar-scroll");

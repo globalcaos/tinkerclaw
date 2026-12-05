@@ -312,5 +312,6 @@
   "fork-jev",
   "fork-thalamus",
   "fork-thalamus-runtime",
-  "fork-prompt-envelope"
+  "fork-prompt-envelope",
+  "fork-side-runs"
 ]

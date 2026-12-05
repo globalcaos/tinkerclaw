@@ -4,7 +4,7 @@
 // glm-5.2 fell 27% and deepseek-v4-flash rose 56% inside 48h in August 2026, so a
 // hand-edited number here is wrong almost immediately. The ROSTER is derived from the
 // live catalog too, so a new Chinese flagship appears here without a human edit.
-// Fetched: 2026-12-02T04:51:00.156Z
+// Fetched: 2026-12-04T04:54:13.767Z
 
 export interface CnProviderRow {
   out: number;
@@ -84,18 +84,18 @@ export interface CnProviderPrices {
 }
 
 export const CN_PROVIDER_PRICES: CnProviderPrices = {
-  fetchedAt: "2026-12-02T04:51:00.156Z",
+  fetchedAt: "2026-12-04T04:54:13.767Z",
   source: "openrouter.ai/api/v1/models/{id}/endpoints",
   catalogSource: "https://openrouter.ai/api/v1/models",
   unit: "USD per 1M tokens",
   note: "cheapest endpoint per host; `out` is the headline figure the dossier ranks on. `openrouter` is OpenRouter's DEFAULT route for the slug, which is not always the cheapest host.",
   rosterRule:
-    "derived from the live catalog: per Chinese lab namespace, the dearest model shipped within 180 days of that lab's newest, plus the cheapest model in the same family, capped at 21 rows including lab-direct-only labs; PINS and DROPS override.",
+    "derived from the live catalog: per Chinese lab namespace, the dearest model shipped within 180 days of that lab's newest, plus the cheapest model in the same family, capped at 23 rows including lab-direct-only labs; PINS and DROPS override.",
   openrouterFee: {
     card: "5.5% ($0.80 minimum)",
     crypto: "5%",
     source: "https://openrouter.ai/docs/faq.md",
-    checkedAt: "2026-12-02T04:50:50.247Z",
+    checkedAt: "2026-12-04T04:54:05.244Z",
     error: null,
   },
   directSources: [
@@ -103,28 +103,28 @@ export const CN_PROVIDER_PRICES: CnProviderPrices = {
       name: "DeepInfra",
       url: "https://api.deepinfra.com/models/list",
       models: 235,
-      checkedAt: "2026-12-02T04:50:50.644Z",
+      checkedAt: "2026-12-04T04:54:05.471Z",
       error: null,
     },
     {
       name: "Novita",
       url: "https://api.novita.ai/v3/openai/models",
       models: 0,
-      checkedAt: "2026-12-02T04:50:51.586Z",
-      error: "only 45 priced models (< 50)",
+      checkedAt: "2026-12-04T04:54:06.363Z",
+      error: "only 47 priced models (< 50)",
     },
     {
       name: "Vercel AI Gateway",
       url: "https://ai-gateway.vercel.sh/v1/models",
-      models: 374,
-      checkedAt: "2026-12-02T04:50:52.144Z",
+      models: 378,
+      checkedAt: "2026-12-04T04:54:06.569Z",
       error: null,
     },
     {
       name: "NanoGPT",
       url: "https://nano-gpt.com/api/v1/models?detailed=true",
-      models: 598,
-      checkedAt: "2026-12-02T04:50:52.354Z",
+      models: 599,
+      checkedAt: "2026-12-04T04:54:06.748Z",
       error: null,
     },
   ],
@@ -324,10 +324,101 @@ export const CN_PROVIDER_PRICES: CnProviderPrices = {
         },
       },
     },
-    "z-ai/glm-5.3": {
+    "z-ai/glm-5.4": {
       lab: "Z.AI",
       labHost: "Z.AI",
       why: "flagship: dearest current model",
+      providers: {
+        PrimeIntellect: {
+          out: 4,
+          in: 1.2,
+          cacheRead: 0.22,
+          quant: "unknown",
+          ctx: 1048576,
+        },
+        "Inferact vLLM": {
+          out: 4.4,
+          in: 1.4,
+          cacheRead: 0.26,
+          quant: "unknown",
+          ctx: 1048576,
+        },
+        Modal: {
+          out: 4.4,
+          in: 1.4,
+          cacheRead: 0.26,
+          quant: "unknown",
+          ctx: 1048576,
+        },
+        Friendli: {
+          out: 4.4,
+          in: 1.4,
+          cacheRead: 0.26,
+          quant: "unknown",
+          ctx: 1048576,
+        },
+        Crusoe: {
+          out: 4.4,
+          in: 1.4,
+          cacheRead: 0.26,
+          quant: "fp8",
+          ctx: 1048576,
+        },
+        BaseTen: {
+          out: 4.4,
+          in: 1.4,
+          cacheRead: 0.18,
+          quant: "fp8",
+          ctx: 1048576,
+        },
+        "Z.AI": {
+          out: 4.4,
+          in: 1.4,
+          cacheRead: 0.26,
+          quant: "fp8",
+          ctx: 1048576,
+        },
+      },
+      openrouter: {
+        out: 4.4,
+        in: 1.4,
+        ctx: 1048576,
+      },
+      cheapest: {
+        provider: "PrimeIntellect",
+        out: 4,
+        in: 1.2,
+        quant: "unknown",
+      },
+      labDirect: null,
+      direct: {
+        sellers: {
+          "Vercel AI Gateway": {
+            in: 1.4,
+            out: 4.4,
+            cacheRead: 0.14,
+            quant: "unknown",
+            id: "zai/glm-5.4",
+          },
+          NanoGPT: {
+            in: 1.4,
+            out: 4.4,
+            cacheRead: 0.25999999999999995,
+            quant: "unknown",
+            id: "z-ai/glm-5.4",
+          },
+        },
+        cheapest: {
+          seller: "Vercel AI Gateway",
+          out: 4.4,
+          in: 1.4,
+        },
+      },
+    },
+    "z-ai/glm-5.3": {
+      lab: "Z.AI",
+      labHost: "Z.AI",
+      why: "pinned — a configured model on our own picker; GLM 5.4 is newer but unscored",
       providers: {
         Relace: {
           out: 1.32,
@@ -338,7 +429,7 @@ export const CN_PROVIDER_PRICES: CnProviderPrices = {
         },
         Wafer: {
           out: 1.4,
-          in: 0.0699,
+          in: 0.0697,
           cacheRead: 0.0689,
           quant: "fp4",
           ctx: 1048576,
@@ -358,7 +449,7 @@ export const CN_PROVIDER_PRICES: CnProviderPrices = {
           ctx: 1048576,
         },
         Decart: {
-          out: 1.8199999999999998,
+          out: 1.81,
           in: 0.56,
           cacheRead: 0.09999999999999999,
           quant: "fp4",
@@ -392,13 +483,6 @@ export const CN_PROVIDER_PRICES: CnProviderPrices = {
           quant: "nvfp4",
           ctx: 1048576,
         },
-        Novita: {
-          out: 2.42,
-          in: 0.77,
-          cacheRead: 0.143,
-          quant: "fp8",
-          ctx: 1048576,
-        },
         Tenstorrent: {
           out: 2.5,
           in: 0.6,
@@ -406,25 +490,18 @@ export const CN_PROVIDER_PRICES: CnProviderPrices = {
           quant: "fp8",
           ctx: 1044480,
         },
-        Krea: {
-          out: 2.62,
-          in: 0.83,
-          cacheRead: 0.15,
-          quant: "fp4",
-          ctx: 1048576,
-        },
-        Inceptron: {
-          out: 2.8200000000000003,
-          in: 1,
-          cacheRead: 0.09029999999999999,
-          quant: "fp4",
-          ctx: 1048576,
-        },
         DigitalOcean: {
           out: 2.8600000000000003,
           in: 0.9099999999999999,
           cacheRead: 0.16899999999999998,
           quant: "unknown",
+          ctx: 1048576,
+        },
+        Inceptron: {
+          out: 2.9610000000000003,
+          in: 1,
+          cacheRead: 0.0953,
+          quant: "fp4",
           ctx: 1048576,
         },
         CoreWeave: {
@@ -441,6 +518,13 @@ export const CN_PROVIDER_PRICES: CnProviderPrices = {
           quant: "fp8",
           ctx: 1048576,
         },
+        Reka: {
+          out: 3,
+          in: 0.75,
+          cacheRead: 0.15,
+          quant: "unknown",
+          ctx: 1048576,
+        },
         Cohere: {
           out: 3.5,
           in: 0.5,
@@ -453,13 +537,6 @@ export const CN_PROVIDER_PRICES: CnProviderPrices = {
           in: 1.12,
           cacheRead: 0.13,
           quant: "unknown",
-          ctx: 1048576,
-        },
-        InferenceNet: {
-          out: 3.5999999999999996,
-          in: 0.08399999999999999,
-          cacheRead: 0.079,
-          quant: "fp4",
           ctx: 1048576,
         },
         Alibaba: {
@@ -475,6 +552,13 @@ export const CN_PROVIDER_PRICES: CnProviderPrices = {
           cacheRead: 0.221,
           quant: "fp4",
           ctx: 786432,
+        },
+        InferenceNet: {
+          out: 3.78,
+          in: 0.08399999999999999,
+          cacheRead: 0.079,
+          quant: "fp4",
+          ctx: 1048576,
         },
         Friendli: {
           out: 3.9600000000000004,
@@ -532,13 +616,6 @@ export const CN_PROVIDER_PRICES: CnProviderPrices = {
           quant: "unknown",
           ctx: 1000000,
         },
-        Reka: {
-          out: 4.4,
-          in: 1.4,
-          cacheRead: 0.26,
-          quant: "unknown",
-          ctx: 1048576,
-        },
         Together: {
           out: 4.4,
           in: 1.4,
@@ -581,17 +658,10 @@ export const CN_PROVIDER_PRICES: CnProviderPrices = {
           quant: "unknown",
           ctx: 1048576,
         },
-        ModelRun: {
-          out: 6.6000000000000005,
-          in: 2.0999999999999996,
-          cacheRead: 0.39999999999999997,
-          quant: "fp4",
-          ctx: 1048576,
-        },
       },
       openrouter: {
         out: 1.4,
-        in: 0.0699,
+        in: 0.0697,
         ctx: 1048576,
       },
       cheapest: {
@@ -635,7 +705,7 @@ export const CN_PROVIDER_PRICES: CnProviderPrices = {
     "z-ai/glm-5.3-flash": {
       lab: "Z.AI",
       labHost: "Z.AI",
-      why: "cheap sibling of the flagship",
+      why: "pinned — a configured model on our own picker; GLM 5.4 has no Flash sibling to hold the cheap row",
       providers: {
         Relace: {
           out: 0.08149999999999999,
@@ -679,31 +749,10 @@ export const CN_PROVIDER_PRICES: CnProviderPrices = {
           quant: "unknown",
           ctx: 1048576,
         },
-        Novita: {
-          out: 0.28,
-          in: 0.08399999999999999,
-          cacheRead: 0.016800000000000002,
-          quant: "fp8",
-          ctx: 1048576,
-        },
         Makora: {
           out: 0.29,
           in: 0.14,
           cacheRead: 0.024,
-          quant: "fp4",
-          ctx: 1048576,
-        },
-        StreamLake: {
-          out: 0.295,
-          in: 0.08850000000000001,
-          cacheRead: 0.0177,
-          quant: "fp8",
-          ctx: 1024000,
-        },
-        DeepInfra: {
-          out: 0.3,
-          in: 0.09,
-          cacheRead: 0.018,
           quant: "fp4",
           ctx: 1048576,
         },
@@ -725,6 +774,13 @@ export const CN_PROVIDER_PRICES: CnProviderPrices = {
           out: 0.375,
           in: 0.11249999999999999,
           cacheRead: 0.0225,
+          quant: "unknown",
+          ctx: 1048576,
+        },
+        KT: {
+          out: 0.38,
+          in: 0.12,
+          cacheRead: 0.02,
           quant: "unknown",
           ctx: 1048576,
         },
@@ -763,17 +819,17 @@ export const CN_PROVIDER_PRICES: CnProviderPrices = {
           quant: "fp4",
           ctx: 1048576,
         },
-        Inceptron: {
-          out: 0.44999999999999996,
-          in: 0.16,
-          cacheRead: 0.049999999999999996,
-          quant: "fp8",
-          ctx: 1048576,
-        },
         "Near AI": {
           out: 0.5,
           in: 0.08,
           cacheRead: 0.012,
+          quant: "fp8",
+          ctx: 1048576,
+        },
+        Inceptron: {
+          out: 0.5,
+          in: 0.14,
+          cacheRead: 0.04,
           quant: "fp8",
           ctx: 1048576,
         },
@@ -785,13 +841,6 @@ export const CN_PROVIDER_PRICES: CnProviderPrices = {
           ctx: 1048576,
         },
         Mistral: {
-          out: 0.5,
-          in: 0.15,
-          cacheRead: 0.03,
-          quant: "unknown",
-          ctx: 1048576,
-        },
-        KT: {
           out: 0.5,
           in: 0.15,
           cacheRead: 0.03,
@@ -847,6 +896,13 @@ export const CN_PROVIDER_PRICES: CnProviderPrices = {
           quant: "unknown",
           ctx: 1048576,
         },
+        DeepInfra: {
+          out: 0.5,
+          in: 0.15,
+          cacheRead: 0.03,
+          quant: "fp4",
+          ctx: 1048576,
+        },
         "Z.AI": {
           out: 0.5,
           in: 0.15,
@@ -876,19 +932,19 @@ export const CN_PROVIDER_PRICES: CnProviderPrices = {
       labDirect: null,
       direct: {
         sellers: {
-          DeepInfra: {
-            in: 0.09,
-            out: 0.3,
-            cacheRead: 0.018,
-            quant: "fp4",
-            id: "zai-org/GLM-5.3-Flash",
-          },
           NanoGPT: {
             in: 0.1,
             out: 0.3,
             cacheRead: 0.025,
             quant: "unknown",
             id: "z-ai/glm-5.3-flash",
+          },
+          DeepInfra: {
+            in: 0.15,
+            out: 0.5,
+            cacheRead: 0.03,
+            quant: "fp4",
+            id: "zai-org/GLM-5.3-Flash",
           },
           "Vercel AI Gateway": {
             in: 0.15,
@@ -899,9 +955,9 @@ export const CN_PROVIDER_PRICES: CnProviderPrices = {
           },
         },
         cheapest: {
-          seller: "DeepInfra",
+          seller: "NanoGPT",
           out: 0.3,
-          in: 0.09,
+          in: 0.1,
         },
       },
     },
@@ -910,11 +966,25 @@ export const CN_PROVIDER_PRICES: CnProviderPrices = {
       labHost: null,
       why: "flagship: dearest current model",
       providers: {
+        "Pearl Research": {
+          out: 0.3,
+          in: 0.049999999999999996,
+          cacheRead: 0.003,
+          quant: "fp4",
+          ctx: 1048576,
+        },
         DeepInfra: {
           out: 0.33599999999999997,
           in: 0.112,
           cacheRead: 0.00336,
           quant: "fp8",
+          ctx: 1048576,
+        },
+        Wafer: {
+          out: 0.48,
+          in: 0.0505,
+          cacheRead: 0.018,
+          quant: "mxfp4",
           ctx: 1048576,
         },
         River: {
@@ -929,13 +999,6 @@ export const CN_PROVIDER_PRICES: CnProviderPrices = {
           in: 0.12,
           cacheRead: 0.003,
           quant: "fp4",
-          ctx: 1048576,
-        },
-        Wafer: {
-          out: 0.5670000000000001,
-          in: 0.051,
-          cacheRead: 0.018,
-          quant: "mxfp4",
           ctx: 1048576,
         },
         CoreWeave: {
@@ -957,13 +1020,6 @@ export const CN_PROVIDER_PRICES: CnProviderPrices = {
           in: 0.15,
           cacheRead: 0.003,
           quant: "unknown",
-          ctx: 1048576,
-        },
-        Novita: {
-          out: 0.6,
-          in: 0.15,
-          cacheRead: 0.003,
-          quant: "fp8",
           ctx: 1048576,
         },
         Reka: {
@@ -1087,15 +1143,15 @@ export const CN_PROVIDER_PRICES: CnProviderPrices = {
         },
       },
       openrouter: {
-        out: 0.5670000000000001,
-        in: 0.051,
+        out: 0.48,
+        in: 0.0505,
         ctx: 1048576,
       },
       cheapest: {
-        provider: "DeepInfra",
-        out: 0.33599999999999997,
-        in: 0.112,
-        quant: "fp8",
+        provider: "Pearl Research",
+        out: 0.3,
+        in: 0.049999999999999996,
+        quant: "fp4",
       },
       labDirect: null,
       direct: {
@@ -1117,7 +1173,7 @@ export const CN_PROVIDER_PRICES: CnProviderPrices = {
           "Vercel AI Gateway": {
             in: 0.3,
             out: 1.2,
-            cacheRead: 0.006,
+            cacheRead: 0.007,
             quant: "unknown",
             id: "deepseek/deepseek-v4.1-flash",
           },
@@ -1161,13 +1217,6 @@ export const CN_PROVIDER_PRICES: CnProviderPrices = {
           cacheRead: 0.1122,
           quant: "unknown",
           ctx: 1000000,
-        },
-        Novita: {
-          out: 3.762,
-          in: 1.254,
-          cacheRead: 0.0418,
-          quant: "fp8",
-          ctx: 1048576,
         },
         CoreWeave: {
           out: 3.9600000000000004,
@@ -1227,15 +1276,15 @@ export const CN_PROVIDER_PRICES: CnProviderPrices = {
         },
         Wafer: {
           out: 4.300000000000001,
-          in: 0.111,
-          cacheRead: 0.09699999999999999,
+          in: 0.7999999999999999,
+          cacheRead: 0.27399999999999997,
           quant: "mxfp4",
           ctx: 1048576,
         },
         Relace: {
           out: 4.4,
-          in: 0.0999,
-          cacheRead: 0.0999,
+          in: 0.2917,
+          cacheRead: 0.29,
           quant: "fp4",
           ctx: 1048576,
         },
@@ -1248,8 +1297,8 @@ export const CN_PROVIDER_PRICES: CnProviderPrices = {
         },
       },
       openrouter: {
-        out: 4.300000000000001,
-        in: 0.111,
+        out: 4.4,
+        in: 0.2917,
         ctx: 1048576,
       },
       cheapest: {
@@ -1317,9 +1366,16 @@ export const CN_PROVIDER_PRICES: CnProviderPrices = {
           ctx: 1048576,
         },
         Tenstorrent: {
-          out: 0.3,
-          in: 0.054,
-          cacheRead: 0.0024,
+          out: 0.25,
+          in: 0.051,
+          cacheRead: 0.0021000000000000003,
+          quant: "fp8",
+          ctx: 1048576,
+        },
+        Cohere: {
+          out: 0.27,
+          in: 0.045,
+          cacheRead: 0.0025,
           quant: "fp8",
           ctx: 1048576,
         },
@@ -1344,12 +1400,12 @@ export const CN_PROVIDER_PRICES: CnProviderPrices = {
           quant: "unknown",
           ctx: 1048576,
         },
-        Cohere: {
-          out: 0.39999999999999997,
-          in: 0.11499999999999999,
-          cacheRead: 0.0025,
+        StreamLake: {
+          out: 0.42,
+          in: 0.105,
+          cacheRead: 0.0021000000000000003,
           quant: "fp8",
-          ctx: 1048576,
+          ctx: 1024000,
         },
         River: {
           out: 0.48,
@@ -1358,25 +1414,11 @@ export const CN_PROVIDER_PRICES: CnProviderPrices = {
           quant: "unknown",
           ctx: 1048576,
         },
-        StreamLake: {
-          out: 0.48,
-          in: 0.12,
-          cacheRead: 0.0024,
-          quant: "fp8",
-          ctx: 1024000,
-        },
         Wafer: {
           out: 0.5,
           in: 0.036,
           cacheRead: 0.01,
           quant: "mxfp4",
-          ctx: 1048576,
-        },
-        ModelRun: {
-          out: 0.5,
-          in: 0.09999999999999999,
-          cacheRead: 0.003,
-          quant: "fp4",
           ctx: 1048576,
         },
         Reka: {
@@ -1442,20 +1484,6 @@ export const CN_PROVIDER_PRICES: CnProviderPrices = {
           quant: "fp8",
           ctx: 1040000,
         },
-        Novita: {
-          out: 0.66,
-          in: 0.165,
-          cacheRead: 0.0033,
-          quant: "fp8",
-          ctx: 1048576,
-        },
-        PrimeIntellect: {
-          out: 0.7,
-          in: 0.19399999999999998,
-          cacheRead: 0.007,
-          quant: "unknown",
-          ctx: 1048576,
-        },
         Alibaba: {
           out: 0.72,
           in: 0.18,
@@ -1477,18 +1505,18 @@ export const CN_PROVIDER_PRICES: CnProviderPrices = {
           quant: "unknown",
           ctx: 1048576,
         },
-        Inceptron: {
-          out: 0.7999999999999999,
-          in: 0.12,
-          cacheRead: 0.006,
-          quant: "fp4",
-          ctx: 1048576,
-        },
         Makora: {
           out: 0.7999999999999999,
           in: 0.15,
           cacheRead: 0.006,
           quant: "fp8",
+          ctx: 1048576,
+        },
+        Inceptron: {
+          out: 0.7999999999999999,
+          in: 0.16999999999999998,
+          cacheRead: 0.006,
+          quant: "fp4",
           ctx: 1048576,
         },
         Crusoe: {
@@ -1519,6 +1547,13 @@ export const CN_PROVIDER_PRICES: CnProviderPrices = {
           quant: "unknown",
           ctx: 1048576,
         },
+        Chutes: {
+          out: 1.0699999999999998,
+          in: 0.25,
+          cacheRead: 0.024999999999999998,
+          quant: "fp8",
+          ctx: 1048576,
+        },
         Baidu: {
           out: 1.13,
           in: 0.28,
@@ -1526,11 +1561,11 @@ export const CN_PROVIDER_PRICES: CnProviderPrices = {
           quant: "fp8",
           ctx: 1048576,
         },
-        Krea: {
-          out: 1.16,
-          in: 0.29,
-          cacheRead: 0.0068,
-          quant: "fp8",
+        PrimeIntellect: {
+          out: 1.1400000000000001,
+          in: 0.29400000000000004,
+          cacheRead: 0.007,
+          quant: "unknown",
           ctx: 1048576,
         },
         Google: {
@@ -1538,6 +1573,13 @@ export const CN_PROVIDER_PRICES: CnProviderPrices = {
           in: 0.3,
           cacheRead: 0.006,
           quant: "unknown",
+          ctx: 1048576,
+        },
+        Nebius: {
+          out: 1.2,
+          in: 0.3,
+          cacheRead: 0.006,
+          quant: "fp4",
           ctx: 1048576,
         },
         CoreWeave: {
@@ -1566,13 +1608,6 @@ export const CN_PROVIDER_PRICES: CnProviderPrices = {
           in: 0.3,
           cacheRead: 0.007,
           quant: "fp8",
-          ctx: 1048576,
-        },
-        Nebius: {
-          out: 1.2,
-          in: 0.3,
-          cacheRead: 0.006,
-          quant: "fp4",
           ctx: 1048576,
         },
         Together: {
@@ -1645,13 +1680,6 @@ export const CN_PROVIDER_PRICES: CnProviderPrices = {
       labHost: "Moonshot AI",
       why: "flagship: dearest current model",
       providers: {
-        Decart: {
-          out: 6.2,
-          in: 1.24,
-          cacheRead: 0.124,
-          quant: "mxfp4",
-          ctx: 1048576,
-        },
         Doubleword: {
           out: 6.7,
           in: 1.34,
@@ -1673,6 +1701,13 @@ export const CN_PROVIDER_PRICES: CnProviderPrices = {
           quant: "fp4",
           ctx: 1048576,
         },
+        Morph: {
+          out: 8.549999999999999,
+          in: 1.306,
+          cacheRead: 0.16299999999999998,
+          quant: "fp8",
+          ctx: 1048576,
+        },
         Wafer: {
           out: 8.8,
           in: 0.253,
@@ -1680,17 +1715,17 @@ export const CN_PROVIDER_PRICES: CnProviderPrices = {
           quant: "mxfp4",
           ctx: 1048576,
         },
-        Morph: {
+        "Nex AGI": {
           out: 9,
-          in: 1.375,
-          cacheRead: 0.17200000000000001,
-          quant: "fp8",
+          in: 1.7999999999999998,
+          cacheRead: 0.18,
+          quant: "mxfp4",
           ctx: 1048576,
         },
         InferenceNet: {
           out: 9,
           in: 1.7999999999999998,
-          cacheRead: 0.198,
+          cacheRead: 0.207,
           quant: "mxfp4",
           ctx: 1048576,
         },
@@ -1729,18 +1764,18 @@ export const CN_PROVIDER_PRICES: CnProviderPrices = {
           quant: "fp4",
           ctx: 1048576,
         },
-        "Nex AGI": {
-          out: 10,
-          in: 2,
-          cacheRead: 0.19999999999999998,
-          quant: "mxfp4",
-          ctx: 1048576,
-        },
         Reka: {
           out: 10,
           in: 2,
           cacheRead: 0.19999999999999998,
           quant: "unknown",
+          ctx: 1048576,
+        },
+        Nebius: {
+          out: 10,
+          in: 2,
+          cacheRead: 0.19999999999999998,
+          quant: "fp4",
           ctx: 1048576,
         },
         River: {
@@ -1785,13 +1820,6 @@ export const CN_PROVIDER_PRICES: CnProviderPrices = {
           quant: "fp8",
           ctx: 1048576,
         },
-        Nebius: {
-          out: 10,
-          in: 2,
-          cacheRead: 0.19999999999999998,
-          quant: "fp4",
-          ctx: 1048576,
-        },
         Together: {
           out: 10,
           in: 2,
@@ -1805,13 +1833,6 @@ export const CN_PROVIDER_PRICES: CnProviderPrices = {
           cacheRead: 0.19999999999999998,
           quant: "mxfp4",
           ctx: 1048576,
-        },
-        "Io Net": {
-          out: 10.32,
-          in: 2.064,
-          cacheRead: 0.2236,
-          quant: "fp4",
-          ctx: 600000,
         },
         Alibaba: {
           out: 11.5,
@@ -1834,9 +1855,9 @@ export const CN_PROVIDER_PRICES: CnProviderPrices = {
         ctx: 1048576,
       },
       cheapest: {
-        provider: "Decart",
-        out: 6.2,
-        in: 1.24,
+        provider: "Doubleword",
+        out: 6.7,
+        in: 1.34,
         quant: "mxfp4",
       },
       labDirect: null,
@@ -1876,13 +1897,6 @@ export const CN_PROVIDER_PRICES: CnProviderPrices = {
       labHost: "Moonshot AI",
       why: "pinned — a configured model on our own picker, and Kimi's widest multi-host spread; K3.1 Pro is now Kimi's newest",
       providers: {
-        KT: {
-          out: 9,
-          in: 0.25,
-          cacheRead: 0.09999999999999999,
-          quant: "unknown",
-          ctx: 1048576,
-        },
         Chutes: {
           out: 9.5,
           in: 1.85,
@@ -1919,6 +1933,13 @@ export const CN_PROVIDER_PRICES: CnProviderPrices = {
           ctx: 1048576,
         },
         River: {
+          out: 15,
+          in: 3,
+          cacheRead: 0.3,
+          quant: "unknown",
+          ctx: 1048576,
+        },
+        KT: {
           out: 15,
           in: 3,
           cacheRead: 0.3,
@@ -2004,8 +2025,8 @@ export const CN_PROVIDER_PRICES: CnProviderPrices = {
         },
         Makora: {
           out: 18,
-          in: 1,
-          cacheRead: 0.5,
+          in: 1.2,
+          cacheRead: 0.39999999999999997,
           quant: "fp4",
           ctx: 1048576,
         },
@@ -2016,10 +2037,10 @@ export const CN_PROVIDER_PRICES: CnProviderPrices = {
         ctx: 1048576,
       },
       cheapest: {
-        provider: "KT",
-        out: 9,
-        in: 0.25,
-        quant: "unknown",
+        provider: "Chutes",
+        out: 9.5,
+        in: 1.85,
+        quant: "mxfp4",
       },
       labDirect: null,
       direct: {
@@ -2137,115 +2158,45 @@ export const CN_PROVIDER_PRICES: CnProviderPrices = {
         },
       },
     },
-    "minimax/minimax-m3.1-flash": {
+    "minimax/minimax-m4": {
       lab: "MiniMax",
       labHost: null,
       why: "flagship: dearest current model",
       providers: {
-        "Inferact vLLM": {
-          out: 0.44,
-          in: 0.11,
-          cacheRead: 0.011,
-          quant: "nvfp4",
-          ctx: 1048576,
-        },
-        Wafer: {
-          out: 0.54,
-          in: 0.135,
-          cacheRead: 0.0135,
-          quant: "nvfp4",
-          ctx: 1048576,
-        },
-        Fireworks: {
-          out: 0.6,
-          in: 0.15,
-          cacheRead: 0.015,
+        Minimax: {
+          out: 3.1,
+          in: 0.7999999999999999,
+          cacheRead: 0.049999999999999996,
           quant: "unknown",
-          ctx: 1048576,
-        },
-        InferenceNet: {
-          out: 0.6,
-          in: 0.15,
-          cacheRead: 0.015,
-          quant: "fp4",
           ctx: 1000000,
-        },
-        DigitalOcean: {
-          out: 0.6,
-          in: 0.15,
-          cacheRead: 0.015,
-          quant: "unknown",
-          ctx: 1048576,
-        },
-        Nebius: {
-          out: 0.6,
-          in: 0.15,
-          cacheRead: 0.015,
-          quant: "fp4",
-          ctx: 1048576,
-        },
-        SambaNova: {
-          out: 0.6,
-          in: 0.15,
-          cacheRead: 0.015,
-          quant: "unknown",
-          ctx: 1048576,
-        },
-        ModelRun: {
-          out: 0.6,
-          in: 0.15,
-          cacheRead: 0.015,
-          quant: "fp4",
-          ctx: 1048576,
-        },
-        Parasail: {
-          out: 0.6,
-          in: 0.15,
-          cacheRead: 0.015,
-          quant: "fp8",
-          ctx: 1048576,
-        },
-        Together: {
-          out: 0.6,
-          in: 0.15,
-          cacheRead: 0.015,
-          quant: "unknown",
-          ctx: 1048576,
         },
       },
       openrouter: {
-        out: 0.6,
-        in: 0.15,
-        ctx: 1048576,
+        out: 3.1,
+        in: 0.7999999999999999,
+        ctx: 1000000,
       },
       cheapest: {
-        provider: "Inferact vLLM",
-        out: 0.44,
-        in: 0.11,
-        quant: "nvfp4",
+        provider: "Minimax",
+        out: 3.1,
+        in: 0.7999999999999999,
+        quant: "unknown",
       },
       labDirect: null,
       direct: {
         sellers: {
           "Vercel AI Gateway": {
-            in: 0.15,
-            out: 0.6,
-            cacheRead: 0.015,
+            in: 0.7999999999999999,
+            out: 3.1,
+            cacheRead: 0.049999999999999996,
             quant: "unknown",
-            id: "minimax/minimax-m3.1-flash",
-          },
-          NanoGPT: {
-            in: 0.15,
-            out: 0.6,
-            cacheRead: 0.015000000000000001,
-            quant: "unknown",
-            id: "minimax/minimax-m3.1-flash",
+            id: "minimax/minimax-m4",
           },
         },
         cheapest: {
           seller: "Vercel AI Gateway",
-          out: 0.6,
-          in: 0.15,
+          out: 3.1,
+          in: 0.7999999999999999,
         },
       },
     },
@@ -2281,6 +2232,13 @@ export const CN_PROVIDER_PRICES: CnProviderPrices = {
           cacheRead: 0.06,
           quant: "fp8",
           ctx: 1048576,
+        },
+        Minimax: {
+          out: 1.2,
+          in: 0.3,
+          cacheRead: 0.06,
+          quant: "unknown",
+          ctx: 524288,
         },
       },
       openrouter: {
@@ -2323,6 +2281,111 @@ export const CN_PROVIDER_PRICES: CnProviderPrices = {
           seller: "DeepInfra",
           out: 1.1,
           in: 0.27999999999999997,
+        },
+      },
+    },
+    "minimax/minimax-m3.1-flash": {
+      lab: "MiniMax",
+      labHost: null,
+      why: "pinned — MiniMax's best AA score; M4 is newer but unscored",
+      providers: {
+        "Inferact vLLM": {
+          out: 0.54,
+          in: 0.135,
+          cacheRead: 0.0135,
+          quant: "nvfp4",
+          ctx: 1048576,
+        },
+        Fireworks: {
+          out: 0.6,
+          in: 0.15,
+          cacheRead: 0.015,
+          quant: "unknown",
+          ctx: 1048576,
+        },
+        InferenceNet: {
+          out: 0.6,
+          in: 0.15,
+          cacheRead: 0.015,
+          quant: "fp4",
+          ctx: 1000000,
+        },
+        DigitalOcean: {
+          out: 0.6,
+          in: 0.15,
+          cacheRead: 0.015,
+          quant: "unknown",
+          ctx: 1048576,
+        },
+        Nebius: {
+          out: 0.6,
+          in: 0.15,
+          cacheRead: 0.015,
+          quant: "fp4",
+          ctx: 1048576,
+        },
+        SambaNova: {
+          out: 0.6,
+          in: 0.15,
+          cacheRead: 0.015,
+          quant: "unknown",
+          ctx: 1048576,
+        },
+        Parasail: {
+          out: 0.6,
+          in: 0.15,
+          cacheRead: 0.015,
+          quant: "fp8",
+          ctx: 1048576,
+        },
+        Together: {
+          out: 0.6,
+          in: 0.15,
+          cacheRead: 0.015,
+          quant: "unknown",
+          ctx: 1048576,
+        },
+        Minimax: {
+          out: 0.6,
+          in: 0.15,
+          cacheRead: 0.015,
+          quant: "unknown",
+          ctx: 1048576,
+        },
+      },
+      openrouter: {
+        out: 0.6,
+        in: 0.15,
+        ctx: 1048576,
+      },
+      cheapest: {
+        provider: "Inferact vLLM",
+        out: 0.54,
+        in: 0.135,
+        quant: "nvfp4",
+      },
+      labDirect: null,
+      direct: {
+        sellers: {
+          "Vercel AI Gateway": {
+            in: 0.15,
+            out: 0.6,
+            cacheRead: 0.015,
+            quant: "unknown",
+            id: "minimax/minimax-m3.1-flash",
+          },
+          NanoGPT: {
+            in: 0.15,
+            out: 0.6,
+            cacheRead: 0.015000000000000001,
+            quant: "unknown",
+            id: "minimax/minimax-m3.1-flash",
+          },
+        },
+        cheapest: {
+          seller: "Vercel AI Gateway",
+          out: 0.6,
+          in: 0.15,
         },
       },
     },
@@ -2562,6 +2625,13 @@ export const CN_PROVIDER_PRICES: CnProviderPrices = {
       labHost: "StepFun",
       why: "flagship: dearest current model",
       providers: {
+        Together: {
+          out: 2.7,
+          in: 1,
+          cacheRead: 0.09999999999999999,
+          quant: "unknown",
+          ctx: 1048576,
+        },
         StepFun: {
           out: 2.7,
           in: 1,
@@ -2573,13 +2643,13 @@ export const CN_PROVIDER_PRICES: CnProviderPrices = {
       openrouter: {
         out: 2.7,
         in: 1,
-        ctx: 1000000,
+        ctx: 1048576,
       },
       cheapest: {
-        provider: "StepFun",
+        provider: "Together",
         out: 2.7,
         in: 1,
-        quant: "fp8",
+        quant: "unknown",
       },
       labDirect: null,
       direct: {
@@ -2641,7 +2711,7 @@ export const CN_PROVIDER_PRICES: CnProviderPrices = {
         usdIn: null,
         usdOut: null,
         source: "https://cloud.baidu.com/doc/WENXINWORKSHOP/s/hlrk4akp7",
-        checkedAt: "2026-12-02T04:50:53.942Z",
+        checkedAt: "2026-12-04T04:54:08.809Z",
         error: "price not present in served HTML (table is client-rendered)",
       },
       direct: {
@@ -2674,7 +2744,7 @@ export const CN_PROVIDER_PRICES: CnProviderPrices = {
         usdIn: 1,
         usdOut: 2.7,
         source: "https://platform.stepfun.ai/docs/en/guides/pricing/details",
-        checkedAt: "2026-12-02T04:50:58.968Z",
+        checkedAt: "2026-12-04T04:54:13.201Z",
         error: null,
       },
       direct: {
@@ -2710,7 +2780,7 @@ export const CN_PROVIDER_PRICES: CnProviderPrices = {
     },
   },
   errors: [
-    "direct seller Novita: only 45 priced models (< 50)",
+    "direct seller Novita: only 47 priced models (< 50)",
     "baidu/ernie-5.0 (lab-direct): price not present in served HTML (table is client-rendered)",
   ],
 };

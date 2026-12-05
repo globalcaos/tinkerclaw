@@ -125,6 +125,12 @@ export type ChatUnitDeps = {
    * click closes the group like any other. Absent = closed, as before.
    */
   openGroupOnForm?: (groupId: string, innerHtml: string) => boolean;
+  /**
+   * FORK 2026-12-03 (look.ts, the choice "See all steps" off) — true while a turn runs in the tab on screen: the last
+   * run is then folded AS IT GROWS, in the same group it ends in, and only its newest step, a tool that failed after it
+   * and the answer stay in view. Absent or false = the steps stay flat until the turn ends, as always.
+   */
+  foldLive?: boolean;
 };
 
 /** Key of the thinking-indicator unit (it is never a row). */
@@ -323,6 +329,14 @@ export function buildChatUnits(view: Row[], deps: ChatUnitDeps): ChatUnit[] {
           }
         }
       }
+      // FORK 2026-12-03 — a run folded as it grows is judged by position alone and gets no stamp: which of its texts is
+      // the largest changes with every step, and that verdict belongs to the turn's end (below).
+      if (deps.foldLive && i === view.length) {
+        for (const rel of narrationIndices(runKinds.map((k) => ({ ...k, textLen: 0 })))) {
+          thinkingSet.add(runStart + rel);
+        }
+        continue; // the last run: `i` is already at the end
+      }
       // FORK 2026-08-05 (old messages were being rewritten) — FREEZE THE CLASSIFICATION. It used
       // to be recomputed from scratch on EVERY repaint, and `narrationIndices` demotes an assistant
       // text bubble as soon as a tool appears LATER in the run — so as `lastToolIdx` grew, text the
@@ -494,9 +508,28 @@ export function buildChatUnits(view: Row[], deps: ChatUnitDeps): ChatUnit[] {
         }
       }
 
+      // FORK 2026-12-03 — the run a turn is writing, with `foldLive`: every step goes in the group but the newest text and
+      // a tool that failed after it. A row that is not the model's work (a notice) is never folded while it is news.
+      const live = deps.foldLive === true && i === view.length;
+      const blocksOf = (j: number): Row[] =>
+        Array.isArray(view[j].content) ? view[j].content : [];
+      const isThought = (j: number) => thinkingSet.has(j) || view[j]._isReasoning === true;
+      const newestText = live
+        ? Math.max(answerIndices.at(-1) ?? -1, intermediateIndices.findLast(isThought) ?? -1)
+        : -1;
+      const foldedLive = (j: number) => {
+        if (isThought(j)) {
+          return j !== newestText;
+        }
+        const tools = blocksOf(j).filter((b) => b.type === "tool_use" || b.type === "tool_result");
+        const failed = tools.some((b) => globalResultMap.get(b.id ?? "")?.isError);
+        return tools.length > 0 && !(failed && newestText >= 0 && j > newestText);
+      };
+      const foldedIndices = live ? intermediateIndices.filter(foldedLive) : intermediateIndices;
+
       // Count tool_use blocks only in intermediates (not the final answer)
       let toolCount = 0;
-      for (const j of intermediateIndices) {
+      for (const j of foldedIndices) {
         const tc = Array.isArray(view[j].content) ? view[j].content : [];
         for (const b of tc) {
           if (b.type === "tool_use") {
@@ -587,7 +620,11 @@ export function buildChatUnits(view: Row[], deps: ChatUnitDeps): ChatUnit[] {
 
       // Render the run
       const runFirstUnit = units.length;
-      if (intermediateIndices.length > 0 && answerIndices.length > 0 && !isStreaming) {
+      if (
+        live
+          ? foldedIndices.length > 0
+          : intermediateIndices.length > 0 && answerIndices.length > 0 && !isStreaming
+      ) {
         // Completed run with intermediates — wrap in collapsible group
         // FORK 2026-08-05 — the group id used to be the ARRAY ORDINAL of its first intermediate
         // (`rg-${index}`), so any push, splice or removal RENAMED the group and silently handed the
@@ -607,7 +644,7 @@ export function buildChatUnits(view: Row[], deps: ChatUnitDeps): ChatUnit[] {
         // member; rendering it above, outside the group, retires its own automatic disclosure at
         // turn end, app.ts applyAutoDisclosure.)
         let inner = "";
-        for (const j of intermediateIndices) {
+        for (const j of foldedIndices) {
           inner += renderRunMsg(j, thinkingSet.has(j));
         }
         const expanded =
@@ -615,7 +652,7 @@ export function buildChatUnits(view: Row[], deps: ChatUnitDeps): ChatUnit[] {
         // FORK 2026-07-26: count reasoning bubbles too — they are intermediates via
         // the _isReasoning branch above, not via thinkingSet, so a thinking-only run
         // used to render a bare, countless "▸ Reasoning" header.
-        const stepCount = intermediateIndices.filter(
+        const stepCount = foldedIndices.filter(
           (j) => thinkingSet.has(j) || (view[j] as any)._isReasoning,
         ).length;
         const chevron = expanded ? "▾" : "▸";
@@ -649,7 +686,7 @@ export function buildChatUnits(view: Row[], deps: ChatUnitDeps): ChatUnit[] {
         // drawn in place, inside the group, once the group is open, so the card is on screen exactly once).
         if (!expanded && deps.askCardsInFold) {
           const cards = deps.askCardsInFold(
-            intermediateIndices.map((j) => view[j]),
+            foldedIndices.map((j) => view[j]),
             globalResultMap,
           );
           if (cards) {
@@ -666,9 +703,14 @@ export function buildChatUnits(view: Row[], deps: ChatUnitDeps): ChatUnit[] {
         // hasStructuredReasoning=true so the text-heuristic splitter does NOT re-cut them —
         // compaction happens once, at turn end, over CLASSIFIED steps, never over the reply.
         const later = timingIndices.filter((j) => j > intermediateIndices[0]);
-        for (const j of [...answerIndices, ...later].sort((x, y) => x - y)) {
-          const isTiming = later.includes(j);
-          units.push({ key: chatRowKey(view[j], j), html: renderRunMsg(j, false, !isTiming) });
+        // Live, the steps still in view are among them, drawn as they are in a flat run.
+        const inView = live ? intermediateIndices.filter((j) => !foldedIndices.includes(j)) : [];
+        for (const j of [...answerIndices, ...later, ...inView].sort((x, y) => x - y)) {
+          const isAnswer = answerIndices.includes(j);
+          units.push({
+            key: chatRowKey(view[j], j),
+            html: renderRunMsg(j, thinkingSet.has(j), isAnswer),
+          });
         }
       } else {
         // Streaming run or no intermediates — render flat

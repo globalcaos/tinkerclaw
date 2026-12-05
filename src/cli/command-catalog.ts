@@ -118,7 +118,15 @@ export const cliCommandCatalog: readonly CliCommandCatalogEntry[] = [
     },
     route: { id: "gateway-status" },
   },
-  { commandPath: ["gateway", "call"], exact: true, policy: { networkProxy: "bypass" } },
+  // FORK 2026-11-29: no config guard for one RPC. The guard lets `gateway call` run on an invalid
+  // config anyway (ALLOWED_INVALID_GATEWAY_SUBCOMMANDS in program/config-guard.ts), so all it adds
+  // is a notice, and the full validation behind it took 724 of 1506 ms of this command on a config
+  // with channels and plugins. The call reads the URL and auth it needs itself (register.ts).
+  {
+    commandPath: ["gateway", "call"],
+    exact: true,
+    policy: { networkProxy: "bypass", bypassConfigGuard: true },
+  },
   { commandPath: ["gateway", "diagnostics"], exact: true, policy: { networkProxy: "bypass" } },
   { commandPath: ["gateway", "discover"], exact: true, policy: { networkProxy: "bypass" } },
   { commandPath: ["gateway", "export"], exact: true, policy: { networkProxy: "bypass" } },

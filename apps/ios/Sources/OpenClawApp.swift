@@ -107,7 +107,15 @@ final class OpenClawAppDelegate: NSObject, UIApplicationDelegate, @preconcurrenc
         notificationCenter.delegate = self
         ExecApprovalNotificationBridge.registerCategory(center: notificationCenter)
         application.registerForRemoteNotifications()
+        JarvisPhotoBackup.shared.registerBackgroundTask()
+        JarvisTrail.shared.start()
         return true
+    }
+
+    func applicationProtectedDataDidBecomeAvailable(_: UIApplication) {
+        JarvisDoor.shared.rereadIfUnknown()
+        JarvisTrail.shared.start()
+        JarvisPhotoBackup.shared.schedule()
     }
 
     func application(_ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
@@ -327,6 +335,7 @@ final class OpenClawAppDelegate: NSObject, UIApplicationDelegate, @preconcurrenc
         let userInfo = notification.request.content.userInfo
         if Self.isWatchPromptNotification(userInfo)
             || ExecApprovalNotificationBridge.shouldPresentNotification(userInfo: userInfo)
+            || userInfo[JarvisNotifications.tapKey] != nil
         {
             completionHandler([.banner, .list, .sound])
             return
@@ -339,6 +348,16 @@ final class OpenClawAppDelegate: NSObject, UIApplicationDelegate, @preconcurrenc
         didReceive response: UNNotificationResponse,
         withCompletionHandler completionHandler: @escaping () -> Void)
     {
+        if let target = JarvisNotifications.target(
+            userInfo: response.notification.request.content.userInfo,
+            action: response.actionIdentifier)
+        {
+            if response.actionIdentifier != UNNotificationDismissActionIdentifier {
+                JarvisNavigator.shared.open(target)
+            }
+            completionHandler()
+            return
+        }
         if let action = Self.parseWatchPromptAction(from: response) {
             Task { @MainActor [weak self] in
                 guard let self else {
@@ -604,6 +623,7 @@ struct OpenClawApp: App {
     @State private var gatewayController: GatewayConnectionController
     @UIApplicationDelegateAdaptor(OpenClawAppDelegate.self) private var appDelegate
     @Environment(\.scenePhase) private var scenePhase
+    @State private var pairLink: String?
 
     init() {
         Self.installUncaughtExceptionLogger()
@@ -616,7 +636,7 @@ struct OpenClawApp: App {
 
     var body: some Scene {
         WindowGroup {
-            RootCanvas()
+            JarvisHome()
                 .environment(self.appModel)
                 .environment(self.appModel.voiceWake)
                 .environment(self.gatewayController)
@@ -624,7 +644,22 @@ struct OpenClawApp: App {
                     self.appDelegate.appModel = self.appModel
                 }
                 .onOpenURL { url in
+                    if url.scheme?.lowercased() == "jarvis" {
+                        self.pairLink = url.absoluteString
+                        return
+                    }
                     Task { await self.appModel.handleDeepLink(url: url) }
+                }
+                .alert("Pair this phone with this door?", isPresented: Binding(
+                    get: { self.pairLink != nil },
+                    set: { if !$0 { self.pairLink = nil } }),
+                presenting: self.pairLink) { link in
+                    if (try? JarvisAddress.parsePairLink(link)) != nil {
+                        Button("Pair") { try? JarvisDoor.shared.pair(JarvisAddress.parsePairLink(link)) }
+                    }
+                    Button("Cancel", role: .cancel) {}
+                } message: { link in
+                    Text(JarvisAddress.pairPrompt(link))
                 }
                 .onChange(of: self.scenePhase) { _, newValue in
                     self.appModel.setScenePhase(newValue)

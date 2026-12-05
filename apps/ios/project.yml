@@ -44,6 +44,9 @@ targets:
       Release: Signing.xcconfig
     sources:
       - path: Sources
+      # FORK 2026-12-02: the voice numbers have one copy, shared with the Android app.
+      - path: ../android/app/src/thirdParty/assets/pack/voice-fx.json
+        buildPhase: resources
     dependencies:
       - target: OpenClawShareExtension
         embed: true
@@ -119,6 +122,7 @@ targets:
           - CFBundleURLName: ai.openclaw.ios
             CFBundleURLSchemes:
               - openclaw
+              - jarvis
         CFBundleShortVersionString: "$(OPENCLAW_MARKETING_VERSION)"
         OpenClawCanonicalVersion: "$(OPENCLAW_IOS_VERSION)"
         CFBundleVersion: "$(OPENCLAW_BUILD_VERSION)"
@@ -128,19 +132,27 @@ targets:
         UIBackgroundModes:
           - audio
           - remote-notification
+          - location
+          - processing
         BGTaskSchedulerPermittedIdentifiers:
           - ai.openclaw.ios.bgrefresh
+          - ai.tinkerclaw.jarvis.photobackup
         NSLocalNetworkUsageDescription: OpenClaw discovers and connects to your OpenClaw gateway on the local network.
         NSAppTransportSecurity:
           NSAllowsArbitraryLoadsInWebContent: true
+          # A phone door speaks plain http inside Tailscale's own encryption.
+          NSExceptionDomains:
+            100.64.0.0/10:
+              NSExceptionAllowsInsecureHTTPLoads: true
         NSBonjourServices:
           - _openclaw-gw._tcp
         NSCameraUsageDescription: OpenClaw can capture photos or short video clips when requested via the gateway.
         NSLocationWhenInUseUsageDescription: OpenClaw uses your location when you allow location sharing.
-        NSLocationAlwaysAndWhenInUseUsageDescription: OpenClaw can share your location in the background when you enable Always.
-        NSMicrophoneUsageDescription: OpenClaw needs microphone access for voice wake.
+        NSLocationAlwaysAndWhenInUseUsageDescription: With the location trail switched on, OpenClaw sends your location to your own agent, also in the background.
+        NSMicrophoneUsageDescription: OpenClaw uses the microphone for the record button, talk mode and voice wake.
         NSMotionUsageDescription: OpenClaw may use motion data to support device-aware interactions and automations.
-        NSPhotoLibraryUsageDescription: OpenClaw needs photo library access when you choose existing photos to share with your assistant.
+        NSPhotoLibraryUsageDescription: OpenClaw reads photos you share with your agent, and all photos if you switch on the photo backup.
+        PHPhotoLibraryPreventAutomaticLimitedAccessAlert: true
         NSSpeechRecognitionUsageDescription: OpenClaw uses on-device speech recognition for voice wake.
         NSSupportsLiveActivities: true
         ITSAppUsesNonExemptEncryption: false

@@ -3,6 +3,7 @@ import Foundation
 import Testing
 import UIKit
 import UserNotifications
+import WebKit
 @testable import OpenClaw
 
 private func makeAgentDeepLinkURL(
@@ -558,6 +559,12 @@ private final class MockBootstrapNotificationCenter: NotificationCentering, @unc
         let navRes = await appModel._test_handleInvoke(navigate)
         #expect(navRes.ok == true)
         #expect(appModel.screen.urlString == "http://example.com/")
+
+        // Eval needs an attached web view; the empty URL loads the bundled page, not the network.
+        appModel.screen.navigate(to: "")
+        let webView = WKWebView()
+        appModel.screen.attachWebView(webView)
+        defer { appModel.screen.detachWebView(webView) }
 
         let evalParams = OpenClawCanvasEvalParams(javaScript: "1+1")
         let evalData = try JSONEncoder().encode(evalParams)

@@ -45,6 +45,7 @@ import {
 } from "./bundled-runtime-deps.js";
 import {
   copyBundledPluginRuntimeRoot,
+  mirrorBundledRuntimeDistRootOnce,
   precomputeBundledRuntimeMirrorMetadata,
   refreshBundledPluginRuntimeMirrorRoot,
   type PrecomputedBundledRuntimeMirrorMetadata,
@@ -769,10 +770,8 @@ function prepareBundledPluginRuntimeDistMirror(params: {
   ensureBundledRuntimeMirrorDirectory(mirrorDistRoot);
   fs.mkdirSync(mirrorExtensionsRoot, { recursive: true, mode: 0o755 });
   ensureBundledRuntimeDistPackageJson(mirrorDistRoot);
-  mirrorBundledRuntimeDistRootEntries({
-    sourceDistRoot,
-    mirrorDistRoot,
-  });
+  const distRoots = { sourceDistRoot, mirrorDistRoot };
+  mirrorBundledRuntimeDistRootOnce(distRoots, () => mirrorBundledRuntimeDistRootEntries(distRoots));
   if (sourceDistRootName === "dist-runtime") {
     mirrorCanonicalBundledRuntimeDistRoot({
       installRoot: params.installRoot,
@@ -849,10 +848,11 @@ function mirrorCanonicalBundledRuntimeDistRoot(params: {
   ensureBundledRuntimeMirrorDirectory(targetCanonicalDistRoot);
   fs.mkdirSync(path.join(targetCanonicalDistRoot, "extensions"), { recursive: true, mode: 0o755 });
   ensureBundledRuntimeDistPackageJson(targetCanonicalDistRoot);
-  mirrorBundledRuntimeDistRootEntries({
+  const distRoots = {
     sourceDistRoot: sourceCanonicalDistRoot,
     mirrorDistRoot: targetCanonicalDistRoot,
-  });
+  };
+  mirrorBundledRuntimeDistRootOnce(distRoots, () => mirrorBundledRuntimeDistRootEntries(distRoots));
   ensureOpenClawPluginSdkAlias(targetCanonicalDistRoot);
 
   const pluginId = path.basename(params.pluginRoot);

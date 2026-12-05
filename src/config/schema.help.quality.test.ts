@@ -558,6 +558,7 @@ const FINAL_BACKLOG_TARGET_KEYS = [
   "skills.load.watchDebounceMs",
   "ui.assistant.avatar",
   "ui.assistant.name",
+  "ui.newChatName",
   "ui.seamColor",
 ] as const;
 

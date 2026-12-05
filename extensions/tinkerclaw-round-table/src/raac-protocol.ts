@@ -274,6 +274,17 @@ export async function recoverPhase(
 
 // -- Convergence Detection --
 
+/** The words two texts are compared by: no sentence punctuation; numbers count whatever their length. */
+function comparableWords(text: string): Set<string> {
+  return new Set(
+    text
+      .toLowerCase()
+      .split(/\s+/)
+      .map((w) => w.replace(/^[.,;:!?"'()*_`]+|[.,;:!?"'()*_`]+$/g, ""))
+      .filter((w) => w.length > 3 || /\d/.test(w)),
+  );
+}
+
 /**
  * Simple convergence: check if synthesis texts are semantically similar.
  * Uses Jaccard similarity of word sets as a lightweight proxy for embedding distance.
@@ -287,21 +298,12 @@ export function checkConvergence(
     return false;
   }
 
-  const wordsA = new Set(
-    currentSynthesis
-      .toLowerCase()
-      .split(/\s+/)
-      .filter((w) => w.length > 3),
-  );
-  const wordsB = new Set(
-    previousSynthesis
-      .toLowerCase()
-      .split(/\s+/)
-      .filter((w) => w.length > 3),
-  );
+  const wordsA = comparableWords(currentSynthesis);
+  const wordsB = comparableWords(previousSynthesis);
 
+  // Two texts of short words only ("yes" / "no") leave nothing to compare by word set.
   if (wordsA.size === 0 && wordsB.size === 0) {
-    return true;
+    return currentSynthesis.trim().toLowerCase() === previousSynthesis.trim().toLowerCase();
   }
 
   const intersection = new Set([...wordsA].filter((w) => wordsB.has(w)));
@@ -379,20 +381,24 @@ export async function runDebateRound(
   prevRound?: DebateRound,
   config: DebateConfig = DEFAULT_DEBATE_CONFIG,
   recovery?: RecoveryHooks,
+  /** 7F: a resumed debate's last synthesis. Read by propose only, never by convergence. */
+  seedSynthesis?: string,
 ): Promise<DebateRound> {
   const costs: DebateCost[] = [];
   const dropouts: Dropout[] = [];
+  const priorSynthesis = prevRound?.synthesis ?? seedSynthesis;
+  const proposeInputTokens = estimateTokens(task + (priorSynthesis ?? ""));
 
   // Phase 1: PROPOSE (parallel)
   const proposalEntries = await Promise.all(
     participants.map(async (p) => {
-      const proposal = await p.propose(task, p.role, prevRound?.synthesis);
+      const proposal = await p.propose(task, p.role, priorSynthesis);
       costs.push({
         phase: "propose",
         model: p.modelId,
-        inputTokens: estimateTokens(task + (prevRound?.synthesis ?? "")),
+        inputTokens: proposeInputTokens,
         outputTokens: estimateTokens(proposal),
-        estimatedCost: estimatePhaseCost(p.profile, estimateTokens(task), estimateTokens(proposal)),
+        estimatedCost: estimatePhaseCost(p.profile, proposeInputTokens, estimateTokens(proposal)),
       });
       return [p.modelId, proposal] as const;
     }),
@@ -409,10 +415,28 @@ export async function runDebateRound(
       proposals,
       roleOf,
       recovery.selectBackup,
-      recovery.callBackup,
+      async (backup, phase) => {
+        const text = await recovery.callBackup(backup, phase);
+        // The backup is sent the task alone (index.ts callBackup), so that is what it costs.
+        costs.push({
+          phase,
+          model: backup.modelId,
+          inputTokens: estimateTokens(task),
+          outputTokens: estimateTokens(text),
+          estimatedCost: estimatePhaseCost(
+            backup.profile,
+            estimateTokens(task),
+            estimateTokens(text),
+          ),
+        });
+        return text;
+      },
     );
     dropouts.push(...phaseDropouts);
   }
+
+  // A proposal that failed and was not recovered is no proposal: nobody challenges, defends or merges it.
+  const standing = participants.filter((p) => !isDropout(proposals[p.modelId]));
 
   // Phase 2: CHALLENGE (each challenges all others, parallel)
   const challenges: Record<string, Record<string, string>> = {};
@@ -420,7 +444,7 @@ export async function runDebateRound(
     participants.map(async (attacker) => {
       challenges[attacker.modelId] = {};
       await Promise.all(
-        participants
+        standing
           .filter((t) => t.modelId !== attacker.modelId)
           .map(async (target) => {
             const challenge = await attacker.challenge(proposals[target.modelId], attacker.role);
@@ -443,10 +467,10 @@ export async function runDebateRound(
 
   // Phase 3: DEFEND (parallel)
   const defenseEntries = await Promise.all(
-    participants.map(async (p) => {
+    standing.map(async (p) => {
       const attacks = Object.values(challenges)
         .map((c) => c[p.modelId])
-        .filter(Boolean);
+        .filter((a) => a && !isDropout(a));
       const defense = await p.defend(attacks, p.role);
       costs.push({
         phase: "defend",
@@ -466,9 +490,12 @@ export async function runDebateRound(
 
   // Phase 4: SYNTHESIZE (single synthesizer)
   const synthesizer = participants.find((p) => p.role === "synthesizer") ?? participants[0];
-  const allProposals = Object.values(proposals);
-  const allChallenges = Object.values(challenges).flatMap((c) => Object.values(c));
-  const allDefenses = Object.values(defenses);
+  const answered = (text: string): boolean => !isDropout(text);
+  const allProposals = Object.values(proposals).filter(answered);
+  const allChallenges = Object.values(challenges)
+    .flatMap((c) => Object.values(c))
+    .filter(answered);
+  const allDefenses = Object.values(defenses).filter(answered);
   const synthesis = await synthesizer.synthesize(allProposals, allChallenges, allDefenses);
   costs.push({
     phase: "synthesize",
@@ -503,12 +530,10 @@ export async function runDebateRound(
     "accept" | "reject" | "amend"
   >;
 
-  const converged = checkConvergenceWithRatification(
-    synthesis,
-    prevRound?.synthesis,
-    ratification,
-    config,
-  );
+  // A failed synthesizer returns the same error text every round, which looks like agreement.
+  const converged =
+    !isDropout(synthesis) &&
+    checkConvergenceWithRatification(synthesis, prevRound?.synthesis, ratification, config);
 
   return {
     roundNumber,
@@ -539,9 +564,8 @@ export interface ContextMixin {
  * Run a full multi-round debate until convergence or max rounds.
  *
  * 7F: an optional `contextMixin` seeds round 1's propose with a prior synthesis
- * (multi-turn speaker memory) without changing the per-round protocol — round 1 is
- * given a synthetic `prevRound` whose only populated field is `synthesis`, which
- * `runDebateRound` already threads into `propose(task, role, prevRound.synthesis)`.
+ * (multi-turn speaker memory) without changing the per-round protocol: round 1 gets it
+ * as `seedSynthesis`, not as a `prevRound`, so it cannot count as a round to converge with.
  */
 export async function runDebate(
   task: string,
@@ -556,18 +580,28 @@ export async function runDebate(
 
   // 7F: a non-empty priorSynthesis from a resumed debate seeds round 1 only. It is
   // context, NOT live state — never replayed as a real round (so it is not pushed
-  // into `rounds` and does not affect convergence/cost math), only handed to
-  // round 1's propose via the prevRound.synthesis seam.
-  const seededPrior =
-    contextMixin?.priorSynthesis && contextMixin.priorSynthesis.trim().length > 0
-      ? ({ synthesis: contextMixin.priorSynthesis } as Pick<DebateRound, "synthesis">)
-      : undefined;
+  // into `rounds` and does not affect convergence), only handed to round 1's propose,
+  // which is charged for reading it.
+  const seedSynthesis = contextMixin?.priorSynthesis?.trim()
+    ? contextMixin.priorSynthesis
+    : undefined;
 
   for (let i = 0; i < config.maxRounds; i++) {
-    const prevRound =
-      rounds.length > 0 ? rounds[rounds.length - 1] : (seededPrior as DebateRound | undefined);
-    const round = await runDebateRound(task, participants, i + 1, prevRound, config, recovery);
+    const round = await runDebateRound(
+      task,
+      participants,
+      i + 1,
+      rounds[rounds.length - 1],
+      config,
+      recovery,
+      i === 0 ? seedSynthesis : undefined,
+    );
     rounds.push(round);
+
+    // Nobody answered, backups included: another round would only repeat the failures.
+    if (isDropout(round.synthesis) && Object.values(round.proposals).every(isDropout)) {
+      break;
+    }
 
     // Budget check
     const spent = totalDebateCost(rounds.flatMap((r) => r.costs));

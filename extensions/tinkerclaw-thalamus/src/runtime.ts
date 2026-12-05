@@ -57,6 +57,7 @@ import {
   readThalamusCooling,
 } from "openclaw/plugin-sdk/fork-thalamus";
 import { anticipateReport } from "./anticipate-report.js";
+import { architectNote, type ArchitectTurn, type StopModel } from "./architect.js";
 import { createCacheFeed, newLedgerHolder, type AgentEventLike } from "./cache-feed.js";
 import { createCardLoop, type CardLoop } from "./card-loop.js";
 import { createModelCardWriter } from "./card-writer.js";
@@ -136,6 +137,8 @@ export type RuntimeDeps = {
   ) => boolean;
   listing?: () => RegistryListing[];
   attribute?: (call: { name: string; args?: unknown; toolCallId?: string }) => UsageMark[];
+  /** The owner's model at a dial stop (architect.ts). */
+  stopModel?: StopModel;
   store?: ThalamusStore;
   ask?: AskFn;
   /** Whether Jev may be asked at all. Default: the shared availability, or always on when `ask` is injected. */
@@ -248,6 +251,7 @@ export function createRuntime(deps: RuntimeDeps) {
   const now = deps.now ?? Date.now;
 
   let running = false;
+  let stopModel: StopModel = () => undefined; // the owner's stops, readable once start() has loaded the runtime SDK
   // Counts stop() calls. A start() still awaiting its defaults when stop() lands must not go on to register
   // the worker provider (a process-global slot) and the listeners, because nothing would ever remove them.
   let stops = 0;
@@ -332,7 +336,7 @@ export function createRuntime(deps: RuntimeDeps) {
   });
 
   async function defaults(): Promise<
-    Required<Pick<RuntimeDeps, "readBoard" | "handPicked" | "listing" | "attribute">>
+    Required<Pick<RuntimeDeps, "readBoard" | "handPicked" | "listing" | "attribute" | "stopModel">>
   > {
     const rt = await import("openclaw/plugin-sdk/fork-thalamus-runtime");
     return {
@@ -340,6 +344,7 @@ export function createRuntime(deps: RuntimeDeps) {
       handPicked: deps.handPicked ?? ((c, agent, key) => rt.isHandPicked(c as never, agent, key)),
       listing: deps.listing ?? (() => rt.getUsageRegistry().list?.() ?? []),
       attribute: deps.attribute ?? ((call) => rt.attributeToolUsage(call, rt.getUsageRegistry())),
+      stopModel: deps.stopModel ?? ((biasIdx) => rt.thalamusSuggestionFor(biasIdx)),
     };
   }
 
@@ -373,6 +378,7 @@ export function createRuntime(deps: RuntimeDeps) {
       const stopsAtStart = stops;
       const d = await defaults();
       if (stops !== stopsAtStart) return;
+      stopModel = d.stopModel;
       mkdirSync(cfg.dataDir, { recursive: true, mode: 0o700 });
       try {
         chmodSync(cfg.dataDir, 0o700);
@@ -874,6 +880,7 @@ export function createRuntime(deps: RuntimeDeps) {
             board: (n) => d.readBoard(deps.gatewayCfg(), n),
             priceUnit: sched.priceUnit,
             now,
+            stopModel: d.stopModel,
             record,
             onError,
           }),
@@ -1090,6 +1097,17 @@ export function createRuntime(deps: RuntimeDeps) {
 
     /** The seam the prompt hook and the HTTP route both call. Undefined when nothing is running. */
     shortlist: () => seam,
+
+    /** The architect brief for a human chat on the reserved model, while Thalamus owns the helpers' models. */
+    architectNote(turn: ArchitectTurn): string | undefined {
+      if (!running || cfg.mode !== "enforce" || !cfg.enforce.ownModelChoices) return undefined;
+      try {
+        return architectNote(turn, stopModel);
+      } catch (err) {
+        deps.logger.warn(`[thalamus] ${String(err)}`);
+        return undefined;
+      }
+    },
 
     /** A prompt arrived in a chat: a routing review waiting on that chat's last run reads it (2026-10-25). */
     notePrompt(sessionKey: string | undefined, prompt: string | undefined): void {

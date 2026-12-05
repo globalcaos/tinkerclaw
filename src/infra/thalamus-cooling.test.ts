@@ -6,6 +6,7 @@ import {
   clearThalamusCoolingCache,
   DEFAULT_COOLING_MS,
   readThalamusCooling,
+  recordModelLimit,
   recordSupplyLimit,
 } from "./thalamus-cooling.js";
 
@@ -175,5 +176,58 @@ describe("recordSupplyLimit — a supply that rejects this client (426)", () => 
       error: "401 invalid token",
     });
     expect(hit).toBeUndefined();
+  });
+});
+
+// 2026-12-04 (bug cooling-survives-seat-switch): the machine can move to another Claude account under the same login.
+describe("a Claude limit belongs to the account that hit it", () => {
+  const open = (liveAccount: string, nowMs = NOW) =>
+    [...readThalamusCooling({ file, nowMs, liveAccount }).set].toSorted();
+
+  it("counts on its own account, not on another one, and again after a switch back", () => {
+    limit({ provider: "claude-code", untilMs: NOW + 90 * MIN, account: "A" });
+    recordModelLimit({
+      raw: "You've hit your Fable limit · resets Oct 9, 5pm (Europe/Madrid)",
+      untilMs: NOW + 900 * MIN,
+      account: "A",
+      nowMs: NOW,
+      file,
+    });
+    expect(open("A")).toEqual(["anthropic", "model:fable"]);
+    expect(open("B")).toEqual([]);
+    expect(open("A")).toEqual(["anthropic", "model:fable"]);
+  });
+
+  it("a longer limit of another account does not stand in for this one's", () => {
+    limit({ provider: "claude-code", untilMs: NOW + 900 * MIN, account: "A" });
+    limit({ provider: "claude-code", untilMs: NOW + 60 * MIN, account: "B" });
+    const b = readThalamusCooling({ file, nowMs: NOW, liveAccount: "B" });
+    expect(b.until.get("anthropic")).toBe(NOW + 60 * MIN);
+  });
+
+  it("an unknown account on either side counts, and other vendors carry none", () => {
+    limit({ provider: "claude-code", untilMs: NOW + 60 * MIN });
+    limit({ untilMs: NOW + 60 * MIN, account: "A" });
+    expect(open("B")).toEqual(["anthropic", "openai"]);
+    expect(readThalamusCooling({ file, nowMs: NOW }).entries.openai?.account).toBeUndefined();
+  });
+
+  it("reads the account in use from Claude Code's own config when none is passed", () => {
+    const dir = mkdtempSync(join(tmpdir(), "claude-cfg-"));
+    process.env.CLAUDE_CONFIG_DIR = dir;
+    try {
+      const login = (id: string) =>
+        writeFileSync(
+          join(dir, ".claude.json"),
+          JSON.stringify({ oauthAccount: { accountUuid: id } }),
+        );
+      login("uuid-one");
+      const hit = limit({ provider: "claude-code", untilMs: NOW + 60 * MIN });
+      expect(hit?.entry.account).toBe("uuid-one");
+      login("uuid-second");
+      expect(readThalamusCooling({ file, nowMs: NOW }).set.size).toBe(0);
+    } finally {
+      delete process.env.CLAUDE_CONFIG_DIR;
+    }
   });
 });

@@ -168,9 +168,19 @@ async function main() {
       continue;
     }
     const record = await gateway("amygdala2.questionRecord", { questionId: id }, T.worklist);
+    // FORK 2026-11-29: a text answer needs no MCP server; without the flag the CLI also starts the
+    // user config's servers (the `jarvis` stdio helper: two Node processes). AMYGDALA_NIGHTLY_MCP=1
+    // keeps them.
     const reply = await run(
       "claude",
-      ["-p", "--model", model, "--output-format", "text"],
+      [
+        "-p",
+        ...(process.env.AMYGDALA_NIGHTLY_MCP === "1" ? [] : ["--strict-mcp-config"]),
+        "--model",
+        model,
+        "--output-format",
+        "text",
+      ],
       T.claude,
       buildPrompt(item, record),
     );

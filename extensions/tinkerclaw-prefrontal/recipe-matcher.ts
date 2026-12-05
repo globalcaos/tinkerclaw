@@ -20,12 +20,13 @@
  *
  * See bible subagents-and-kits.md + tool-loop.md.
  */
+import { statSync } from "node:fs";
 import fs from "node:fs/promises";
 import { join, resolve as resolvePath } from "node:path";
 import { emitEvent } from "openclaw/plugin-sdk/fork-telemetry";
 import { parse as parseYaml } from "yaml";
 import { publishRecipeIndex } from "./recipe-index-publish.js";
-import { collectRecipeTargets, type RecipeFileTarget } from "./recipe-locate.js";
+import { collectRecipeTargetsSync, type RecipeFileTarget } from "./recipe-locate.js";
 import { parseKitStepsAndParallelism, resolveRecipeOverlayDir } from "./recipe-runner.js";
 import type { EmbedFn } from "./semantic-matcher.js";
 
@@ -138,11 +139,27 @@ function tokenize(s: string): string[] {
 
 /** Lightweight stemmer — strips the common English inflections that broke
  * lexical matching ("debugging"→"debug", "tests"→"test", "fixes"→"fix"). */
-function stem(t: string): string {
+function stemUncached(t: string): string {
   return t
     .replace(/(ization|isation)$/, "ize")
     .replace(/(ing|edly|ed|ly|es|s)$/, "")
     .replace(/(er|or)$/, "");
+}
+
+// FORK 2026-11-29: the matcher stems every prompt token against every recipe token, on every prompt (three
+// regexes each, the largest share of the hook's own time). The stem of a word never changes: memoized, bounded.
+const STEM_MEMO_MAX = 50_000;
+const stemMemo = new Map<string, string>();
+function stem(t: string): string {
+  let s = stemMemo.get(t);
+  if (s === undefined) {
+    s = stemUncached(t);
+    if (stemMemo.size >= STEM_MEMO_MAX) {
+      stemMemo.clear();
+    }
+    stemMemo.set(t, s);
+  }
+  return s;
 }
 
 /** Edit distance ≤1 check (cheap early-exit), for typo/inflection tolerance. */
@@ -188,6 +205,43 @@ export function tokenMatches(promptTok: string, kitTok: string): boolean {
 
 function anyTokenMatches(promptTokens: string[], kitTok: string): boolean {
   return promptTokens.some((pt) => tokenMatches(pt, kitTok));
+}
+
+/**
+ * FORK 2026-11-29: what one prompt's scoring reuses across the catalog. `anyTokenMatches` depends only on the
+ * prompt's tokens and the recipe word, and the same words recur across recipes; a recipe's title and summary
+ * tokens depend only on the entry, which the index cache keeps between prompts.
+ */
+type PromptScoring = {
+  lowPrompt: string;
+  promptTokens: Set<string>;
+  tokenList: string[];
+  anyMatch: Map<string, boolean>;
+};
+const kitTokens = new WeakMap<RecipeIndexEntry, { title: string[]; summary: string[] }>();
+function kitTokensOf(kit: RecipeIndexEntry): { title: string[]; summary: string[] } {
+  let t = kitTokens.get(kit);
+  if (!t) {
+    t = { title: tokenize(kit.title), summary: tokenize(kit.summary) };
+    kitTokens.set(kit, t);
+  }
+  return t;
+}
+function promptScoring(prompt: string, promptTokens: Set<string>): PromptScoring {
+  return {
+    lowPrompt: prompt.toLowerCase(),
+    promptTokens,
+    tokenList: [...promptTokens],
+    anyMatch: new Map(),
+  };
+}
+function anyMatchCached(p: PromptScoring, kitTok: string): boolean {
+  let m = p.anyMatch.get(kitTok);
+  if (m === undefined) {
+    m = anyTokenMatches(p.tokenList, kitTok);
+    p.anyMatch.set(kitTok, m);
+  }
+  return m;
 }
 
 let cache: { sig: string; index: RecipeIndexEntry[] } | null = null;
@@ -311,19 +365,25 @@ export async function loadRecipeIndex(
   // scoring the old text of `coding/feature.md` until the root was touched. Key
   // the cache on every recipe file's (path, mtime, size) instead; the walk is a
   // few dozen readdir/stat calls, cheap next to a model turn.
+  // FORK 2026-11-29: the check runs on every prompt and usually finds nothing changed. It used to await one
+  // readdir per directory and one stat per candidate in sequence (69 ms on the Spark for 308 recipes, each call a
+  // round trip behind whatever else holds the loop). The same reads, synchronous: a few ms, same signature.
   const scans: Array<{ dir: string; targets: RecipeFileTarget[] }> = [];
   const sigParts: string[] = [];
   for (const d of dirs) {
-    const targets = await collectRecipeTargets(d);
+    const targets = collectRecipeTargetsSync(d);
     scans.push({ dir: d, targets });
     for (const t of targets) {
       for (const c of t.candidates) {
+        let st: ReturnType<typeof statSync> | undefined;
         try {
-          const st = await fs.stat(c);
+          st = statSync(c, { throwIfNoEntry: false });
+        } catch {
+          st = undefined; // EACCES and the like: try the next filename, as before
+        }
+        if (st) {
           sigParts.push(`${c}:${st.mtimeMs}:${st.size}`);
           break;
-        } catch {
-          // try next filename
         }
       }
     }
@@ -446,25 +506,42 @@ export function scoreRecipe(
   feedback?: FitnessLookup,
   rating?: RatingLookup,
 ): number {
+  return scoreRecipeWith(promptScoring(prompt, promptTokens), kit, feedback, rating);
+}
+
+function scoreRecipeWith(
+  p: PromptScoring,
+  kit: RecipeIndexEntry,
+  feedback?: FitnessLookup,
+  rating?: RatingLookup,
+): number {
   let score = 0;
-  const lowPrompt = prompt.toLowerCase();
-  const tokenList = [...promptTokens];
+  const { lowPrompt, promptTokens } = p;
+  const toks = kitTokensOf(kit);
   for (const tag of kit.tags) {
     const tl = tag.toLowerCase();
     if (tl.includes(" ")) {
       if (lowPrompt.includes(tl)) score += 5; // exact phrase tag
       continue;
     }
-    if (promptTokens.has(tl))
-      score += 3; // exact single-word tag hit
-    else if (anyTokenMatches(tokenList, tl)) score += 2; // fuzzy tag hit
+    if (promptTokens.has(tl)) {
+      score += 3;
+    } // exact single-word tag hit
+    else if (anyMatchCached(p, tl)) {
+      score += 2;
+    } // fuzzy tag hit
   }
-  for (const tok of tokenize(kit.title)) {
-    if (promptTokens.has(tok)) score += 2;
-    else if (anyTokenMatches(tokenList, tok)) score += 1;
+  for (const tok of toks.title) {
+    if (promptTokens.has(tok)) {
+      score += 2;
+    } else if (anyMatchCached(p, tok)) {
+      score += 1;
+    }
   }
-  for (const tok of tokenize(kit.summary)) {
-    if (anyTokenMatches(tokenList, tok)) score += 1;
+  for (const tok of toks.summary) {
+    if (anyMatchCached(p, tok)) {
+      score += 1;
+    }
   }
   // Anti-triggers subtract from the BASE lexical score (exact-only, no fuzzy) so a
   // recipe can yield to a better-fit sibling on look-alike prompts. Symmetric with
@@ -514,10 +591,11 @@ export function matchRecipesDetailed(
   const promptTokens = new Set(tokenize(prompt));
   const threshold = opts?.threshold ?? DEFAULT_THRESHOLD;
   const max = opts?.max ?? DEFAULT_MAX_KITS;
+  const scoring = promptScoring(prompt, promptTokens);
   const scored = index
     .map((entry) => ({
       entry,
-      score: scoreRecipe(prompt, promptTokens, entry, opts?.feedback, opts?.rating),
+      score: scoreRecipeWith(scoring, entry, opts?.feedback, opts?.rating),
     }))
     .filter((m) => m.score >= threshold)
     .sort((a, b) => b.score - a.score);
@@ -839,3 +917,6 @@ export async function seedPlanFromPrompt(deps: SeedPlanDeps): Promise<SeedPlanOu
     recoveredBySemantic,
   };
 }
+
+/** Test seam: the unchanged tokenizer and edit check, for the scoring parity test. */
+export const __testing = { tokenize, withinEdit1 };

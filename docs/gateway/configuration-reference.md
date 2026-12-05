@@ -322,6 +322,7 @@ See [Plugins](/tools/plugin).
 {
   ui: {
     seamColor: "#FF4500",
+    // newChatName: "", // unset = "New chat"; empty = a fortune-cookie line per chat
     assistant: {
       name: "OpenClaw",
       avatar: "CB", // emoji, short text, image URL, or data URI
@@ -331,6 +332,7 @@ See [Plugins](/tools/plugin).
 ```
 
 - `seamColor`: accent color for native app UI chrome (Talk Mode bubble tint, etc.).
+- `newChatName`: plain name a new chat wears until it is renamed or gets its automatic title (max 60 characters). Unset, it is "New chat". Chats that still wear a fortune change to this name, and the Tinker UI shows a fortune only from its 🥠 button. Set it to an empty text to give each chat its own fortune-cookie line instead.
 - `assistant`: Control UI identity override. Falls back to active agent identity.
 
 ---

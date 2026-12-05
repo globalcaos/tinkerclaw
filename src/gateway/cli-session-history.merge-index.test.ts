@@ -60,6 +60,9 @@ function row(rand: () => number, imported: boolean): Record<string, unknown> {
   if (!imported && rand() < 0.15) {
     out.provenance = { sourceSessionKey: CHILDREN[Math.floor(rand() * 2)] };
   }
+  if (!imported && role === "assistant" && rand() < 0.6) {
+    out.provider = rand() < 0.5 ? "claude-code" : "openai-codex";
+  }
   if (rand() < 0.15) {
     out.__openclaw = {
       externalId: `ext-${Math.floor(rand() * 6)}`,

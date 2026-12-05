@@ -179,3 +179,15 @@ export function resolveDoneSeparator(cfg: OpenClawConfig, _accountId: string): s
   }
   return DEFAULT_DONE_SEPARATOR_MESSAGE;
 }
+
+/**
+ * True when the chat is listed in `channels.whatsapp.quietChats`. `ids` are the names the chat goes
+ * by (phone number, chat JID, LID); a match on any of them counts.
+ */
+export function isQuietChat(
+  cfg: OpenClawConfig,
+  ids: readonly (string | null | undefined)[],
+): boolean {
+  const quiet = (cfg.channels?.whatsapp as { quietChats?: string[] } | undefined)?.quietChats;
+  return Boolean(quiet?.length && ids.some((id) => id && quiet.includes(id)));
+}

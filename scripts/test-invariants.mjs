@@ -42,20 +42,32 @@ import { fileURLToPath } from "node:url";
  * checkout's bible (e.g. a worktree's, before its merge); relative paths resolve against the cwd.
  * Unset or blank: the shared checkout's bible, exactly as before.
  *
- * KNOWN LIMIT (counted 2026-10-01): BIBLE_DIR only reaches the verify commands that start with
- * `cd "${BIBLE_DIR:-$HOME/src/tinkerclaw/TINKER_UI_DESIGN_BIBLE}/.."` (cc322a5bd15 converted the 48 `cd ~/src/tinkerclaw`
- * ones). 224 more still name the shared checkout directly, in other forms, so a branch run checks develop there:
- *   shell   `test -x ~/src/tinkerclaw/X`            -> `test -x "${BIBLE_DIR:-$HOME/src/tinkerclaw/TINKER_UI_DESIGN_BIBLE}/../X"`
- *   python  `os.path.expanduser("~/src/tinkerclaw/X")` -> `os.path.join(os.environ.get("BIBLE_DIR") or os.path.expanduser(
- *           "~/src/tinkerclaw/TINKER_UI_DESIGN_BIBLE"), "..", "X")`  (design-principles.md already does this once)
- * Find them: grep -nE "^\s+cmd:" TINKER_UI_DESIGN_BIBLE/*.md | grep -E "(~|\$HOME|/home/[^/]+)/src/tinkerclaw" | grep -v BIBLE_DIR
- * Convert per form, then run the gate both with BIBLE_DIR unset and pointed at a worktree; the two must agree on develop.
+ * Many verify commands name the shared checkout directly (`~/src/tinkerclaw/X`); `aimAtCheckout` below points
+ * those at the checked bible's own repo, so a branch or a release cut is never judged by develop's files.
  */
 export function resolveBibleDir(env = process.env) {
   const override = typeof env.BIBLE_DIR === "string" ? env.BIBLE_DIR.trim() : "";
   return override
     ? path.resolve(override)
     : path.resolve(os.homedir(), "src/tinkerclaw/TINKER_UI_DESIGN_BIBLE");
+}
+
+/**
+ * FORK 2026-12-03: the command as it must run for the bible in `bibleDir`. When that bible belongs to
+ * another checkout, every direct mention of the shared one becomes that checkout's path. Before this, 222
+ * commands read develop's files during a BIBLE_DIR run: a release push was refused because a line had
+ * changed on develop after the cut, and a defect in the cut itself would have passed unseen.
+ * A bible folder that is not `<repo>/TINKER_UI_DESIGN_BIBLE` has no repo of its own; nothing is rewritten.
+ * A command that starts with `true shared-build;` (`true` ignores the word) is about the build installed on this machine
+ * (`dist/`, which a fresh worktree does not have) and keeps reading the shared checkout.
+ */
+export function aimAtCheckout(cmd, bibleDir, home = os.homedir()) {
+  const shared = path.join(home, "src/tinkerclaw");
+  const root = path.dirname(bibleDir);
+  if (path.basename(bibleDir) !== "TINKER_UI_DESIGN_BIBLE" || root === shared) return cmd;
+  if (cmd.startsWith("true shared-build;")) return cmd;
+  const named = /(?:~|\$HOME|\$\{HOME\}|\/home\/[^/\s"']+)\/src\/tinkerclaw(?![\w.-])/g;
+  return cmd.replace(named, () => root);
 }
 
 const BIBLE_DIR = resolveBibleDir();
@@ -320,7 +332,7 @@ async function main() {
     for (let i = 0; i < verify.length; i++) {
       const entry = verify[i];
       const name = entry.name ?? `verify[${i}]`;
-      const cmd = entry.cmd;
+      const cmd = entry.cmd && aimAtCheckout(entry.cmd, BIBLE_DIR);
       if (!cmd) {
         fileResults.push({ name, ok: false, reason: "missing cmd" });
         continue;

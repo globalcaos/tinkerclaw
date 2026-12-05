@@ -12,7 +12,7 @@ import unittest
 
 import scrubberd
 import sweep
-from test_scrubberd import KEY1, KEY2, Base, msg
+from test_scrubberd import KEY1, KEY2, Base, msg, read_state
 
 N_BIG = int(os.environ.get("KEEPER_BACKLOG_N", "100000"))  # the brief's 100,000; files on disk, not /tmp (RAM here)
 
@@ -24,7 +24,7 @@ class Enforce(Base):
         return [r for r in rows if verb is None or r.endswith("\t" + verb)]
 
     def state_data(self):
-        return json.load(open(os.path.join(self.state, "scrubber-state.json")))
+        return read_state(self.state)
 
 
 class TestModeChangeIsFree(Enforce):

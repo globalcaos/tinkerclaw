@@ -404,11 +404,12 @@ describe("chrome extension relay server", () => {
       const ws = new WebSocket(`ws://127.0.0.1:${port}/extension${query}`, EXTENSION_SOCKET_OPTS);
       const q = createMessageQueue(ws);
       await waitForOpen(ws);
-      // Next forwardCDPCommand frame, skipping the relay's pings.
+      // Next forwardCDPCommand frame, skipping the relay's pings and the question every
+      // /json/list puts to each tab.
       const nextCommand = async (timeoutMs = 5000) => {
         while (true) {
           const msg = JSON.parse(await q.next(timeoutMs)) as ForwardCommand | { method: "ping" };
-          if (msg.method === "forwardCDPCommand") {
+          if (msg.method === "forwardCDPCommand" && msg.params.method !== "Target.getTargetInfo") {
             return msg as ForwardCommand;
           }
         }

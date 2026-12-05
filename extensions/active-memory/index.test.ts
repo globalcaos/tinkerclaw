@@ -164,6 +164,45 @@ describe("active-memory plugin", () => {
     }
   });
 
+  it("returns the prompt text without waiting for the status-line write, which lands after, in order", async () => {
+    let releaseWrite: () => void = () => {};
+    const order: string[] = [];
+    hoisted.updateSessionStore.mockImplementationOnce(async (_p, updater) => {
+      await new Promise<void>((r) => (releaseWrite = r));
+      updater(hoisted.sessionStore);
+      order.push("first");
+    });
+    hoisted.updateSessionStore.mockImplementationOnce(async (_p, updater) => {
+      updater(hoisted.sessionStore);
+      order.push("second");
+    });
+    const ctx = {
+      agentId: "main",
+      trigger: "user",
+      sessionKey: "agent:main:main",
+      messageProvider: "webchat",
+    };
+    const first = await hooks.before_prompt_build(
+      { prompt: "what wings should i order?", messages: [] },
+      ctx,
+    );
+    expect(first).toEqual({ prependContext: expect.stringContaining("lemon pepper wings") });
+    expect(order).toEqual([]);
+    const second = await hooks.before_prompt_build(
+      { prompt: "and which sauce?", messages: [] },
+      ctx,
+    );
+    expect(second).toEqual({ prependContext: expect.stringContaining("lemon pepper wings") });
+    expect(order).toEqual([]);
+    releaseWrite();
+    await __testing.flushStatusWrites();
+    expect(order).toEqual(["first", "second"]);
+    expect(
+      (hoisted.sessionStore["agent:main:main"] as { pluginDebugEntries?: unknown[] })
+        .pluginDebugEntries,
+    ).toEqual([{ pluginId: "active-memory", lines: expect.any(Array) }]);
+  });
+
   it("registers a before_prompt_build hook", () => {
     expect(api.on).toHaveBeenCalledWith("before_prompt_build", expect.any(Function));
   });

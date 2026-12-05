@@ -68,3 +68,14 @@ export function requestTaskRanking(input: TaskRankInput): Promise<TaskRanking> |
 }
 
 export const hasTaskRanker = (): boolean => state().ranker !== undefined;
+
+/**
+ * FORK 2026-11-29: forget the ranking held for this run, so the next request starts a new one. Broca's matcher may
+ * start a run's ranking early (at model resolve); if the prompt it then sees differs, it forgets that one and asks
+ * again with what it would have asked before.
+ */
+export function forgetTaskRanking(runId: string): void {
+  if (runId) {
+    state().runs.delete(runId);
+  }
+}

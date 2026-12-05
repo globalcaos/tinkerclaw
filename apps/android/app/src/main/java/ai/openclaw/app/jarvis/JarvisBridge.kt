@@ -326,8 +326,8 @@ fun jarvisDocumentStartScript(
             readQueue: function (json) { send("readQueue", [str(json)]); },
             readAppend: function (json) { send("readAppend", [str(json)]); },
             readCtl: function (cmd, arg) { send("readCtl", [str(cmd), str(arg)]); },
-            // 2026-11-04: the record button. Answers come back as "jarvis-native" events:
-            // {ev:"rec", state:"started"|"tick"|"error"} and the file as {ev:"rec-chunk", seq, total, b64}.
+            // 2026-12-04: the record button is dictation. Answers come back as "jarvis-native"
+            // events {ev:"rec", state:"started"|"partial"|"final"|"ended"|"error", text}.
             recStart: function () { send("recStart", []); },
             recStop: function () { send("recStop", []); },
             voices: function () { send("voices", []); },

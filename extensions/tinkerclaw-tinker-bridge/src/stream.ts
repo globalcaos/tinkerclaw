@@ -2416,7 +2416,13 @@ export function createClaudeCodeStreamFn(opts: CreateStreamFnInput = {}): Stream
           // at reset + 2 min (limit-resume.ts). This arm ends the turn as a normal `done`, so the
           // runner's own rate-limit retry never sees it; without this, the chat waited for a
           // typed "keep going" (three chats on 2026-10-09, 22 min after the 20:30 reset).
-          scheduleLimitResume({ sessionKey: openclawSessionKey, raw: rawErr });
+          // FORK 2026-12-04: the account this worker was started on, so a turn that outlived an account switch is
+          // told apart from one that hit the cap of the account now in use.
+          scheduleLimitResume({
+            sessionKey: openclawSessionKey,
+            raw: rawErr,
+            login: pool.loginOf?.(sessionKey),
+          });
           const finalMessage: AssistantMessage = {
             role: "assistant",
             content: [{ type: "text", text: accumulatedText }],

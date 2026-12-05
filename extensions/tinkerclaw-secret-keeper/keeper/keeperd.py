@@ -15,6 +15,8 @@ CHANGE: paths and ports come from the config file (default /etc/keeper/keeperd.j
 
 RPC (unix socket, one JSON line in, one JSON line out; the caller's uid must be in `allowed_uids`, SO_PEERCRED):
   {"op":"status"}                                   -> counts, bound service names, catalogue service names
+  {"op":"owned_list"}                               -> the owned part of status (names, shown_today); uid 0 may call it
+                                                       too (keeper-owned.py list), though not status
   {"op":"confirm","handle":H,"ciphertext":B64,"meta":{...}}  -> the spool file opens with the keeper key; it becomes
                                                        vault/<H>.age (keeper-owned) and an index entry without value
   {"op":"attach","handle":H,"service":S}            -> bind H to S if S is Tier A and the value passes S's D2 rule
@@ -98,6 +100,9 @@ DEFAULTS = {
     "program_token_dir": None, "proxy_socket": None, "bind_uids": [0],
     # turn 14: the socket probe sends real requests; at most one per this many seconds
     "probe_min_seconds": 600,
+    # turn 25: the secret registry at the Door. The socket of the root password helper (install/keeper-pwcheck.py) and
+    # how long one correct password keeps the page open.
+    "registry_pwcheck_socket": "/run/keeper-pwcheck.sock", "registry_session_seconds": 300,
     # turn 19 (replaces turn 15's call cap, which stopped redaction for 6 h on 2026-11-29): bytes of NEW vault entries per
     # uid per UTC day. An "already" answer is free. Why bytes and no call cap: the agent's uid owns the spool on the same
     # disk and can fill that directly, so the cap's only job is to bound how fast the vault itself can grow. One entry is
@@ -589,6 +594,9 @@ class Keeper:
         self.programs = programs.Programs(self)
         import owned  # turn 24: values the owner keeps for himself; its own store, shown at the Door only
         self.owned = owned.Owned(self)
+        import registry  # turn 25: one card per secret, no value; read and changed at the Door
+        self.registry = registry.Registry(cfg["state_dir"], self.vault._load, self.vault._save, self.vault.ledger,
+                                          detect=lambda text: self.detect.detect(text, self.det))
 
     # ------------------------------------------------------------------ rpc
     def rpc(self, req, uid, pid=None):
@@ -604,6 +612,12 @@ class Keeper:
             if uid != 0:
                 raise Refused(403, "an owned entry is imported by root, or added at the Door")
             return self.owned_import(req)
+        if req.get("op") == "registry_import":
+            if uid != 0:  # turn 25: cards go in by root's file, or by the owner at the Door
+                raise Refused(403, "cards are imported by root, or edited at the Door")
+            return self.registry_import(req)
+        if req.get("op") == "owned_list" and (uid == 0 or uid in self.cfg["allowed_uids"]):
+            return {"ok": True, "owned": self.owned_names()}  # `keeper-owned.py list`: root gets this, not status
         if uid not in self.cfg["allowed_uids"]:
             raise Refused(403, "caller uid not allowed")
         op = req.get("op")
@@ -615,8 +629,7 @@ class Keeper:
                     "ssh": {"loaded": self.ssh.loaded, "skipped": self.ssh.skipped} if self.ssh else None,
                     "door": self.door.summary() if self.door else None,
                     "programs": [{"name": p["name"], "status": p["status"], "services": sorted(p["services"])} for p in self.programs.public()],
-                    # turn 24: the names the agent may ask about (request_reveal), and nothing else: no note, no value
-                    "owned": {"entries": [{"name": e["name"], "shown_today": e["shown_today"]} for e in self.owned.public()["entries"]]}}
+                    "owned": self.owned_names()}
         if op == "confirm":
             return self.confirm(req, uid)
         if op == "attach":
@@ -649,9 +662,35 @@ class Keeper:
             except owned.OwnedError as e:
                 raise Refused(e.status, e.reason)
             return {"ok": True, "request": rid, "door": self.door.origin}
+        if op == "card_propose":
+            # turn 25: the agent may suggest a card's text. It stays a proposal until the owner accepts it at the Door;
+            # no op reads a card back.
+            return self.card_propose(req)
         if op == "reveal_status":
             return {"ok": True, "status": self.owned.status(req.get("request", ""))}  # open | shown | refused | unknown
         raise Refused(400, "unknown op")  # no op returns a value: an owned entry is shown at the Door only (turn 24)
+
+    def owned_names(self):
+        # turn 24: the names the agent may ask about (request_reveal), and nothing else: no note, no value
+        return {"entries": [{"name": e["name"], "shown_today": e["shown_today"]} for e in self.owned.public()["entries"]]}
+
+    def card_propose(self, req):
+        import registry
+        client = str(req.get("client", "jarvis"))
+        if client not in self.tokens.values():
+            raise Refused(400, "unknown client")
+        try:
+            pid = self.registry.propose(req.get("id"), req.get("fields"), client, req.get("reason"))
+        except registry.CardError as e:
+            raise Refused(e.status, e.reason)
+        return {"ok": True, "proposal": pid}
+
+    def registry_import(self, req):
+        import registry
+        try:
+            return dict(self.registry.import_cards(req.get("cards"), "root", replace=req.get("replace") is True), ok=True)
+        except registry.CardError as e:
+            raise Refused(e.status, e.reason)
 
     def owned_import(self, req):
         import owned

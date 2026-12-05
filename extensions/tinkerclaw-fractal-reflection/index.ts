@@ -27,6 +27,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } fr
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { definePluginEntry, type OpenClawPluginApi } from "openclaw/plugin-sdk/core";
+import { withSideRunSlot } from "openclaw/plugin-sdk/fork-side-runs";
 import { loadProviderUsageSummary } from "openclaw/plugin-sdk/provider-usage";
 import { ACTION_MARKER, checkActionClaims, claimWarnings } from "./src/action-claims.js";
 import { emitFractalEvent, StubWatchdog } from "./src/fractal-result.js";
@@ -456,7 +457,13 @@ export default definePluginEntry({
             );
             return undefined;
           }
-          return runCycle(turn);
+          // FORK 2026-11-29: the triage lane is a side run; it waits for the side-run governor's slot
+          // (kept, never dropped: the reflection runs later rather than not at all).
+          return withSideRunSlot(
+            { kind: "fractal-triage", id: parentRunId },
+            () => runCycle(turn),
+            () => undefined,
+          );
         })
         .catch((err) => {
           const row = guardRow({

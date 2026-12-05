@@ -93,17 +93,30 @@ export function recordingFileName(mime: string, startedAt: Date): string {
 /** A prompt with its recording marks removed; "" for a voice-only prompt (the words are in the audio). */
 export function stripRecordingMarks(text: string): string {
   return text
-    .replace(/🎙️ Voice prompt \([^)]*\)\. The recording is my whole prompt\.\s*$/u, "")
+    .replace(/🎙️ Voice prompt \([^)]*\)\. The recordings? (?:is|are) my whole prompt\.\s*$/u, "")
     .replace(/\s*🎙️ Recording attached \([^)]*\)\.\s*$/u, "")
     .trim();
 }
 
-export function recordingPromptText(typed: string, durationMs: number): string {
-  const length = formatRecordingDuration(durationMs);
+export function recordingPromptText(typed: string, durations: number | readonly number[]): string {
+  const lengths = (typeof durations === "number" ? [durations] : durations).map(
+    formatRecordingDuration,
+  );
+  const length = lengths.join(", ");
   // A failed send puts its text back in the composer, mark included; drop it so a retry has one.
   const instruction = stripRecordingMarks(typed);
   if (!instruction) {
-    return `🎙️ Voice prompt (${length}). The recording is my whole prompt.`;
+    const subject = lengths.length === 1 ? "recording is" : "recordings are";
+    return `🎙️ Voice prompt (${length}). The ${subject} my whole prompt.`;
   }
   return `${instruction}\n\n🎙️ Recording attached (${length}).`;
+}
+
+export function recordingAttachment(recording: { mime: string; fileName: string; base64: string }) {
+  return {
+    type: "audio" as const,
+    mimeType: recording.mime,
+    fileName: recording.fileName,
+    content: recording.base64,
+  };
 }

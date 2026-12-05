@@ -128,6 +128,8 @@ Composition (top to bottom of `BodyForAgent`):
 
 If the rhythm rule would push these out: drop body content first, never the scaffolding.
 
+**The one opt-out: `channels.whatsapp.quietChats` (2026-12-03).** A list of phone numbers or chat JIDs that get the reply with its `🤖` prefix and nothing else: no thinking reaction, no `⚡`. Each change of the reaction (one a second) notifies the other person, so a long task rang a contact's phone until it ended and they asked for it to stop. Empty by default; a chat goes on it when the person in it asks. Code: `isQuietChat` in `outbound-prefix.ts`.
+
 **Failure mode:** every prefetch is wrapped in try/catch returning empty — inbound processing must never break because of a memory or DB read failure. Empty profile sections (`_(empty — first cron run will populate.)_`) are detected and skipped, so seeded-but-not-yet-summarized profiles don't pollute the envelope. When the recent-thread DB has no prior messages (or DB unavailable), the `[thread-escalation]` block falls back to the inbound's own timestamp as `until` so the hint stays actionable. When chat-rhythm has under 5 non-bot samples, the block is omitted entirely (no median means no targeting rule to enforce).
 
 **Why this matters:** the agent grounds in _who_ is writing, _what kind of chat_ this is, _how long_ replies should run, and _what was just said_ — all without a tool round-trip in the common case. The escalation hint teaches him to dig further when the prelude is insufficient. Together the seven blocks shave the cold-start cost of reconstructing local context AND give the agent a clear extension path.

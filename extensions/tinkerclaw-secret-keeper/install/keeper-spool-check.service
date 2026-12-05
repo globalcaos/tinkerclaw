@@ -1,0 +1,13 @@
+# Daily root check that every redaction can be undone (spool_check.py: counts only, deletes nothing). System unit, installed
+# by the master. Without it the keeper's `spool_check` alarm opens 26 h after the last check by hand.
+[Unit]
+Description=Secret Keeper, daily check that every redaction opens with the keeper key
+After=keeper.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /opt/keeper/spool_check.py
+Nice=19
+IOSchedulingClass=idle
+MemoryMax=400M
+TimeoutStartSec=30min

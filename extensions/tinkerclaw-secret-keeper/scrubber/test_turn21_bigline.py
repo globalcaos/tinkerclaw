@@ -8,7 +8,7 @@ import unittest
 
 import redact
 import scrubberd
-from test_scrubberd import KEY1, KEY2, Base, msg
+from test_scrubberd import KEY1, KEY2, Base, msg, read_state
 
 
 def one_line_doc(key, pad_bytes):
@@ -54,7 +54,7 @@ class TestBigLinePass(Base):
         self.assertEqual(os.path.getsize(p), size)
         self.assertEqual(res1["counts"].get("transcripts.line_too_big", 0), 1, "read past once, not loaded")
         self.assertEqual(res["counts"].get("transcripts.line_too_big", 0), 0, "the next read starts after it")
-        st = json.load(open(os.path.join(self.tmp, "state", "scrubber-state.json")))
+        st = read_state(os.path.join(self.tmp, "state"))
         big = st["too_big"][p]
         self.assertEqual(big["offset"], 0)
         self.assertGreater(big["length"], 1_000_000)
@@ -108,7 +108,7 @@ class TestOldContentStaysBehindNew(Base):
         return p
 
     def sstate(self):
-        return json.load(open(os.path.join(self.tmp, "state", "scrubber-state.json")))
+        return read_state(os.path.join(self.tmp, "state"))
 
     def test_report_mode_a_first_seen_old_file_goes_to_the_backlog_and_is_counted_there(self):
         p = self.old_file("old.jsonl", KEY1)

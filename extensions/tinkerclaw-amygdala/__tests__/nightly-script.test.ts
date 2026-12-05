@@ -80,9 +80,10 @@ describe("nightly.mjs", () => {
     const r = run(dir, []);
     expect(r.status).toBe(0);
     expect(r.calls.filter((c) => c.startsWith("openclaw amygdala2.propose"))).toHaveLength(2);
+    // FORK 2026-11-29: no MCP server for a text answer (--strict-mcp-config).
     expect(r.calls.filter((c) => c.startsWith("claude"))).toEqual([
-      "claude -p --model opus --output-format text",
-      "claude -p --model opus --output-format text",
+      "claude -p --strict-mcp-config --model opus --output-format text",
+      "claude -p --strict-mcp-config --model opus --output-format text",
     ]);
     expect(r.out).toContain("q-one");
     expect(r.out).toContain('"outcome":"applied"');
@@ -93,7 +94,16 @@ describe("nightly.mjs", () => {
 
   it("--model is passed to claude", () => {
     const r = run(stubs(), ["--model", "sonnet", "--max", "1"]);
-    expect(r.calls.some((c) => c === "claude -p --model sonnet --output-format text")).toBe(true);
+    expect(
+      r.calls.some(
+        (c) => c === "claude -p --strict-mcp-config --model sonnet --output-format text",
+      ),
+    ).toBe(true);
+  });
+
+  it("AMYGDALA_NIGHTLY_MCP=1 lets claude start its configured MCP servers", () => {
+    const r = run(stubs(), ["--max", "1"], { AMYGDALA_NIGHTLY_MCP: "1" });
+    expect(r.calls.some((c) => c === "claude -p --model opus --output-format text")).toBe(true);
   });
 
   it("--dry-run calls nothing but the worklist and prints the prompts", () => {

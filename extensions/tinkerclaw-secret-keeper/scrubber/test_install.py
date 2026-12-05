@@ -13,6 +13,7 @@ import unittest
 
 import keeperconf
 import scrubberd
+from test_scrubberd import read_state
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 INSTALL = os.path.join(os.path.dirname(HERE), "install")
@@ -137,7 +138,7 @@ class TestBootstrap(unittest.TestCase):
                        "backups_dir": os.path.join(tmp, "b"), "kill_switch": os.path.join(tmp, "STOP"), "keeper_socket": os.path.join(tmp, "no-keeper.sock"),
                        "roots": [os.path.join(tmp, "stores")], "classes": {"databases": "enforce"}, "databases_enforce": [db]}, f)
         clock = [1_800_000_000.0]
-        state = os.path.join(state_dir, "scrubber-state.json")
+        state = os.path.join(state_dir, "scrubber-state.db")
 
         def restore():
             return run(os.path.join(INSTALL, "keeper-undo.sh"), "--restore-db", db, "--state", state, "--root", self.root, "--age-dir", AGE_DIR)
@@ -159,7 +160,7 @@ class TestBootstrap(unittest.TestCase):
         os.remove(os.path.join(data, first[0]))
         clock[0] += 301
         scrubberd.Scrubber(keeperconf.load(cfgp), clock=lambda: clock[0]).run_pass()  # redacts, then seals the backup
-        st = json.load(open(state))
+        st = read_state(state_dir)
         self.assertTrue(st["backups"][db]["file"].endswith(".age"))
         live_before = sha(db)
         import time as _t

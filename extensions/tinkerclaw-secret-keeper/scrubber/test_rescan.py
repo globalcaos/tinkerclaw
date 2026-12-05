@@ -9,7 +9,7 @@ import os
 
 import detect
 import scrubberd
-from test_scrubberd import Base, msg
+from test_scrubberd import Base, msg, read_state
 
 CODE = "FAKEcodeFAKEcodeFAKEcode"
 URL = "https://www.amazon.es/ap/maplanding?openid.mode=id_res&openid.oa2.authorization_code=%s&openid.oa2.scope=x" % CODE
@@ -58,7 +58,7 @@ class TestRescan(Base):
         self.assertEqual(len(rows), 1)
         self.assertIn("d2-amazon-oa2-code", rows[0])
         self.assertNotIn(CODE, "\n".join(self.ledger(waiting=True)))
-        st = json.load(open(os.path.join(self.state, "scrubber-state.json")))
+        st = read_state(self.state)
         self.assertNotIn(self.p, st["backlog"], "done: out of the backlog")
 
     def test_a_file_still_being_written_waits_its_300_seconds(self):

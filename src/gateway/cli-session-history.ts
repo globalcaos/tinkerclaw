@@ -15,6 +15,7 @@ import {
 } from "./cli-session-history.claude.js";
 import {
   hasValueWithin,
+  isOtherModelAnswer,
   mergeImportedChatHistoryMessages,
   resolveEarliestLocalTimestamp,
 } from "./cli-session-history.merge.js";
@@ -173,8 +174,9 @@ function cliMsgHasText(m: unknown): boolean {
 /**
  * Drop local coalesced assistant-TEXT blobs that an imported assistant message covers (within
  * IMPORT_ASSISTANT_SLOT_COVER_MS) so the import's native per-step segments win the subsequent merge.
- * Conservative: keeps user/tool/empty messages, keeps assistants with no resolvable timestamp, and
- * keeps any local assistant the import does NOT cover (never loses a turn the import lacks).
+ * Conservative: keeps user/tool/empty messages, keeps assistants with no resolvable timestamp, keeps
+ * another model's answers (isOtherModelAnswer: no import re-provides a GPT or Grok turn), and keeps
+ * any local assistant the import does NOT cover (never loses a turn the import lacks).
  */
 export function dropImportCoveredLocalAssistants(
   localMessages: unknown[],
@@ -201,7 +203,7 @@ export function dropImportCoveredLocalAssistants(
   // FORK 2026-11-28: a binary search over the sorted timestamps (same answer as the scan).
   const sortedImportTs = importAssistantTimestamps.toSorted((a, b) => a - b);
   return localMessages.filter((m) => {
-    if (cliMsgRole(m) !== "assistant" || !cliMsgHasText(m)) {
+    if (cliMsgRole(m) !== "assistant" || !cliMsgHasText(m) || isOtherModelAnswer(m)) {
       return true;
     }
     const t = cliMsgTimestamp(m);

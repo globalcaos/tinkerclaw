@@ -11,6 +11,9 @@
  * Legacy `forensic-latest.json` is read once for cold-start migration and
  * never written to again.
  *
+ * A session keeps every call it ever made, whole, and each piece of text once:
+ * `run-store.ts` (2026-12-03) owns that form, in memory and on disk.
+ *
  * Writing to the forensic-dumps/ archive only happens when forensic mode
  * is enabled.
  */
@@ -22,6 +25,7 @@ import { redactDeep, redactText } from "../secret-keeper/api.js";
 import { safeJsonStringify } from "../utils/safe-json.js";
 import { isForensicMode } from "./mode.js";
 import { parseSystemPromptSections } from "./parse-system-prompt.js";
+import { readRunFile, RunStore } from "./run-store.js";
 
 const DUMP_DIR = path.join(STATE_DIR, "forensic-dumps");
 const FORENSIC_SESSION_DIR = path.join(STATE_DIR, "forensic-sessions");
@@ -64,6 +68,8 @@ const MAX_SESSIONS = 20;
 // ─── Per-session in-memory store ───
 const sessionRuns = new Map<string, ForensicRun>();
 const sessionAccessOrder: string[] = []; // LRU tracking
+// What holds each run's calls. `run.dumps` are views on it: add a call through `storeOf(run).add`, never by hand.
+const runStores = new WeakMap<ForensicRun, RunStore>();
 // FORK 2026-08-28 — one-shot guard for the legacy `forensic-latest.json` migration.
 // Replaces `loadedFromDisk`, which guarded the deleted directory-wide sweep.
 let legacyMigrationAttempted = false;
@@ -128,6 +134,17 @@ export function forgetForensicSessionFile(filePath: string): boolean {
   return hits.length > 0;
 }
 
+function storeOf(run: ForensicRun): RunStore {
+  let store = runStores.get(run);
+  if (!store) {
+    const fresh = new RunStore();
+    run.dumps = run.dumps.map((dump) => fresh.add(dump));
+    runStores.set(run, fresh);
+    store = fresh;
+  }
+  return store;
+}
+
 function sessionFilePath(sk: string): string {
   return path.join(FORENSIC_SESSION_DIR, `forensic-${sanitizeFilenameSegment(sk)}.json`);
 }
@@ -162,22 +179,24 @@ function touchSession(sk: string): void {
 // Everything now goes through this: one `existsSync` + one `readFileSync`, for the ONE
 // session actually asked for, by key.
 function loadSessionFromDisk(sk: string): ForensicRun | null {
+  const fp = sessionFilePath(sk);
+  if (!fs.existsSync(fp)) {
+    return null;
+  }
   try {
-    const fp = sessionFilePath(sk);
-    if (!fs.existsSync(fp)) {
-      return null;
+    // A file that is not a run (no `runId`, no `dumps` list) throws here, so no caller ever gets a run without `.dumps`.
+    const { run, store } = readRunFile(fp);
+    runStores.set(run as ForensicRun, store);
+    return run as ForensicRun;
+  } catch (err) {
+    // The next call writes this path anew, and all call traffic is kept: a file that cannot be read moves aside.
+    const aside = `${fp}.unreadable-${Date.now()}`;
+    try {
+      fs.renameSync(fp, aside);
+      console.warn(`[forensic] unreadable session file kept as ${aside}:`, err);
+    } catch (renameErr) {
+      console.warn(`[forensic] unreadable session file ${fp} could not be set aside:`, renameErr);
     }
-    const raw = fs.readFileSync(fp, "utf-8");
-    const parsed = JSON.parse(raw);
-    // `dumps` must be an array: every consumer (`getDumpForSession`, `upsertRun`,
-    // `finalizeForensicRun`) indexes into it or pushes to it. The pre-2026-08-28 lazy
-    // path checked only `parsed.runId`, so a truncated file handed back a run whose
-    // `.dumps` was undefined and blew up in the caller instead of reading as absent.
-    if (parsed && parsed.runId && Array.isArray(parsed.dumps)) {
-      return parsed as ForensicRun;
-    }
-  } catch {
-    /* missing or corrupt — treat as absent */
   }
   return null;
 }
@@ -233,8 +252,7 @@ function persistSessionRun(sk: string): void {
       return;
     }
     fs.mkdirSync(FORENSIC_SESSION_DIR, { recursive: true });
-    const json = safeJsonStringify(run) ?? JSON.stringify(run);
-    fs.writeFileSync(sessionFilePath(sk), json, "utf-8");
+    fs.writeFileSync(sessionFilePath(sk), storeOf(run).toJson(run), "utf-8");
   } catch {
     /* non-critical — in-memory still works */
   }
@@ -397,6 +415,7 @@ function upsertRun(sk: string, dump: any, runId: string): void {
   const existing = getRunForSession(sk);
 
   if (existing) {
+    const store = storeOf(existing);
     if (existing.runId !== runId) {
       // New run — update tracking, clear stale response data
       existing.runId = runId;
@@ -404,13 +423,15 @@ function upsertRun(sk: string, dump: any, runId: string): void {
       existing.startedAt = dump.meta.timestamp;
       existing.responses = undefined;
     }
-    existing.dumps.push(dump);
+    existing.dumps.push(store.add(dump));
   } else {
+    const store = new RunStore();
     const run: ForensicRun = {
       runId,
-      dumps: [dump],
+      dumps: [store.add(dump)],
       startedAt: dump.meta.timestamp,
     };
+    runStores.set(run, store);
     (run as any)._currentRunStart = 0;
     sessionRuns.set(sk, run);
   }

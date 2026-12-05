@@ -1541,6 +1541,10 @@ extension NodeAppModel {
             return try await self.handleScreenRecordInvoke(req)
         }
 
+        register(JarvisNodeCommands.all) { req in
+            await JarvisNodeCommands.handle(req)
+        }
+
         register([OpenClawSystemCommand.notify.rawValue]) { [weak self] req in
             guard let self else { throw NodeCapabilityRouter.RouterError.handlerUnavailable }
             return try await self.handleSystemNotify(req)
@@ -1774,7 +1778,8 @@ extension NodeAppModel {
     {
         let stableID = gatewayStableID.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveStableID = stableID.isEmpty ? url.absoluteString : stableID
-        let sessionBox = tls.map { WebSocketSessionBox(session: GatewayTLSPinningSession(params: $0)) }
+        let sessionBox = JarvisNodeLink.sessionBox(for: url)
+            ?? tls.map { WebSocketSessionBox(session: GatewayTLSPinningSession(params: $0)) }
 
         self.activeGatewayConnectConfig = GatewayConnectConfig(
             url: url,
@@ -3689,7 +3694,8 @@ extension NodeAppModel {
         }
         let stableID = cfg.stableID.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveStableID = stableID.isEmpty ? cfg.url.absoluteString : stableID
-        let sessionBox = cfg.tls.map { WebSocketSessionBox(session: GatewayTLSPinningSession(params: $0)) }
+        let sessionBox = JarvisNodeLink.sessionBox(for: cfg.url)
+            ?? cfg.tls.map { WebSocketSessionBox(session: GatewayTLSPinningSession(params: $0)) }
         self.startOperatorGatewayLoop(
             url: cfg.url,
             stableID: effectiveStableID,
@@ -3781,7 +3787,8 @@ extension NodeAppModel {
         self.talkMode.updateGatewayConnected(false)
         self.stopGatewayHealthMonitor()
 
-        let sessionBox = cfg.tls.map { WebSocketSessionBox(session: GatewayTLSPinningSession(params: $0)) }
+        let sessionBox = JarvisNodeLink.sessionBox(for: cfg.url)
+            ?? cfg.tls.map { WebSocketSessionBox(session: GatewayTLSPinningSession(params: $0)) }
         self.startOperatorGatewayLoop(
             url: cfg.url,
             stableID: cfg.effectiveStableID,

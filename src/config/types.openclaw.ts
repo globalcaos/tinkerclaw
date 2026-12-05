@@ -97,6 +97,8 @@ export type OpenClawConfig = {
   ui?: {
     /** Accent color for OpenClaw UI chrome (hex). */
     seamColor?: string;
+    /** Plain name a new chat wears until it gets its own. Unset: "New chat". Empty: a fortune-cookie line. */
+    newChatName?: string;
     assistant?: {
       /** Assistant display name for UI surfaces. */
       name?: string;

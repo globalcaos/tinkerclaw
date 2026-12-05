@@ -1641,6 +1641,34 @@ describe("session_status tool", () => {
     expect(details.sessionKey).toBe("main");
   });
 
+  it("naming the configured default model pins it instead of resetting to Auto", async () => {
+    // 2026-12-04: after a 5-hour cap the chat was on Grok; naming the default
+    // (here openai/gpt-5.4, live: claude-code/claude-opus-5-5) was treated as
+    // isDefault and CLEARED the Grok override. The card printed the default;
+    // the next line stayed Grok. model=default is the reset; a named model is a pin.
+    resetSessionStore({
+      main: {
+        sessionId: "s1",
+        updatedAt: 10,
+        providerOverride: "xai",
+        modelOverride: "grok-4.6",
+      },
+    });
+
+    const tool = getSessionStatusTool();
+
+    await tool.execute("call-pin-default", { model: "openai/gpt-5.4" });
+    expect(updateSessionStoreMock).toHaveBeenCalled();
+    const [, savedStore] = updateSessionStoreMock.mock.calls.at(-1) as [
+      string,
+      Record<string, unknown>,
+    ];
+    const saved = savedStore.main as Record<string, unknown>;
+    expect(saved.providerOverride).toBe("openai");
+    expect(saved.modelOverride).toBe("gpt-5.4");
+    expect(saved.liveModelSwitchPending).toBe(true);
+  });
+
   it("resets per-session model override via model=default", async () => {
     resetSessionStore({
       main: {

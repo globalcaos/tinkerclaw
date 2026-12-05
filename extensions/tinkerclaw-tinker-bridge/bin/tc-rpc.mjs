@@ -12,7 +12,14 @@
  *
  * `--params '<json>'` works in place of the positional params, as on the CLI line.
  *
- * It reads two environment variables and nothing else:
+ * It reads four environment variables and nothing else. The first pair is the worker route
+ * (FORK 2026-11-29, src/worker-mcp.ts), used when both are set:
+ *   TC_RPC_URL              the bridge's plan-call route on the gateway, http:// to a loopback host
+ *   TC_MCP_TOKEN            this worker's own token, which opens that route for its own chat only
+ * The route sends the call to the gateway's WebSocket from inside the gateway, with the handshake
+ * below, and answers with the exit code. A worker then needs no copy of the gateway's shared token,
+ * and the call needs no WebSocket handshake from the worker. Without the pair, or when the route
+ * sent nothing (exit 3), the second pair is used if it is set:
  *   OPENCLAW_GATEWAY_URL    the gateway endpoint: wss://, or ws:// to a loopback host
  *   OPENCLAW_GATEWAY_TOKEN  the gateway's shared token, sent once, inside the connect frame
  *
@@ -205,6 +212,87 @@ export function resolveEndpoint(env) {
   return { url: url.href, origin: url.origin, token };
 }
 
+/** The worker route and token from the environment, null when the pair is not set, or why not. */
+export function resolveWorkerRoute(env) {
+  const rawUrl = (env.TC_RPC_URL ?? "").trim();
+  const token = (env.TC_MCP_TOKEN ?? "").trim();
+  if (!rawUrl || !token) {
+    return null;
+  }
+  let url;
+  try {
+    url = new URL(rawUrl);
+  } catch {
+    return { error: "TC_RPC_URL is not a URL" };
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    return { error: `TC_RPC_URL must be an http:// or https:// URL, not ${url.protocol}` };
+  }
+  if (url.protocol === "http:" && !isLoopbackHostname(url.hostname)) {
+    return {
+      error: `refusing plaintext http:// to ${url.hostname}: the token would cross the network unencrypted`,
+    };
+  }
+  return { url: url.href, token };
+}
+
+/** Network errors raised before a connection exists: the request cannot have been sent. */
+const NOT_CONNECTED_CODES = new Set([
+  "ECONNREFUSED",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "EADDRNOTAVAIL",
+]);
+
+/**
+ * One call through the worker route; settles with { code, out } or { code, err }, never rejects.
+ * The route answers 200 with tc-rpc's own exit code for anything it dispatched or refused; any
+ * other status is a refusal before dispatch (NOT_SENT) up to 499, and OUTCOME_UNKNOWN from 500.
+ */
+export async function callWorkerRoute({ url, token, method, params, timeoutMs }) {
+  let res;
+  try {
+    res = await fetch(url, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ method, params, timeoutMs }),
+      signal: AbortSignal.timeout(Math.min(timeoutMs + 5_000, MAX_TIMER_MS)),
+    });
+  } catch (err) {
+    const code = err?.cause?.code ?? err?.code;
+    if (typeof code === "string" && NOT_CONNECTED_CODES.has(code)) {
+      return {
+        code: EXIT.NOT_SENT,
+        err: `could not reach the worker route at ${new URL(url).origin} (${code})`,
+      };
+    }
+    const timedOut = err?.name === "TimeoutError" || err?.name === "AbortError";
+    return {
+      code: EXIT.OUTCOME_UNKNOWN,
+      err: timedOut
+        ? `timed out after ${timeoutMs} ms waiting for the answer to ${method} from the worker route`
+        : `the worker route failed: ${err?.message ?? err}`,
+    };
+  }
+  let body;
+  try {
+    body = JSON.parse(await res.text());
+  } catch {
+    body = undefined;
+  }
+  if (res.status === 200 && body && Number.isInteger(body.code)) {
+    return body.code === EXIT.OK
+      ? { code: EXIT.OK, out: typeof body.out === "string" ? body.out : "null" }
+      : { code: body.code, err: typeof body.err === "string" ? body.err : `exit ${body.code}` };
+  }
+  const why = typeof body?.error === "string" ? `: ${body.error}` : "";
+  return res.status < 500
+    ? { code: EXIT.NOT_SENT, err: `the worker route refused the call (HTTP ${res.status}${why})` }
+    : { code: EXIT.OUTCOME_UNKNOWN, err: `the worker route failed (HTTP ${res.status}${why})` };
+}
+
 /** The connect params core's GatewayClient sends for a backend caller with a shared token. */
 export function buildConnectParams({ method, scopes, token }) {
   return {
@@ -365,7 +453,8 @@ export function callGateway({ url, origin, token, method, params, scopes, timeou
 /** Run one call and return the exit code; `io` defaults to the process streams. */
 export async function main(argv, env, io = process) {
   const secret = (env.OPENCLAW_GATEWAY_TOKEN ?? "").trim();
-  const print = (stream, text) => stream.write(`${redact(text, secret)}\n`);
+  const workerSecret = (env.TC_MCP_TOKEN ?? "").trim();
+  const print = (stream, text) => stream.write(`${redact(redact(text, secret), workerSecret)}\n`);
   const fail = (code, message) => {
     const note = OUTCOME_NOTE[code];
     print(io.stderr, `tc-rpc: ${oneLine(message)}${note ? `; ${note}` : ""}`);
@@ -386,9 +475,34 @@ export async function main(argv, env, io = process) {
       `tc-rpc knows no least-privilege scope for ${args.method}; send it with \`openclaw gateway call\``,
     );
   }
+  const route = resolveWorkerRoute(env);
+  let routeFailure;
+  if (route && !route.error) {
+    const viaRoute = await callWorkerRoute({
+      url: route.url,
+      token: route.token,
+      method: args.method,
+      params: args.params,
+      timeoutMs: args.timeoutMs,
+    });
+    if (viaRoute.code === EXIT.OK) {
+      print(io.stdout, viaRoute.out);
+      return EXIT.OK;
+    }
+    // Sent, or answered: report it. Not sent: the shared-token way may still work.
+    if (viaRoute.code !== EXIT.NOT_SENT) {
+      return fail(viaRoute.code, viaRoute.err);
+    }
+    routeFailure = viaRoute.err;
+  } else if (route?.error) {
+    routeFailure = route.error;
+  }
   const endpoint = resolveEndpoint(env);
   if (endpoint.error) {
-    return fail(EXIT.NOT_SENT, endpoint.error);
+    return fail(
+      EXIT.NOT_SENT,
+      routeFailure ? `${routeFailure}; ${endpoint.error}` : endpoint.error,
+    );
   }
   if (typeof globalThis.WebSocket !== "function") {
     return fail(
@@ -426,10 +540,11 @@ function invokedDirectly() {
 
 if (invokedDirectly()) {
   const secret = (process.env.OPENCLAW_GATEWAY_TOKEN ?? "").trim();
+  const workerSecret = (process.env.TC_MCP_TOKEN ?? "").trim();
   main(process.argv.slice(2), process.env)
     .catch((err) => {
       process.stderr.write(
-        `tc-rpc: unexpected failure: ${redact(oneLine(err?.message ?? err), secret)}\n`,
+        `tc-rpc: unexpected failure: ${redact(redact(oneLine(err?.message ?? err), secret), workerSecret)}\n`,
       );
       return EXIT.INTERNAL;
     })

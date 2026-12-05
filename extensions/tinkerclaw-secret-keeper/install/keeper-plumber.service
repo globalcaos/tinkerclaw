@@ -10,4 +10,8 @@ Nice=19
 IOSchedulingClass=idle
 CPUSchedulingPolicy=idle
 MemoryMax=600M
+# A child killed at that limit (the scrubber's pass runs in one) must not stop the whole night: systemd's default, stop,
+# ends every process of the unit on any OOM kill. plumber.py sees how its child died and sets the exit status. This does
+# not save the night when the killed process is plumber.py itself (test_turn28_unit.py).
+OOMPolicy=continue
 TimeoutStartSec=6h

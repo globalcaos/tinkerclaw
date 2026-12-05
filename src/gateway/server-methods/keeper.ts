@@ -3,13 +3,16 @@
 //   -> ingest: the ingest filter is on (the composer says what happens to a pasted key)
 //   -> redacted: values redacted in this session's transcript since the cursor (the page reloads its history)
 // See src/secret-keeper/redaction-feed.ts.
+// 2026-12-03 (Secrets button): with `door: true` the answer also carries keeperUp and the Door's url, read from the
+// keeper's own status on its socket (src/secret-keeper/door-address.ts). Without it the answer is unchanged.
 import { ingestActive, redactionStatus } from "../../secret-keeper/api.js";
+import { readDoorAddress } from "../../secret-keeper/door-address.js";
 import { loadSessionEntry } from "../session-utils.js";
 import type { GatewayRequestHandlers } from "./types.js";
 
 export const keeperHandlers: GatewayRequestHandlers = {
   "keeper.status": async ({ params, respond }) => {
-    const p = (params ?? {}) as { sessionKey?: unknown; cursor?: unknown };
+    const p = (params ?? {}) as { sessionKey?: unknown; cursor?: unknown; door?: unknown };
     let sessionId: string | null = null;
     if (typeof p.sessionKey === "string" && p.sessionKey) {
       try {
@@ -20,6 +23,12 @@ export const keeperHandlers: GatewayRequestHandlers = {
     }
     const cursor = typeof p.cursor === "number" && Number.isFinite(p.cursor) ? p.cursor : null;
     const r = redactionStatus({ sessionId, cursor });
-    respond(true, { ingest: ingestActive(), cursor: r.cursor, redacted: r.redacted }, undefined);
+    const answer = { ingest: ingestActive(), cursor: r.cursor, redacted: r.redacted };
+    if (p.door !== true) {
+      respond(true, answer, undefined);
+      return;
+    }
+    const d = await readDoorAddress();
+    respond(true, { ...answer, keeperUp: d.keeperUp, door: d.door }, undefined);
   },
 };

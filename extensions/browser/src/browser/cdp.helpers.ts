@@ -10,6 +10,7 @@ import { redactSensitiveText } from "../logging/redact.js";
 import { getDirectAgentForCdp, withNoProxyForCdpUrl } from "./cdp-proxy-bypass.js";
 import { CDP_HTTP_REQUEST_TIMEOUT_MS, CDP_WS_HANDSHAKE_TIMEOUT_MS } from "./cdp-timeouts.js";
 import { BrowserCdpEndpointBlockedError } from "./errors.js";
+import { getChromeExtensionRelayAuthHeaders } from "./extension-relay-tokens.js";
 import { resolveBrowserRateLimitMessage } from "./rate-limit-message.js";
 import { withAllowedHostname } from "./ssrf-policy-helpers.js";
 
@@ -168,7 +169,9 @@ function rawCdpMessageToString(data: WebSocket.RawData): string {
 }
 
 export function getHeadersWithAuth(url: string, headers: Record<string, string> = {}) {
-  const mergedHeaders = { ...headers };
+  // FORK 2026-12-03: the extension relay may belong to another plugin, and that one answers 401
+  // to every caller without the relay token; the tab list then came back empty.
+  const mergedHeaders = { ...getChromeExtensionRelayAuthHeaders(url), ...headers };
   try {
     const parsed = new URL(url);
     const hasAuthHeader = Object.keys(mergedHeaders).some(

@@ -27,6 +27,9 @@ describe("shouldSkipRespawnForArgv", () => {
     {
       argv: ["node", "openclaw", "--profile", "server", "gateway", "run", "--allow-unconfigured"],
     },
+    // FORK 2026-11-29: the jarvis stdio proxy stays one process.
+    { argv: ["node", "tinkerclaw", "mcp", "tools"] },
+    { argv: ["node", "openclaw", "mcp", "tools", "--session-key", "agent:main:x"] },
   ] as const)("skips respawn for argv %j", ({ argv }) => {
     expect(shouldSkipRespawnForArgv([...argv]), argv.join(" ")).toBe(true);
   });
@@ -35,6 +38,7 @@ describe("shouldSkipRespawnForArgv", () => {
     { argv: ["node", "openclaw", "status"] },
     { argv: ["node", "openclaw", "gateway", "status"] },
     { argv: ["node", "openclaw", "gateway", "call", "health"] },
+    { argv: ["node", "openclaw", "mcp", "serve"] },
   ] as const)("keeps respawn path for argv %j", ({ argv }) => {
     expect(shouldSkipRespawnForArgv([...argv]), argv.join(" ")).toBe(false);
   });

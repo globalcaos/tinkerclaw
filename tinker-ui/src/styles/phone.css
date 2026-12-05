@@ -553,7 +553,8 @@ body.phone .phone-drawer-tools .toolbox {
 }
 body.phone .phone-drawer-tools #tb-exec,
 body.phone .phone-drawer-tools #tb-timeline,
-body.phone .phone-drawer-tools #tb-models {
+body.phone .phone-drawer-tools #tb-models,
+body.phone .phone-drawer-tools #tb-fortune {
   display: none !important;
 }
 body.phone #phone-menu-btn,

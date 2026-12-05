@@ -1988,6 +1988,18 @@ describe("ensureBundledPluginRuntimeDeps", () => {
     ).toBe(false);
   });
 
+  it("expires a lock naming our own pid when it is older than this process", () => {
+    const check = (createdAtMs: number) =>
+      bundledRuntimeDepsTesting.shouldRemoveRuntimeDepsLock(
+        { pid: process.pid, createdAtMs },
+        20_000,
+        () => true,
+        10_000,
+      );
+    expect(check(9_999)).toBe(true);
+    expect(check(10_001)).toBe(false);
+  });
+
   it("does not expire fresh ownerless runtime-deps install locks", () => {
     expect(
       bundledRuntimeDepsTesting.shouldRemoveRuntimeDepsLock(

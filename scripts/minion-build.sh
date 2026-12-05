@@ -14,10 +14,11 @@
 #      laptop-build.sh does (install for this CPU only, pnpm build, the gates, the Tinker UI) and
 #      returns only the files whose content this machine lacks, plus a manifest;
 #   2. meanwhile `git worktree add --detach` of SHA here (the folder the staged-build hook reads);
-#   3. rebuilds dist/, dist-runtime/, tinker-ui/dist/ there, hard-linking every file it already has
-#      from the live build;
+#   3. rebuilds dist/, dist-runtime/, tinker-ui/dist/ there, copying every file it already has
+#      from the live build (never a hard link: the gateway refuses those, gate 29);
 #   4. the gates of deploy-worktree.sh (20-25) and laptop-build.sh (27, 28: an addon or esbuild binary
-#      for this CPU missing or foreign is taken from the live build when its package is unchanged).
+#      for this CPU missing or foreign is taken from the live build when its package is unchanged;
+#      29: no file has a second hard link).
 #   Prints "keeping worktree at <dir>", so rebuild-and-restart.sh stages it the same way.
 #
 # USAGE  scripts/minion-build.sh [--sha <sha>]          (default: develop)
