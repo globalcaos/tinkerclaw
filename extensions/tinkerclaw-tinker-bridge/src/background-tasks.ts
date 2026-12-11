@@ -86,8 +86,46 @@ export const BRIDGE_BACKGROUND_TASKS_SLOT = "openclaw.bridgeBackgroundTasks";
 
 export type BridgeBackgroundTasksSeam = (sessionKey: string) => BackgroundJob[];
 
-export function publishBackgroundTasksSeam(getPool: () => { all(): BackgroundTaskHolder[] }): void {
+export function publishBackgroundTasksSeam(
+  getPool: () => { all(): BackgroundTaskStopper[] },
+): void {
   const seam: BridgeBackgroundTasksSeam = (sessionKey) =>
     backgroundJobsFor(getPool().all(), sessionKey);
   (globalThis as Record<symbol, unknown>)[Symbol.for(BRIDGE_BACKGROUND_TASKS_SLOT)] = seam;
+  const stop: BridgeStopBackgroundTasksSeam = (sessionKey) =>
+    stopBackgroundTasksFor(getPool().all(), sessionKey);
+  (globalThis as Record<symbol, unknown>)[Symbol.for(BRIDGE_STOP_BACKGROUND_TASKS_SLOT)] = stop;
+}
+
+/**
+ * FORK 2026-12-08 (ticket Stop): stop the live background tasks of every worker serving this chat.
+ * Must equal `BRIDGE_STOP_BACKGROUND_TASKS_SLOT` in src/fork/subagents-rpc.ts, which calls it from
+ * `fork.subagents.stopChat`.
+ */
+export const BRIDGE_STOP_BACKGROUND_TASKS_SLOT = "openclaw.bridgeStopBackgroundTasks";
+
+export type BridgeStopBackgroundTasksSeam = (
+  sessionKey: string,
+) => Promise<{ asked: number; stopped: number }>;
+
+/** What the stop needs of a pooled worker. */
+export type BackgroundTaskStopper = BackgroundTaskHolder & {
+  stopBackgroundTasks?(): Promise<{ asked: number; stopped: number }>;
+};
+
+export async function stopBackgroundTasksFor(
+  workers: Iterable<BackgroundTaskStopper>,
+  sessionKey: string,
+): Promise<{ asked: number; stopped: number }> {
+  let asked = 0;
+  let stopped = 0;
+  for (const w of workers) {
+    if (!sessionKeysMatch(w.openclawSessionKey, sessionKey) || !w.isAlive()) {
+      continue;
+    }
+    const r = (await w.stopBackgroundTasks?.()) ?? { asked: 0, stopped: 0 };
+    asked += r.asked;
+    stopped += r.stopped;
+  }
+  return { asked, stopped };
 }

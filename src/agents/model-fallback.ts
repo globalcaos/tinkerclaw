@@ -6,6 +6,7 @@ import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { recordAlgorithmOutcome } from "../infra/algorithm-metrics.js";
 import { formatErrorMessage } from "../infra/errors.js";
 import { declareInstrument, noteInstrumentFired } from "../infra/instrument-liveness.js";
+import { thalamusRouteUnavailable } from "../infra/thalamus-billing.js";
 import { recordSupplyLimit } from "../infra/thalamus-cooling.js";
 import { createSubsystemLogger } from "../logging/subsystem.js";
 import { normalizeOptionalString } from "../shared/string-coerce.js";
@@ -39,6 +40,7 @@ import {
   resolveConfiguredModelRef,
   resolveModelRefFromString,
 } from "./model-selection-resolve.js";
+import { paidModelRefusal, withPaidModelAdmission } from "./paid-model-admission.js";
 
 const log = createSubsystemLogger("model-fallback");
 
@@ -539,7 +541,7 @@ function resolveFallbackCandidates(params: {
   provider: string;
   model: string;
   /** Optional explicit fallbacks list; when provided (even empty), replaces agents.defaults.model.fallbacks. */
-  fallbacksOverride?: string[];
+  fallbacksOverride?: readonly string[];
 }): ModelCandidate[] {
   const primary = params.cfg
     ? resolveConfiguredModelRef({
@@ -809,17 +811,28 @@ export async function runWithModelFallback<T>(params: {
   runId?: string;
   agentDir?: string;
   /** Optional explicit fallbacks list; when provided (even empty), replaces agents.defaults.model.fallbacks. */
-  fallbacksOverride?: string[];
+  fallbacksOverride?: readonly string[];
   run: ModelFallbackRunFn<T>;
   onError?: ModelFallbackErrorHandler;
   classifyResult?: ModelFallbackResultClassifier<T>;
+  approvedPaidModel?: string;
+  /** Role-routed attempts require a fresh subscription reading, including retries. */
+  strictSubscription?: boolean;
 }): Promise<ModelFallbackRunResult<T>> {
-  const candidates = resolveFallbackCandidates({
+  const resolvedCandidates = resolveFallbackCandidates({
     cfg: params.cfg,
     provider: params.provider,
     model: params.model,
     fallbacksOverride: params.fallbacksOverride,
   });
+  const primary = resolvedCandidates[0];
+  const refusal = primary && paidModelRefusal(primary, params.approvedPaidModel);
+  if (refusal) {
+    throw new Error(refusal);
+  }
+  const candidates = resolvedCandidates.filter(
+    (candidate, index) => index === 0 || !paidModelRefusal(candidate),
+  );
   const authRuntime =
     params.cfg && hasAnyAuthProfileStoreSource(params.agentDir)
       ? await loadModelFallbackAuthRuntime()
@@ -837,6 +850,14 @@ export async function runWithModelFallback<T>(params: {
     const candidate = candidates[i];
     // FORK: billing gate — skip metered models that are over budget or when primary has headroom
     const _bKey = `${candidate.provider}/${candidate.model}`;
+    if (params.cfg && params.strictSubscription) {
+      const blocked = thalamusRouteUnavailable(params.cfg, _bKey, true);
+      if (blocked) {
+        attempts.push({ provider: candidate.provider, model: candidate.model, error: blocked });
+        log.info(`[subscription-routing] skipped ${_bKey}: ${blocked}`);
+        continue;
+      }
+    }
     const _bPrimary = `${params.provider}/${params.model}`;
     const _bResult = isCandidateAllowed(
       _bKey,
@@ -863,6 +884,14 @@ export async function runWithModelFallback<T>(params: {
         (id) => !authRuntime.isProfileInCooldown(authStore, id, undefined, candidate.model),
       );
 
+      if (params.strictSubscription && profileIds.length > 0 && !isAnyProfileAvailable) {
+        attempts.push({
+          provider: candidate.provider,
+          model: candidate.model,
+          error: "all credential profiles are cooling",
+        });
+        continue;
+      }
       if (profileIds.length > 0 && !isAnyProfileAvailable) {
         // All profiles for this provider are in cooldown.
         const now = Date.now();
@@ -973,7 +1002,10 @@ export async function runWithModelFallback<T>(params: {
     }
 
     const attemptRun = await runFallbackAttempt({
-      run: params.run,
+      run: (...args) =>
+        withPaidModelAdmission(params.runId, i === 0 ? params.approvedPaidModel : undefined, () =>
+          params.run(...args),
+        ),
       ...candidate,
       attempts,
       options: runOptions,
@@ -1134,7 +1166,7 @@ export async function runWithImageModelFallback<T>(params: {
     cfg: params.cfg,
     defaultProvider: resolveImageFallbackDefaultProvider(params.cfg),
     modelOverride: params.modelOverride,
-  });
+  }).filter((candidate) => !paidModelRefusal(candidate));
   if (candidates.length === 0) {
     throw new Error(
       "No image model configured. Set agents.defaults.imageModel.primary or agents.defaults.imageModel.fallbacks.",

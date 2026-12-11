@@ -3,6 +3,12 @@ import path from "node:path";
 import type { SessionManager } from "@mariozechner/pi-coding-agent";
 import { formatErrorMessage } from "../../infra/errors.js";
 import { emitSessionTranscriptUpdate } from "../../sessions/transcript-events.js";
+import {
+  appendTranscriptEntriesAtTail,
+  jsonStringBody,
+  readTranscriptLinesFromEnd,
+  scanTranscriptLinesContaining,
+} from "../../sessions/transcript-tail.js";
 import { extractAssistantVisibleText } from "../../shared/chat-message-content.js";
 import {
   resolveDefaultSessionStorePath,
@@ -114,44 +120,38 @@ export async function readLatestAssistantTextFromSessionTranscript(
     return undefined;
   }
 
-  let raw: string;
+  // FORK 2026-12-09 (gateway RAM, megachat root lane): backward from the end, stopping at the
+  // latest assistant text (was the whole file as one string).
+  let result: LatestAssistantTranscriptText | undefined;
   try {
-    raw = await fs.promises.readFile(sessionFile, "utf-8");
-  } catch {
-    return undefined;
-  }
-
-  const lines = raw.split(/\r?\n/);
-  for (let index = lines.length - 1; index >= 0; index -= 1) {
-    const line = lines[index];
-    if (!line.trim()) {
-      continue;
-    }
-    try {
-      const parsed = JSON.parse(line) as {
-        id?: unknown;
-        message?: unknown;
-      };
-      const message = parsed.message as { role?: unknown; timestamp?: unknown } | undefined;
+    readTranscriptLinesFromEnd(sessionFile, (line) => {
+      let parsed: { id?: unknown; message?: unknown };
+      try {
+        parsed = JSON.parse(line) as typeof parsed;
+      } catch {
+        return false;
+      }
+      const message = parsed?.message as { role?: unknown; timestamp?: unknown } | undefined;
       if (!message || message.role !== "assistant") {
-        continue;
+        return false;
       }
       const text = extractAssistantVisibleText(message)?.trim();
       if (!text) {
-        continue;
+        return false;
       }
-      return {
+      result = {
         ...(typeof parsed.id === "string" && parsed.id ? { id: parsed.id } : {}),
         text,
         ...(typeof message.timestamp === "number" && Number.isFinite(message.timestamp)
           ? { timestamp: message.timestamp }
           : {}),
       };
-    } catch {
-      continue;
-    }
+      return true;
+    });
+  } catch {
+    return undefined;
   }
-  return undefined;
+  return result;
 }
 
 export async function appendAssistantMessageToSessionTranscript(params: {
@@ -283,9 +283,7 @@ export async function appendUserMessageToSessionTranscript(params: {
     timestamp: Date.now(),
     ...(params.idempotencyKey ? { idempotencyKey: params.idempotencyKey } : {}),
   } as Parameters<SessionManagerAppendMessage>[0];
-  const { SessionManager } = await loadPiCodingAgentModule();
-  const sessionManager = SessionManager.open(sessionFile);
-  const messageId = sessionManager.appendMessage(message);
+  const messageId = await appendMessageAtLeaf(sessionFile, message);
 
   switch (params.updateMode ?? "inline") {
     case "inline":
@@ -298,6 +296,25 @@ export async function appendUserMessageToSessionTranscript(params: {
       break;
   }
   return { ok: true, sessionFile, messageId };
+}
+
+/**
+ * FORK 2026-12-09 (gateway RAM, megachat root lane): one message hung off the current leaf, read
+ * from the end of the file; pi's whole-file open only when the ends cannot prove the leaf or pi's
+ * assistant gate (a file whose tail shows no assistant reply keeps pi's buffer-and-drop behaviour).
+ */
+async function appendMessageAtLeaf(
+  sessionFile: string,
+  message: Parameters<SessionManager["appendMessage"]>[0],
+): Promise<string> {
+  const atTail = appendTranscriptEntriesAtTail(sessionFile, [
+    { kind: "message", message: message as unknown as Record<string, unknown> },
+  ]);
+  if (atTail.ok) {
+    return atTail.ids[0] as string;
+  }
+  const { SessionManager } = await loadPiCodingAgentModule();
+  return SessionManager.open(sessionFile).appendMessage(message);
 }
 
 export async function appendExactAssistantMessageToSessionTranscript(params: {
@@ -366,9 +383,7 @@ export async function appendExactAssistantMessageToSessionTranscript(params: {
     ...params.message,
     ...(explicitIdempotencyKey ? { idempotencyKey: explicitIdempotencyKey } : {}),
   } as Parameters<SessionManager["appendMessage"]>[0];
-  const { SessionManager } = await loadPiCodingAgentModule();
-  const sessionManager = SessionManager.open(sessionFile);
-  const messageId = sessionManager.appendMessage(message);
+  const messageId = await appendMessageAtLeaf(sessionFile, message);
 
   switch (params.updateMode ?? "inline") {
     case "inline":
@@ -387,12 +402,10 @@ async function transcriptHasIdempotencyKey(
   transcriptPath: string,
   idempotencyKey: string,
 ): Promise<string | undefined> {
+  // FORK 2026-12-09 (gateway RAM, megachat root lane): only lines holding the key are parsed.
+  let found: string | undefined;
   try {
-    const raw = await fs.promises.readFile(transcriptPath, "utf-8");
-    for (const line of raw.split(/\r?\n/)) {
-      if (!line.trim()) {
-        continue;
-      }
+    scanTranscriptLinesContaining(transcriptPath, jsonStringBody(idempotencyKey), (line) => {
       try {
         const parsed = JSON.parse(line) as {
           id?: unknown;
@@ -403,16 +416,18 @@ async function transcriptHasIdempotencyKey(
           typeof parsed.id === "string" &&
           parsed.id
         ) {
-          return parsed.id;
+          found = parsed.id;
+          return true;
         }
       } catch {
-        continue;
+        // a malformed line is skipped
       }
-    }
+      return false;
+    });
   } catch {
     return undefined;
   }
-  return undefined;
+  return found;
 }
 
 function isRedundantDeliveryMirror(message: SessionTranscriptAssistantMessage): boolean {
@@ -447,38 +462,29 @@ async function findLatestEquivalentAssistantMessageId(
     return undefined;
   }
 
+  // FORK 2026-12-09 (gateway RAM, megachat root lane): read backward to the latest assistant
+  // message only (was the whole file as one string, split, per delivery mirror).
+  let result: string | undefined;
   try {
-    const raw = await fs.promises.readFile(transcriptPath, "utf-8");
-    const lines = raw.split(/\r?\n/);
-    for (let index = lines.length - 1; index >= 0; index -= 1) {
-      const line = lines[index];
-      if (!line.trim()) {
-        continue;
-      }
+    readTranscriptLinesFromEnd(transcriptPath, (line) => {
+      let parsed: { id?: unknown; message?: SessionTranscriptAssistantMessage };
       try {
-        const parsed = JSON.parse(line) as {
-          id?: unknown;
-          message?: SessionTranscriptAssistantMessage;
-        };
-        const candidate = parsed.message;
-        if (!candidate || candidate.role !== "assistant") {
-          continue;
-        }
-        const candidateText = extractAssistantMessageText(candidate);
-        if (candidateText !== expectedText) {
-          return undefined;
-        }
-        if (typeof parsed.id === "string" && parsed.id) {
-          return parsed.id;
-        }
-        return undefined;
+        parsed = JSON.parse(line) as typeof parsed;
       } catch {
-        continue;
+        return false;
       }
-    }
+      const candidate = parsed.message;
+      if (!candidate || candidate.role !== "assistant") {
+        return false;
+      }
+      const candidateText = extractAssistantMessageText(candidate);
+      if (candidateText === expectedText && typeof parsed.id === "string" && parsed.id) {
+        result = parsed.id;
+      }
+      return true;
+    });
   } catch {
     return undefined;
   }
-
-  return undefined;
+  return result;
 }

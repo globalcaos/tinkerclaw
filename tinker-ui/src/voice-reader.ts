@@ -118,6 +118,8 @@ export function initVoiceReader(opts: {
   repainted: () => void;
   /** The last selection's ▶ decision, for the page snapshot (why no ▶ appeared). */
   selState: () => SelDecision | null;
+  /** The last ⏸/▶/⏹ or yellow ▶ press and what it reached, for the page snapshot. */
+  pressState: () => { at: string; button: string; effect: string } | null;
 } {
   const ctl = document.getElementById("tb-voice-ctl");
   const prevBtn = document.getElementById("vc-prev");
@@ -233,8 +235,13 @@ export function initVoiceReader(opts: {
     while (my === gen && index < blocks.length) {
       mark(how);
       prepareInBrowser(speakableText(textAt(index + 1))); // the next paragraph is made while this one plays
-      await speakText(textAt(index), () => my === gen);
+      const said = await speakText(textAt(index), () => my === gen);
       if (my !== gen) return;
+      if (said === false) {
+        // FORK 2026-12-07: this paragraph had no voice; stay on it with ▶ shown instead of running on in silence.
+        pause();
+        return;
+      }
       // The next paragraph is brought into view only while he is still looking at this one.
       how = onScreen(blocks[index]) ? "advance" : "none";
       index++;
@@ -323,6 +330,13 @@ export function initVoiceReader(opts: {
     void run("start");
   };
 
+  // FORK 2026-12-07 (a press that did nothing, cause unseen): the last ⏸/▶/⏹ press and what it reached,
+  // for the page snapshot.
+  let lastPress: { at: string; button: string; effect: string } | null = null;
+  function press(button: string, effect: string) {
+    lastPress = { at: new Date().toISOString(), button, effect };
+  }
+
   // The ▶ under a selection in an answer.
   let lastRange: Range | null = null;
   let selTimer: ReturnType<typeof setTimeout> | null = null;
@@ -374,6 +388,7 @@ export function initVoiceReader(opts: {
   selBtn.addEventListener("pointerdown", (e) => e.preventDefault());
   selBtn.addEventListener("click", () => {
     selBtn.hidden = true;
+    press("selection", lastRange ? "reading starts" : "no selection kept");
     if (lastRange) start(lastRange);
     lastRange = null;
   });
@@ -388,12 +403,17 @@ export function initVoiceReader(opts: {
   prevBtn?.addEventListener("click", () => jump(-1));
   nextBtn?.addEventListener("click", () => jump(1));
   playBtn?.addEventListener("click", () => {
-    if (mode === "queue" || otherLine) return toggleQueue();
-    if (mode !== "reader") return;
+    if (mode === "queue" || otherLine) {
+      toggleQueue();
+      return press("play", `line ${queueHeld ? "held" : "playing"}`);
+    }
+    if (mode !== "reader") return press("play", "no reading");
     if (playing) hold();
     else play();
+    press("play", `reading ${playing ? "playing" : held ? "held" : "paused"}`);
   });
   stopBtn?.addEventListener("click", () => {
+    press("stop", mode === "queue" ? "line" : mode === "reader" ? "reading" : "nothing");
     if (mode === "queue") {
       opts.dropQueue();
       mode = null;
@@ -504,5 +524,6 @@ export function initVoiceReader(opts: {
       mode === "reader" && home() && blocks[index]?.isConnected ? blocks[index] : null,
     repainted,
     selState: () => lastSel,
+    pressState: () => lastPress,
   };
 }

@@ -76,6 +76,8 @@ function shouldDefaultToReasoningModel(modelId: string): boolean {
   const lower = modelId.toLowerCase();
   return (
     lower.startsWith("gpt-5") ||
+    // FORK 2026-12-08 (offload v2): the GPT-6 line (Sol, Astra, Terra) reasons too.
+    lower.startsWith("gpt-6") ||
     lower.startsWith("o1") ||
     lower.startsWith("o3") ||
     lower.startsWith("o4")

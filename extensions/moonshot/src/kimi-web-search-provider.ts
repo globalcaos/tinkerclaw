@@ -30,6 +30,7 @@ const KimiSearchSchema = {
     date_after: { type: "string", description: "Not supported by Kimi." },
     date_before: { type: "string", description: "Not supported by Kimi." },
   },
+  required: ["query"],
 } satisfies Record<string, unknown>;
 
 async function runKimiSearchProviderSetup(

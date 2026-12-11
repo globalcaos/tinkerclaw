@@ -12,10 +12,13 @@ import { closeTopbarCard } from "./topbar-card.js";
 const SKELETON = `<div id="app">
   <nav class="sidebar">
     <button class="nav-btn nav-active" data-tab="chat" data-hint="Chat"></button>
-    <button class="nav-btn" data-tab="config" data-hint="Config"></button>
+    <div class="nav-more" id="nav-more" hidden>
+      <button class="nav-btn" data-tab="config" data-hint="Config"></button>
+    </div>
+    <div class="nav-foot" id="nav-foot"></div>
   </nav>
   <div class="topbar"><div class="logo" data-hint="New session"></div>
-    <div class="topbar-controls"><div class="toolbox"><span id="tb-exec" data-hint="Voice"></span></div></div></div>
+    <div class="topbar-controls"><div class="toolbox"><span id="tb-voice-ctl" class="voice-ctl" hidden></span></div></div></div>
   <div class="chat-area"><div id="messages"></div>
     <div class="chat-input"><textarea id="chat-textarea" placeholder="Message..."></textarea></div></div></div>`;
 
@@ -28,7 +31,7 @@ let configOpened = 0;
 function start(raw: Record<string, unknown> = {}) {
   const look = startLook(readLookSetting({ lang: "es", ...raw })!, (text) => sent.push(text));
   look.mount();
-  mountSettingsButton($(".toolbox"), {
+  mountSettingsButton($(".nav-foot"), {
     text: look.text,
     fillLook: look.fillMenu,
     openConfig: () => (configOpened += 1),
@@ -74,7 +77,7 @@ describe("themes", () => {
     expect(rule.cssText).not.toBe(was);
     expect(rule.width).toBe("10px");
 
-    $("#tb-settings").click();
+    $("#nav-settings").click();
     item("Original").click();
     expect(rule.cssText).toBe(was);
     expect(root().style.length).toBe(0);
@@ -84,7 +87,7 @@ describe("themes", () => {
   it("from one theme to another starts from the page's own colors, not from the first theme's", () => {
     const rule = sheet(".msg { color: #cd5c5c; }");
     start({ theme: "linen" });
-    $("#tb-settings").click();
+    $("#nav-settings").click();
     item("Noche").click();
     // A dark theme keeps a color that means something; the light one had darkened it.
     expect(rule.color).toBe("rgb(205, 92, 92)");
@@ -102,20 +105,20 @@ describe("themes", () => {
 describe("the menu", () => {
   it("ends with the way to the full Config view, also on an install without the look", () => {
     start();
-    $("#tb-settings").click();
+    $("#nav-settings").click();
     item("Todos los ajustes…").click();
     expect(configOpened).toBe(1);
     expect($("#settings-menu")).toBeNull();
 
     document.body.innerHTML = SKELETON;
-    mountSettingsButton($(".toolbox"), { text: (s) => s, openConfig: () => (configOpened += 1) });
-    $("#tb-settings").click();
+    mountSettingsButton($(".nav-foot"), { text: (s) => s, openConfig: () => (configOpened += 1) });
+    $("#nav-settings").click();
     expect($("#settings-menu").textContent).toBe("All settings…");
   });
 
   it("shows what is on, changes it at once and keeps it for this browser", () => {
     const look = start({ layout: "simple", foldSteps: true });
-    $("#tb-settings").click();
+    $("#nav-settings").click();
     const checked = () =>
       [...document.querySelectorAll('#settings-menu [aria-checked="true"]')].map(
         (b) => b.textContent,
@@ -143,6 +146,21 @@ describe("the page's own words", () => {
     expect($(".logo").dataset.hint).toBe("Conversación nueva");
     expect(box().placeholder).toBe("Escribe un mensaje…");
     expect(look.text("Send")).toBe("Enviar");
+  });
+
+  it("in Spanish: the ⚙ card's switches and its More pages", () => {
+    const look = startLook(readLookSetting({ lang: "es" })!, () => {});
+    look.mount();
+    mountSettingsButton($(".nav-foot"), {
+      text: look.text,
+      switches: [{ id: "sw", icon: "🔊", label: "Voice", on: () => true, set: () => {} }],
+      pages: () => [...document.querySelectorAll<HTMLElement>("#nav-more .nav-btn")],
+      openConfig: () => {},
+    });
+    $("#nav-settings").click();
+    expect($("#sw").textContent).toBe("🔊Vozsí");
+    expect($("#settings-menu h6").textContent).toBe("Más páginas");
+    expect($(".settings-pages button").textContent).toBe("Configuración");
   });
 
   it("in English: as they were", () => {
@@ -240,7 +258,7 @@ describe("the notice that a long answer is ready", () => {
   const working = (busy: boolean): LookedAt => ({ chat: "a", busy, answer: () => "" });
   async function switchedOn() {
     const look = start();
-    $("#tb-settings").click();
+    $("#nav-settings").click();
     item("Avisarme al terminar").click();
     await Promise.resolve();
     await Promise.resolve();
@@ -287,7 +305,7 @@ describe("the notice that a long answer is ready", () => {
     browser("denied", true);
     const look = start();
     closeTopbarCard();
-    $("#tb-settings").click();
+    $("#nav-settings").click();
     expect(item("Avisarme al terminar").disabled).toBe(true);
     turn(look, 25);
     expect(notices).toEqual([]);
@@ -348,11 +366,11 @@ describe("look.css", () => {
 
   it("changes nothing on a page without the look: every rule needs a class or an element look.ts adds", () => {
     const own =
-      /body\.look-|\.look-welcome|#look-(more|yesno)|#settings-menu|\.topbar-card|#tb-settings|^(from|to|[\d%,\s]+)$/;
+      /body\.look-|\.look-welcome|#look-(more|yesno)|#settings-menu|\.settings-|\.topbar-card|^(from|to|[\d%,\s]+)$/;
     const selectors = [...css.matchAll(/([^{}]+)\{/g)].map((m) => m[1].trim());
     const loose = selectors.filter((s) => !s.startsWith("@") && !own.test(s));
     // The icons themselves: a variable that only a themed page reads.
-    expect(loose.every((s) => /^#tb-[a-z]+$/.test(s))).toBe(true);
+    expect(loose).toEqual(["#nav-fortune"]);
     for (const id of loose) {
       expect(css).toMatch(new RegExp(`${id} \\{\\s*--look-icon: url\\(\\);\\s*\\}`));
     }

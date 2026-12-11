@@ -7,7 +7,8 @@
  * listens on the tailnet address only, lets in nothing without a DEVICE TOKEN (cookie
  * `jarvis_device` or header `X-Jarvis-Device`, kept as sha256 in devices.json), and then pipes the
  * request, HTTP and WebSocket alike, to the loopback tinker-prod-ui with Host/Origin/Referer made
- * to look like the laptop's own page and the device credential removed.
+ * to look like the laptop's own page and the device credential removed, except for the
+ * loopback Gantt area GET, which independently verifies the selected credential and owner ID.
  * HOW IT WAS DERIVED: scripts/tinker-prod-ui.mjs (loopback, raw-pipes every upgrade to the gateway,
  * keeps seat-less tab state in ~/.openclaw/data/tinker-ui-state.json, guards some routes by
  * Host/Origin) and scripts/hive-door/door.mjs (token hash table, timing-safe compare, login page,
@@ -732,6 +733,7 @@ function messagePage(title, msg) {
  * @param {object} opts
  * @param {string} opts.dir               devices.json, pair-codes.json, audit.jsonl, app/
  * @param {string} opts.upstream          "host:port" of tinker-prod-ui
+ * @param {boolean} [opts.ownerAreaHistory]  allow credential forwarding to the private loopback area handler
  * @param {string} opts.tripDir
  * @param {() => string} [opts.readGatewayToken]  read on every pair page, never cached
  * @param {number} [opts.firstByteTimeoutMs]
@@ -1247,7 +1249,9 @@ export function createDoor(opts) {
     );
   }
 
-  function proxy(req, res, dev) {
+  function proxy(req, res, dev, areaCredential) {
+    const headers = upstreamHeaders(req.headers, upstreamHost);
+    if (areaCredential) headers[DEVICE_HEADER] = areaCredential;
     let firstByte = null;
     const up = http.request(
       {
@@ -1255,7 +1259,7 @@ export function createDoor(opts) {
         port: upPort,
         method: req.method,
         path: req.url,
-        headers: upstreamHeaders(req.headers, upstreamHost),
+        headers,
       },
       (ur) => {
         clearTimeout(firstByte);
@@ -1742,7 +1746,19 @@ export function createDoor(opts) {
         });
       }
     }
-    proxy(req, res, dev);
+    const site = req.headers["sec-fetch-site"];
+    const areaCredential =
+      opts.ownerAreaHistory === true &&
+      upHost === "127.0.0.1" &&
+      req.method === "GET" &&
+      req.headers["x-tinker-action"] === "gantt-area" &&
+      req.headers["x-tinker-seat"] === undefined &&
+      req.headers.origin !== "null" &&
+      (site === undefined || site === "same-origin") &&
+      /^\/api\/gantt\/area\/[a-z0-9][a-z0-9-]{0,63}$/.test(p)
+        ? auth.token
+        : undefined;
+    proxy(req, res, dev, areaCredential);
   }
 
   const term = createTerminal({ audit, live, openDir: path.join(dir, "term-open") });
@@ -1967,7 +1983,15 @@ if (isMain) {
   const trailFile =
     process.env.PHONE_DOOR_TRAIL ??
     path.join(home, ".openclaw", "data", "find-my-phone", "trail.jsonl");
-  const { server } = createDoor({ dir, upstream, tripDir, backupDir, publicOrigin, trailFile });
+  const { server } = createDoor({
+    dir,
+    upstream,
+    tripDir,
+    backupDir,
+    publicOrigin,
+    trailFile,
+    ownerAreaHistory: process.env.TINKER_OWNER_AREA_HISTORY === "1",
+  });
   server.on("error", (err) => {
     console.error(`[phone-door] cannot listen on ${bind}:${port}: ${err.message}`);
     process.exit(1);

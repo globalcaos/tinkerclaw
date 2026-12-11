@@ -651,33 +651,33 @@ export const EEG_COST_COMPARE_LABEL = "Grok";
  * When a price legitimately changes, update the number here — that is the whole ritual.
  */
 export const EEG_COST_LADDER_DOC: readonly (readonly [string, number])[] = [
+  ["codex/gpt-5.6-luna", 0.35], // re-priced 2026-12-11: the ChatGPT seat's first measured Pro week (rel-cost-table SEAT_MEASURED; was 0.48px)
   ["z-ai/glm-5.3-flash", 0.46], // re-priced 2026-11-20 live endpoints (was 0.41px; Relace $0.0784, +11.8%). re-priced 2026-10-27 live endpoints (was 0.44px). re-priced 2026-10-26 live endpoints (was 0.41px). 0.0698 (OpenInference, -18%; was Relace $0.0852) — re-checked 2026-10-25 live endpoints (was 0.5px)
-  ["codex/gpt-5.6-luna", 0.48], // off the floor since the 2026-09-23 measured-seat re-base
   ["claude-haiku-4-5", 0.57], // 2026-10-10 seat re-measurement (was 0.66); off the floor since the 2026-09-23 measured-seat re-base
   ["xai/grok-4.5", 0.68], // 2026-10-10 seat re-measurement (was 0.79); off the floor since the 2026-09-23 measured-seat re-base
-  ["deepseek/deepseek-v4-flash-0731", 0.77], // re-priced 2026-11-21 live endpoints (was 0.87px). 0.132 (Baidu, -12%; was Sail Research $0.15). Earlier: re-priced 2026-10-26 live endpoints (was 0.78px). 0.1333 (Baidu fp8, -11%; was Sail Research $0.15) — re-checked 2026-10-24 live endpoints (was 0.87px)
+  ["deepseek/deepseek-v4-flash-0731", 1.05], // re-priced 2026-12-08 live endpoints (was 0.77px). 0.18 DeepInfra, +36%. Earlier: re-priced 2026-11-21 live endpoints (was 0.87px). 0.132 (Baidu, -12%; was Sail Research $0.15). Earlier: re-priced 2026-10-26 live endpoints (was 0.78px). 0.1333 (Baidu fp8, -11%; was Sail Research $0.15) — re-checked 2026-10-24 live endpoints (was 0.87px)
   ["claude-sonnet-5", 1.14], // 2026-10-10 seat re-measurement (was 1.32); 2026-09-23 measured-seat re-base
   ["deepseek/deepseek-v4.1-flash", 1.95], // re-priced 2026-11-26 live endpoints (was 1.18px). Earlier: re-priced 2026-11-21 live endpoints (was 1.95px). 0.2028 (Baidu fp8 is listed again, -39.6%; was DeepInfra $0.336). Earlier: 0.336 (DeepInfra, our route; Baidu seat gone, +66%) — re-checked 2026-11-20 live endpoints. Was 1.18px at 0.2028 (Baidu fp8) on 2026-11-14
   ["claude-opus-4-8", 2.84], // 2026-10-10 seat re-measurement (was 3.31); 2026-09-23 measured-seat re-base
+  ["codex/gpt-5.6-terra", 2.95], // re-priced 2026-12-11: the ChatGPT seat's first measured Pro week (rel-cost-table SEAT_MEASURED; was 4.77px)
   ["deepseek/deepseek-v4-flash-vision-exp", 3.01], // re-priced 2026-11-19 (was 3.76px): 0.5174 DeepInfra cheapest. Earlier: 0.66 — re-checked 2026-09-02 live (−50%; Fireworks cheapest, DeepSeek still 1.32) · 2026-09-23: now read from the shared table (the eeg copy had drifted)
   ["tencent/hy3", 3.07], // 0.528 — re-checked 2026-09-19 live (Tencent took cheapest back; DeepInfra $0.435 gone)
   ["xiaomi/mimo-v2.6-pro", 4.3], // 0.7395 (GMICloud bf16, −5.6%; was 0.783 DeepInfra via OR) — re-checked 2026-10-28 live endpoints
-  ["codex/gpt-5.6-terra", 4.77], // 2026-09-23 measured-seat re-base
   ["minimax/minimax-m3", 5.12], // re-priced 2026-10-27 live endpoints (was 5.58px). 0.96 (CoreWeave, −20% vs the OR list the table carried) — re-checked 2026-10-01 live endpoints
   ["claude-fable-5", 5.68], // 2026-10-10 seat re-measurement (was 6.62); 2026-09-23 measured-seat re-base
   ["qwen/qwen3.8-27b", 6.1], // re-priced 2026-11-19 (was 7.27px): 1.05 StreamLake cheapest, was Chutes $1.25. Earlier: re-priced 2026-10-26 live endpoints (was 2.91px). 0.5 (Tenstorrent fp4, -60%; was Chutes $1.25) — re-checked 2026-10-16 live endpoints
-  ["z-ai/glm-5.3", 8.14], // 1.4 (Wafer fp4, -7%; was Sail Research $1.505) — re-checked 2026-10-19 live endpoints
+  ["z-ai/glm-5.3", 6.4], // 1.1 (Fireworks, was 8.14px at Wafer fp4 $1.40, -21%) — re-checked 2026-12-09 live endpoints
+  ["openai-codex/gpt-5.5", 7.38], // re-priced 2026-12-11: the ChatGPT seat's first measured Pro week (rel-cost-table SEAT_MEASURED; was 11.93px)
   ["z-ai/glm-5.2", 8.37], // re-priced 2026-11-26 live endpoints (was 3.45px). Earlier: re-priced 2026-11-22 live endpoints (was 5.53px). 0.594 (Baidu fp8, -37%; was StreamLake 0.9504). Earlier: re-priced 2026-11-21 live endpoints (was 8.37px). 0.9504 (StreamLake, -34%; was DeepInfra $1.44). Earlier: re-priced 2026-10-26 live endpoints (was 3.45px). 0.594 (Baidu fp8, -59%; was DeepInfra, our route, $1.44) — re-checked 2026-10-24 live endpoints (was 8.37px)
-  ["moonshotai/kimi-k2.6", 10.47], // re-priced 2026-10-27 live endpoints (was 11.34px). re-priced 2026-10-26 live endpoints (was 11.0px). 1.892 (Baidu, -3%; was Chutes $1.95) — re-checked 2026-10-25 live endpoints (was 11.34px). Earlier: 1.95 (Chutes, -19%; was DigitalOcean $2.40) — re-checked 2026-10-14 live endpoints
   ["deepseek/deepseek-v4-pro-0813", 11.51], // re-priced 2026-11-26 live endpoints (was 2.3px). Earlier: re-priced 2026-11-21 live endpoints (was 11.51px). 0.396 (Baidu fp8, -80%; was StreamLake and DeepSeek $1.98). Earlier: re-priced 2026-11-04 live endpoints (was 4.65px). 1.98 (StreamLake and DeepSeek, +147%; Sail Research now $2.40 out, was $0.80)
-  ["openai-codex/gpt-5.5", 11.93], // 2026-09-23 measured-seat re-base
+  ["moonshotai/kimi-k2.6", 13.26], // re-priced 2026-12-08 live endpoints (was 10.47px). 2.28 Chutes, +27%. Earlier: re-priced 2026-10-27 live endpoints (was 11.34px). re-priced 2026-10-26 live endpoints (was 11.0px). 1.892 (Baidu, -3%; was Chutes $1.95) — re-checked 2026-10-25 live endpoints (was 11.34px). Earlier: 1.95 (Chutes, -19%; was DigitalOcean $2.40) — re-checked 2026-10-14 live endpoints
   ["google/gemini-3.8-flash", 21.8], // $3.75 promo, same as 3.7
   ["google/gemini-3.7-flash", 21.8],
   ["qwen/qwen3.7-max", 25.73],
   ["qwen/qwen3.8-max", 34.88],
+  ["moonshotai/kimi-k3", 43.61], // re-priced 2026-12-09 live endpoints (was 55.23px): Fireworks $1.50/$7.50, Chutes was $9.50. Earlier: re-priced 2026-11-05 live endpoints (was 47.97px): Chutes mxfp4 $1.85/$9.50, Decart left $8.25. Earlier: re-priced 2026-10-27 live endpoints (was 31.98px). 5.5 (Sail Research fp4, -33%; was Decart $8.25) — re-checked 2026-10-23 live endpoints
   ["github-copilot/gpt-5.4", 48.61],
   ["google/gemini-3.5-flash", 52.33],
-  ["moonshotai/kimi-k3", 55.23], // re-priced 2026-11-05 live endpoints (was 47.97px): Chutes mxfp4 $1.85/$9.50, Decart left $8.25. Earlier: re-priced 2026-10-27 live endpoints (was 31.98px). 5.5 (Sail Research fp4, -33%; was Decart $8.25) — re-checked 2026-10-23 live endpoints
   ["github-copilot/claude-opus-4.7", 80.99],
   ["github-copilot/gpt-5.5", 97.15],
 ] as const;
@@ -796,27 +796,27 @@ export const EEG_COST_LOG_PX_FLOOR = 0.375; // tool:local + anything under the r
  */
 export const EEG_COST_LOG_LADDER_DOC: readonly (readonly [string, number])[] = [
   ["tool:local", 0.38],
+  ["codex/gpt-5.6-luna", 6.16], // re-priced 2026-12-11: the ChatGPT seat's first measured Pro week (rel-cost-table SEAT_MEASURED; was 7.75px)
   ["z-ai/glm-5.3-flash", 7.6], // re-priced 2026-11-20 live endpoints (was 7.23px; Relace $0.0784, +11.8%). re-priced 2026-10-27 live endpoints (was 7.49px). re-priced 2026-10-26 live endpoints (was 7.21px). 0.0698 (OpenInference, -18%; was Relace $0.0852) — re-checked 2026-10-25 live endpoints (was 7.87px). Earlier: 0.16 (OpenInference, −20%; was $0.20) — re-checked 2026-10-24 live endpoints
-  ["codex/gpt-5.6-luna", 7.75], // 2026-09-23 measured-seat re-base
   ["claude-haiku-4-5", 8.33], // 2026-10-10 seat re-measurement (was 8.83); 2026-09-23 measured-seat re-base
   ["xai/grok-4.5", 8.93], // 2026-10-10 seat re-measurement (was 9.44); 2026-09-23 measured-seat re-base
-  ["deepseek/deepseek-v4-flash-0731", 9.32], // re-priced 2026-11-21 live endpoints (was 9.75px). 0.132 (Baidu, -12%; was Sail Research $0.15). Earlier: re-priced 2026-10-26 live endpoints (was 9.35px). 0.15 (Sail Research fp4, -17%; was DeepInfra, our route, $0.18) — re-checked 2026-10-24 live endpoints
+  ["deepseek/deepseek-v4-flash-0731", 10.35], // re-priced 2026-12-08 live endpoints (was 9.32px). 0.18 DeepInfra, +36%. Earlier: re-priced 2026-11-21 live endpoints (was 9.75px). 0.132 (Baidu, -12%; was Sail Research $0.15). Earlier: re-priced 2026-10-26 live endpoints (was 9.35px). 0.15 (Sail Research fp4, -17%; was DeepInfra, our route, $0.18) — re-checked 2026-10-24 live endpoints
   ["claude-sonnet-5", 10.62], // 2026-10-10 seat re-measurement (was 11.13); 2026-09-23 measured-seat re-base
   ["deepseek/deepseek-v4.1-flash", 12.42], // re-priced 2026-11-26 live endpoints (was 10.74px). Earlier: re-priced 2026-11-21 live endpoints (was 12.42px). 0.2028 (Baidu fp8 is listed again, -39.6%; was DeepInfra $0.336). Earlier: 0.336 (DeepInfra, our route; Baidu seat gone, +66%) — re-checked 2026-11-20 live endpoints. Was 10.74px at 0.2028 (Baidu fp8) on 2026-11-14
   ["claude-opus-4-8", 13.66], // 2026-10-10 seat re-measurement (was 14.16); 2026-09-23 measured-seat re-base
+  ["codex/gpt-5.6-terra", 13.78], // re-priced 2026-12-11: the ChatGPT seat's first measured Pro week (rel-cost-table SEAT_MEASURED; was 15.38px)
   ["deepseek/deepseek-v4-flash-vision-exp", 13.85], // re-priced 2026-11-19 (was 14.59px): 0.5174 DeepInfra cheapest. Earlier: 0.66 — re-checked 2026-09-02 live (−50%; Fireworks cheapest) · 2026-09-23: now read from the shared table (the eeg copy had drifted)
   ["tencent/hy3", 13.91], // 0.528 — re-checked 2026-09-19 live (Tencent took cheapest back; DeepInfra $0.435 gone)
   ["xiaomi/mimo-v2.6-pro", 15.03], // 0.7395 (GMICloud bf16, −5.6%; was 0.783 DeepInfra via OR) — re-checked 2026-10-28 live endpoints
-  ["codex/gpt-5.6-terra", 15.38], // 2026-09-23 measured-seat re-base
   ["minimax/minimax-m3", 15.61], // re-priced 2026-10-27 live endpoints (was 15.89px). 0.96 (CoreWeave, −20% vs the OR list the table carried) — re-checked 2026-10-01 live endpoints
   ["claude-fable-5", 15.95], // 2026-10-10 seat re-measurement (was 16.46); 2026-09-23 measured-seat re-base
   ["qwen/qwen3.8-27b", 16.19], // re-priced 2026-11-19 (was 16.77px): 1.05 StreamLake cheapest, was Chutes $1.25. Earlier: re-priced 2026-10-26 live endpoints (was 13.73px). 0.5 (Tenstorrent fp4, -60%; was Chutes $1.25) — re-checked 2026-10-16 live endpoints
-  ["z-ai/glm-5.3", 17.14], // 1.4 (Wafer fp4, -7%; was Sail Research $1.505) — re-checked 2026-10-19 live endpoints
+  ["z-ai/glm-5.3", 16.35], // 1.1 (Fireworks, was 17.14px at Wafer fp4 $1.40) — re-checked 2026-12-09 live endpoints
+  ["openai-codex/gpt-5.5", 16.82], // re-priced 2026-12-11: the ChatGPT seat's first measured Pro week (rel-cost-table SEAT_MEASURED; was 18.41px)
   ["z-ai/glm-5.2", 17.24], // re-priced 2026-11-26 live endpoints (was 14.3px). Earlier: re-priced 2026-11-22 live endpoints (was 15.86px). 0.594 (Baidu fp8, -37%; was StreamLake 0.9504). Earlier: re-priced 2026-11-21 live endpoints (was 17.24px). 0.9504 (StreamLake, -34%; was DeepInfra $1.44). Earlier: re-priced 2026-10-26 live endpoints (was 14.3px). 1.44 (DeepInfra, our route, -20%; was $1.80) — re-checked 2026-10-24 live endpoints
   ["deepseek/deepseek-v4-pro", 17.37], // re-priced 2026-10-26 live endpoints (was 13.12px). 0.4157 (Baidu, -78%; was StreamLake $1.8966) — re-checked 2026-10-25 live endpoints (was 18.15px). Earlier: 1.8966 (StreamLake still cheapest, +126% vs $0.8376; GMICloud $1.914 next) — re-checked 2026-10-10 live endpoints
-  ["moonshotai/kimi-k2.6", 17.98], // re-priced 2026-10-27 live endpoints (was 18.24px). re-priced 2026-10-26 live endpoints (was 18.14px). 1.892 (Baidu, -3%; was Chutes $1.95) — re-checked 2026-10-25 live endpoints (was 18.24px). Earlier: 1.95 (Chutes, -19%; was DigitalOcean $2.40) — re-checked 2026-10-14 live endpoints
   ["deepseek/deepseek-v4-pro-0813", 18.29], // re-priced 2026-11-26 live endpoints (was 12.96px). Earlier: re-priced 2026-11-21 live endpoints (was 18.29px). 0.396 (Baidu fp8, -80%; was StreamLake and DeepSeek $1.98). Earlier: re-priced 2026-11-04 live endpoints (was 15.29px). 1.98 (StreamLake and DeepSeek, +147%; Sail Research now $2.40 out, was $0.80)
-  ["openai-codex/gpt-5.5", 18.41], // 2026-09-23 measured-seat re-base
+  ["moonshotai/kimi-k2.6", 18.76], // re-priced 2026-12-08 live endpoints (was 17.98px). 2.28 Chutes, +27%. Earlier: re-priced 2026-10-27 live endpoints (was 18.24px). re-priced 2026-10-26 live endpoints (was 18.14px). 1.892 (Baidu, -3%; was Chutes $1.95) — re-checked 2026-10-25 live endpoints (was 18.24px). Earlier: 1.95 (Chutes, -19%; was DigitalOcean $2.40) — re-checked 2026-10-14 live endpoints
   ["z-ai/glm-5.1", 19.56], // re-priced 2026-10-27 live endpoints (was 19.71px). 3.036 — re-checked 2026-09-10 live (StreamLake still cheapest)
   ["moonshotai/kimi-k2.7-code", 19.67], // 3.0 (StreamLake, was the $3.50 list) — re-checked 2026-10-01 live endpoints
   ["google/gemini-3.8-flash", 20.41], // $3.75 promo, same as 3.7
@@ -825,8 +825,8 @@ export const EEG_COST_LOG_LADDER_DOC: readonly (readonly [string, number])[] = [
   ["qwen/qwen3.7-max", 20.96],
   ["qwen/qwen3.8-2.4t-a95b", 21.96],
   ["qwen/qwen3.8-max", 21.96],
+  ["moonshotai/kimi-k3", 22.7], // re-priced 2026-12-09 live endpoints (was 23.49px): Fireworks $1.50/$7.50. Earlier: re-priced 2026-11-05 live endpoints (was 23.02px): Chutes mxfp4 $1.85/$9.50, Decart left $8.25. Earlier: re-priced 2026-10-27 live endpoints (was 21.68px). 5.5 (Sail Research fp4, -33%; was Decart $8.25) — re-checked 2026-10-23 live endpoints
   ["google/gemini-3.5-flash", 23.31],
-  ["moonshotai/kimi-k3", 23.49], // re-priced 2026-11-05 live endpoints (was 23.02px): Chutes mxfp4 $1.85/$9.50, Decart left $8.25. Earlier: re-priced 2026-10-27 live endpoints (was 21.68px). 5.5 (Sail Research fp4, -33%; was Decart $8.25) — re-checked 2026-10-23 live endpoints
 ] as const;
 
 /**

@@ -59,7 +59,8 @@ HOT_LAG_STALE = 900
 QUOTA_STALE = 900  # turn 19
 UNCONFIRMED_STALE = 3600  # turn 19
 SPOOL_CHECK_STALE = 26 * 3600  # turn 19: a daily root check, with two hours of slack
-COVER = ("sweep_age", "hot_lag", "due", "poisoned", "canaries_overdue", "backlog_files", "unconfirmed", "quota_blocked")  # turn 17: backlog_files
+COVER = ("sweep_age", "hot_lag", "due", "poisoned", "canaries_overdue", "backlog_files", "unconfirmed", "quota_blocked",  # turn 17: backlog_files
+         "canaries_live")  # turn 29: shown only, no alarm reads it
 COVER_MAX = 10**9
 TICK_SECONDS = 30
 SAVE_EVERY = 60
@@ -223,6 +224,10 @@ class Heartbeat:
         status, seconds = req.get("status"), req.get("seconds")
         if status not in PLUMBER_STATUSES or not isinstance(seconds, int) or not 0 <= seconds <= 86400:
             raise self.refused(400, "bad plumber heartbeat")
+        # turn 29: optional, shown only. A bad or absent count is stored as unknown, never refused: a refused plumber
+        # heartbeat would be a missed night (no_plumber)
+        live = req.get("canaries_live")
+        live = live if isinstance(live, int) and not isinstance(live, bool) and 0 <= live <= COVER_MAX else None
         unit = self.peer_unit(pid)
         with self.lock:
             p = self.s.setdefault("plumber", {"last": None, "last_ok": None, "status": None, "seconds": None, "foreign": 0})
@@ -230,7 +235,7 @@ class Heartbeat:
                 p["foreign"] = p.get("foreign", 0) + 1
                 self._save()
                 return {"ok": True, "counted": False}
-            p.update(last=now, status=status, seconds=seconds)
+            p.update(last=now, status=status, seconds=seconds, canaries_live=live)
             if status in PLUMBER_OK:
                 p["last_ok"] = now
             self.k.vault.ledger("plumber", "heartbeat", status, "%ds" % seconds)
@@ -411,6 +416,7 @@ class Heartbeat:
                     "databases_enforce": len(last.get("dbs") or []), "foreign": self.s["foreign"]["count"],
                     "plumber_last_ok": iso((self.s.get("plumber") or {}).get("last_ok")),
                     "plumber_status": (self.s.get("plumber") or {}).get("status"),
+                    "plumber_canaries_live": (self.s.get("plumber") or {}).get("canaries_live"),  # turn 29
                     # turn 16: coverage of the last pass that knew it (seconds and counts; None = unknown)
                     **{k: (self.s.get("cover") or {}).get(k) for k in COVER},
                     "sweep_ok": iso(self.s.get("sweep_ok"))}

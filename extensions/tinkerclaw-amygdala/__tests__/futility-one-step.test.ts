@@ -138,33 +138,42 @@ describe("a futility stop needs a loop, not one step that failed five ways", () 
     }
   });
 
-  it("a real loop, one failed call per step, is still stopped", async () => {
+  // 2026-12-04: the second warning reaches the agent as words; the next tool stays on.
+  const told = { kind: "context", text: expect.stringContaining("The same error again") };
+
+  it("a real loop, one failed call per step, is told to the agent, and the next tool still runs", async () => {
     const { rts, clock } = setup();
     const [rt] = rts;
+    let last;
     for (let step = 0; step < 4; step++) {
       clock.t = T0 + step * 2_000;
       expect((await rt.decide("pre-tool", search(`s${step}`))).hook.kind).toBe("none");
       clock.t += 200;
-      await rt.decide("post-tool", { ...search(`s${step}`), tool_response: noKey });
+      last = await rt.decide("post-tool", { ...search(`s${step}`), tool_response: noKey });
     }
+    expect(last?.hook).toMatchObject(told);
     clock.t = T0 + 10_000;
-    const next = await rt.decide("pre-tool", read("next"));
-    expect(next.hook).toMatchObject({ kind: "deny", reason: expect.stringContaining("Stopped") });
+    expect((await rt.decide("pre-tool", read("next"))).hook.kind).toBe("none");
   });
 
-  it("a real loop of batches is still stopped, one count per step", async () => {
+  it("a real loop of batches is told too, one count per step", async () => {
     const { rts, clock } = setup();
     const [rt] = rts;
+    const heard: unknown[] = [];
     for (let step = 0; step < 4; step++) {
       clock.t = T0 + step * 2_000;
       for (let i = 0; i < 3; i++) await rt.decide("pre-tool", search(`s${step}c${i}`));
       clock.t += 200;
       for (let i = 0; i < 3; i++) {
-        await rt.decide("post-tool", { ...search(`s${step}c${i}`), tool_response: noKey });
+        const r = await rt.decide("post-tool", {
+          ...search(`s${step}c${i}`),
+          tool_response: noKey,
+        });
+        if (r.hook.kind !== "none") heard.push(r.hook);
       }
     }
+    expect(heard).toContainEqual(expect.objectContaining(told));
     clock.t = T0 + 10_000;
-    const next = await rt.decide("pre-tool", read("next"));
-    expect(next.hook).toMatchObject({ kind: "deny", reason: expect.stringContaining("Stopped") });
+    expect((await rt.decide("pre-tool", read("next"))).hook.kind).toBe("none");
   });
 });

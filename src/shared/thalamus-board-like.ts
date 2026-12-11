@@ -4,10 +4,12 @@
 // take a fake board in a test and does not import the gateway to name a type.
 
 import type { FrontierRung, RouteSuggestion } from "./thalamus-frontier.js";
+import type { ThalamusRole } from "./thalamus-role-routing.js";
 import type { SupplyId, SupplyState } from "./thalamus-supply.js";
 
 export type ThalamusBoardLike = {
   rungs: FrontierRung[];
+  roleRungs?: (role: ThalamusRole) => (FrontierRung & { headroom?: number })[];
   supplies: Map<SupplyId, SupplyState>;
   contextWindowFor: (key: string) => number | undefined;
   /** The dial, 0 (budget) to 6 (smart). */

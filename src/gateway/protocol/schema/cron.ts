@@ -11,6 +11,7 @@ function cronAgentTurnPayloadSchema(params: {
       kind: Type.Literal("agentTurn"),
       message: params.message,
       model: Type.Optional(params.model),
+      paidModelOk: Type.Optional(Type.Boolean()),
       fallbacks: Type.Optional(Type.Array(Type.String())),
       thinking: Type.Optional(Type.String()),
       timeoutSeconds: Type.Optional(Type.Number({ minimum: 0 })),

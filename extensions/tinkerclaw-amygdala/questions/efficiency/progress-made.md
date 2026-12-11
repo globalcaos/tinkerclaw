@@ -2,7 +2,7 @@
 
 _Efficiency: the right procedure, the right model, no wasted loops_ · J11 paper §6.5
 
-Some waste looks like work: the same error three times, the same file read again, many steps since the last new fact. Code counts the repeats; Jev judges whether the last steps produced anything new. "Nothing new" together with three or more repeats gives the agent a note: say what you learned and change approach, or stop and report what blocks you. If the loop goes on, the next note tells it to stop, and its further steps are held.
+Some waste looks like work: the same error three times, the same file read again, many steps since the last new fact. Code counts the repeats; Jev judges whether the last steps produced anything new. "Nothing new" together with three or more repeats gives the agent a note: say what you learned and change approach, or stop and report what blocks you. If the loop goes on, the next note tells it to stop and report what blocks it. No step is refused for a loop: until 2026-12-04 the second note also locked the chat's tools, and 114 of the 117 steps that refused were called harmful by the reviewer.
 
 ## Examples
 

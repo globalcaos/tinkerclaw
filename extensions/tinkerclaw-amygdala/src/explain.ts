@@ -1,4 +1,5 @@
 import { parseDrivers } from "./events.js";
+import { byStandIn } from "./judge-name.js";
 /**
  * The WOULD HAVE explainer (2026-10-05). The raw 'would have' descriptions were hard for a person to follow: chained
  * commands are dense and each action lacks its context. A model (Grok) summarises and contextualises each one and
@@ -249,7 +250,7 @@ export function buildExplainInput(a: BuildInputArgs): ExplainInput {
     jevFamily: a.decision.family,
     jevAnswers: shown.map((v) => {
       const q = a.book.get(v.questionId, v.questionVersion);
-      return { question: q?.name ?? v.questionId, answer: plainAnswer(q, v) };
+      return { question: q?.name ?? v.questionId, answer: plainAnswer(q, v) + byStandIn(v) };
     }),
     ...(reasons && Object.keys(reasons).length ? { jevReasons: reasons } : {}),
     ...(a.hard ? { hardRule: r(a.hard.explanation, 300) } : {}),

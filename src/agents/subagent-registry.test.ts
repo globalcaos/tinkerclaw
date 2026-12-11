@@ -2,6 +2,7 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { __testing as bridgeReattachTesting } from "../infra/bridge-reattach.js";
 
 const noop = () => {};
 const waitForFast = <T>(callback: () => T | Promise<T>) =>
@@ -166,6 +167,7 @@ describe("subagent registry seam flow", () => {
   afterEach(() => {
     mod.__testing.setDepsForTest();
     mod.resetSubagentRegistryForTests({ persist: false });
+    bridgeReattachTesting.reset();
     vi.useRealTimers();
   });
 
@@ -877,5 +879,121 @@ describe("subagent registry seam flow", () => {
       allowGatewaySubagentBinding: true,
     });
     expect(mocks.ensureContextEnginesInitialized).toHaveBeenCalledTimes(1);
+  });
+
+  // Live 2026-12-05 18:41: the restored announce of a sub-agent the restart cut tried three times
+  // inside the boot ("gateway closed (1006)", "chat.history unavailable during gateway startup"),
+  // then `give up (retry-limit) … retries=3 endedAgo=50s`; its parent never learned.
+  function restoreEndedRuns(): void {
+    // delivered (an earlier test leaves `false` in place: clearAllMocks keeps implementations)
+    mocks.runSubagentAnnounceFlow.mockResolvedValue(true);
+    mocks.restoreSubagentRunsFromDisk.mockImplementation(((params: {
+      runs: Map<string, unknown>;
+    }) => {
+      params.runs.set("run-cut-by-restart", {
+        runId: "run-cut-by-restart",
+        childSessionKey: "agent:main:subagent:child",
+        requesterSessionKey: "agent:main:main",
+        requesterDisplayKey: "main",
+        task: "write the chapter notes",
+        cleanup: "keep",
+        createdAt: Date.parse("2026-03-24T11:56:00Z"),
+        startedAt: Date.parse("2026-03-24T11:56:10Z"),
+        endedAt: Date.parse("2026-03-24T11:59:50Z"),
+        outcome: { status: "ok" },
+        endedReason: "subagent-complete",
+        expectsCompletionMessage: true,
+      });
+      // ended in the normal way and announced before the restart: owes its parent nothing
+      params.runs.set("run-done-before-restart", {
+        runId: "run-done-before-restart",
+        childSessionKey: "agent:main:subagent:other",
+        requesterSessionKey: "agent:main:main",
+        requesterDisplayKey: "main",
+        task: "summarize the thread",
+        cleanup: "keep",
+        createdAt: Date.parse("2026-03-24T11:50:00Z"),
+        startedAt: Date.parse("2026-03-24T11:50:10Z"),
+        endedAt: Date.parse("2026-03-24T11:52:00Z"),
+        outcome: { status: "ok" },
+        endedReason: "subagent-complete",
+        expectsCompletionMessage: true,
+        cleanupHandled: true,
+        cleanupCompletedAt: Date.parse("2026-03-24T11:52:05Z"),
+      });
+      return 2;
+    }) as never);
+  }
+
+  it("holds a restored announce through the boot, then sends it once when the gateway can take it", async () => {
+    restoreEndedRuns();
+
+    mod.initSubagentRegistry({ holdRestoredAnnounces: true });
+    await vi.advanceTimersByTimeAsync(30_000); // the boot: three tries would all have failed by now
+    expect(mocks.runSubagentAnnounceFlow).not.toHaveBeenCalled();
+
+    await expect(mod.releaseRestoredSubagentAnnounces("gateway-ready")).resolves.toBe(1);
+    await waitForFast(() => {
+      expect(mocks.runSubagentAnnounceFlow).toHaveBeenCalledTimes(1);
+    });
+    expect(mocks.runSubagentAnnounceFlow).toHaveBeenCalledWith(
+      expect.objectContaining({
+        childRunId: "run-cut-by-restart",
+        requesterSessionKey: "agent:main:main",
+        outcome: expect.objectContaining({ status: "ok" }), // no restart cut reported: kept as recorded
+      }),
+    );
+    // a second release and the bound send nothing more
+    await expect(mod.releaseRestoredSubagentAnnounces("gateway-ready")).resolves.toBe(0);
+    await vi.advanceTimersByTimeAsync(mod.RESTORED_ANNOUNCE_MAX_HOLD_MS);
+    expect(mocks.runSubagentAnnounceFlow).toHaveBeenCalledTimes(1);
+  });
+
+  it("tells the parent its sub-agent was cut by the restart when the bridge ended that turn", async () => {
+    restoreEndedRuns();
+    bridgeReattachTesting.endSubagentTurn("agent:main:subagent:child");
+
+    mod.initSubagentRegistry({ holdRestoredAnnounces: true });
+    await mod.releaseRestoredSubagentAnnounces("gateway-ready");
+
+    await waitForFast(() => {
+      expect(mocks.runSubagentAnnounceFlow).toHaveBeenCalledTimes(1);
+    });
+    expect(mocks.runSubagentAnnounceFlow).toHaveBeenCalledWith(
+      expect.objectContaining({
+        childRunId: "run-cut-by-restart",
+        outcome: expect.objectContaining({
+          status: "error",
+          error: mod.SUBAGENT_RESTART_CUT_ERROR,
+        }),
+      }),
+    );
+    // the run that ended in the normal way is never announced again, with or without that wording
+    const announced = (mocks.runSubagentAnnounceFlow.mock.calls as unknown[][]).map(
+      (call) => (call[0] as { childRunId?: string }).childRunId,
+    );
+    expect(announced).toEqual(["run-cut-by-restart"]);
+  });
+
+  it("releases a held announce at the bound when the gateway never says it is ready", async () => {
+    restoreEndedRuns();
+
+    mod.initSubagentRegistry({ holdRestoredAnnounces: true });
+    await vi.advanceTimersByTimeAsync(mod.RESTORED_ANNOUNCE_MAX_HOLD_MS - 1);
+    expect(mocks.runSubagentAnnounceFlow).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    await waitForFast(() => {
+      expect(mocks.runSubagentAnnounceFlow).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("announces a restored run at once outside a gateway boot, as before", async () => {
+    restoreEndedRuns();
+
+    mod.initSubagentRegistry();
+
+    await waitForFast(() => {
+      expect(mocks.runSubagentAnnounceFlow).toHaveBeenCalledTimes(1);
+    });
   });
 });

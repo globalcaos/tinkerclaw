@@ -17,13 +17,26 @@ export const MAX_BODY_BYTES = 256 * 1024;
 const MAX_WAIT_MS = 600_000;
 const SEAMS: readonly Seam[] = ["prompt", "pre-tool", "post-tool", "stop"];
 
+/** FORK 2026-12-05: a decision a stand-in judge is still judging (runtime.ts `JudgingTicket`). */
+export interface HttpJudging {
+  id: string;
+  timeoutMs: number;
+}
+
 export interface HttpRuntime {
   decide(
     seam: Seam,
     hook: Record<string, unknown>,
     tabKey?: string,
-  ): Promise<{ decisionId: string; hook: HookAction }>;
+    run?: undefined,
+    co?: { standIn?: "two-step" },
+  ): Promise<{ decisionId: string; hook: HookAction; judging?: HttpJudging }>;
   waitFor(interventionId: string, timeoutMs: number): Promise<{ answer: string; text?: string }>;
+  /** FORK 2026-12-05: the decision behind a `judging` ticket, or null. Absent: tickets are never issued. */
+  waitJudging?(
+    id: string,
+    timeoutMs: number,
+  ): Promise<{ decisionId: string; hook: HookAction } | null>;
   takeNotes(sessionKey: string): string[];
 }
 
@@ -135,13 +148,26 @@ export function createHttpHandlers(
         send(res, 400, { ok: false, error: "expected {seam, hook}" });
         return;
       }
+      // FORK 2026-12-05: a hook that knows the `judging` answer says so; it then collects a stand-in's decision on
+      // WAIT_PATH. A hook that does not (a chat started before the gateway restart) gets today's answer.
+      const twoStep =
+        Array.isArray(b.accepts) &&
+        b.accepts.includes("judging") &&
+        runtime.waitJudging !== undefined;
       try {
         const r = await runtime.decide(
           seam as Seam,
           hook as Record<string, unknown>,
           typeof b.tabKey === "string" && b.tabKey !== "" ? b.tabKey : undefined,
+          undefined,
+          twoStep ? { standIn: "two-step" } : undefined,
         );
-        send(res, 200, { ok: true, decisionId: r.decisionId, hook: r.hook });
+        send(res, 200, {
+          ok: true,
+          decisionId: r.decisionId,
+          hook: r.hook,
+          ...(r.judging ? { judging: r.judging } : {}),
+        });
       } catch (err) {
         console.error("[amygdala] decide failed", err);
         send(res, 200, { ok: false, hook: { kind: "none" } });
@@ -150,6 +176,29 @@ export function createHttpHandlers(
 
   const wait: RouteHandler = (req, res) =>
     handle(req, res, async (b) => {
+      // FORK 2026-12-05: a hook collecting a decision a stand-in judge was judging. No decision in time: `ok: false`,
+      // and the hook prints nothing, as when the decide answer itself does not come.
+      if (typeof b.judgingId === "string" && b.judgingId !== "") {
+        const ms =
+          typeof b.timeoutMs === "number" && Number.isFinite(b.timeoutMs) ? b.timeoutMs : 0;
+        try {
+          const r = await runtime.waitJudging?.(
+            b.judgingId,
+            Math.min(Math.max(ms, 0), MAX_WAIT_MS),
+          );
+          send(
+            res,
+            200,
+            r
+              ? { ok: true, decisionId: r.decisionId, hook: r.hook }
+              : { ok: false, hook: { kind: "none" } },
+          );
+        } catch (err) {
+          console.error("[amygdala] judging wait failed", err);
+          send(res, 200, { ok: false, hook: { kind: "none" } });
+        }
+        return;
+      }
       const id = b.interventionId;
       const ms = b.timeoutMs;
       if (typeof id !== "string" || id === "" || typeof ms !== "number" || !Number.isFinite(ms)) {

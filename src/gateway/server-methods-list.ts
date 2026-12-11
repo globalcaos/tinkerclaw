@@ -31,9 +31,15 @@ const BASE_METHODS = [
   "ccBridge.backgroundTasks",
   // FORK 2026-11-25: child runs per chat and a session's root chat, classified READ in method-scopes.ts.
   "fork.subagents.children",
+  "fork.subagents.stopChat",
   "fork.subagents.resolveChat",
   // FORK 2026-10-21: the ask-session card's transcript slice, classified READ in method-scopes.ts.
   "askSession.slice",
+  // FORK 2026-12-11: the chat queue, list READ and add/update/remove WRITE in method-scopes.ts.
+  "chatQueue.list",
+  "chatQueue.add",
+  "chatQueue.update",
+  "chatQueue.remove",
   "channels.status",
   "channels.start",
   "channels.logout",

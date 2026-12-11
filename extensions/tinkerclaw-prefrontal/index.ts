@@ -699,6 +699,8 @@ export default function register(api: OpenClawPluginApi) {
     { priority: 30 },
   );
 
+  // 2026-12-11: the butler and ticket contracts moved to the mega-chat plugin (extensions/tinkerclaw-megachat).
+
   // P0: Anti-gold-plating + P3: Forcing questions — inject discipline rules and
   // structured pre-task thinking prompts into every agent prompt
   api.on(

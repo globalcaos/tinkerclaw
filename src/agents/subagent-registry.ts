@@ -10,13 +10,14 @@ import type { OpenClawConfig } from "../config/types.openclaw.js";
 import type { ContextEngine, SubagentEndReason } from "../context-engine/types.js";
 import { callGateway } from "../gateway/call.js";
 import { getAgentRunContext, onAgentEvent } from "../infra/agent-events.js";
+import { awaitBridgeReattachScan, bridgeEndedSubagentTurn } from "../infra/bridge-reattach.js";
 import { registerPendingSpawnedChildrenQuery } from "../infra/outbound/pending-spawn-query.js";
 import { createSubsystemLogger } from "../logging/subsystem.js";
 import { importRuntimeModule } from "../shared/runtime-import.js";
 import { normalizeDeliveryContext } from "../utils/delivery-context.shared.js";
 import type { DeliveryContext } from "../utils/delivery-context.types.js";
 import type { ensureRuntimePluginsLoaded as ensureRuntimePluginsLoadedFn } from "./runtime-plugins.js";
-import type { SubagentRunOutcome } from "./subagent-announce-output.js";
+import { type SubagentRunOutcome, withSubagentOutcomeTiming } from "./subagent-announce-output.js";
 import { resetAnnounceQueuesForTests } from "./subagent-announce-queue.js";
 import {
   SUBAGENT_ENDED_REASON_COMPLETE,
@@ -186,6 +187,22 @@ const SESSION_RUN_TTL_MS = 5 * 60_000; // 5 minutes
 const PENDING_LIFECYCLE_TERMINAL_TTL_MS = 5 * 60_000; // 5 minutes
 /** Grace period before treating a "running" subagent without a live run context as stale. */
 const STALE_ACTIVE_SUBAGENT_GRACE_MS = process.env.OPENCLAW_TEST_FAST === "1" ? 1_000 : 60_000;
+/**
+ * FORK 2026-12-05 (TINKER_UI_DESIGN_BIBLE/bug-log.md `restart-frozen-subagent-turn`) — the announces
+ * a gateway boot restores wait for that gateway to take them. Restore runs while plugins load, long
+ * before the startup gate lifts; the announce calls the gateway itself, so its three tries (1, 2 and
+ * 4 s apart) all failed inside the boot ("gateway closed (1006)", "chat.history unavailable during
+ * gateway startup") and the parent never learned its sub-agent had ended (live 2026-12-05 18:41:19:
+ * `give up (retry-limit) … retries=3 endedAgo=50s`). Held until the startup gate lifts
+ * (releaseRestoredSubagentAnnounces), never longer than this bound.
+ */
+export const RESTORED_ANNOUNCE_MAX_HOLD_MS = 5 * 60_000;
+/** How long the release waits for the cc-bridge's adoption scan to say which turns it ended. */
+const RESTORED_ANNOUNCE_SCAN_WAIT_MS = 20_000;
+/** What the parent reads when the restart ended its sub-agent before it finished. */
+export const SUBAGENT_RESTART_CUT_ERROR =
+  "a gateway restart ended this sub-agent before it finished; its work is incomplete, dispatch it again";
+let restoredAnnounceHold: { runIds: string[]; timer: ReturnType<typeof setTimeout> } | null = null;
 
 function findSessionEntryByKey(store: Record<string, SessionEntry>, sessionKey: string) {
   const direct = store[sessionKey];
@@ -663,7 +680,89 @@ function resumeSubagentRun(runId: string) {
   resumedRuns.add(runId);
 }
 
-function restoreSubagentRunsOnce() {
+/** Ended in the last gateway, announce still owed (a paused sessions_yield run owes none). */
+function owesRestoredAnnounce(entry: SubagentRunRecord): entry is SubagentRunRecord & {
+  endedAt: number;
+} {
+  return (
+    typeof entry.endedAt === "number" &&
+    entry.endedAt > 0 &&
+    typeof entry.cleanupCompletedAt !== "number" &&
+    entry.pauseReason !== "sessions_yield"
+  );
+}
+
+/**
+ * FORK 2026-12-05: what the last gateway recorded for a run it ended and did not announce. Which code
+ * path ended a sub-agent cut by the restart of 2026-12-05 is not known; the outcome names it at the
+ * next restart (e.g. "subagent run lost active execution context" is sweepSubagentRuns).
+ */
+function logRestoredEndedRun(runId: string, entry: SubagentRunRecord, held: boolean): void {
+  if (!owesRestoredAnnounce(entry)) {
+    return;
+  }
+  const error = entry.outcome?.error ? ` (${entry.outcome.error})` : "";
+  log.info(
+    `[subagent-restore] run=${runId} child=${entry.childSessionKey} ended by the last gateway at ${new Date(entry.endedAt).toISOString()}: endedReason=${entry.endedReason ?? "?"} outcome=${entry.outcome?.status ?? "?"}${error} announceRetries=${entry.announceRetryCount ?? 0}${held ? "; its announce waits for this gateway" : ""}`,
+  );
+}
+
+function holdRestoredAnnounces(runIds: string[]): void {
+  const timer = setTimeout(() => {
+    void releaseRestoredSubagentAnnounces("max-hold");
+  }, RESTORED_ANNOUNCE_MAX_HOLD_MS);
+  timer.unref?.();
+  restoredAnnounceHold = { runIds, timer };
+}
+
+/**
+ * The gateway can take the announces the boot held (server-startup-post-attach.ts, when the startup
+ * gate lifts; the bound timer otherwise): send each once. A held run whose sub-agent turn the restart
+ * cut (the cc-bridge's adoption scan ended its worker, src/infra/bridge-reattach.ts) is announced as
+ * failed with SUBAGENT_RESTART_CUT_ERROR, so the parent dispatches the work again; any other keeps the
+ * outcome the last gateway recorded. Returns how many were released.
+ */
+export async function releaseRestoredSubagentAnnounces(
+  source: "gateway-ready" | "max-hold" = "gateway-ready",
+): Promise<number> {
+  const hold = restoredAnnounceHold;
+  if (!hold) {
+    return 0;
+  }
+  restoredAnnounceHold = null;
+  clearTimeout(hold.timer);
+  await awaitBridgeReattachScan(RESTORED_ANNOUNCE_SCAN_WAIT_MS);
+  let cut = 0;
+  for (const runId of hold.runIds) {
+    const entry = subagentRuns.get(runId);
+    if (
+      !entry ||
+      !owesRestoredAnnounce(entry) ||
+      !bridgeEndedSubagentTurn(entry.childSessionKey) ||
+      getLatestSubagentRunByChildSessionKey(entry.childSessionKey)?.runId !== runId
+    ) {
+      continue;
+    }
+    entry.outcome = withSubagentOutcomeTiming(
+      { status: "error", error: SUBAGENT_RESTART_CUT_ERROR },
+      { startedAt: entry.startedAt, endedAt: entry.endedAt },
+    );
+    entry.endedReason = SUBAGENT_ENDED_REASON_ERROR;
+    cut += 1;
+  }
+  if (cut > 0) {
+    persistSubagentRuns();
+  }
+  log.info(
+    `[subagent-restore] released ${hold.runIds.length} held announce(s), ${cut} of them for a sub-agent the restart cut source=${source}`,
+  );
+  for (const runId of hold.runIds) {
+    resumeSubagentRun(runId);
+  }
+  return hold.runIds.length;
+}
+
+function restoreSubagentRunsOnce(opts: { holdRestoredAnnounces?: boolean } = {}) {
   if (restoreAttempted) {
     return;
   }
@@ -691,8 +790,18 @@ function restoreSubagentRunsOnce() {
     ensureListener();
     // Always start sweeper — session-mode runs (no archiveAtMs) also need TTL cleanup.
     startSweeper();
-    for (const runId of subagentRuns.keys()) {
+    const held: string[] = [];
+    for (const [runId, entry] of subagentRuns) {
+      const hold = opts.holdRestoredAnnounces === true && owesRestoredAnnounce(entry);
+      logRestoredEndedRun(runId, entry, hold);
+      if (hold) {
+        held.push(runId);
+        continue;
+      }
       resumeSubagentRun(runId);
+    }
+    if (held.length > 0) {
+      holdRestoredAnnounces(held);
     }
 
     // Cold-start restore path: queue the same recovery pass that restart
@@ -1027,6 +1136,10 @@ export function resetSubagentRegistryForTests(opts?: { persist?: boolean }) {
   stopSweeper();
   sweepInProgress = false;
   restoreAttempted = false;
+  if (restoredAnnounceHold) {
+    clearTimeout(restoredAnnounceHold.timer);
+    restoredAnnounceHold = null;
+  }
   if (listenerStop) {
     listenerStop();
     listenerStop = null;
@@ -1226,8 +1339,12 @@ export function getLatestSubagentRunByChildSessionKey(
   return latest;
 }
 
-export function initSubagentRegistry() {
-  restoreSubagentRunsOnce();
+/**
+ * `holdRestoredAnnounces`: the gateway boot, whose startup gate lifts later; it then calls
+ * releaseRestoredSubagentAnnounces. Every other caller announces at once, as before.
+ */
+export function initSubagentRegistry(opts: { holdRestoredAnnounces?: boolean } = {}) {
+  restoreSubagentRunsOnce(opts);
 }
 
 // Let the shared outbound plan treat bare silent replies as dropped (instead

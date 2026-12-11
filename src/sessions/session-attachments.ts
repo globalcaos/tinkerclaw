@@ -109,6 +109,226 @@ export function readLinuxProcesses(): ProcessProbe[] {
   }
 }
 
+/*
+ * FORK 2026-12-08 (offload v2, lane H; bug-log `attachments-poll-proc-scan-freeze`) — the scan above
+ * ran on the gateway's one event loop for every `sessions.attachments` call: readdir of /proc, then
+ * cmdline, stat and cgroup of EVERY pid (3,300 on the Pi, 3,000 of them kernel threads), 60-840 ms
+ * synchronous per call on the loaded Pi (p50 118 ms, 337 calls 20:00-21:30 on 2026-12-08), polled
+ * every 5 s by each open page. A cmdline read waits for the target's memory lock, so a process deep
+ * in swap holds the whole gateway. The scanner below does the same reads ASYNC (libuv's pool, a few
+ * at a time, never the loop), skips the pids it already knows are kernel threads (an empty cmdline;
+ * re-checked every KTHREAD_RECHECK_MS), reads stat and cgroup only for the processes that match, and
+ * lets concurrent callers share one table for SCAN_TABLE_TTL_MS. A Stop never reads the shared
+ * table: it asks for a fresh scan (`fresh`), so the pid it signals comes from a read inside its own
+ * call, as before. Skipping a known kernel thread can only HIDE a process whose pid was reused within
+ * the recheck window, never put a wrong pid on a row.
+ */
+export const SCAN_TABLE_TTL_MS = 2_000;
+export const KTHREAD_RECHECK_MS = 60_000;
+const SCAN_CONCURRENCY = 8;
+
+export type ProcReader = {
+  readdir: (dir: string) => Promise<string[]>;
+  readFile: (file: string) => Promise<string>;
+};
+
+const defaultProcReader: ProcReader = {
+  readdir: (dir) => fs.promises.readdir(dir),
+  readFile: (file) => fs.promises.readFile(file, "utf8"),
+};
+
+async function eachLimited<T>(
+  items: readonly T[],
+  limit: number,
+  fn: (item: T) => Promise<void>,
+): Promise<void> {
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const item = items[next++] as T;
+      await fn(item);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+}
+
+function cmdlineText(raw: string): string {
+  return raw.split("\0").filter(Boolean).join(" ").trim();
+}
+
+export type ProcessScanner = {
+  /** The processes whose cmdline contains one of `needles`, with startedAt and unit. */
+  scan: (needles: readonly string[], opts?: { fresh?: boolean }) => Promise<ProcessProbe[]>;
+  /** Reads made since creation (tests and the bench). */
+  stats: () => { scans: number; cmdlineReads: number; detailReads: number; shared: number };
+};
+
+export function createProcessScanner(
+  opts: {
+    reader?: ProcReader;
+    now?: () => number;
+    platform?: NodeJS.Platform;
+    ttlMs?: number;
+    kthreadRecheckMs?: number;
+  } = {},
+): ProcessScanner {
+  const reader = opts.reader ?? defaultProcReader;
+  const now = opts.now ?? (() => Date.now());
+  const platform = opts.platform ?? process.platform;
+  const ttlMs = opts.ttlMs ?? SCAN_TABLE_TTL_MS;
+  const recheckMs = opts.kthreadRecheckMs ?? KTHREAD_RECHECK_MS;
+  const kthreads = new Set<number>();
+  let kthreadsCheckedAt = 0;
+  let table: { at: number; rows: Array<{ pid: number; cmdline: string }> } | null = null;
+  let inFlight: Promise<Array<{ pid: number; cmdline: string }>> | null = null;
+  const stats = { scans: 0, cmdlineReads: 0, detailReads: 0, shared: 0 };
+
+  const readTable = async (): Promise<Array<{ pid: number; cmdline: string }>> => {
+    stats.scans += 1;
+    let entries: string[];
+    try {
+      entries = await reader.readdir("/proc");
+    } catch {
+      return [];
+    }
+    const startedAt = now();
+    const recheck = startedAt - kthreadsCheckedAt >= recheckMs;
+    if (recheck) {
+      kthreads.clear();
+      kthreadsCheckedAt = startedAt;
+    }
+    const listed = new Set<number>();
+    const toRead: number[] = [];
+    for (const entry of entries) {
+      if (!/^\d+$/.test(entry)) {
+        continue;
+      }
+      const pid = Number(entry);
+      listed.add(pid);
+      if (!kthreads.has(pid)) {
+        toRead.push(pid);
+      }
+    }
+    for (const pid of kthreads) {
+      if (!listed.has(pid)) {
+        kthreads.delete(pid);
+      }
+    }
+    const rows: Array<{ pid: number; cmdline: string }> = [];
+    await eachLimited(toRead, SCAN_CONCURRENCY, async (pid) => {
+      stats.cmdlineReads += 1;
+      try {
+        const cmdline = cmdlineText(await reader.readFile(`/proc/${pid}/cmdline`));
+        if (cmdline) {
+          rows.push({ pid, cmdline });
+        } else {
+          // kernel threads expose an empty cmdline; nothing attaches from there
+          kthreads.add(pid);
+        }
+      } catch {
+        // pid exited mid-scan or is unreadable: skip silently by design
+      }
+    });
+    return rows;
+  };
+
+  const tableFor = async (fresh: boolean): Promise<Array<{ pid: number; cmdline: string }>> => {
+    if (!fresh && table && now() - table.at < ttlMs) {
+      stats.shared += 1;
+      return table.rows;
+    }
+    if (!fresh && inFlight) {
+      stats.shared += 1;
+      return await inFlight;
+    }
+    const at = now();
+    const run = readTable();
+    if (!fresh) {
+      inFlight = run;
+    }
+    try {
+      const rows = await run;
+      if (!table || at >= table.at) {
+        table = { at, rows };
+      }
+      return rows;
+    } finally {
+      if (inFlight === run) {
+        inFlight = null;
+      }
+    }
+  };
+
+  return {
+    stats: () => ({ ...stats }),
+    scan: async (needles, scanOpts) => {
+      if (platform !== "linux" || needles.length === 0) {
+        return [];
+      }
+      const rows = await tableFor(scanOpts?.fresh === true);
+      const matches = rows.filter((row) => needles.some((needle) => row.cmdline.includes(needle)));
+      if (matches.length === 0) {
+        return [];
+      }
+      let bootTimeMs: number | undefined;
+      try {
+        bootTimeMs = parseBootTimeMs(await reader.readFile("/proc/stat"));
+      } catch {
+        bootTimeMs = undefined;
+      }
+      const probes: ProcessProbe[] = [];
+      await eachLimited(matches, SCAN_CONCURRENCY, async ({ pid, cmdline }) => {
+        stats.detailReads += 1;
+        let startedAt: number | undefined;
+        if (bootTimeMs !== undefined) {
+          try {
+            const startTicks = Number(
+              statFieldsOf(await reader.readFile(`/proc/${pid}/stat`))?.[19],
+            );
+            if (Number.isFinite(startTicks)) {
+              startedAt = bootTimeMs + (startTicks / CLOCK_TICKS_PER_SECOND) * 1000;
+            }
+          } catch {
+            // exited since the table was read: startedAt stays unknown
+          }
+        }
+        let unit: string | undefined;
+        try {
+          unit = (await reader.readFile(`/proc/${pid}/cgroup`)).trim().split("/").pop();
+        } catch {
+          // no cgroup file: the row just keeps its generic label
+        }
+        probes.push({ pid, cmdline, startedAt, unit });
+      });
+      return probes.toSorted((a, b) => a.pid - b.pid);
+    },
+  };
+}
+
+function parseBootTimeMs(procStat: string): number | undefined {
+  for (const line of procStat.split("\n")) {
+    if (line.startsWith("btime ")) {
+      const seconds = Number(line.slice("btime ".length).trim());
+      return Number.isFinite(seconds) ? seconds * 1000 : undefined;
+    }
+  }
+  return undefined;
+}
+
+function statFieldsOf(raw: string): string[] | undefined {
+  const close = raw.lastIndexOf(")");
+  if (close < 0) {
+    return undefined;
+  }
+  return raw
+    .slice(close + 1)
+    .trim()
+    .split(/\s+/);
+}
+
+/** The gateway's one scanner: its kernel-thread memory and shared table live as long as the process. */
+export const sessionProcessScanner: ProcessScanner = createProcessScanner();
+
 function collectAncestorPids(): Set<number> {
   // Signalling our own ancestry (shell, terminal, service manager) would tear
   // down the caller itself, so those pids are filtered out entirely.
@@ -148,6 +368,61 @@ export function listSessionAttachments(params: {
   readProcesses?: () => ProcessProbe[];
 }): SessionAttachment[] {
   const now = params.now ?? Date.now();
+  const needles = attachmentNeedles(params);
+  let probes: ProcessProbe[] = [];
+  if (needles.length > 0) {
+    try {
+      probes = (params.readProcesses ?? readLinuxProcesses)();
+    } catch {
+      probes = [];
+    }
+  }
+  return [...runAttachments(params, now), ...processAttachments(probes, needles, now)].slice(
+    0,
+    MAX_ATTACHMENTS,
+  );
+}
+
+/**
+ * FORK 2026-12-08 (offload v2, lane H): `listSessionAttachments` with the /proc scan off the event
+ * loop (createProcessScanner above). Same rows, same order, same safety filter. `fresh` skips the
+ * scanner's shared table: a Stop passes it.
+ */
+export async function listSessionAttachmentsAsync(params: {
+  sessionId?: string;
+  sessionKey?: string;
+  now?: number;
+  fresh?: boolean;
+  scanner?: ProcessScanner;
+}): Promise<SessionAttachment[]> {
+  const now = params.now ?? Date.now();
+  const needles = attachmentNeedles(params);
+  let probes: ProcessProbe[] = [];
+  if (needles.length > 0) {
+    try {
+      probes = await (params.scanner ?? sessionProcessScanner).scan(needles, {
+        fresh: params.fresh,
+      });
+    } catch {
+      probes = [];
+    }
+  }
+  return [...runAttachments(params, now), ...processAttachments(probes, needles, now)].slice(
+    0,
+    MAX_ATTACHMENTS,
+  );
+}
+
+function attachmentNeedles(params: { sessionId?: string; sessionKey?: string }): string[] {
+  return [params.sessionId, params.sessionKey].filter(
+    (value): value is string => typeof value === "string" && value.length > 0,
+  );
+}
+
+function runAttachments(
+  params: { sessionId?: string; sessionKey?: string },
+  now: number,
+): SessionAttachment[] {
   const runs: SessionAttachment[] = [];
 
   // Deliberately NOT getDiagnosticSessionState(): a lookup there CREATES an
@@ -190,18 +465,16 @@ export function listSessionAttachments(params: {
     //
     // The strip now emits only what ONLY it can know: the run row and the process rows.
   }
+  return runs;
+}
 
-  const needles = [params.sessionId, params.sessionKey].filter(
-    (value): value is string => typeof value === "string" && value.length > 0,
-  );
+function processAttachments(
+  probes: readonly ProcessProbe[],
+  needles: readonly string[],
+  now: number,
+): SessionAttachment[] {
   const processes: SessionAttachment[] = [];
   if (needles.length > 0) {
-    let probes: ProcessProbe[] = [];
-    try {
-      probes = (params.readProcesses ?? readLinuxProcesses)();
-    } catch {
-      probes = [];
-    }
     const ancestors = probes.length > 0 ? collectAncestorPids() : new Set<number>();
     for (const probe of probes) {
       if (!needles.some((needle) => probe.cmdline.includes(needle))) {
@@ -232,6 +505,5 @@ export function listSessionAttachments(params: {
     }
     processes.sort((a, b) => (a.startedAt ?? now) - (b.startedAt ?? now));
   }
-
-  return [...runs, ...processes].slice(0, MAX_ATTACHMENTS);
+  return processes;
 }

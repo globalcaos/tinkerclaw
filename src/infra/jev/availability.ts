@@ -39,6 +39,12 @@ export interface JevAvailability {
   tokenHelpUrl?: string;
   /** The one-line status the chat chip and the CLI show. */
   line: string;
+  /**
+   * FORK 2026-12-05: another model judges in Jev's place while Jev is on but silent (the amygdala's stand-in). `active`
+   * turns true at its first answer after Jev went silent and false at Jev's next good answer. Absent until it first
+   * answers in this process.
+   */
+  fallback?: { active: boolean; judge?: string; since?: number };
 }
 
 export interface JevAvailabilityDeps {
@@ -112,6 +118,7 @@ export function createJevAvailability(d: JevAvailabilityDeps = {}) {
   const breakers = new Map<string, { open: boolean; until?: number }>();
   const listeners = new Set<(s: JevAvailability) => void>();
   let lastSig = "";
+  let fallback: JevAvailability["fallback"];
 
   const readFileToken = (): string | undefined => {
     const path = tokenFile();
@@ -132,13 +139,7 @@ export function createJevAvailability(d: JevAvailabilityDeps = {}) {
   const breakerOpen = (): boolean =>
     [...breakers.values()].some((b) => b.open && (b.until === undefined || now() < b.until));
 
-  const lineOf = (): string => {
-    if (state === "dormant") {
-      return `Jev: off — no token (enables: ${JEV_ENABLES.join(", ")})`;
-    }
-    if (state === "rejected") {
-      return "Jev: off — the token was rejected by Jev";
-    }
+  const onLine = (): string => {
     if (breakerOpen()) {
       return "Jev: on — paused for a moment after errors";
     }
@@ -147,6 +148,26 @@ export function createJevAvailability(d: JevAvailabilityDeps = {}) {
     }
     return "Jev: on";
   };
+
+  const lineOf = (): string => {
+    if (state === "dormant") {
+      return `Jev: off — no token (enables: ${JEV_ENABLES.join(", ")})`;
+    }
+    if (state === "rejected") {
+      return "Jev: off — the token was rejected by Jev";
+    }
+    const base = onLine();
+    if (!fallback?.active) {
+      return base;
+    }
+    const who = fallback.judge ?? "another model";
+    return base === "Jev: on"
+      ? `Jev: on — not answering; ${who} judges in its place`
+      : `${base}; ${who} judges in its place`;
+  };
+
+  const sigOf = (): string =>
+    `${state}|${keySource ?? ""}|${breakerOpen()}|${fallback?.active ?? ""}`;
 
   const snapshot = (): JevAvailability => {
     const help = d.tokenHelpUrl?.();
@@ -169,11 +190,12 @@ export function createJevAvailability(d: JevAvailabilityDeps = {}) {
       tokenFile: tokenFile(),
       ...(help ? { tokenHelpUrl: help } : {}),
       line: lineOf(),
+      ...(fallback ? { fallback: { ...fallback } } : {}),
     };
   };
 
   const emitIfChanged = (): void => {
-    const sig = `${state}|${keySource ?? ""}|${breakerOpen()}`;
+    const sig = sigOf();
     if (sig === lastSig) {
       return;
     }
@@ -194,6 +216,10 @@ export function createJevAvailability(d: JevAvailabilityDeps = {}) {
     }
     state = next;
     since = now();
+    // Off or refused: nothing judges in Jev's place any more (the stand-in asks only while Jev is on).
+    if ((next === "dormant" || next === "rejected") && fallback?.active) {
+      fallback = { active: false };
+    }
   };
 
   const maybeProbe = (): void => {
@@ -240,7 +266,7 @@ export function createJevAvailability(d: JevAvailabilityDeps = {}) {
     if (!quiet) {
       emitIfChanged();
     } else {
-      lastSig = `${state}|${keySource ?? ""}|${breakerOpen()}`;
+      lastSig = sigOf();
     }
     maybeProbe();
   };
@@ -268,6 +294,10 @@ export function createJevAvailability(d: JevAvailabilityDeps = {}) {
           setState("armed");
           log?.info("[jev] armed: Jev answered, its checks and reads are on");
         }
+        // Jev answers again: its stand-in steps back.
+        if (fallback?.active) {
+          fallback = { active: false };
+        }
       } else if (r.status === 401 || r.status === 403) {
         setState("rejected");
         log?.warn(`[jev] Jev rejected the token (HTTP ${r.status}): off until the token changes`);
@@ -276,6 +306,19 @@ export function createJevAvailability(d: JevAvailabilityDeps = {}) {
     },
     noteBreaker(owner: string, open: boolean, until?: number): void {
       breakers.set(owner, { open, ...(until !== undefined ? { until } : {}) });
+      emitIfChanged();
+    },
+    /**
+     * FORK 2026-12-05: another model (`judge`, e.g. "Sonnet") answered in Jev's place. The first answer after Jev went
+     * silent turns the fallback on; Jev's next good answer (`report`) turns it off. Ignored while Jev is off.
+     */
+    noteStandIn(judge: string): void {
+      if (state !== "unverified" && state !== "armed") {
+        return;
+      }
+      if (!fallback?.active) {
+        fallback = { active: true, judge, since: now() };
+      }
       emitIfChanged();
     },
     onChange(fn: (s: JevAvailability) => void): () => void {
@@ -416,6 +459,11 @@ export function reportJevResult(r: JevReport): void {
 
 export function noteJevBreaker(owner: string, open: boolean, until?: number): void {
   slot().registry.noteBreaker(owner, open, until);
+}
+
+/** FORK 2026-12-05: another model answered in Jev's place (see the registry's `noteStandIn`). */
+export function noteJevStandIn(judge: string): void {
+  slot().registry.noteStandIn(judge);
 }
 
 export function onJevChange(fn: (s: JevAvailability) => void): () => void {

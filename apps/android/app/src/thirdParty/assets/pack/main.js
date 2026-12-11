@@ -18,7 +18,8 @@ jarvis.on("answer", function (ev) {
   if (ev.pattern && ev.pattern.length) jarvis.buzz(ev.pattern);
   else jarvis.buzz();
   if (ev.wav) jarvis.play(ev.wav);
-  else if (ev.text) jarvis.say(ev.text);
+  // 2026-12-07: the plain voice at its own pitch, no effects (the effects made it slow and hard to bear).
+  else if (ev.text) jarvis.say(ev.text, { fx: false });
 });
 
 // A Firebase wake from the gateway. Nothing to do yet; the app already checks for a new pack.

@@ -21,8 +21,8 @@ class TestPlumberHeartbeat(Base):
         self.unit = ["keeper-plumber.service"]
         self.hb.peer_unit = lambda pid: self.unit[0]
 
-    def send(self, status="complete", seconds=12):
-        return keeper_client.call({"op": "plumber_heartbeat", "status": status, "seconds": seconds}, sock=self.sock)
+    def send(self, status="complete", seconds=12, **extra):
+        return keeper_client.call(dict({"op": "plumber_heartbeat", "status": status, "seconds": seconds}, **extra), sock=self.sock)
 
     def ledger(self):
         p = os.path.join(self.cfg["state_dir"], "ledger.tsv")
@@ -72,10 +72,36 @@ class TestPlumberHeartbeat(Base):
         with self.assertRaises(heartbeat.Refused if hasattr(heartbeat, "Refused") else Exception):
             self.hb.plumber_rpc({"status": "complete", "seconds": 1}, os.getuid() + 12345, None, self.hb.clock())
 
+    def test_turn29_the_live_count_is_kept(self):
+        self.assertEqual(self.send(canaries_live=10)["counted"], True)
+        self.assertEqual(self.hb.s["plumber"]["canaries_live"], 10)
+        self.assertEqual(self.hb.public()["plumber_canaries_live"], 10)
+        self.assertEqual(self.send()["counted"], True, "an old plumber sends no count")
+        self.assertIsNone(self.hb.public()["plumber_canaries_live"], "absent = unknown")
+
+    def test_turn29_a_bad_live_count_is_stored_as_unknown_never_refused(self):
+        # a refused plumber heartbeat is a missed night (no_plumber): the optional count can never cause one
+        for i, bad in enumerate(("10", True, False, -1, heartbeat.COVER_MAX + 1, 2.0, None, [1])):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.send(seconds=20 + i, canaries_live=bad)["counted"], True)
+                self.assertIsNone(self.hb.s["plumber"]["canaries_live"])
+                self.assertIsNone(self.hb.public()["plumber_canaries_live"])
+                self.assertIsNotNone(self.hb.public()["plumber_last_ok"])
+                self.assertIn("plumber\theartbeat\tcomplete\t%ds" % (20 + i), self.ledger())
+
+    def test_turn29_no_live_canary_opens_no_alarm(self):
+        before = self.hb.public()["open"]
+        self.send(canaries_live=0)
+        pub = self.hb.public()
+        self.assertEqual(pub["plumber_canaries_live"], 0)
+        self.assertEqual(pub["open"], before, "the count is shown only: the alarm rules are unchanged")
+
     def test_the_plumber_sends_it(self):
         cfg = {"keeper_socket": self.sock}
         self.assertEqual(plumber.send_plumber_heartbeat(cfg, "complete", 7.6), "sent")
         self.assertIn("plumber\theartbeat\tcomplete\t7s", self.ledger())
+        self.assertEqual(plumber.send_plumber_heartbeat(cfg, "complete", 3, 5), "sent")  # turn 29: with the live count
+        self.assertEqual(self.hb.public()["plumber_canaries_live"], 5)
         self.assertEqual(plumber.send_plumber_heartbeat({"keeper_socket": self.sock + ".none"}, "complete", 1), "no_keeper")
 
 

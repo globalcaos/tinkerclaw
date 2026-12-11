@@ -3,11 +3,24 @@
  * Provides full-text search (FTS) and placeholder for vector search.
  */
 
+import { statSync } from "node:fs";
+import { getHeapStatistics } from "node:v8";
+import { createSubsystemLogger } from "../../logging/subsystem.js";
 import type { EmbeddingCache } from "./embedding-cache.js";
 import type { EmbedFn } from "./embedding-worker.js";
 import type { EventStore } from "./event-store.js";
 import type { MemoryEvent, EventKind } from "./event-types.js";
+import {
+  applyFtsFilters as applyFilters,
+  ftsNormalisedScore,
+  ftsRawScore as rawScore,
+  parseFtsQuery as parseQuery,
+  type ParsedFtsQuery as ParsedQuery,
+} from "./fts-scoring.js";
 import { TrigramIndex } from "./trigram-index.js";
+
+// FORK 2026-12-09: the scoring rules moved to fts-scoring.ts (shared with the worker's disk index).
+export { countOccurrences } from "./fts-scoring.js";
 
 export interface SearchResult {
   event: MemoryEvent;
@@ -20,30 +33,6 @@ export interface SearchFilters {
   kinds?: EventKind[];
   since?: string;
   until?: string;
-}
-
-/**
- * Apply search filters to an event list.
- */
-function applyFilters(
-  events: ReturnType<EventStore["readAll"]>,
-  filters?: SearchFilters,
-): ReturnType<EventStore["readAll"]> {
-  let filtered = events;
-  if (filters?.taskId) {
-    filtered = filtered.filter((e) => e.metadata.taskId === filters.taskId);
-  }
-  if (filters?.kinds) {
-    const kindSet = new Set(filters.kinds);
-    filtered = filtered.filter((e) => kindSet.has(e.kind));
-  }
-  if (filters?.since) {
-    filtered = filtered.filter((e) => e.timestamp >= filters.since!);
-  }
-  if (filters?.until) {
-    filtered = filtered.filter((e) => e.timestamp <= filters.until!);
-  }
-  return filtered;
 }
 
 /**
@@ -71,122 +60,9 @@ function lowerContent(event: MemoryEvent): string {
   return lowered;
 }
 
-/**
- * Count non-overlapping occurrences of `term` in `haystack`.
- *
- * Replaces `haystack.split(term).length - 1`, which allocated an array of every substring
- * between matches — on a 15MB corpus, per matching term, per event — purely to read its
- * length. `String.prototype.split` on a string separator scans left to right and does not
- * consider overlapping matches, which is exactly what stepping by `term.length` does, so
- * the count is identical.
- */
-export function countOccurrences(haystack: string, term: string): number {
-  // An empty term would make the loop below spin forever: indexOf("") returns the search
-  // position, and stepping by term.length steps by zero. `ftsSearch` filters terms to
-  // 3+ characters so it cannot happen on the live path, but this is exported now and a
-  // hang is a far worse failure than a wrong count. Deliberately NOT matching
-  // `"abc".split("").length - 1` (which is 2, a character count) — that reading has no
-  // meaning as an occurrence count and no caller wants it.
-  if (!term) {
-    return 0;
-  }
-  let count = 0;
-  let idx = haystack.indexOf(term);
-  while (idx !== -1) {
-    count++;
-    idx = haystack.indexOf(term, idx + term.length);
-  }
-  return count;
-}
-
-interface ParsedQuery {
-  /** Distinct terms, first-seen order, each with how often the query repeated it. */
-  terms: Array<[string, number]>;
-  /** Every 3+ char term INCLUDING repeats — the score's divisor. */
-  termCount: number;
-}
-
-function parseQuery(query: string): ParsedQuery | undefined {
-  const rawTerms = query
-    .toLowerCase()
-    .split(/\s+/)
-    .filter((t) => t.length > 2);
-  if (rawTerms.length === 0) {
-    return undefined;
-  }
-
-  // FORK 2026-08-22 — SCORE EACH DISTINCT TERM ONCE, WEIGHTED BY HOW OFTEN IT WAS ASKED.
-  //
-  // The scoring loop (`rawScore`) runs once per event PER TERM, so its cost is O(events x terms)
-  // and `terms` is the whole user prompt. Measured on the architect's live cc-experience store
-  // (3,081 events / 15.6MB), holding everything else fixed:
-  //
-  //     query chars    terms   unique   pack ms
-  //            400       51       43       439
-  //          4,000      466      176     3,456
-  //         12,324    1,358      262    10,261
-  //
-  // A real turn of his measured 10,735ms at 12,324 chars, so the model is the whole story.
-  // Note the fourth column: 1,358 terms but only 262 DISTINCT ones — 5.2x redundancy, and
-  // every duplicate re-scanned all 3,081 events.
-  //
-  // EXACTLY EQUIVALENT, not an approximation. The old loop did `score += contribution` once
-  // per occurrence of a term in the array; k occurrences of the same term therefore added
-  // k x contribution, and the contribution depends only on (content, term). Multiplying a
-  // single evaluation by its multiplicity is the same number. `rawTerms.length` is retained
-  // as `termCount` for the normalisation so the divisor is unchanged too — deduping THAT would
-  // have silently rescaled every score.
-  const termCounts = new Map<string, number>();
-  for (const t of rawTerms) {
-    termCounts.set(t, (termCounts.get(t) ?? 0) + 1);
-  }
-  return { terms: [...termCounts.entries()], termCount: rawTerms.length };
-}
-
 /** False when `ftsSearch` would return [] for any store without reading it (no 3+ char term). */
 export function ftsQueryHasTerms(query: string): boolean {
   return parseQuery(query) !== undefined;
-}
-
-/**
- * The summed term contributions for one event's lower-cased content — the ONE copy of the FTS
- * scoring rules, shared by the linear scan and the prefiltered one.
- *
- * `masks[j]`, when given, is term j's candidate bitset (see trigram-index.ts) and `e` this
- * event's bit in it. A clear bit means term j cannot occur in `content`, i.e. `indexOf` would
- * return -1 and the loop below would add nothing for it — so skipping it leaves the sum, and
- * the order of its additions, exactly as they were.
- */
-function rawScore(
-  content: string,
-  terms: ReadonlyArray<[string, number]>,
-  masks?: readonly Uint32Array[],
-  e = 0,
-): number {
-  const word = e >>> 5;
-  const bit = 1 << (e & 31);
-  let score = 0;
-
-  for (let j = 0; j < terms.length; j++) {
-    if (masks && (masks[j][word] & bit) === 0) {
-      continue;
-    }
-    const [term, multiplicity] = terms[j];
-    const firstMatchIdx = content.indexOf(term);
-    if (firstMatchIdx !== -1) {
-      // Frequency bonus: more occurrences = higher confidence.
-      const occurrences = countOccurrences(content, term);
-      // Earlier match position indicates higher relevance.
-      const contribution =
-        1.0 +
-        Math.log2(occurrences + 1) * 0.5 +
-        (1.0 - firstMatchIdx / Math.max(content.length, 1)) * 0.3;
-      // x multiplicity: the old loop added this once per OCCURRENCE of the term in the
-      // query, and the value does not depend on which occurrence it was.
-      score += contribution * multiplicity;
-    }
-  }
-  return score;
 }
 
 /**
@@ -197,7 +73,7 @@ function rawScore(
  */
 function pushHit(scored: SearchResult[], event: MemoryEvent, raw: number, termCount: number) {
   if (raw > 0) {
-    scored.push({ event, score: raw / termCount, matchType: "fts" });
+    scored.push({ event, score: ftsNormalisedScore(raw, termCount), matchType: "fts" });
   }
 }
 
@@ -322,9 +198,92 @@ class PrefilteredScan implements FtsScan {
   }
 }
 
+// FORK 2026-12-09 (gateway-memory lane ENGRAM) — NO IN-THREAD SCAN OF A LARGE STORE.
+//
+// MEASURED on the live gateway: when the FTS worker failed, the pack fell back to this scan, and
+// for the shared experience log (309 MB, not held parsed since 2026-11-29) `store.readAll()` parsed
+// the WHOLE file on the gateway's event loop, lower-cased it, and `trigramIndexes` (keyed on the
+// long-lived store) then held every one of those events through its TrigramIndex for the life of
+// the process: a second parsed copy of the biggest store, on the main heap, after a worker failure.
+//
+// So a store whose file is at least `inThreadFtsMaxFileBytes()` is never scanned here: the scan
+// returns no hits and logs why (at most one line per file per minute). Large stores are searched by
+// the FTS worker over its on-disk index (fts-disk-index.ts), which holds no events at all.
+//
+// The bound is DERIVED: a fraction of this isolate's heap limit (an in-thread scan holds the
+// events, their lower-cased copies and a 1 KiB/event index, ~3x the file), with the event store's
+// 32 MiB "held parsed" size as the ceiling, so a store small enough to be held parsed is still
+// searched here exactly as before.
+//
+// Alternatives rejected: searching big stores here from the disk index (synchronous SQLite and file
+// reads on the event loop: seconds per pack); keeping the fallback and dropping the TrigramIndex
+// afterwards (still a whole-file parse on the event loop per failed request).
+const IN_THREAD_FTS_CEILING_BYTES = 32 * 1024 * 1024;
+const IN_THREAD_FTS_HEAP_FRACTION = 64;
+const IN_THREAD_REFUSAL_LOG_INTERVAL_MS = 60_000;
+
+let inThreadMaxBytesOverride: number | undefined;
+let inThreadMaxBytesDerived: number | undefined;
+const refusalLog = createSubsystemLogger("engram-fts");
+const refusalLoggedAt = new Map<string, number>();
+let refusals = 0;
+
+/** The largest store file an in-thread FTS scan may read. */
+export function inThreadFtsMaxFileBytes(): number {
+  if (inThreadMaxBytesOverride !== undefined) {
+    return inThreadMaxBytesOverride;
+  }
+  inThreadMaxBytesDerived ??= Math.min(
+    IN_THREAD_FTS_CEILING_BYTES,
+    Math.floor(getHeapStatistics().heap_size_limit / IN_THREAD_FTS_HEAP_FRACTION),
+  );
+  return inThreadMaxBytesDerived;
+}
+
+/** Test seam: replace the derived bound (undefined restores it). */
+export function setInThreadFtsMaxFileBytesForTest(bytes: number | undefined): void {
+  inThreadMaxBytesOverride = bytes;
+}
+
+/**
+ * Why `store` must not be scanned on this thread, or null when it may be. A file that cannot be
+ * stat'ed (absent, or a test double's placeholder path) holds nothing to parse, so it may.
+ */
+export function inThreadFtsRefusal(store: EventStore): string | null {
+  let size: number;
+  try {
+    size = statSync(store.filePath).size;
+  } catch {
+    return null;
+  }
+  const max = inThreadFtsMaxFileBytes();
+  if (size < max) {
+    return null;
+  }
+  return `store file ${Math.round(size / 1048576)} MB >= in-thread bound ${Math.round(max / 1048576)} MB`;
+}
+
+function noteInThreadRefusal(store: EventStore, reason: string): void {
+  refusals++;
+  const now = Date.now();
+  const last = refusalLoggedAt.get(store.filePath);
+  if (last !== undefined && now - last < IN_THREAD_REFUSAL_LOG_INTERVAL_MS) {
+    return;
+  }
+  if (refusalLoggedAt.size >= 64) {
+    refusalLoggedAt.clear(); // a bound on the memo itself; at worst one extra line per file
+  }
+  refusalLoggedAt.set(store.filePath, now);
+  refusalLog.info(
+    `in-thread FTS refused for ${store.sessionKey}: ${reason}; no hits ` +
+      `(refusals=${refusals}; the FTS worker's disk index serves large stores)`,
+  );
+}
+
 /**
  * Start a prefiltered FTS scan. `undefined` when the query has no 3+ char term (no store read),
- * which is `ftsSearch`'s empty result.
+ * which is `ftsSearch`'s empty result, and when the store is too large to scan on this thread
+ * (see `inThreadFtsRefusal`; logged).
  */
 export function beginFtsScan(
   store: EventStore,
@@ -333,6 +292,11 @@ export function beginFtsScan(
 ): FtsScan | undefined {
   const parsed = parseQuery(query);
   if (!parsed) {
+    return undefined;
+  }
+  const refusal = inThreadFtsRefusal(store);
+  if (refusal !== null) {
+    noteInThreadRefusal(store, refusal);
     return undefined;
   }
   const events = store.readAll();

@@ -67,6 +67,12 @@ describe('model: "auto" with no resolver registered is an omitted model', () => 
       "claude-code/claude-opus-5",
     );
     expect((await modelFor({ model: "xai/grok-4.7" })).model).toBe("claude-code/claude-sonnet-5-5");
+    // The flat ChatGPT seat passes the billing guard (GPT first, 2026-12-08).
+    expect((await modelFor({ model: "openai-codex/gpt-6.2-sol" })).model).toBe(
+      "openai-codex/gpt-6.2-sol",
+    );
+    // The same seat on the codex app-server runtime (offload v2, 2026-12-08).
+    expect((await modelFor({ model: "codex/gpt-6.2-sol" })).model).toBe("codex/gpt-6.2-sol");
     expect((await modelFor({ model: "gpt-4o" }, "claude-code/claude-haiku-4-5")).model).toBe(
       "claude-code/claude-sonnet-5-5",
     );
@@ -118,6 +124,7 @@ describe('model: "auto" with a resolver registered', () => {
         writes: ["out/b.md"],
         thinking: "low",
         site: "orchestrate-auto",
+        role: "slave",
       },
     ]);
   });

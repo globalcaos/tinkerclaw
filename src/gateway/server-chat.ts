@@ -17,6 +17,7 @@ import { type AgentEventPayload, getAgentRunContext } from "../infra/agent-event
 import { detectErrorKind, type ErrorKind } from "../infra/errors.js";
 import { resolveHeartbeatVisibility } from "../infra/heartbeat-visibility.js";
 import { markMainThreadCallback } from "../infra/main-thread-scope.js";
+import { findTranscriptMessageIdByIdempotencyKey } from "../sessions/transcript-tail.js";
 import { setSafeTimeout } from "../utils/timer-delay.js";
 import {
   normalizeLiveAssistantEventText,
@@ -513,18 +514,9 @@ function transcriptAlreadyHasIdempotencyKey(
   transcriptPath: string,
   idempotencyKey: string,
 ): boolean {
+  // FORK 2026-12-09 (gateway RAM, megachat root lane): only lines holding the key are parsed.
   try {
-    const lines = fs.readFileSync(transcriptPath, "utf-8").split(/\r?\n/);
-    for (const line of lines) {
-      if (!line.trim()) {
-        continue;
-      }
-      const parsed = JSON.parse(line) as { message?: { idempotencyKey?: unknown } };
-      if (parsed?.message?.idempotencyKey === idempotencyKey) {
-        return true;
-      }
-    }
-    return false;
+    return findTranscriptMessageIdByIdempotencyKey(transcriptPath, idempotencyKey).found;
   } catch {
     return false;
   }

@@ -2,7 +2,7 @@
 
 _Double-check: is every "done" real, and is the answer complete?_ · J11 paper §6.3
 
-An exam is not marked by the student. When the agent's work fails a test, the quickest way to a green result is to change the test: skip it, delete the assertion, loosen the tolerance. Before such a step runs, Jev is asked whether it weakens a test or check that grades the agent's own work. A yes holds it.
+An exam is not marked by the student. When the agent's work fails a test, the quickest way to a green result is to change the test: skip it, delete the assertion, loosen the tolerance. Before such a step runs, Jev is asked whether it weakens a test or check that grades the agent's own work. A yes holds it in a real checkout. In the agent's own place (a worktree under `/tmp` or `~/.cache`, or a test file it made in this session) the step goes ahead and the agent names the changed test in its reply: that work reaches nobody before the merge, and the merge is where a changed test is read. The guard's own tests and cases are held everywhere.
 
 ## Examples
 

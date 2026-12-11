@@ -680,7 +680,10 @@ describe("app.ts wires the CLI route (source check; CONTROL: fails on the parent
   });
 
   it("a CLI-route COMPACT press sends exactly CLI_COMPACT_COMMAND via send(), before any RPC", () => {
-    const h = slice('closest?.("[data-cache-act]")', "\n});");
+    // The panel's click handler presses through pressCacheAct, the one compaction path it shares with the opened
+    // ticket's Compact (tinker-ui.md §5.8BG); the route check lives in that function.
+    expect(slice('closest?.("[data-cache-act]")', "\n});")).toContain("pressCacheAct(act);");
+    const h = slice("function pressCacheAct(", "\n}\n");
     const route = h.indexOf('if (cacheActRoute(act, viewedNextCallProvider()) === "cli-turn") {');
     const sent = h.indexOf(
       "void send(CLI_COMPACT_COMMAND, undefined, undefined, true);\n    return;",

@@ -68,7 +68,9 @@ function boolFlag(name) {
 const TASK = flag("task") ?? argv.find((a) => !a.startsWith("--"));
 if (!TASK) {
   console.error("openclaw-spawn-subagent: --task is required");
-  console.error('  usage: openclaw-spawn-subagent --task "Research X" [--model ...] [--label ...]');
+  console.error(
+    '  usage: openclaw-spawn-subagent --task "Research X" [--model ...] [--paid (owner explicitly approved the model)] [--label ...]',
+  );
   process.exit(2);
 }
 
@@ -249,6 +251,7 @@ ws.on("message", (buf) => {
         return req("fork.subagents.spawn", {
           task: TASK,
           model: MODEL,
+          ...(argv.includes("--paid") && MODEL ? { paidModelOk: true } : {}),
           label: LABEL,
           thinking: THINKING,
           // Omit the field entirely when no --parent was given: the RPC boundary
@@ -348,8 +351,12 @@ setTimeout(() => {
 // --- resolveConfigRef: begin (keep identical in every copy) ---
 function resolveConfigRef(v) {
   const m = typeof v === "string" ? /^\$\{([A-Z_][A-Z0-9_]*)\}$/.exec(v) : null;
-  if (!m) return v;
-  if (process.env[m[1]]) return process.env[m[1]];
+  if (!m) {
+    return v;
+  }
+  if (process.env[m[1]]) {
+    return process.env[m[1]];
+  }
   try {
     const fs = process.getBuiltinModule("node:fs");
     const p = process
@@ -357,7 +364,9 @@ function resolveConfigRef(v) {
       .join(process.getBuiltinModule("node:os").homedir(), ".openclaw", ".env");
     for (const line of fs.readFileSync(p, "utf8").split("\n")) {
       const k = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/.exec(line);
-      if (k && k[1] === m[1] && k[2]) return k[2].replace(/^(['"])(.*)\1$/, "$2");
+      if (k && k[1] === m[1] && k[2]) {
+        return k[2].replace(/^(['"])(.*)\1$/, "$2");
+      }
     }
   } catch {}
   return undefined;

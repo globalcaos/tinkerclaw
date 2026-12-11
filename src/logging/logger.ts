@@ -16,6 +16,11 @@ import {
   POSIX_OPENCLAW_TMP_DIR,
   resolvePreferredOpenClawTmpDir,
 } from "../infra/tmp-openclaw-dir.js";
+import {
+  getLoggingConfigSnapshot,
+  invalidateLoggingConfigSnapshot,
+  type LoggingConfigSnapshot,
+} from "./config-snapshot.js";
 import { readLoggingConfig, shouldSkipMutatingLoggingConfigRead } from "./config.js";
 import { resolveEnvLogLevelOverride } from "./env-log-level.js";
 import { type LogLevel, levelToMinLevel, normalizeLogLevel } from "./levels.js";
@@ -29,16 +34,24 @@ type ProcessWithBuiltinModule = NodeJS.Process & {
   getBuiltinModule?: (id: string) => unknown;
 };
 
+let nodeFsAvailable: boolean | undefined;
+
+// The runtime either has node:fs or it does not; asked once (it was asked on every log line).
 function canUseNodeFs(): boolean {
+  if (nodeFsAvailable !== undefined) {
+    return nodeFsAvailable;
+  }
   const getBuiltinModule = (process as ProcessWithBuiltinModule).getBuiltinModule;
   if (typeof getBuiltinModule !== "function") {
+    nodeFsAvailable = false;
     return false;
   }
   try {
-    return getBuiltinModule("fs") !== undefined;
+    nodeFsAvailable = getBuiltinModule("fs") !== undefined;
   } catch {
-    return false;
+    nodeFsAvailable = false;
   }
+  return nodeFsAvailable;
 }
 
 function resolveDefaultLogDir(): string {
@@ -472,7 +485,8 @@ function resolveSettings(): ResolvedSettings {
   }
 
   const cfg: OpenClawConfig["logging"] | undefined =
-    (loggingState.overrideSettings as LoggerSettings | null) ?? readLoggingConfig();
+    (loggingState.overrideSettings as LoggerSettings | null) ??
+    getLoggingConfigSnapshot(loggingState.overrideSettings).config(readLoggingConfig);
   const defaultLevel =
     process.env.VITEST === "true" && process.env.OPENCLAW_TEST_FILE_LOG !== "1" ? "silent" : "info";
   const fromConfig = normalizeLogLevel(cfg?.level, defaultLevel);
@@ -593,7 +607,29 @@ function appendLogLine(file: string, line: string): boolean {
   }
 }
 
+// FORK 2026-12-08 (offload v2, R3): getLogger ran resolveSettings (config path probes, the dated
+// file name, env reads) on every log line just to learn that nothing had changed. The answer is
+// now kept while the logging config snapshot is the same object (see config-snapshot.ts: at most
+// LOGGING_CONFIG_RECHECK_MS old, renewed by resetLogger/setLoggerOverride and by a change of the
+// override or of the env vars it is built from) and nobody replaced the cached logger. The dated
+// file name still changes at midnight inside the file transport, line by line, as before.
+let loggerMemo: {
+  snapshot: LoggingConfigSnapshot;
+  logger: unknown;
+  testFileLogEnv: string | undefined;
+} | null = null;
+
 export function getLogger(): TsLogger<LogObj> {
+  const snapshot = getLoggingConfigSnapshot(loggingState.overrideSettings);
+  const memo = loggerMemo;
+  if (
+    memo !== null &&
+    memo.snapshot === snapshot &&
+    memo.logger === loggingState.cachedLogger &&
+    memo.testFileLogEnv === process.env.OPENCLAW_TEST_FILE_LOG
+  ) {
+    return memo.logger as TsLogger<LogObj>;
+  }
   const settings = resolveSettings();
   const cachedLogger = loggingState.cachedLogger as TsLogger<LogObj> | null;
   const cachedSettings = loggingState.cachedSettings as ResolvedSettings | null;
@@ -601,6 +637,11 @@ export function getLogger(): TsLogger<LogObj> {
     loggingState.cachedLogger = buildLogger(settings);
     loggingState.cachedSettings = settings;
   }
+  loggerMemo = {
+    snapshot,
+    logger: loggingState.cachedLogger,
+    testFileLogEnv: process.env.OPENCLAW_TEST_FILE_LOG,
+  };
   return loggingState.cachedLogger as TsLogger<LogObj>;
 }
 
@@ -662,6 +703,8 @@ export function setLoggerOverride(settings: LoggerSettings | null) {
   loggingState.cachedLogger = null;
   loggingState.cachedSettings = null;
   loggingState.cachedConsoleSettings = null;
+  loggerMemo = null;
+  invalidateLoggingConfigSnapshot();
 }
 
 export function resetLogger() {
@@ -669,6 +712,8 @@ export function resetLogger() {
   loggingState.cachedSettings = null;
   loggingState.cachedConsoleSettings = null;
   loggingState.overrideSettings = null;
+  loggerMemo = null;
+  invalidateLoggingConfigSnapshot();
 }
 
 export const __test__ = {

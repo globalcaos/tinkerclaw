@@ -14,6 +14,7 @@ import type { EmbeddedPiRunResult } from "./embedded-agent-runner/types.js";
 import { FailoverError } from "./failover-error.js";
 import { LiveSessionModelSwitchError } from "./live-model-switch-error.js";
 import { runWithImageModelFallback, runWithModelFallback } from "./model-fallback.js";
+import { currentPaidModelAdmission, paidModelKey } from "./paid-model-admission.js";
 import { makeModelFallbackCfg } from "./test-helpers/model-fallback-config-fixture.js";
 
 vi.mock("../infra/file-lock.js", () => ({
@@ -199,6 +200,8 @@ async function runWithStoredAuth(params: {
     cfg: params.cfg,
     provider: params.provider,
     model: "m1",
+    approvedPaidModel:
+      params.provider === "openrouter" ? paidModelKey(params.provider, "m1") : undefined,
     agentDir: tempDir,
     run: params.run,
   });
@@ -829,7 +832,7 @@ describe("runWithModelFallback", () => {
         defaults: {
           model: {
             primary: "openai/gpt-4.1-mini",
-            fallbacks: ["anthropic/claude-haiku-3-5", "openrouter/deepseek-chat"],
+            fallbacks: ["anthropic/claude-haiku-3-5", "anthropic/claude-sonnet-4-6"],
           },
         },
       },
@@ -839,7 +842,7 @@ describe("runWithModelFallback", () => {
       if (provider === "anthropic" && model === "claude-haiku-3-5") {
         throw Object.assign(new Error("rate-limited"), { status: 429 });
       }
-      if (provider === "openrouter" && model === "openrouter/deepseek-chat") {
+      if (provider === "anthropic" && model === "claude-sonnet-4-6") {
         return "ok";
       }
       throw new Error(`unexpected fallback candidate: ${provider}/${model}`);
@@ -853,11 +856,11 @@ describe("runWithModelFallback", () => {
     });
 
     expect(result.result).toBe("ok");
-    expect(result.provider).toBe("openrouter");
-    expect(result.model).toBe("openrouter/deepseek-chat");
+    expect(result.provider).toBe("anthropic");
+    expect(result.model).toBe("claude-sonnet-4-6");
     expect(run.mock.calls).toEqual([
       ["anthropic", "claude-haiku-3-5"],
-      ["openrouter", "openrouter/deepseek-chat"],
+      ["anthropic", "claude-sonnet-4-6"],
     ]);
   });
 
@@ -1056,6 +1059,7 @@ describe("runWithModelFallback", () => {
       cfg,
       provider: "openrouter",
       model: "openrouter/healer-alpha",
+      approvedPaidModel: paidModelKey("openrouter", "openrouter/healer-alpha"),
       run,
     });
 
@@ -1092,6 +1096,7 @@ describe("runWithModelFallback", () => {
       cfg,
       provider: "openrouter",
       model: "__invalid_test_model__",
+      approvedPaidModel: paidModelKey("openrouter", "__invalid_test_model__"),
       run,
     });
 
@@ -2289,5 +2294,63 @@ describe("runWithModelFallback — a limit cools its supply", () => {
     await runWithModelFallback({ cfg: makeCfg(), provider: "openai", model: "gpt-4.1-mini", run });
 
     expect(readThalamusCooling({ nowMs: Date.now() }).set.size).toBe(0);
+  });
+});
+
+describe("metered run admission", () => {
+  it.each(["deepinfra", "openrouter", "moonshot"])(
+    "blocks a %s primary before execution",
+    async (provider) => {
+      const run = vi.fn();
+      await expect(
+        runWithModelFallback({ cfg: undefined, provider, model: "ordinary-model", run }),
+      ).rejects.toThrow(/pay-per-token/);
+      expect(run).not.toHaveBeenCalled();
+    },
+  );
+
+  it("never tries configured metered fallbacks", async () => {
+    const run = vi.fn(async (provider: string) => {
+      if (provider === "openai") {
+        throw new Error("primary unavailable");
+      }
+      return "ok";
+    });
+    await runWithModelFallback({
+      cfg: makeCfg(),
+      provider: "openai",
+      model: "gpt-6",
+      run,
+      fallbacksOverride: ["deepinfra/Qwen/demo", "openrouter/demo", "anthropic/claude-haiku-3-5"],
+    });
+    expect(run.mock.calls.map(([provider]) => provider)).toEqual(["openai", "anthropic"]);
+  });
+
+  it("passes exact owner approval only to the same run and model", async () => {
+    const approvedPaidModel = "deepinfra/vendor/one";
+    const run = vi.fn(async () => {
+      expect(currentPaidModelAdmission("different-run")).toBeUndefined();
+      expect(currentPaidModelAdmission("approved-run")).toBe(approvedPaidModel);
+      return "ok";
+    });
+    await expect(
+      runWithModelFallback({
+        cfg: undefined,
+        provider: "deepinfra",
+        model: "vendor/two",
+        approvedPaidModel,
+        run,
+      }),
+    ).rejects.toThrow(/pay-per-token/);
+    await runWithModelFallback({
+      cfg: undefined,
+      provider: "deepinfra",
+      model: "vendor/one",
+      approvedPaidModel,
+      runId: "approved-run",
+      run,
+    });
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(currentPaidModelAdmission("approved-run")).toBeUndefined();
   });
 });

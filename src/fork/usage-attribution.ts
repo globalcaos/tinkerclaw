@@ -39,6 +39,7 @@ import { normalizeToolName } from "../agents/tool-policy-shared.js";
 import { resolveDefaultAgentWorkspaceDir } from "../agents/workspace-default.js";
 import { getRuntimeConfigSnapshot } from "../config/runtime-snapshot.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
+import { registerCache } from "../infra/cache-accounting.js";
 import { resolveOpenClawPackageRootSync } from "../infra/openclaw-root.js";
 import type { PluginToolRegistration } from "../plugins/registry-types.js";
 import { getActivePluginRegistry } from "../plugins/runtime.js";
@@ -184,9 +185,162 @@ export function attributeToolUsage(
   opts?: { homeDir?: string; cwd?: string },
 ): UsageMark[] {
   try {
-    return mergeUsageMarks(attributeCall(call, reg, opts), []);
+    const memoized = readAttributionMemo(call, reg, opts);
+    if (memoized) {
+      return memoized.map((mark) => ({ ...mark }));
+    }
+    const marks = mergeUsageMarks(attributeCall(call, reg, opts), []);
+    writeAttributionMemo(call, reg, opts, marks);
+    return marks;
   } catch {
     return [];
+  }
+}
+
+/**
+ * FORK 2026-12-09 (gateway RAM, lane CHURN) — a tool call is attributed once per registry, not on
+ * every read of the transcript that holds it (owner principle: label once, never re-derive per
+ * read). Every chat.history serve and every turn-end read walked each tool call of the branch
+ * through the shell splitter again; a long root chat's reads were among the gateway's top
+ * allocators. Keyed by tool-call id; a hit needs the SAME registry object (it is rebuilt at most
+ * once a minute, and a new one starts an empty memo, which is how a newly installed skill reaches
+ * old calls), the same tool name, the same `homeDir`/`cwd`, and arguments equal field by field (a
+ * nested object only by identity). Bounded: the memo lives at most as long as one registry, and a
+ * safety ceiling of entries drops the oldest first; its size is on `diag.caches`.
+ */
+const ATTRIBUTION_MEMO_MAX_ENTRIES = 20_000;
+type AttributionMemoEntry = {
+  name: string;
+  args: unknown;
+  homeDir: string | undefined;
+  cwd: string | undefined;
+  marks: UsageMark[];
+};
+let attributionMemo:
+  | { reg: UsageRegistry; byCallId: Map<string, AttributionMemoEntry> }
+  | undefined;
+const attributionMemoStats = { hits: 0, misses: 0, evictions: 0, resets: 0 };
+
+registerCache("usage-attribution.memo", () => ({
+  entries: attributionMemo?.byCallId.size ?? 0,
+  // Marks are a few short strings per call; 256 bytes an entry is a generous estimate.
+  bytes: (attributionMemo?.byCallId.size ?? 0) * 256,
+  bytesBasis: "estimate",
+  limitBytes: null,
+  limitEntries: ATTRIBUTION_MEMO_MAX_ENTRIES,
+  ...attributionMemoStats,
+  note: "tool-call id → its usage marks, for the current usage registry only",
+}));
+
+/** Test seam: forget every memoized attribution. */
+export function __resetAttributionMemoForTest(): void {
+  attributionMemo = undefined;
+  attributionMemoStats.hits = 0;
+  attributionMemoStats.misses = 0;
+  attributionMemoStats.evictions = 0;
+  attributionMemoStats.resets = 0;
+}
+
+/** Test seam: the memo's counters. */
+export function __attributionMemoStatsForTest(): Readonly<typeof attributionMemoStats> {
+  return { ...attributionMemoStats };
+}
+
+function memoCallId(call: ToolCallLike): string | undefined {
+  return call && typeof call.toolCallId === "string" && call.toolCallId
+    ? call.toolCallId
+    : undefined;
+}
+
+function sameArgs(a: unknown, b: unknown): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (!a || !b || typeof a !== "object" || typeof b !== "object") {
+    return false;
+  }
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return false;
+  }
+  const ra = a as Record<string, unknown>;
+  const rb = b as Record<string, unknown>;
+  let count = 0;
+  for (const key in ra) {
+    if (!Object.hasOwn(ra, key)) {
+      continue;
+    }
+    count += 1;
+    if (!Object.hasOwn(rb, key) || ra[key] !== rb[key]) {
+      return false;
+    }
+  }
+  for (const key in rb) {
+    if (Object.hasOwn(rb, key)) {
+      count -= 1;
+    }
+  }
+  return count === 0;
+}
+
+function readAttributionMemo(
+  call: ToolCallLike,
+  reg: UsageRegistry,
+  opts: { homeDir?: string; cwd?: string } | undefined,
+): UsageMark[] | undefined {
+  const id = memoCallId(call);
+  const memo = attributionMemo;
+  if (!id || !memo || memo.reg !== reg) {
+    return undefined;
+  }
+  const hit = memo.byCallId.get(id);
+  if (
+    !hit ||
+    hit.name !== call.name ||
+    hit.homeDir !== opts?.homeDir ||
+    hit.cwd !== opts?.cwd ||
+    !sameArgs(hit.args, call.args)
+  ) {
+    attributionMemoStats.misses += 1;
+    return undefined;
+  }
+  attributionMemoStats.hits += 1;
+  return hit.marks;
+}
+
+function writeAttributionMemo(
+  call: ToolCallLike,
+  reg: UsageRegistry,
+  opts: { homeDir?: string; cwd?: string } | undefined,
+  marks: UsageMark[],
+): void {
+  const id = memoCallId(call);
+  if (!id) {
+    return;
+  }
+  let memo = attributionMemo;
+  if (!memo || memo.reg !== reg) {
+    if (memo) {
+      attributionMemoStats.resets += 1;
+    }
+    memo = { reg, byCallId: new Map() };
+    attributionMemo = memo;
+  }
+  const byCallId = memo.byCallId;
+  byCallId.delete(id);
+  byCallId.set(id, {
+    name: call.name,
+    args: call.args,
+    homeDir: opts?.homeDir,
+    cwd: opts?.cwd,
+    marks: marks.map((mark) => ({ ...mark })),
+  });
+  while (byCallId.size > ATTRIBUTION_MEMO_MAX_ENTRIES) {
+    const oldest = byCallId.keys().next().value;
+    if (oldest === undefined) {
+      break;
+    }
+    byCallId.delete(oldest);
+    attributionMemoStats.evictions += 1;
   }
 }
 
@@ -535,7 +689,14 @@ interface ShellWord {
   heredoc?: boolean;
 }
 
-/** Split a command into segments (`;`, `&&`, `||`, `|`, `&`, newline, parentheses) of words. */
+/**
+ * Split a command into segments (`;`, `&&`, `||`, `|`, `&`, newline, parentheses) of words.
+ *
+ * FORK 2026-12-09 (gateway RAM, lane CHURN): a word is copied out of `src` as slices (`run` marks
+ * where the current stretch of plain characters began), not one character at a time. The per-
+ * character `cur += c` built one string per character of every command read, heredoc bodies
+ * included; it was the second allocator of the gateway on 2026-12-09.
+ */
 function splitShellSegments(src: string): ShellWord[][] {
   const segments: ShellWord[][] = [];
   let words: ShellWord[] = [];
@@ -544,6 +705,13 @@ function splitShellSegments(src: string): ShellWord[][] {
   let quote: '"' | "'" | null = null;
   let pendingRedirect = false;
   const heredocs: Array<{ delim: string; strip: boolean }> = [];
+  let run = -1;
+  const flush = (end: number) => {
+    if (run >= 0) {
+      cur += src.slice(run, end);
+      run = -1;
+    }
+  };
   const endWord = () => {
     if (started) {
       words.push({ text: cur, redirectTarget: pendingRedirect });
@@ -564,15 +732,26 @@ function splitShellSegments(src: string): ShellWord[][] {
     const c = src[i];
     if (quote) {
       if (c === quote) {
+        flush(i);
         quote = null;
       } else if (c === "\\" && quote === '"' && i + 1 < src.length) {
+        flush(i);
         i += 1;
         cur += src[i];
-      } else {
-        cur += c;
+      } else if (run < 0) {
+        run = i;
       }
       continue;
     }
+    if (!SHELL_SPECIAL.has(c)) {
+      // A plain character: it joins the stretch that is copied in one slice.
+      if (run < 0) {
+        run = i;
+      }
+      started = true;
+      continue;
+    }
+    flush(i);
     if (c === "'" || c === '"') {
       quote = c;
       started = true;
@@ -671,12 +850,35 @@ function splitShellSegments(src: string): ShellWord[][] {
       }
       continue;
     }
-    cur += c;
+    cur += c; // only a trailing backslash gets here
     started = true;
   }
+  flush(src.length);
   endSegment();
   return segments;
 }
+
+/** Every character the splitter above treats other than as plain word text, outside quotes. */
+const SHELL_SPECIAL: ReadonlySet<string> = new Set([
+  "'",
+  '"',
+  "\\",
+  " ",
+  "\t",
+  "\r",
+  "\n",
+  "&",
+  ";",
+  "|",
+  "(",
+  ")",
+  "`",
+  ">",
+  "<",
+]);
+
+/** Test seam: the splitter itself (the slice-based copy is proven against the old per-character one). */
+export const __splitShellSegmentsForTest = splitShellSegments;
 
 const COMMAND_PREFIXES: ReadonlySet<string> = new Set([
   "sudo",

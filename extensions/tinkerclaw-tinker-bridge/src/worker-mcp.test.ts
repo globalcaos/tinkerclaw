@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { WebSocketServer } from "ws";
 import {
   createJarvisToolsMcpServer,
@@ -25,6 +25,7 @@ import {
   probeWorkerEndpoint,
   resetWorkerEndpointForTest,
   resolveWorkerMcpMode,
+  setWorkerEndpointResolver,
   verifyWorkerToken,
   WORKER_RPC_PATH,
   workerMcpForSpawn,
@@ -531,5 +532,80 @@ describe("what a worker spawn gets", () => {
     expect(resolveWorkerMcpMode("stdio", {})).toBe("stdio");
     expect(resolveWorkerMcpMode("http", { TINKERCLAW_WORKER_MCP: "stdio" })).toBe("stdio");
     expect(resolveWorkerMcpMode("stdio", { TINKERCLAW_WORKER_MCP: "http" })).toBe("http");
+  });
+});
+
+// FORK 2026-12-08 (bug-log `worker-mcp-never-armed`): gateway_start comes only after every channel
+// and sidecar started, up to 78 s after the server listens on the reference host. A spawn in that
+// window arms the endpoint from the gateway config (index.ts sets the resolver), once.
+describe("a spawn before gateway_start", () => {
+  beforeEach(() => {
+    resetWorkerEndpointForTest();
+  });
+  afterEach(() => {
+    resetWorkerEndpointForTest();
+  });
+
+  it("with no resolver starts the stdio helper and says the gateway has not configured it", async () => {
+    expect(await workerMcpForSpawn(CHAT, "http")).toEqual({
+      ok: false,
+      reason: "the gateway has not configured the worker endpoint yet",
+    });
+  });
+
+  it("arms the endpoint from the gateway config, once, and the worker gets the HTTP entry", async () => {
+    let calls = 0;
+    setWorkerEndpointResolver(async () => {
+      calls += 1;
+      return { port, authMode: "token", token: SHARED };
+    });
+    const first = await workerMcpForSpawn(CHAT, "http");
+    expect(first.ok).toBe(true);
+    if (first.ok) {
+      expect(verifyWorkerToken(key(), first.env.TC_MCP_TOKEN ?? "")).toBe(CHAT);
+      expect(first.env.TC_RPC_URL).toBe(`http://127.0.0.1:${port}${WORKER_RPC_PATH}`);
+    }
+    expect((await workerMcpForSpawn("agent:main:other", "http")).ok).toBe(true);
+    expect(calls).toBe(1);
+    // The probe really went through the route to the upstream list.
+    expect(upstream.listCalls.length).toBeGreaterThan(0);
+  });
+
+  it("never overrides what gateway_start configured", async () => {
+    let calls = 0;
+    setWorkerEndpointResolver(async () => {
+      calls += 1;
+      return { port: 1, authMode: "token", token: "another-secret" };
+    });
+    configureWorkerEndpoint({ port, authMode: "token", token: SHARED });
+    const spawn = await workerMcpForSpawn(CHAT, "http");
+    expect(spawn.ok).toBe(true);
+    expect(calls).toBe(0);
+  });
+
+  it("a config with no usable endpoint leaves the stdio helper, with the reason", async () => {
+    setWorkerEndpointResolver(async () => {
+      throw new Error("no gateway config");
+    });
+    expect(await workerMcpForSpawn(CHAT, "http")).toEqual({
+      ok: false,
+      reason: expect.stringContaining("no gateway config"),
+    });
+    resetWorkerEndpointForTest();
+    setWorkerEndpointResolver(async () => ({ port, authMode: "none" }));
+    expect(await workerMcpForSpawn(CHAT, "http")).toEqual({
+      ok: false,
+      reason: expect.stringContaining("no shared token"),
+    });
+  });
+
+  it("the stdio mode never runs the resolver", async () => {
+    let calls = 0;
+    setWorkerEndpointResolver(async () => {
+      calls += 1;
+      return { port, authMode: "token", token: SHARED };
+    });
+    expect((await workerMcpForSpawn(CHAT, "stdio")).ok).toBe(false);
+    expect(calls).toBe(0);
   });
 });

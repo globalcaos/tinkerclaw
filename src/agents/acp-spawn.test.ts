@@ -814,6 +814,18 @@ describe("spawnAcpDirect", () => {
     expect(hoisted.callGatewayMock).not.toHaveBeenCalled();
   });
 
+  it("refuses explicit metered ACP workers before initializing the harness", async () => {
+    const result = await spawnAcpDirect(
+      { task: "test", agentId: "codex", model: "deepinfra/vendor/model" },
+      { agentSessionKey: "agent:main:main" },
+    );
+    expect(result).toMatchObject({
+      status: "forbidden",
+      error: expect.stringContaining("pay-per-token"),
+    });
+    expect(hoisted.initializeSessionMock).not.toHaveBeenCalled();
+  });
+
   it("passes model and thinking overrides into ACP session initialization", async () => {
     const result = await spawnAcpDirect(
       {

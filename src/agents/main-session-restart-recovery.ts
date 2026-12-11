@@ -1,8 +1,7 @@
+import crypto from "node:crypto";
 /**
  * Post-restart recovery for main sessions interrupted while holding a transcript lock.
  */
-
-import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -27,6 +26,7 @@ import {
   isSubagentSessionKey,
   parseAgentSessionKey,
 } from "../routing/session-key.js";
+import { isPayPerTokenModel } from "../shared/thalamus-supply.js";
 import { planContinuation } from "./embedded-agent-runner/continuation.js";
 import { appendInterruptedRun } from "./interrupted-run-ledger.js";
 import { findDanglingToolCall } from "./interrupted-run-probe.js";
@@ -565,7 +565,8 @@ async function readPinnedModel(
     const provider = entry?.providerOverride;
     const model = entry?.modelOverride;
     if (typeof provider === "string" && provider && typeof model === "string" && model) {
-      return { provider, model };
+      // Paid pins must go through the normal stored-selection admission check.
+      return isPayPerTokenModel(provider, model) ? undefined : { provider, model };
     }
   } catch (err) {
     log.warn(`could not read pinned model for ${sessionKey}: ${String(err)}`);

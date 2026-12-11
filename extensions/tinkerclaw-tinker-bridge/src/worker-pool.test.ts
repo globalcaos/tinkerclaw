@@ -26,12 +26,14 @@ const QUIET = {
 class FakeWorker {
   readonly sessionKey: string;
   readonly thinkLevel?: string;
+  readonly toolsOff?: boolean;
   sessionId: string | null = null;
   killed = false;
   private busy: boolean;
   constructor(params: WorkerSpawnParams, busy = false) {
     this.sessionKey = params.sessionKey;
     this.thinkLevel = params.thinkLevel;
+    this.toolsOff = params.toolsOff;
     this.busy = busy;
   }
   isAlive(): boolean {
@@ -842,6 +844,50 @@ describe("SessionWorkerPool primary login moved to another account", () => {
     expect(created).toHaveLength(1);
     login.now = undefined;
     pool.getOrCreate(makeParams("A"));
+    expect(created).toHaveLength(1);
+  });
+});
+
+// FORK 2026-12-05: a toolless one-shot (the guard's stand-in judge) never runs on a worker with tools.
+describe("SessionWorkerPool and toolless workers", () => {
+  function makePool(created: FakeWorker[]) {
+    return new SessionWorkerPool({
+      ...QUIET,
+      now: () => 0,
+      maxWorkers: 32,
+      idleTtlMs: 15 * 60_000,
+      createWorker: (params) => {
+        const w = new FakeWorker(params);
+        created.push(w);
+        return w as unknown as ReturnType<SessionWorkerPool["getOrCreate"]>;
+      },
+    });
+  }
+
+  it("respawns an idle worker with tools when a toolless run asks for its key", () => {
+    const created: FakeWorker[] = [];
+    const pool = makePool(created);
+    const a = pool.getOrCreate(makeParams("K")) as unknown as FakeWorker;
+    const b = pool.getOrCreate({ ...makeParams("K"), toolsOff: true }) as unknown as FakeWorker;
+    expect(a.killed).toBe(true);
+    expect(b).not.toBe(a);
+    expect(b.toolsOff).toBe(true);
+  });
+
+  it("refuses rather than hand a busy worker with tools to a toolless run", () => {
+    const created: FakeWorker[] = [];
+    const pool = makePool(created);
+    const a = pool.getOrCreate(makeParams("K")) as unknown as FakeWorker;
+    a.setBusy(true);
+    expect(() => pool.getOrCreate({ ...makeParams("K"), toolsOff: true })).toThrow(/busy/);
+    expect(a.killed).toBe(false);
+  });
+
+  it("hands a toolless worker back to the same toolless key", () => {
+    const created: FakeWorker[] = [];
+    const pool = makePool(created);
+    const a = pool.getOrCreate({ ...makeParams("K"), toolsOff: true });
+    expect(pool.getOrCreate({ ...makeParams("K"), toolsOff: true })).toBe(a);
     expect(created).toHaveLength(1);
   });
 });

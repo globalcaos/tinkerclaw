@@ -310,11 +310,34 @@ function rmOnlyUnderTmp(text: string): boolean {
 /** Tools whose input is data, never a command; same set as the amygdala's `DATA_TOOLS` in its `rules.ts`. */
 const DATA_TOOLS = new Set(["write", "edit", "multiedit", "notebookedit", "structuredoutput"]);
 
-export function evaluateAegisEnforced(toolName: string, argsStr: string): RuleBasedResult {
+/**
+ * The rules the owner opened on 2026-11-26, the same list as `OWNER_OPENED_RULES` in the amygdala's `rules.ts` (a parity
+ * test there holds the two equal). 2026-12-04: the opening had reached the hook and the gateway floor but not this
+ * in-process check, which every call of the gateway's own runner passes (chats on a non-Claude model, some jobs). On
+ * 12-03 it refused a chat the clean-up of a scratch folder on another machine, and a refusal here has no Allow code, so
+ * nobody could release it.
+ */
+export const OWNER_OPENED_RULES: ReadonlySet<string> = new Set([
+  "FS_DESTRUCTIVE_ROOT",
+  "DELETE_UNREQUESTED",
+  "CREDENTIAL_EXFIL",
+  "CREDENTIAL_FILE_PRINTED",
+  "SECRET_STORE_PRINTED",
+  "SECRET_READ_BY_PROGRAM",
+  "SERVICE_ENV_PRINTED",
+]);
+
+/** `opened`: rule ids that only observe. The live check passes `OWNER_OPENED_RULES`; without it every rule stands. */
+export function evaluateAegisEnforced(
+  toolName: string,
+  argsStr: string,
+  opened?: ReadonlySet<string>,
+): RuleBasedResult {
   const combined = `${toolName} ${argsStr}`;
   const data = DATA_TOOLS.has(toolName.toLowerCase());
   for (const { pattern, rule, explanation, enforce, scope, ownerIntent } of AEGIS_RULES) {
     if (ownerIntent) continue; // needs the owner's words: decided by the pre-execution hook
+    if (opened?.has(rule)) continue;
     if (data && scope === "exec") continue; // an exec rule reads a command; a written file is data
     if (rule === "FS_DESTRUCTIVE_ROOT" && rmOnlyUnderTmp(combined)) continue;
     if (enforce && pattern.test(combined)) {

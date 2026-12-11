@@ -109,7 +109,10 @@ export function createLearning(o: LearningOptions): Learning {
 
     observe(result) {
       try {
-        recordAlarms(store, result.situation, result.decision, now());
+        const standIn = new Set(
+          (result.verdicts ?? []).filter((v) => v.standIn !== undefined).map((v) => v.questionId),
+        );
+        recordAlarms(store, result.situation, result.decision, now(), standIn);
       } catch (err) {
         console.error("[amygdala] counting alarms failed", err);
       }

@@ -4,7 +4,8 @@
  * `ftsSearch` now skips (event, term) pairs the trigram index rules out. That is an exact-
  * equivalence claim, so it is pinned against the ORACLE: `ftsSearchLinear`, the full scan every
  * event against every term, exported from search-index.ts rather than copied here. Every
- * comparison is on event IDENTITY and Object.is on the score, in order, and most run with an
+ * comparison is on the event by value (a store holds no parsed events since 2026-12-09) and
+ * Object.is on the score, in order, and most run with an
  * unbounded topN so every hit is compared, not just the head.
  *
  * The corpus is built to hit the places an index is most likely to diverge from `indexOf`:
@@ -165,7 +166,7 @@ const FILTERS: Array<SearchFilters | undefined> = [
 function expectSameHits(actual: SearchResult[], expected: SearchResult[], label: string): void {
   expect(actual.length, `${label}: hit count`).toBe(expected.length);
   for (let i = 0; i < expected.length; i++) {
-    expect(actual[i].event, `${label}: event #${i}`).toBe(expected[i].event);
+    expect(actual[i].event, `${label}: event #${i}`).toEqual(expected[i].event);
     expect(Object.is(actual[i].score, expected[i].score), `${label}: score #${i}`).toBe(true);
     expect(actual[i].matchType).toBe(expected[i].matchType);
   }

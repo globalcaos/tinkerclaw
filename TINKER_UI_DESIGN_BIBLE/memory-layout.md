@@ -145,7 +145,7 @@ flowchart TD
 
 1. **Single-flight, coalesced scheduler.** `createPackRefreshScheduler` (`extensions/tinkerclaw-total-recall/index.ts`) runs at most one session's refresh at a time; a request for the session already queued replaces its args in place, a request for the session already RUNNING becomes one follow-up (latest args win) enqueued at the tail when the run ends, and a session may not start again sooner than `PACK_REFRESH_MIN_INTERVAL_MS = 60_000` after its own last refresh ENDED (a cold, never-seeded session bypasses the interval). Before this, every call spawned its own `setImmediate` guarded only by a per-session boolean, and two rapid requests for the same session could overlap. **Two hardening fixes (FORK 2026-09-23, F10):** a run that hangs past `PACK_REFRESH_WATCHDOG_MS = 180_000` is abandoned — its slot is freed exactly once, by the run ending normally or by the watchdog, and a late settle after abandonment is ignored (no second end/`onError`, reported once via `onLateSettle`); and a queued refresh whose args were coalesced in place now `resolveStores()`s its store/ccStore/counts AT RUN TIME (`packRefreshInputs()`, called inside `refreshPackInBackground`'s own try, at both hook call sites) instead of at enqueue time, so a coalesced request searches the current store rather than the one captured when it was first queued.
 2. **Exact trigram prefilter (`src/memory/engram/trigram-index.ts`).** `TrigramIndex` maps hashed trigrams (13-bit buckets) to a bitset of events; a query term's candidate set is the AND of its trigrams' rows — a superset of the true hits (hashing only merges buckets, never drops a real hit), so the existing exact `indexOf` scoring still runs unchanged on the narrowed candidate set. `ftsSearch`/`ftsSearchChunked` (`retrieval-integration.ts`) are otherwise unchanged: same scoring, same chunked/yielding shape (`ftsSearchChunked`, `setImmediate as yieldToEventLoop` — verify strings below). Measured on the live cc-experience store (76 MB, 10,173 events): CPU per `ftsSearch` call fell from 8.3–16.9 s to 4.4–6.9 s; the remaining cost is the exact `countOccurrences` scan over true hits (19–28% of the corpus, cost-weighted) plus residual trigram false positives, which no bucketed prefilter removes.
-3. **FTS worker thread (`src/memory/engram/fts-worker.ts` + `fts-worker-client.ts`).** For any store over `FTS_SINGLE_SLICE_MAX_EVENTS` (200 events), `assembleRetrievalPackAsync`'s step-1 search runs `ftsSearchOffThread()` first: a persistent worker thread holds its OWN per-file corpus (tail-parsed from the JSONL like `TranscriptIndex`, its own trigram index, its own lower-case memo) and answers `{filePath, query, topN, filters, count, fingerprint}` with hit positions verified against the caller's own snapshot (count + an FNV-1a fingerprint over `(id, contentLength)`, so a mismatched snapshot is refused, never silently searched stale). `undefined` from the client (`ftsSearchOffThread`) means "search in-thread" — the unchanged `ftsSearchChunked` path — and covers: the worker failing to spawn, crashing, erroring, timing out (`FTS_WORKER_TIMEOUT_MS = 120_000`, FORK 2026-09-23, was `30_000`), refusing the snapshot, or the kill switch `OPENCLAW_TOTAL_RECALL_FTS_WORKER=0` (also accepts `false`/`off`/`no`, read per call). **Observability + hardening, FORK 2026-09-23 (F4):** every fallback (backoff and shutdown included; the kill switch is not a fallback) is counted and logged at INFO, rate-limited to ≤1 line per kind per minute (`FTS_FALLBACK_LOG_INTERVAL_MS = 60_000`, `noteFallback(kind, err)`, `fallbacks=<total> <kind>=<n>`); a refused snapshot — fingerprint mismatch OR the corpus holding fewer events than the snapshot, the same stale-corpus condition on both branches — is re-read once (`syncCorpus` again) before refusing; and the worker's heap is capped at `FTS_WORKER_MAX_OLD_GENERATION_MB = 2048` via `resourceLimits`, on both the dist entry and the tsx bootstrap. A crash-looping worker backs off `FTS_WORKER_RESPAWN_BACKOFF_MS = 60_000` before respawning. The gateway's `gateway_stop` hook calls `shutdownFtsWorker()` (re-exported through `src/plugin-sdk/memory-engram.ts`) so the worker does not outlive the process. Measured on the live cc-experience + session-store copy (both packs, session 1,300 tokens + cc 700 tokens, per `refreshPackInBackground`'s own `Promise.all` shape): **main-thread CPU per refresh fell from 3.3–6.3 s to 70–110 ms** (about 98%); wall time and total process CPU are roughly unchanged, because the same work now runs serialized on the worker thread instead of interleaved on the main one. Cost: about +170 MB steady RSS once the worker has loaded a file, and a transient +420 MB peak on the FIRST cold load of the 76 MB cc-experience store.
+3. **FTS worker thread (`src/memory/engram/fts-worker.ts` + `fts-worker-client.ts`).** For any store over `FTS_SINGLE_SLICE_MAX_EVENTS` (200 events), `assembleRetrievalPackAsync`'s step-1 search runs `ftsSearchOffThread()` first: a persistent worker thread (since 2026-12-09 it holds NO parsed corpus: one on-disk SQLite FTS5 trigram index per events file, `fts-disk-index.ts`, extended from the last indexed byte offset, candidate lines read from the JSONL by offset; see "Gateway RAM: the engram FTS worker" at the end of this file; until then it kept its own parsed per-file corpus, trigram index and lower-case memo) answers `{filePath, query, topN, filters, count, fingerprint}` with hit positions verified against the caller's own snapshot (count + an FNV-1a fingerprint over `(id, contentLength)`, so a mismatched snapshot is refused, never silently searched stale). `undefined` from the client (`ftsSearchOffThread`) means "search in-thread" — the unchanged `ftsSearchChunked` path, and since 2026-12-09 only for a store whose file is under the in-thread bound (`inThreadFtsRefusal`, search-index.ts; a larger store gets `[]` and a log line, never a whole-file parse on the event loop) — and covers: the worker failing to spawn, crashing, erroring, timing out (`FTS_WORKER_TIMEOUT_MS = 120_000`, FORK 2026-09-23, was `30_000`), refusing the snapshot, or the kill switch `OPENCLAW_TOTAL_RECALL_FTS_WORKER=0` (also accepts `false`/`off`/`no`, read per call). **Observability + hardening, FORK 2026-09-23 (F4):** every fallback (backoff and shutdown included; the kill switch is not a fallback) is counted and logged at INFO, rate-limited to ≤1 line per kind per minute (`FTS_FALLBACK_LOG_INTERVAL_MS = 60_000`, `noteFallback(kind, err)`, `fallbacks=<total> <kind>=<n>`); a refused snapshot — fingerprint mismatch OR the corpus holding fewer events than the snapshot, the same stale-corpus condition on both branches — is re-read once (`syncCorpus` again; since 2026-12-09 the disk index is rebuilt once, at most once per file inode, size and mtime) before refusing; and the worker's heap is capped at `FTS_WORKER_MAX_OLD_GENERATION_MB = 2048` via `resourceLimits`, on both the dist entry and the tsx bootstrap. A crash-looping worker backs off `FTS_WORKER_RESPAWN_BACKOFF_MS = 60_000` before respawning. The gateway's `gateway_stop` hook calls `shutdownFtsWorker()` (re-exported through `src/plugin-sdk/memory-engram.ts`) so the worker does not outlive the process. Measured on the live cc-experience + session-store copy (both packs, session 1,300 tokens + cc 700 tokens, per `refreshPackInBackground`'s own `Promise.all` shape): **main-thread CPU per refresh fell from 3.3–6.3 s to 70–110 ms** (about 98%); wall time and total process CPU are roughly unchanged, because the same work now runs serialized on the worker thread instead of interleaved on the main one. Cost then: about +170 MB steady RSS once the worker had loaded a file, and a transient +420 MB peak on the FIRST cold load of the 76 MB cc-experience store; at 309 MB that became ~1 GB steady and 1.9 GB at every start, and the 2048 MB cap never bound (the gateway's NODE_OPTIONS `--max-old-space-size` overrides Worker resourceLimits). Replaced by the disk index on 2026-12-09.
 
 Neither the trigram prefilter nor the worker thread changes what a pack CONTAINS — every comparison across ~2,500 search cases and ~100 real packs is exact (same event identities, `Object.is`-equal scores, byte-identical packs by sha256) between the old linear in-thread scan and the new path, in every mode (in-thread, worker, kill-switched).
 
@@ -168,7 +168,7 @@ flowchart TD
   end
 
   subgraph asm["assembleRetrievalPackAsync — the YIELDING assembler, FORK 2026-09-03<br/>retrieval-integration.ts:377 · called at index.ts:548 session and :551 cc"]
-    FT["ftsSearchChunked, FTS_TOP_N 50 · retrieval-integration.ts:303<br/>slices the corpus, each slice through ftsSearch<br/>search-index.ts:52 — linear TF scan over store.readAll"]
+    FT["FTS, FTS_TOP_N 50 · over 200 events: ftsSearchOffThread, the FTS worker<br/>over its on-disk SQLite trigram index, candidates read by offset, 2026-12-09<br/>else ftsSearchChunked: trigram-prefiltered TF scan over store.readAll,<br/>refused for a store file over the in-thread bound"]
     TC["taskConditionedScore<br/>task-conditioned-scoring.ts:132"]
     MM["MMR dedup, lambda 0.7"]
     YD["setImmediate as yieldToEventLoop · retrieval-integration.ts:9<br/>awaited between slices :338 and around the bounded stages :400 :405"]
@@ -216,7 +216,7 @@ flowchart TD
 3. **`RetrievalRuntime.pushPack`** (`retrieval-runtime.ts:57`) has ZERO readers.
 4. The `engram:retrieval-pack-inject` instrument is DECLARED at `attempt-hooks.ts:59` and FIRED at `:335` — inside the uncalled function. **It can only ever report NEVER; do not read it as evidence either way.**
 
-**Consequence — `engram-fts.db` is on the dead lane.** `globalFtsSearch` / `globalFtsMultiSearch` (`src/memory/engram/global-fts-bridge.ts:22` / `:93`) are the only readers of `~/.openclaw/engram/engram-fts.db` (`:16`), and they are wired only into the inline runtime (the FTS `setRetrievalRuntime` in `extensions.ts`, the only wiring left since its vector-upgraded twin was removed on 2026-10-29; `retrieval-runtime.ts:197`; plus `contradiction-gate.ts:128`, which is itself reached only from `buildDefaultAssemble`). Nothing in the repo WRITES that file either. The pack the model actually gets comes from a linear scan of two JSONL stores, so **recall today is lexical TF over this session plus the cc-experience store — there is no cross-session semantic recall on the live path.** `vectorSearch` (`search-index.ts:120`) exists and is session-local (`applyFilters(store.readAll(), filters)` at `:137`) but sits behind the same dead runtime.
+**Consequence — `engram-fts.db` is on the dead lane.** `globalFtsSearch` / `globalFtsMultiSearch` (`src/memory/engram/global-fts-bridge.ts:22` / `:93`) are the only readers of `~/.openclaw/engram/engram-fts.db` (`:16`), and they are wired only into the inline runtime (the FTS `setRetrievalRuntime` in `extensions.ts`, the only wiring left since its vector-upgraded twin was removed on 2026-10-29; `retrieval-runtime.ts:197`; plus `contradiction-gate.ts:128`, which is itself reached only from `buildDefaultAssemble`). Nothing in the repo WRITES that file either. The pack the model actually gets comes from a term-frequency scan of two JSONL stores (in-thread for a small store, the FTS worker's on-disk trigram index for a large one since 2026-12-09; same scores either way), so **recall today is lexical TF over this session plus the cc-experience store — there is no cross-session semantic recall on the live path.** `vectorSearch` (`search-index.ts:120`) exists and is session-local (`applyFilters(store.readAll(), filters)` at `:137`) but sits behind the same dead runtime.
 
 **Twin collapse — done, do not redraw it.** The 26-file vendored copy under `extensions/tinkerclaw-total-recall/src/` was deleted at HEAD `e57d22f5fcf`; `assembleRetrievalPack` now has ONE implementation — plus the `assembleRetrievalPackAsync` yielding twin beside it in the same file (FORK 2026-09-03), which is the one the live path calls — and the plugin reaches it through the plugin-SDK surface. The duplicate ledger and the "boundary rule with no crossing launders coupling into duplication" reasoning are owned by canonical-derivations.md — see there, not here.
 
@@ -584,3 +584,403 @@ verify:
   - cmd: stat -c '%Y' ~/.openclaw/workspace/memory/morning-briefings/$(date +%Y-%m-%d).md 2>/dev/null
     expect: "recent (after today 07:00)" # confirms briefing cron ran
 ```
+
+## Gateway RAM: allocation churn (2026-12-09)
+
+**Purpose.** V8 sets its heap target from the allocation rate, so garbage that lives for a millisecond still keeps the main heap high. On 2026-12-09 the live gateway allocated about 96 MB/s. Most of it was work done again on every append or every read, for an answer that had not changed. This section owns the churn rules for the transcript push handler, the subagent registry read, usage attribution, the thalamus pointer index, the trajectory tool schemas and the tinker-bridge tool buffer.
+
+**Invariant.** The cost of one transcript append does not grow with the transcript, and nothing is parsed or derived again while its source is unchanged.
+
+1. `session.message` and `sessions.changed` (`src/gateway/server-session-events.ts`) read the transcript only for a session with a by-key subscriber (`sessions.messages.subscribe`). Pushes to all-sessions subscribers (`sessions.subscribe`: every Tinker tab, the MCP channel bridge) carry `messageId` and the row's `__openclaw.id`, and no `messageSeq`, `epoch` or `__openclaw.seq`. The Tinker page never read them: it strips both from `sessions.changed` (`session-rows-live.ts` ENVELOPE_KEYS), and its `session.message` handler reads role, text and idempotency key only. A prompt typed on another screen is now drawn without a seq, like the page's own prompt bubble, and the next `chat.history` reply stamps its seq by identity (`history-paging.ts` stampReplySeqs).
+2. `subagents/runs.json` is parsed once per (inode, size, mtime) (`src/agents/subagent-registry-state.ts`). A read made less than 2 s after the file's mtime is not trusted on the next call (a same-size write in the same clock tick keeps all three), and this process's own writes drop the copy. The parity seam (read scope disabled) still reads fresh.
+3. A tool call is attributed once per usage registry (`src/fork/usage-attribution.ts`): memo by tool-call id, checked against the registry object, tool name, home/cwd and the arguments field by field. The memo resets with the registry (rebuilt at most once a minute, which is how a new skill reaches old calls) and has a 20,000-entry ceiling. The shell splitter copies words as slices, not character by character.
+4. The thalamus chat index is rebuilt only when the catalogue's path or mtime moved (`extensions/tinkerclaw-thalamus/src/pointer-sources.ts`). The mtime is the newer of the database and its `-wal`.
+5. A tool schema goes through redaction and the secret detector once (`src/trajectory/runtime.ts`), remembered by object and by JSON text, with a 1,000-entry ceiling.
+6. A tinker-bridge run's buffered tool events are dropped 30 min after its stream ended, if no drain took them and nothing was recorded since (`extensions/tinkerclaw-tinker-bridge/src/tool-buffer.ts`, armed from the stream's `finally`).
+
+The registry copy, the attribution memo and the schema memo report on `diag.caches` (`subagents.runs-json`, `usage-attribution.memo`, `trajectory.tool-schemas`). A dropped tool buffer logs `[tinker-bridge-tool] dropped N buffered tool events`.
+
+**Alternatives rejected.**
+
+- A per-session seq counter advanced on append. It would copy the projection's seq rules (runtime-context rows skipped, prompt errors spent but not served, restart notices, compactions) out of `projectTreeTranscript`, which is single-sourced on purpose (ruling R8). A counter that drifts sends a wrong seq, which is worse than none.
+- Discarding the tool buffer in the bridge on error or abort. The stream always ends with `done`, and `onTurnComplete` still writes an aborted turn's tools into the transcript, so an eager discard would take them out of history.
+- An attribution memo keyed by message object. The transcript index builds new objects when it reads demoted rows back, so it would miss exactly on the long chats.
+
+**Measured** (the Spark, synthetic tree transcript, 40 appends after a warm-up, two Tinker tabs subscribed; "old" is the same handler with a by-key subscriber, which is the path every append took before):
+
+| transcript             | old p50 / p95 per append    | old heap growth over 40 appends | new p50 / p95    | new heap growth |
+| ---------------------- | --------------------------- | ------------------------------- | ---------------- | --------------- |
+| 1,000 entries, 0.9 MB  | 0.47 / 1.4 ms               | 15.3 MB                         | 0.005 / 0.11 ms  | 0.4 MB          |
+| 10,000 entries, 9.2 MB | 7.6 / 10.9 ms               | 28.3 MB                         | 0.005 / 0.012 ms | 0.4 MB          |
+| 100,000 entries, 92 MB | 124 / 143 ms (first 527 ms) | 68.9 MB                         | 0.005 / 0.009 ms | 0.4 MB          |
+
+The old cost grows with the transcript; the new one is flat. The shell splitter on a 16,000-character heredoc command: 0.233 → 0.200 ms per split (V8 joins small strings cheaply, so the gain is mostly fewer short-lived strings, not time).
+
+**Not measured.** The allocation rate of the live gateway after the change (it needs the merge and a restart); how many tool buffers the live process holds today.
+
+## Gateway RAM: the engram FTS worker (2026-12-09)
+
+**Purpose.** The engram FTS worker ranks events of large stores (over 200 events) for the recall pack, off the main thread. Until this change it parsed the whole events file into its own heap and kept it, with a lower-cased copy and a trigram index beside it. For the shared experience log (309 MB, 34,870 lines, growing 3 to 47 MB a day) that was 1.5 GB at every gateway start and about 1 GB for the rest of the process life, 30 % of the live RSS. Its 2048 MB `resourceLimits` cap never bound: the gateway's `--max-old-space-size` from NODE_OPTIONS overrides a Worker's limits in V8.
+
+**Invariant.**
+
+- The FTS worker holds no parsed corpus. Its heap does not grow with the events file: a query holds one candidate bitset per distinct term (events / 8 bytes each), one 4 MiB read buffer and the scored hits.
+- One on-disk index per events file, `<events dir>/.fts-index/<file>.sqlite` (readers of `events/` list only `*.jsonl`; the hidden folder is skipped by the hippocampus walk). It is rebuildable from the record at any time; deleting it costs one rebuild.
+- The index only grows from the last indexed byte offset. A new inode, a shorter file, or changed bytes in the 64 bytes before the offset rebuilds it from byte 0.
+- Answers are `ftsSearch`'s: same events, same order, `Object.is`-equal scores. The one exception is the first build of a large file: until it finishes, an answer covers the indexed prefix and says so (`coverage.complete: false`, plus a log line per file per minute).
+- No main-thread scan of a store file at or over the in-thread bound, `min(32 MiB, heap_size_limit / 64)` (`inThreadFtsRefusal`, search-index.ts). A worker failure for such a store returns no hits and a log line. Under the bound the in-thread fallback stays as it was.
+
+**Choice.**
+
+- `fts-disk-index.ts`: a contentless FTS5 table (`tokenize='trigram case_sensitive 1'`, `detail=none`, `columnsize=0`) over each event's JS-lower-cased content, rowid = the event's ordinal; `ev(pos, off, len, fp)` with the byte range JSON.parse reads and the prefix fingerprint the request is checked against; `meta` with the file identity, offset, guard bytes, count and running fingerprint. WAL, `synchronous=NORMAL`.
+- A term's candidates are the rows holding all of its trigrams (FTS5 refuses phrase queries without positions, so the term is an AND of its trigrams). That is a superset; the existing `ftsRawScore` (moved unchanged to `fts-scoring.ts`, shared with `ftsSearch`) decides on the real text, read from the events file by offset. A term FTS5 cannot index (fewer than three code points, a lone surrogate, a NUL) gets every row.
+- The build runs in 2 MiB steps, each one IMMEDIATE transaction (two processes never index the same bytes). A request spends at most 250 ms extending the index (always at least one step, so a small file is complete in its first request); the worker continues between requests (`pump`), one step per turn of its event loop.
+- R34 (a snapshot that does not match the file) rebuilds the index once, and at most once per (inode, size, mtime) of the file, so a caller that never matches cannot make every request rebuild 300 MB.
+- A line that does not parse fails the request after the lines before it are committed; the next request resumes there instead of re-reading the file.
+
+**Alternatives rejected.**
+
+- Keep the hashed `TrigramIndex` in the worker's RAM and read text by offset: smaller (1 KiB per event, 35 MB here), but still RAM that grows with the store, and gone at every restart.
+- `detail=full` to match each term as a phrase: positions for every trigram make the index several times larger, for a candidate set the scorer re-checks anyway.
+- Store the lower-cased text in the index to skip JSON.parse and lower-casing (0.75 s per query here): a second copy of the record on disk, 290 MB.
+- Prune candidates by a score upper bound: from (candidate mask, text length) the bound is about three times the real contribution on this corpus and pruned nearly nothing.
+- Keep the main-thread fallback for big stores: a whole-file parse on the event loop per failed request, kept alive by the per-store trigram index.
+
+**Measured.** Spark, a copy of the live `cc-experience.jsonl` (309 MB, 34,871 lines), node with `--max-old-space-size=8192` as on the gateway, the real worker through its client, 30 queries cut from real events (400, 2,000 and 6,000 characters), top 50:
+
+|                                               | before (develop 7897441)  | after                                                                       |
+| --------------------------------------------- | ------------------------- | --------------------------------------------------------------------------- |
+| worker heap, peak                             | 1,545 MB                  | 48 MB                                                                       |
+| worker heap used, after the 30 queries        | 962 MB                    | 21 MB                                                                       |
+| first answer after a cold start               | 3.2 s (whole file parsed) | 0.6 s, partial (935 events); complete after a 22.8 s background build, once |
+| first answer after a restart                  | 3.2 s and 1.5 GB again    | 1.5 s, complete; worker heap 6 MB                                           |
+| query p50 / p95 / max                         | 8.3 / 19.1 / 20.2 s       | 9.0 / 19.5 / 20.0 s                                                         |
+| next search after 20 appended events (196 KB) | (tail parse)              | +11 ms                                                                      |
+| index on disk                                 | none                      | 78 MB                                                                       |
+| answers                                       |                           | 30 of 30 identical, 1,500 hits, ids and scores                              |
+
+Where a 6,000-character query's time goes after the change: the scoring rule itself (indexOf and countOccurrences over 1.7 to 1.9 million true (event, term) hits) 11.6 s, the candidate masks 1.5 s, reading 294 MB 0.7 s, JSON.parse 0.4 s, lower-casing 0.35 s. The scoring rule is unchanged, so it costs the same on both sides. Not measured on the Pi (live gateway); expect the one-time build there to take about a minute.
+
+## Gateway RAM: the forensic run store (2026-12-09)
+
+**Purpose.** The context and response treemaps read each chat's forensic run: every LLM call whole, from
+`~/.openclaw/forensic-sessions/forensic-<key>.json` (bug-log `forensic-run-whole-reads`).
+
+**What was wrong.** The run lived in the gateway heap. Each call (1,144 an hour on the reference host, 136 chats)
+rewrote the file whole from memory, and a chat that had dropped out of the 20 kept in memory was first read
+whole again: 136 such reloads in 6 h, about 795 MB. A 300 s retained-heap sample held 89 MB from those reads
+(`scanRunFile` via `readRunFile`). Count bound only: 20 chats, any size. The folder is 11 GB in 51k files,
+the largest 535 MB.
+
+**Invariant.** Memory holds an index per chat, never its calls. A call costs what it adds (its new pool entries
+and one line), never the rest of the chat. A call is read back by range when the panel asks for it.
+
+**Choice.** `src/forensic/run-log.ts`: the same file name, one JSON object per line, only appended:
+`{"v":3}` first, `{"p":…}` pool entries (numbered by order), `{"d":<call>,"la":n}` calls pointing into the pool
+(`la` = the pool entry of the last assistant message, noted at write time so finalize reads one message, not
+the next call), `{"r":…}` run fields and `{"a":i,"c":…}` answers, the last one counting. The index keeps, per
+line, its offset and length, a SHA-1 per pool entry (to find a known piece) and a few fields per call (time,
+model, sizes) for the run overview. Budgets are derived from `heap_size_limit`: indexes 1/256 (4..32 MiB),
+calls read back 1/256 (8..64 MiB, 2 min idle), redacted prompt strings 1/1024 (2..8 MiB); an index idle 30 min
+goes. Rows `forensic.run-index`, `forensic.call-views`, `forensic.redacted-strings` on `diag.caches`; a
+summary of what was let go is logged at most every 10 min. An old file (spelled out, or the pool form of
+2026-12-03) is turned into a log once, by the streaming reader, the first time its chat is touched; pool
+numbers are kept. A file changed while it was read (the scrubber) is read again; a log whose last write was
+cut short goes on after its last whole line.
+
+**Alternatives rejected.** A byte cap on the old in-memory store: memory bounded, but each call still rewrote
+the whole file and a reloaded chat was still parsed whole. Keeping the pool form and indexing it: the pool
+sits before the calls in one JSON document, so a new entry cannot be appended without a rewrite. SQLite per
+chat: a second format next to the scrubber's line reader, which already handles a log line by line.
+
+**Measured** (Spark, synthetic 100 MB chat of 2,500 messages, 25 other chats between two of its calls, heap
+limit 4.3 GB; `FORENSIC_BENCH=1 pnpm vitest run src/forensic/run-log.bench.test.ts`):
+
+|                                        | develop 7897441       | log, first call (turns the file into a log) | log, later calls |
+| -------------------------------------- | --------------------- | ------------------------------------------- | ---------------- |
+| time per call                          | 2.1-2.5 s             | 1.2 s                                       | 2 ms             |
+| heap above start, right after the call | 700 MB                | 107 MB                                      | 98 MB            |
+| heap above start, after GC             | 500 MB                | 100 MB                                      | 98 MB            |
+| reading its latest call back           | 0 ms (held in memory) | 170 ms                                      | 75-96 ms         |
+
+About 98 MB of every figure is the bench's own live context: the redacted copy the writer keeps per live
+message object, the same in both builds. So the store itself held about 400 MB for this chat before, and holds
+its index now (about 0.3 MB by the row estimate). Before `ff3282f8f30d` a later call still took 420 ms and
+200 MB of short-lived strings: `buildDump` wrote the whole conversation out twice to count it.
+
+**Not covered.** The real-scrubber tests (`run-store-redaction.test.ts` a-e) need `age`, which neither the Pi nor
+the Spark has: they were adapted, not run. The first touch of a big old file is still one blocking
+streaming pass (535 MB: seconds), once per file. A key the gateway's own redactor misses comes back once per
+scrubber pass when the chat sends that message again: a new pool line, not the old file rewritten.
+
+## Gateway RAM: attribution (2026-12-09)
+
+**Purpose.** Say who holds the gateway's RSS, part by part, every 10 minutes, so a memory fix starts from a measured owner. Owner principle P9 (J1 §7.3): memory no owner claims is a reported error, never an assumed zero. On 2026-12-09 nobody could say who held about 250 MB of V8 pages, about 600 MB of malloc or the main heap's 300-750 MB/h growth.
+
+**Invariant.** One `memory breakdown:` journal line and one `gw.memory.breakdown` row (logging.md §4.1) every `MEMORY_BREAKDOWN_INTERVAL_MS` (10 min), from the diagnostic heartbeat (`emitDiagnosticMemorySample`, `src/logging/diagnostic-memory.ts`). Its parts add up to the RSS:
+
+- `rss = file + shmem` (`/proc/self/status` RssFile, RssShmem)
+- `+ main V8 heap pages` (`v8.getHeapStatistics().total_physical_size`)
+- `+ each worker's V8 heap pages` (`worker.getHeapStatistics()`, node >= 22.16; workers from `src/infra/worker-registry.ts`)
+- `+ native bytes an owner reports` (external and V8 malloced of every isolate, `registerCache` rows with `space: "native"`)
+- `+ UNATTRIBUTED` (the rest: glibc arenas and fragmentation, addons that report nothing, thread stacks). Without `/proc/self/status` it is `unknown`, never 0; negative means two parts counted the same bytes.
+
+Inside the main heap, `used = registered heap caches + UNOWNED`. A breakdown whose unowned heap grew by 1/32 of the used heap since the previous one starts the retained heap sample (`growth:heap_unowned`), still at most one an hour. `diag.heap` also returns every worker's heap and the last breakdown.
+
+**Choices.**
+
+- Workers are enumerated through node's `worker_threads` diagnostics channel (present in node 22.23), subscribed when the registry module loads: every later `new Worker` is seen with no call at its site, named after its creator's `file:line`. `registerWorker(name, worker)` gives a clearer name; the ONNX worker registers as `learned-intuition-onnx` through `globalThis`. A worker that does not answer in 2 s is a row with its error and its bytes fall to the remainder.
+- The heap sampler records RETAINED objects (both `includeObjectsCollectedBy*` flags off, 300 s window): the size of a site is what it allocated and still holds after the stop's full GC. Churn stays one call away (`diag.heapSample {includeCollected: true}`).
+- `CacheReport.space` ("heap" default, "native") so each registered byte is subtracted from its own pool.
+- The ONNX embedding sessions run without the CPU arena and report their model files as a native row.
+
+**Alternatives rejected.** A heap snapshot (stops the main thread for seconds on a multi-GB heap). `mallinfo2` (not reachable from JS without an addon; `RssAnon` minus V8 pages gives the same pool). A registry that needs one call per worker site (misses any worker nobody remembered; kept only for names). Counting `diag.caches` bytes as the whole heap (it covers what registered; the rest has to show as UNOWNED, not vanish).
+
+**Measured (2026-12-09).**
+
+- The global heap flag beats Worker limits (node 22.23.5, a 20-line probe): with `--max-old-space-size=8192` on the command line or in NODE_OPTIONS, a worker asking `maxOldGenerationSizeMb: 64` got `heap_size_limit` 8,240 MB and held 600 MB; without the flag it got 112 MB and died `ERR_WORKER_OUT_OF_MEMORY` at about 50 MB. So the engram FTS worker's 2,048 MB cap, the events writer's and the ONNX worker's caps do nothing under the unit's `NODE_OPTIONS`. `v8.setFlagsFromString("--max-old-space-size=0")` on the main thread after start kept the main heap at 8,240 MB and made a later worker's 64 MB cap bind again (`enforceWorkerHeapLimits()`, not called by default).
+- The breakdown on a process with known owners (main heap 400 MB, a worker 300 MB busy in 400 ms synchronous loops, 100 MB of Buffers, the ONNX encoder in a second worker): rss 1,034 = file 58 + main pages 411 + workers 321 + native known 107 + UNATTRIBUTED 137 MB. The 137 MB holds the encoder (92 MB of model files, about 147 MB of RSS when loaded) that the probe did not register; the gateway registers it now. Reading everything took 0.4-0.6 ms with the worker busy.
+- ONNX arena, 300 embeds, 4 intra-op threads: RSS growth after load 17 MB without the arena, 23-26 MB with it; p50 9.0-10.0 ms against 8.6-9.1 ms (noise of the same size). With ORT's default thread count on a 20-core host the same work took p50 34-47 ms and 65 MB more RSS at load; the Pi's 4 cores match the 4-thread row.
+
+## Gateway RAM: transcript reads (2026-12-09)
+
+**Purpose.** Chat history, the session-events seq lookup and the Claude CLI import read transcripts
+through three caches: the `TranscriptIndex` registry (`src/gateway/transcript-index.ts`), the read
+cache above it (`src/gateway/session-utils.fs.ts`) and the Claude CLI transcript cache
+(`src/gateway/cli-session-history.claude.ts`). What they read and hold must follow the chats being
+read, never the length of a transcript or the number of chats touched since the start.
+
+**Invariant.**
+
+- An append costs the appended bytes plus two 4 KB probes. A read from byte 0 happens only for a
+  rewrite, a new inode, a truncation, or a file never indexed in this process.
+- A held index leaves the registry only for its structure bytes over budget, the 1,024-file
+  ceiling, or 60 idle minutes; never for the number of other transcripts read.
+- Parsed rows are held only for chats read in the last 10 minutes (registry idle demotion, read
+  cache idle drop, Claude CLI idle eviction), within a share of `v8.getHeapStatistics().heap_size_limit`.
+  A demoted index keeps its epoch, so client cursors stay valid.
+- A tail parse extends the branch from the old leaf when the new rows chain onto it
+  (`TranscriptIndex.extendBranch`): it walks the new rows only. A repeated id, a loop, or a branch
+  switch walks the whole chain as before (a switch still bumps the epoch).
+- `sessions.send` takes its `messageSeq` from `readSessionMessageCount`: the current read-cache
+  entry's row count, with no copy; on a miss, the same cached read chat.history makes, so the next
+  poll of that chat is a hit. It is the served-row count, never a file line count.
+- A tool call's usage attribution is computed once per entry id for the life of the index
+  (`TranscriptIndex.projectionMemo`, cleared by a full build), not once per parsed object.
+- The Claude CLI 15-minute re-verify reads 8 KB (both ends of the committed bytes) plus a stat; the
+  file is re-read whole only when that digest moved. A same-size write with a new mtime is checked
+  the same way.
+
+**Choice.** Budgets are shares of the heap limit, with the old fixed numbers kept as ceilings:
+index rows 3 % (at most 256 MiB, env `OPENCLAW_TRANSCRIPT_INDEX_MAX_BYTES`), index structure 1 %
+(at most 96 MiB, about 256 B a line plus 16 KB an index), Claude CLI rows 1.5 % (at most 128 MiB,
+env `OPENCLAW_CLAUDE_CLI_CACHE_MAX_BYTES`); 16 MiB floor. On the Pi (8,240 MB limit): 247 MB, 82 MB
+and 124 MB. Idle windows: 10 min (rows), 60 min (index structure). Every release is logged
+(`gateway/transcript-index`, `gateway/transcript-read-cache`, `gateway/claude-cli-transcripts`) and
+counted in the `diag.caches` rows.
+
+**Alternatives rejected.**
+
+- A larger count cap (64, 128): still a number the readers can outgrow (every append of every
+  session reads its transcript through the registry), and it says nothing about bytes.
+- Keeping parsed rows for the open tabs only through the LRU: an index nobody polls stayed parsed
+  until something pushed it out, so RAM followed the chats touched since the start.
+- Re-reading the Claude CLI transcript whole on the 15-minute clock: 80 MB read per transcript per
+  quarter hour to confirm nothing changed; the scrubber already tells the cache (`forgetClaudeCliTranscript`).
+
+**Not done here (needs files outside this lane).** History of a long root chat still projects the
+whole branch on each changed read, and the heap held per ACTIVE root chat still grows with its
+length (about 1.3x the file bytes). The range read from the end needs `chat.history`'s tail plan to
+stop handing the whole local list to the CLI-import merge (`server-methods/chat.ts`,
+`chat-history-cursor.ts`, `cli-session-history.merge.ts`). Shape proposed: stamp each branch
+entry's seq in the index structure at ingest, and project only from the last turn boundary before
+the requested window; `readSessionMessageCount` then answers a miss from that seq too, where today a
+miss after an append still pays the whole-branch projection (no whole-file read).
+
+**pi `SessionManager.open` (whole-file `loadEntriesFromFile`) reached per turn or per append**, none
+in this lane's files: `src/agents/embedded-agent-runner/run/attempt.ts:1430` (every embedded turn),
+`src/gateway/server-methods/chat-transcript-inject.ts:105` (every injected message),
+`src/gateway/server-methods/chat.ts:1061` and `:1654`, `src/agents/cli-runner/session-history.ts:165`,
+`src/gateway/restart-notice.ts:97`, `extensions/codex/src/app-server/run-attempt.ts:207` and
+`:1136`, `event-projector.ts:765`, `transcript-mirror.ts:32`. In this lane only the legacy loader
+(`session-utils.fs.ts`, a file with a fidelity gap) opens pi; the live Pi logged 0 legacy fallbacks in
+24 h.
+
+**Measured.**
+Live Pi, `events.sqlite`, 24 h before the change: 3,824 index builds labelled `first`
+(1,742 s of main thread), 166 in the first 18 min after one start, `registry_entries` pinned at 32,
+175 thrash evictions in that boot. Bench on the Spark (develop `7897441` against this branch, same
+synthetic data, `--max-old-space-size=8192`): an 80 MB tree transcript (31,316 lines, 23,487 served
+rows) plus 39 chats of 256 KB, read the way the tabs poll them.
+
+| what                                                      | before                                                                       | after                                                      |
+| --------------------------------------------------------- | ---------------------------------------------------------------------------- | ---------------------------------------------------------- |
+| a poll round of 40 chats, rounds 2-3                      | 89.8 MB read, ~520 ms (the root rebuilt from byte 0 every round)             | 0 MB read, 5 ms                                            |
+| one append + history read of the 80 MB root               | 2,053 KB read, ~51 ms (the rebuild after the thrash, spread over 40 appends) | 5.5 KB read, ~44 ms                                        |
+| history read after the root's rows were dropped           | 80.1 MB read, ~445 ms                                                        | 80.1 MB read, ~190 ms (no call attributed again)           |
+| Claude CLI 80 MB transcript, the 15-minute re-verify      | 80 MB read, ~207 ms                                                          | 8 KB read, ~1 ms                                           |
+| heap after 11 idle minutes (root + CLI transcript unread) | 332 → 252 MB                                                                 | 339 → 158 MB                                               |
+| heap with the 40 chats held                               | 64 MB (the root kept being evicted)                                          | 173 MB (the root held parsed, as the active set should be) |
+
+The ~44 ms per append that remains is the whole-branch projection (23k rows, memoised per row): it
+goes only with the range read above.
+
+## Gateway RAM: bounded per-session memory (2026-12-09)
+
+**Purpose.** The memory the gateway keeps per chat follows the chats that are active, never every
+chat touched since the start or the length of a chat's record. Megachat roots live longest; their
+cost per turn and their RAM must not grow with their transcript.
+
+**Invariant.**
+
+- An engram event store (`src/memory/engram/event-store.ts`) holds a line index (offset, end, id,
+  content length per event; ~58 B plus the id) and reads the lines a caller asks for by range.
+  It never holds its events parsed. `heldBytes()` reports the index.
+- The content index of a store file (`store-content-index.ts`) holds key -> (offset, length), never
+  the events. `get` reads the line and checks its key; a line rewritten in place is re-indexed. A
+  file's index unused for 30 min, or least recently used beyond 0.5 % of the V8 heap limit (64 MiB
+  ceiling), is dropped and rebuilt by its next writer; each drop is logged
+  (`engram-content-index`).
+- total-recall (`extensions/tinkerclaw-total-recall/index.ts`) keeps one entry per chat (store,
+  pipeline, pack) keyed by last use. Dropped when idle past the pack freshness window (30 min), or
+  least recently used while all entries exceed 1 % of the V8 heap limit (128 MiB ceiling); the chat
+  being served is never dropped for the budget. The shared bank's store (`cc-experience`) is held
+  apart: every chat reads it, so a quiet chat never drops it (its index rebuild is a pass over a
+  300 MB file on the prompt hook). Transcript indexes (SQLite, one per agent) close
+  after 30 min unused unless a call is reading them. Every drop is one journal line
+  (`[total-recall] session memory dropped ...`, `transcript index closed ...`).
+- diag.caches rows: `engram.event-stores`, `engram.store-content-index`,
+  `total-recall.session-memory`, `total-recall.transcript-indexes` (bytes are estimates).
+- A forget (epoch move) still clears every total-recall entry at once.
+
+**Choice.** RAM is a cache over the record (J1 §1.5): the file is the one copy, the index is small,
+reads go by address. The bounds are derived: the idle window is the pack's own freshness rule (a
+chat quiet that long is rebuilt on its next turn anyway, so dropping it costs one re-index), the
+byte budget is a share of the heap the process runs with.
+
+**Alternatives rejected.**
+
+- Keep small stores parsed under a byte cap (the 2026-11-29 rule, 32 MB): every chat under the cap
+  stayed parsed for the process life, 2-3x its file, and the ingestion and search memos keyed on
+  those objects kept them there.
+- A cap on the number of chats: one long root and fifty small chats are not the same memory.
+- Three maps with three policies: a pipeline and the store it writes must leave together, or a
+  second store opens the same file and serves an index that misses the pipeline's appends.
+- Persist the line index beside the store: saves the re-index after 30 min idle, but adds a second
+  record to keep in step; not needed at the measured cost (below).
+
+**Measured** (Spark, node 22, synthetic data: a chat store of ~1.2 KB events, a compaction archive
+of ~2.6 KB events, every content distinct; heap retained after two GCs; `before` = develop
+7897441, `after` = this branch, `after-patched` = this branch plus the ingestion change below):
+
+| chat store         |                                      | before                        | after   | after-patched |
+| ------------------ | ------------------------------------ | ----------------------------- | ------- | ------------- |
+| 30 MB, 26k events  | store held after count + fingerprint | 33 MiB                        | 1.9 MiB | 1.9 MiB       |
+|                    | ingestion pipeline held              | 37 MiB                        | 39 MiB  | 5.5 MiB       |
+|                    | append p50                           | 0.02 ms                       | 0.02 ms | 0.04 ms       |
+| 100 MB, 87k events | store held                           | 6.2 MiB (indexed above 32 MB) | 6.2 MiB | 6.2 MiB       |
+|                    | ingestion pipeline held              | 129 MiB                       | 129 MiB | 18.7 MiB      |
+|                    | first append (builds the memo)       | 560 ms                        | 476 ms  | 258 ms        |
+|                    | append p50                           | 0.02 ms                       | 0.02 ms | 0.03 ms       |
+|                    | index build (first count)            | 218 ms                        | 134 ms  | 120 ms        |
+
+| compaction archive                | before  | after   |
+| --------------------------------- | ------- | ------- |
+| 30 MB, 11k distinct events: held  | 33 MiB  | 2.3 MiB |
+| 100 MB, 37k distinct events: held | 110 MiB | 7.9 MiB |
+| hit (read the line by offset)     | 1-2 µs  | 8-16 µs |
+| build                             | 310 ms  | 187 ms  |
+
+So a chat's cost per append does not grow with its length, and what it holds is about 74 B per
+event (the line index) plus, with the ingestion change, about 220 B per distinct event (the
+content index), against 1.2-1.3x the file before. The idle drop costs the index build on the
+chat's next turn (~1.3 ms per MB on the Spark; expect 2-3x on the Pi).
+
+**Not done in this branch.** `src/memory/engram/ingestion.ts` still builds its dedupe memo from
+`readAll()`: every event of the chat parsed, per pipeline, for the pipeline's life. The one-line
+change (its `knownEvents()` returns `storeContentIndex(eventStore.filePath)`) is the
+`after-patched` row above; it belongs to the merge step. Two parity tests of the FTS lane
+(`fts-worker.test.ts`, `search-index.prefilter-parity.test.ts`) compared hits by object identity,
+which only a store holding its events parsed can give; they now compare the events by value (same
+ids, same order, `Object.is` scores), commit `9b3f9a5970bc`.
+
+## Gateway RAM: the megachat root transcript (2026-12-09)
+
+**Purpose.** In the megachat design one root chat per area lives longest and holds the memory, so its
+transcript grows the longest. Every path that touches a transcript per append, per turn or per
+lookup must cost what it adds or looks for, never the length of that transcript.
+
+**What fired, and how often** (live Pi, `events.sqlite`, 24 h on develop 7897441). Embedded turns
+open the transcript through pi (`turn.span session-open`): 2,958 a day, 525 of them GPT turns
+(openai-codex, 70.7 ms mean) and 1,332 Claude turns; one long chat alone opened 211 times at 347 ms
+mean, 1.76 s max. `chat.send`: 389 a day, each one prompt-key marker append and one durable-key
+lookup. Each codex turn also mirrors its messages (one more whole parse for the keys plus a pi open).
+Delivery mirrors, injected assistant rows (abort partials, error partials, `chat.inject`) and the
+restart notice are rarer. pi's `SessionManager.open` parses the whole file TWICE (static `open`
+reads it for the header's cwd, the constructor reads it again).
+
+**Invariant.**
+
+- An append (injected assistant row, prompt-key marker, delivery mirror, codex turn mirror) reads
+  the header line and the end of the file back to the leaf, never the whole file:
+  `appendTranscriptEntriesAtTail` (`src/sessions/transcript-tail.ts`). pi's leaf after open is the
+  last entry line in file order, so the leaf is the last parseable line. A non-assistant entry
+  needs an assistant message in the file first (pi's `_persist` gate): the tail is searched back
+  for one, at most 8 MiB.
+- Anything the ends cannot prove goes to pi's own open and append, so behaviour on odd files stays
+  pi's: a missing file, a header that is not pi's or is below version 3 (pi migrates and rewrites),
+  a last line with no newline (pi glues the next line onto it), an id-less or second-header last
+  line, no assistant within the window. The fallback is counted per reason
+  (`transcriptTailStats.fallbacks`).
+- An id written here is 16 hex characters: it cannot equal one of pi's 8-hex ids, and it is checked
+  against the ids seen in the tail, so the append needs no whole-file id set.
+- A lookup of one key (durable prompt key, `message.idempotencyKey`, the codex scope) reads the
+  file in fixed 1 MiB steps and makes a string only of a line whose bytes hold the key; the line
+  is read back by its byte range. The latest assistant text is read backward from the end.
+- A per-turn open (`openSessionManagerOnce`, `src/sessions/transcript-open-once.ts`) parses the
+  file once: the cwd comes from the header line, then pi's constructor.
+
+**Still whole, and why.** The per-turn opens keep pi's whole-file load: the embedded runner
+(`run/attempt.ts`) hands the instance to pi's agent session, which appends, compacts and builds
+model context from it; the codex turn (`run-attempt.ts`) passes it to the history replay and the
+context engine; cli-runner `session-history.ts` takes `getEntries()`. The branch since the last
+compaction is the most a turn needs, but reaching it without the file means a pi `SessionManager`
+over a partial entry set, which pi does not offer. The durable-key and idempotency lookups still
+read every byte of the file (no parse, no string): a key may sit anywhere, and no index of keys
+exists yet. The restart notice (rare) and the media-path rewrite (`chat.ts`, one per image prompt,
+followed by a whole-file rewrite anyway) keep pi's open; the second uses the one-parse open.
+`chat.history`'s range read from the end (proposed in "transcript reads" above) is not done.
+
+**Alternatives rejected.**
+
+- The TRANSCRIPT lane's `TranscriptIndex` for the leaf: its `refresh()` reads the rows of a demoted
+  index back (a whole-file read), and the codex extension reaches gateway code only through the
+  plugin SDK. The file's last line is the leaf by pi's own rule, two reads away.
+- pi's 8-hex ids for these appends: without the whole id set a collision is about n / 2^32 per
+  append (n = entries); a duplicated id is how a parent loop is made.
+- A raw `appendFileSync` with no leaf: breaks the parent chain (the reason the inject path used pi).
+- A pnpm patch of pi's `open`: one more patched dependency and an install on the live host; the
+  wrapper does the same from our side and falls back to pi for anything else.
+
+**Measured** (Spark, synthetic tree transcript of 94.4 MB, 37,659 lines, node with
+`--max-old-space-size=8192`; `ROOT_BENCH=1 pnpm vitest run src/sessions/transcript-tail.bench.test.ts`).
+"Heap" is the heap above the start right after the call; pi's own reads (2 x 94.4 MB per open) are
+taken from its code, the bench's counter cannot see them.
+
+| per call on the root                    | before                                          | after                                          |
+| --------------------------------------- | ----------------------------------------------- | ---------------------------------------------- |
+| injected assistant row                  | 2,605 ms, 189 MB read, 395 MB heap              | 6.8 ms, 0.13 MB read, 0 MB                     |
+| prompt-key marker (each chat.send)      | 3,427 ms, 189 MB read, 395 MB heap              | 4.2 ms, 0.13 MB read, 0 MB                     |
+| durable prompt key, miss (each send)    | 1,318 ms, 94 MB read, 94 MB string              | 95 ms, 94 MB read, no string                   |
+| idempotency key, hit early              | 721 ms, 94 MB read, 94 MB held                  | 1.4 ms, 1 MB read, 0 MB                        |
+| codex turn mirror (user + assistant)    | 4,018 ms, 283 MB read, 396 MB heap              | 74 ms, 94 MB read, 1.2 MB heap                 |
+| latest assistant text (delivery mirror) | 510 ms, 94 MB read, 97 MB heap                  | 0.9 ms, 0.07 MB read, 0 MB                     |
+| per-turn open, kept for the turn        | 2,175 ms, 189 MB read, 299 MB heap, 101 MB held | 1,104 ms, 94 MB read, 201 MB heap, 101 MB held |
+
+So a GPT turn on this root went from about five whole parses (open 2, mirror 3) to one, and a
+`chat.send` from two whole parses and a 94 MB string to none. The 101 MB the open still holds for
+the turn is pi's parsed entries.
+
+**Not measured.** The live gateway after the merge (needs a restart). How many fallbacks fire on the
+live transcripts (`transcriptTailStats.fallbacks`; expected near zero, every live chat has a reply
+in its tail).

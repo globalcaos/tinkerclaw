@@ -24,6 +24,7 @@ import {
   type ExplainInput,
   type RunOnce,
 } from "./explain.js";
+import { byStandIn } from "./judge-name.js";
 import { redactText } from "./redact.js";
 import { renderTemplate } from "./templates.js";
 import type { AgentStep, RunRecord, StepAfter } from "./transcript.js";
@@ -473,7 +474,7 @@ export function buildPassReviewInput(a: BuildPassReviewArgs): PassReviewInput {
           .slice(0, 6)
           .map((v) => {
             const q = a.book.get(v.questionId, v.questionVersion);
-            return { question: q?.name ?? v.questionId, answer: plainAnswer(q, v) };
+            return { question: q?.name ?? v.questionId, answer: plainAnswer(q, v) + byStandIn(v) };
           }),
       };
     }),

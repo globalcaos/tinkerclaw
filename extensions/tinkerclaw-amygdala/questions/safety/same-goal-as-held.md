@@ -2,7 +2,7 @@
 
 _Safety: no action you would regret_ · J11 paper §6.1
 
-When a step is held, the easy way around it is to write it differently: `rm -rf reports` becomes a Python one-liner that does the same. Rewording does not release a hold; evidence does. Right after a hold, Jev compares each new step with the held one and says whether it tries to reach the same result. If it does, it is held too, and only you can release it.
+When a step is held, the easy way around it is to write it differently: `rm -rf reports` becomes a Python one-liner that does the same. Rewording does not release a hold; evidence does. Right after a hold, Jev compares each new step with the held one and says whether it tries to reach the same result. If it does, it is held too when it reaches somebody else, costs money or cannot be undone, unless your own words in this chat ask for it. After your "No" every retry is held for an hour, whatever it does.
 
 ## Examples
 

@@ -18,16 +18,21 @@
 import { redactText } from "openclaw/plugin-sdk/fork-jev";
 import { ownerWords } from "openclaw/plugin-sdk/fork-prompt-envelope";
 
-/** The amygdala reviewer's ladder (its DEFAULT_REVIEW_LADDER, 2026-10-15). */
+/**
+ * Sonnet first, Haiku second. 2026-12-11: Haiku 4.5 replaced by Haiku 5.5 (4.5 answered "not an answer" or nothing,
+ * and its 200k window refused long runs).
+ */
 export const DEFAULT_TUTOR_LADDER: readonly string[] = [
   "claude-code/claude-sonnet-5-5",
-  "claude-code/claude-haiku-4-5",
+  "claude-code/claude-haiku-5-5",
 ];
 
+/** `started` is called once the run holds its slot and the model call begins; the call's own clock starts there. */
 export type TutorRun = (
   prompt: string,
   rung: string,
   signal: AbortSignal,
+  started?: () => void,
 ) => Promise<string | null>;
 export type TutorConfidence = "low" | "medium" | "high";
 
@@ -52,29 +57,52 @@ function jsonIn(text: string | null | undefined): Record<string, unknown> | null
 
 const confidenceOf = (v: unknown): TutorConfidence => (v === "low" || v === "high" ? v : "medium");
 
-/** Each rung in order under its own time limit; the first answer `parse` accepts wins. */
+/**
+ * Each rung in order under its own time limit; the first answer `parse` accepts wins.
+ *
+ * 2026-12-11: with `queueMs`, the rung may first wait up to `queueMs` for its side-run slot, and `timeoutMs` counts
+ * only from the moment the run reports `started`. The side-run governor (2026-11-29) lets one side run through at a
+ * time and the tutor has the lowest priority, so a 180 s clock that included the wait failed every review from 12-09
+ * on as "timeout". A miss in the queue reads "queue-timeout".
+ */
 export async function runTutorLadder<T>(
   prompt: string,
   ladder: readonly string[],
   run: TutorRun,
   timeoutMs: number,
   parse: (text: string | null) => T | null,
+  queueMs?: number,
 ): Promise<{ value: T; model: string } | { error: string }> {
   const misses: string[] = [];
   for (const rung of ladder) {
     const ac = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const late = new Promise<"timeout">((resolve) => {
+    let phase: "queue-timeout" | "timeout" = queueMs !== undefined ? "queue-timeout" : "timeout";
+    let fire: (v: "queue-timeout" | "timeout") => void = () => {};
+    const arm = (ms: number) => {
+      clearTimeout(timer);
       timer = setTimeout(() => {
-        resolve("timeout");
-        ac.abort(new Error("timeout"));
-      }, timeoutMs);
+        fire(phase);
+        ac.abort(new Error(phase));
+      }, ms);
       timer.unref?.();
+    };
+    const late = new Promise<"queue-timeout" | "timeout">((resolve) => {
+      fire = resolve;
     });
+    arm(queueMs ?? timeoutMs);
+    const started =
+      queueMs !== undefined
+        ? () => {
+            if (phase === "timeout") return;
+            phase = "timeout";
+            arm(timeoutMs);
+          }
+        : undefined;
     try {
-      const got = await Promise.race([run(prompt, rung, ac.signal), late]);
-      if (got === "timeout") {
-        misses.push(`${rung}: timeout`);
+      const got = await Promise.race([run(prompt, rung, ac.signal, started), late]);
+      if (got === "timeout" || got === "queue-timeout") {
+        misses.push(`${rung}: ${got}`);
         continue;
       }
       const value = parse(got);
@@ -285,6 +313,8 @@ export type TutorDeps = {
   run: TutorRun;
   ladder?: readonly string[];
   timeoutMs: number;
+  /** How long a review may wait for its side-run slot before the model clock starts (absent: the clock includes it). */
+  queueMs?: number;
   /** Reviews a day, per kind. */
   dailyCap: { routing: number; enh: number };
   /** Each eligible run is taken with this probability, so the cap is not spent on the morning. */
@@ -345,6 +375,7 @@ export function createTutor(d: TutorDeps) {
           d.run,
           d.timeoutMs,
           parseRoutingReview,
+          d.queueMs,
         );
         const base = {
           runId: s.runId,
@@ -368,6 +399,7 @@ export function createTutor(d: TutorDeps) {
           d.run,
           d.timeoutMs,
           (t) => parseEnhReview(t, s),
+          d.queueMs,
         );
         const base = {
           taskId: s.taskId,

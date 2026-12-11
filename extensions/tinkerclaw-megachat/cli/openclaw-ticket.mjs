@@ -1,0 +1,2508 @@
+#!/usr/bin/env node
+/**
+ * FORK 2026-12-05: openclaw-ticket -- an area's root chat lists, opens, briefs and reads its tickets.
+ *
+ * With the area switch on, the root chat of an area (the area book's `roots`) does not do the work itself: it
+ * routes each task to a chat of its area, its TICKETS, and reads the result before it answers the owner. This
+ * is its only road to them. The caller is $TC_SESSION_KEY; a caller that is no area's root gets exit 2 from
+ * every command.
+ *
+ * Usage:
+ *   openclaw-ticket.mjs sweep [--all]        the last answer of each ticket that moved since the caller's previous sweep,
+ *                                            one line for each other ticket active in the last 7 days, open or asleep;
+ *                                            --all prints every answer again
+ *   openclaw-ticket.mjs list [--json]        the tickets of the caller's area (chain slaves left out, and refused by send);
+ *                                            each line names the pin (Auto when none is stored)
+ *   openclaw-ticket.mjs open "<title>" [--model <id>]
+ *                                            a new chat, filed as a ticket; its key is the last line
+ *   openclaw-ticket.mjs send <key> <file> [--ask "<one line>"] [--no-wake] [--thinking <level>] [--model <id> [--paid]]
+ *                                            arm the wake (the ticket's turn end wakes the caller), then send;
+ *                                            the last line names the area's other tickets busy right now;
+ *                                            --model pins the ticket's model first (auto gives the choice back);
+ *                                            --ask: his ask in his own words, the wake's `⟦TASK⟧` line (else the
+ *                                            first quoted passage of the message, askLineOf)
+ *   openclaw-ticket.mjs read <key> [n]       the ticket's last n assistant answers (default 1)
+ *   openclaw-ticket.mjs need add --title "<short title>" --why "<two or three sentences>" \
+ *       --option "<line>" --option "<line>" [--option …] [--ticket <key>] [--before "<YYYY-MM-DD HH:MM>"] \
+ *       [--again "<why it is back>"]
+ *   openclaw-ticket.mjs need add <file.json> {title, why, ticket?, before?, again?, options: ["<line>", …]}
+ *                                            a decision for the owner, shown on the panel of the area's mega-chat;
+ *                                            a tap sends the option's text into the ticket as his prompt; one he
+ *                                            dismissed is refused unless --again says why it is back
+ *   openclaw-ticket.mjs need list [--all] [--json]
+ *                                            the panel's open items (--all: and those answered, dropped or
+ *                                            dismissed in 14 days)
+ *   openclaw-ticket.mjs need drop <id> [--why "<text>"]
+ *                                            take an item off the panel
+ *   openclaw-ticket.mjs wake [--task "<one line>"]
+ *                                            from a TICKET only: arm the butler's wake on this ticket toward its
+ *                                            area's root, so the root hears when this turn ends. Exit 0 armed,
+ *                                            2 not a ticket of an area with a root, 3 the wake could not be armed
+ *   openclaw-ticket.mjs report list [--all] [--json]
+ *                                            the reports in the caller's own chat, open first (--all: every one);
+ *                                            --json: {chat, reports:[{key, at, from, label, task, title, state,
+ *                                            mark?}], folded}, `from` the ticket key on the wake or null
+ *   openclaw-ticket.mjs report collapse <key> [<key> …] --why obsolete|answered|overtaken [--note "<text>"]
+ *                                            fold reports to one line on the page, with the reason
+ *   openclaw-ticket.mjs report open <key> [<key> …]
+ *                                            unfold them, whoever folded them
+ *
+ *   openclaw-ticket.mjs stop <key>          stop the ticket's turn and every child run it started
+ *   openclaw-ticket.mjs model <key> <id|auto>
+ *                                            pin the ticket's model (auto, or the default model, stores no pin: Auto)
+ *   openclaw-ticket.mjs model --idle <id|auto>
+ *                                            the same pin on every idle ticket of the area; a busy ticket is left
+ *   openclaw-ticket.mjs effort <key> <level|auto>
+ *                                            store the ticket's effort for every turn (auto clears it)
+ *   openclaw-ticket.mjs close <key>         close its tab on the page (the chat is kept, asleep)
+ *   openclaw-ticket.mjs delete <key> --yes  stop it, close its tab and delete it (the transcript is archived)
+ *   openclaw-ticket.mjs usage [--json]       each ticket's tokens today and this Claude week, its share of every
+ *                                            Claude chat's tokens and its estimated share of the seat's week
+ *
+ * Exit codes: 0 done · 1 bad usage · 2 not a root, or the key is not a ticket of this area · 3 the wake
+ * could not be armed (nothing sent) · 4 the gateway refused or did not answer.
+ *
+ * FORK 2026-12-06 (pending decisions): `need` is also open to a ticket of an area that has a root (the
+ * reading of isTicketOf): a ticket files, lists and drops its own items; a root files for one of its tickets
+ * (--ticket) and sees its whole area. An option line has the `choices` grammar: a leading `*` marks the
+ * recommended one, `label => text` sends text, with no `=>` the label is sent. An option that is a command
+ * (`/…`, `allow <code>`) is refused: the tap sends it as the owner's own words. The store is
+ * lib/pending-decisions.mjs; `need` never calls the gateway.
+ *
+ * FORK 2026-12-06 (report acts, round 2): a REPORT is an exchange in the root chat that an agent or the system
+ * opened (a ticket's wake). He dismisses one on the page, and the butler folds one that is obsolete, answered or
+ * overtaken with `report collapse`; both are marks in the pending store (`_read.json`), keyed by the page's own
+ * report key (reportsOf). The sweep lists what he dismissed since the last sweep. A ticket's wake carries the
+ * task in his words on a second line, `⟦TASK⟧ …`, which the page shows on the report's blue row.
+ * FORK 2026-12-06 (report open, contract C7): every wake also names its ticket, `⟦FROM⟧ <key>` before the task
+ * line, so the page's Full answer button puts the ticket's chat on screen. `report list --json` gives it as `from`.
+ * FORK 2026-12-06 (need dismiss, contract C8): he closes a panel card he will not answer with Dismiss. Seen, not
+ * answered: `need add` refuses the same ticket and title again and says what to do instead, unless `--again` says
+ * why it is back. The sweep lists the cards he dismissed, and the guard cards he hid, since the previous sweep.
+ * FORK 2026-12-08 (list pin, model --idle): `list` names each ticket's stored pin (Auto when none). `model --idle`
+ * pins every idle ticket of the area in one call. 2026-12-08: a pin of idle tickets walked sessions.json because
+ * `list` did not show the model, then looped `model <key>` twenty-one times.
+ *
+ * Root and ticket follow one definition, shared with the page (tinker-ui/src/areas.ts, applyTicketRequest)
+ * and the gateway's tab contract. The tool reads the desk file and never writes it: a new ticket is a
+ * request `{id, op:"ticket", masterKey, slaveKey, title?, at}` appended to chain-requests.json beside the
+ * desk file, which an open page applies and clears. Every message it sends wears the `⟦AGENT:<label>⟧`
+ * marker, so it can never pass for the owner's words: it cannot answer a guard question or release one.
+ *
+ * Environment:
+ *   TC_SESSION_KEY           the calling chat (must be an area's root)
+ *   TINKER_UI_STATE          the desk file (default ~/.openclaw/data/tinker-ui-state.json)
+ *   OPENCLAW_STATE_DIR       state dir (default ~/.openclaw); keeps ticket-tool/opened.json
+ *   OPENCLAW_GATEWAY_URL     default http://127.0.0.1:18789 (WS derived)
+ *   OPENCLAW_GATEWAY_TOKEN   or gateway.auth.token in ~/.openclaw/openclaw.json
+ */
+import { spawnSync } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { resolveConfigRef } from "../lib/config-ref.mjs";
+import {
+  addItem,
+  dropItem,
+  endedAt,
+  FROM_KEY_RE,
+  FROM_MARK,
+  findItem,
+  hiddenGuards,
+  MARK_WHYS,
+  oneLine,
+  parseOptionLine,
+  pendingDirFor,
+  readArea,
+  readMarkInfo,
+  reportsOf,
+  setRead,
+  sortOpen,
+  takeSweepMark,
+  TASK_MARK,
+} from "../lib/pending-decisions.mjs";
+import { planCoordination } from "../lib/ticket-coordination.mjs";
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const WAKE_REL = "skills/conversation-loop/scripts/wake-on-finish.mjs";
+
+/** The TinkerClaw checkout this plugin runs from (2026-12-11, the tool moved into the mega-chat plugin). The wake
+ *  is the conversation-loop skill's script, shared with other callers, so it stays in the repo: from the source
+ *  plugin (extensions/tinkerclaw-megachat/cli) the root is three levels up, from a build (dist/extensions/…) four;
+ *  an installed copy finds it through OPENCLAW_TINKERCLAW_ROOT or the bundled plugins dir. "" when none holds it. */
+export function tinkerclawRoot(env = process.env) {
+  const bundle = env.OPENCLAW_BUNDLED_PLUGINS_DIR;
+  const candidates = [
+    env.OPENCLAW_TINKERCLAW_ROOT ?? "",
+    path.resolve(HERE, "..", "..", ".."),
+    path.resolve(HERE, "..", "..", "..", ".."),
+    bundle ? path.resolve(bundle, "..", "..") : "",
+    bundle ? path.resolve(bundle, "..") : "",
+  ].filter(Boolean);
+  return candidates.find((root) => fs.existsSync(path.join(root, WAKE_REL))) ?? "";
+}
+
+const ROOT = tinkerclawRoot();
+export const WAKE_SCRIPT = ROOT ? path.join(ROOT, WAKE_REL) : "";
+const MAIN = "main";
+const RECENT_OPEN_MS = 60_000;
+const RETRY_MS = 2_000;
+const TRIES = 3;
+const USAGE =
+  'usage: openclaw-ticket.mjs sweep [--all] | plan <file.json> | list [--json] | wake [--task "<one line>"] | open "<title>" [--model <id>] | send <key> <file> [--ask "<one line>"] [--no-wake] [--thinking <level>] [--model <id> [--paid]] | read <key> [n] | need add --title "<title>" --why "<why>" --option "<line>" --option "<line>" [--ticket <key>] [--before "<YYYY-MM-DD HH:MM>"] [--again "<why it is back>"] | need add <file.json> | need list [--all] [--json] | need drop <id> [--why "<text>"] | report list [--all] [--json] | report collapse <key> [<key> …] --why obsolete|answered|overtaken [--note "<text>"] | report open <key> [<key> …] | stop <key> | model <key> <id|auto> [--paid] | model --idle <id|auto> [--paid] | effort <key> <level|auto> | close <key> | delete <key> --yes | usage [--json]';
+
+// ─── the definition (pure) ───
+
+/** trim; "" or an `agent:` key stays; else `agent:main:` is implied. */
+export function canon(k) {
+  const t = typeof k === "string" ? k.trim() : "";
+  return !t || t.startsWith("agent:") ? t : `agent:main:${t}`;
+}
+
+const isObj = (x) => typeof x === "object" && x !== null && !Array.isArray(x);
+const own = (o, k) => (isObj(o) && Object.hasOwn(o, k) ? o[k] : undefined);
+
+/** The area book in the desk file; null unless it parses to an object with on === true and an areas array. */
+export function readBook(desk) {
+  try {
+    const book = JSON.parse(own(own(desk, "choices"), "areas:book"));
+    return isObj(book) && book.on === true && Array.isArray(book.areas) ? book : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Area id → root key, in the book's area order; a key an earlier area took is skipped. */
+export function rootsOf(book) {
+  const out = new Map();
+  const taken = new Set();
+  for (const a of book?.areas ?? []) {
+    const id = isObj(a) ? a.id : undefined;
+    if (typeof id !== "string" || id === MAIN) {
+      continue;
+    }
+    const v = own(book.roots, id);
+    const key = typeof v === "string" ? canon(v) : "";
+    if (key && !taken.has(key)) {
+      taken.add(key);
+      out.set(id, key);
+    }
+  }
+  return out;
+}
+
+const hasArea = (book, id) =>
+  typeof id === "string" && book.areas.some((a) => isObj(a) && a.id === id);
+
+export function rootAreaOf(book, key) {
+  const k = canon(key);
+  for (const [id, root] of rootsOf(book)) {
+    if (root === k) {
+      return id;
+    }
+  }
+  return null;
+}
+
+export function openTabOf(desk, key) {
+  const k = canon(key);
+  const tabs = Array.isArray(desk?.tabs) ? desk.tabs : [];
+  return tabs.find(
+    (t) => isObj(t) && typeof t.sessionKey === "string" && canon(t.sessionKey) === k,
+  );
+}
+
+function areaOfSession(book, key) {
+  const v = own(book.chats, canon(key));
+  return hasArea(book, v) ? v : MAIN;
+}
+
+function areaOfTab(book, tab) {
+  const v = own(book.tabs, tab.id);
+  return hasArea(book, v) ? v : areaOfSession(book, tab.sessionKey);
+}
+
+export function areaOfChat(desk, book, key) {
+  const tab = openTabOf(desk, key);
+  return tab ? areaOfTab(book, tab) : areaOfSession(book, key);
+}
+
+/** The pending `ticket` requests of root R for chat K. */
+export function pendingFor(requests, rootKey, key) {
+  const r = canon(rootKey);
+  const k = canon(key);
+  return (Array.isArray(requests) ? requests : []).filter(
+    (q) =>
+      isObj(q) &&
+      q.op === "ticket" &&
+      typeof q.masterKey === "string" &&
+      canon(q.masterKey) === r &&
+      typeof q.slaveKey === "string" &&
+      canon(q.slaveKey) === k,
+  );
+}
+
+/** ctx = { desk, book, requests }. */
+export function isTicketOf(ctx, key, rootKey) {
+  const { desk, book, requests } = ctx;
+  if (!book) {
+    return false;
+  }
+  const area = rootAreaOf(book, rootKey);
+  if (area === null || canon(key) === canon(rootKey) || rootAreaOf(book, key) !== null) {
+    return false;
+  }
+  if (areaOfChat(desk, book, key) === area) {
+    return true;
+  }
+  return (
+    pendingFor(requests, rootKey, key).length > 0 &&
+    !openTabOf(desk, key) &&
+    own(book.chats, canon(key)) === undefined
+  );
+}
+
+/**
+ * A ticket named by its tab id alone (`mxbo35yg`, the form the page and the notes use). `canon` reads a bare
+ * id as `agent:main:<id>`, which is never a ticket. So when the key as given is not a ticket of the root's
+ * area and holds no colon, the id is read as the root's sibling (`agent:main:tinker:<id>`) and used if that
+ * one is a ticket. Anything else comes back as given, and the caller's own check refuses it.
+ */
+export function ticketKeyOf(ctx, key, rootKey) {
+  const t = typeof key === "string" ? key.trim() : "";
+  if (!t || t.includes(":") || isTicketOf(ctx, t, rootKey)) {
+    return key;
+  }
+  const sibling = canon(rootKey).replace(/[^:]*$/, t);
+  return isTicketOf(ctx, sibling, rootKey) ? sibling : key;
+}
+
+/** The slave ends of the desk's master-slave chains (a tab's live key wins, as in tab-chain-contract.ts). */
+export function chainSlaves(desk) {
+  const keyOfTab = new Map();
+  for (const t of Array.isArray(desk?.tabs) ? desk.tabs : []) {
+    if (typeof t?.id === "string") {
+      keyOfTab.set(t.id, typeof t.sessionKey === "string" ? canon(t.sessionKey) : undefined);
+    }
+  }
+  let raw;
+  try {
+    raw = JSON.parse(String(own(own(desk, "choices"), "loop:chains") ?? "[]"));
+  } catch {
+    return new Set();
+  }
+  const out = new Set();
+  for (const c of Array.isArray(raw) ? raw : []) {
+    if (typeof c?.master !== "string" || typeof c?.slave !== "string") {
+      continue;
+    }
+    const k =
+      keyOfTab.get(c.slave) ?? (typeof c.slaveKey === "string" ? canon(c.slaveKey) : undefined);
+    if (k) {
+      out.add(k);
+    }
+  }
+  return out;
+}
+
+/** The tickets of root R from the files alone: key, its open tab or none, pending, title. */
+export function ticketsOf(ctx, rootKey) {
+  const { desk, book, requests } = ctx;
+  if (!book || rootAreaOf(book, rootKey) === null) {
+    return [];
+  }
+  const seen = new Set();
+  const candidates = [
+    ...(Array.isArray(desk?.tabs) ? desk.tabs : []).map((t) => t?.sessionKey),
+    ...Object.keys(isObj(book.chats) ? book.chats : {}),
+    ...(Array.isArray(requests) ? requests : []).map((q) => q?.slaveKey),
+  ];
+  const slaves = chainSlaves(desk);
+  const out = [];
+  for (const raw of candidates) {
+    const key = typeof raw === "string" ? canon(raw) : "";
+    if (!key || seen.has(key)) {
+      continue;
+    }
+    seen.add(key);
+    if (slaves.has(key) || !isTicketOf(ctx, key, rootKey)) {
+      continue;
+    }
+    const tab = openTabOf(desk, key);
+    const pend = pendingFor(requests, rootKey, key);
+    const reqTitle = pend.map((q) => q.title).findLast((t) => typeof t === "string" && t.trim());
+    out.push({
+      key,
+      open: !!tab,
+      pending: pend.length > 0,
+      title: (typeof tab?.title === "string" && tab.title.trim()) || reqTitle?.trim() || null,
+    });
+  }
+  return out;
+}
+
+// ─── files ───
+
+export function pathsFrom(env = process.env) {
+  const desk =
+    env.TINKER_UI_STATE || path.join(os.homedir(), ".openclaw", "data", "tinker-ui-state.json");
+  const stateDir = env.OPENCLAW_STATE_DIR || path.join(os.homedir(), ".openclaw");
+  return {
+    desk,
+    requests: path.join(path.dirname(desk), "chain-requests.json"),
+    opened: path.join(stateDir, "ticket-tool", "opened.json"),
+  };
+}
+
+const readJson = (file) => {
+  try {
+    return JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch {
+    return null;
+  }
+};
+
+/** A missing or corrupt desk file has no book, so no root. */
+export function loadContext(paths) {
+  const desk = readJson(paths.desk);
+  const requests = readJson(paths.requests)?.requests;
+  return { desk, book: readBook(desk), requests: Array.isArray(requests) ? requests : [] };
+}
+
+/** Append one request, written as slave-chat.py's file_chain_request writes it (temp file, then rename). */
+export function fileTicketRequest(paths, { rootKey, key, title, now }) {
+  const reqs = readJson(paths.requests)?.requests;
+  const r = {
+    id: crypto.randomBytes(6).toString("hex"),
+    op: "ticket",
+    masterKey: canon(rootKey),
+    slaveKey: canon(key),
+    ...(title ? { title } : {}),
+    at: new Date(now).toISOString(),
+  };
+  const tmp = `${paths.requests}.${process.pid}.tmp`;
+  fs.writeFileSync(
+    tmp,
+    JSON.stringify({ requests: [...(Array.isArray(reqs) ? reqs : []), r] }, null, 2),
+  );
+  fs.renameSync(tmp, paths.requests);
+  return r;
+}
+
+function recentOpens(paths, now) {
+  const list = readJson(paths.opened)?.opened;
+  return (Array.isArray(list) ? list : []).filter(
+    (o) => isObj(o) && typeof o.at === "number" && now - o.at < RECENT_OPEN_MS,
+  );
+}
+
+function rememberOpen(paths, { rootKey, key, now }) {
+  const list = [...recentOpens(paths, now), { root: canon(rootKey), key: canon(key), at: now }];
+  fs.mkdirSync(path.dirname(paths.opened), { recursive: true });
+  const tmp = `${paths.opened}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify({ opened: list }));
+  fs.renameSync(tmp, paths.opened);
+}
+
+// ─── gateway (as openclaw-spawn-subagent.mjs reaches it) ───
+
+export class GatewayError extends Error {
+  /** kind: "refused" (the gateway answered no) | "no-answer" (no gateway, no handshake, no reply). */
+  constructor(kind, message) {
+    super(message);
+    this.kind = kind;
+  }
+}
+
+function resolveToken(env) {
+  if (env.OPENCLAW_GATEWAY_TOKEN) {
+    return env.OPENCLAW_GATEWAY_TOKEN;
+  }
+  const cfg = readJson(path.join(os.homedir(), ".openclaw", "openclaw.json"));
+  const t = resolveConfigRef(cfg?.gateway?.auth?.token ?? cfg?.gateway?.controlUi?.auth?.token);
+  return typeof t === "string" && t ? t : "";
+}
+
+async function openGateway(env) {
+  const token = resolveToken(env);
+  if (!token) {
+    throw new GatewayError(
+      "no-answer",
+      "no gateway token: set OPENCLAW_GATEWAY_TOKEN or gateway.auth.token",
+    );
+  }
+  const { WebSocket } = await import("ws");
+  const url = (env.OPENCLAW_GATEWAY_URL ?? "http://127.0.0.1:18789")
+    .replace(/^http/, "ws")
+    .replace(/\/$/, "");
+  const ws = new WebSocket(url, {
+    headers: { Origin: "http://127.0.0.1:18790", Authorization: `Bearer ${token}` },
+  });
+  const pending = new Map();
+  let down = null;
+  const send = (method, params, ms) =>
+    new Promise((resolve, reject) => {
+      if (down) {
+        return reject(new GatewayError("no-answer", down));
+      }
+      const id = `tkt-${crypto.randomUUID()}`;
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new GatewayError("no-answer", `no answer to ${method} after ${ms / 1000} s`));
+      }, ms);
+      const settle = (fn) => (v) => {
+        clearTimeout(timer);
+        fn(v);
+      };
+      pending.set(id, { resolve: settle(resolve), reject: settle(reject) });
+      ws.send(JSON.stringify({ type: "req", id, method, params }));
+    });
+  await new Promise((resolve, reject) => {
+    const fail = (why) => {
+      down = why;
+      for (const p of pending.values()) {
+        p.reject(new GatewayError("no-answer", why));
+      }
+      pending.clear();
+      reject(new GatewayError("no-answer", why));
+    };
+    const timer = setTimeout(() => fail(`no gateway handshake at ${url} after 10 s`), 10_000);
+    ws.on("message", (buf) => {
+      let f;
+      try {
+        f = JSON.parse(new TextDecoder().decode(buf));
+      } catch {
+        return;
+      }
+      if (f.type === "event" && f.event === "connect.challenge") {
+        send(
+          "connect",
+          {
+            minProtocol: 3,
+            maxProtocol: 3,
+            client: {
+              id: "webchat-ui",
+              displayName: "openclaw-ticket",
+              version: "0.1",
+              platform: "cli",
+              mode: "webchat",
+            },
+            role: "operator",
+            scopes: ["operator.admin"],
+            caps: [],
+            auth: { token },
+          },
+          10_000,
+        ).then(
+          () => {
+            clearTimeout(timer);
+            resolve();
+          },
+          (e) => {
+            clearTimeout(timer);
+            fail(`the gateway refused the connection: ${e.message}`);
+          },
+        );
+        return;
+      }
+      const p = f.type === "res" ? pending.get(f.id) : undefined;
+      if (p) {
+        pending.delete(f.id);
+        if (f.ok === false || f.error) {
+          p.reject(new GatewayError("refused", f.error?.message ?? JSON.stringify(f.error ?? f)));
+        } else {
+          p.resolve(f.payload ?? f.result ?? {});
+        }
+      }
+    });
+    ws.on("error", (e) => fail(`gateway socket error: ${e?.message ?? e}`));
+    ws.on("close", () => fail("the gateway closed the connection"));
+  });
+  return {
+    call: (method, params, ms = 30_000) => send(method, params, ms),
+    close: () => {
+      try {
+        ws.close();
+      } catch {}
+    },
+  };
+}
+
+/** One connection, opened at the first call. */
+export function lazyGateway(env = process.env) {
+  let conn = null;
+  return {
+    call: async (method, params, ms) => {
+      conn ??= openGateway(env).catch((e) => {
+        throw e instanceof GatewayError
+          ? e
+          : new GatewayError("no-answer", String(e?.message ?? e));
+      });
+      return (await conn).call(method, params, ms);
+    },
+    close: async () => {
+      if (conn) {
+        try {
+          (await conn).close();
+        } catch {}
+      }
+    },
+  };
+}
+
+// ─── the wake (as slave-chat.py arm starts it) ───
+
+export function wakeUnitOf(ticketKey) {
+  const unit = `ticket-wake-${canon(ticketKey)
+    .split(":")
+    .at(-1)
+    .replace(/[^A-Za-z0-9]/g, "-")}`;
+  return {
+    unit,
+    ready: path.join(os.tmpdir(), `${unit}.ready`),
+    log: path.join(os.tmpdir(), `${unit}.log`),
+  };
+}
+
+/** The wake's line when no task line is known (wake-on-finish.mjs's own default). */
+export const WAKE_LINE = "turn finished, continue";
+export { FROM_MARK, TASK_MARK };
+
+/**
+ * The words of a ticket's wake (contract C7): the wake line; `⟦FROM⟧ <the ticket's canonical key>` when that key
+ * matches FROM_KEY_RE; `⟦TASK⟧ <task>` when there is a task. -> { message, fromOk }
+ */
+export function wakeMessageOf(ticketKey, task) {
+  const from = canon(ticketKey);
+  const fromOk = FROM_KEY_RE.test(from);
+  const lines = [WAKE_LINE];
+  if (fromOk) {
+    lines.push(`${FROM_MARK} ${from}`);
+  }
+  if (task) {
+    lines.push(`${TASK_MARK} ${task}`);
+  }
+  return { message: lines.join("\n"), fromOk };
+}
+
+/**
+ * Start wake-on-finish.mjs as its own systemd user unit (it outlives this turn): when the ticket's turn ends,
+ * the root gets "turn finished, continue", a second line `⟦FROM⟧ <ticket key>`, and with a `task` a third line
+ * `⟦TASK⟧ <task>` (wakeMessageOf). -> { ok, unit, log, why? } once its ready file appears (60 s).
+ */
+export async function armWake(
+  { ticketKey, rootKey, label, task, env = process.env },
+  {
+    run = spawnSync,
+    sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
+    hours = 6,
+    warn = (line) => process.stderr.write(`${line}\n`),
+  } = {},
+) {
+  const { unit, ready, log } = wakeUnitOf(ticketKey);
+  const wake = wakeMessageOf(ticketKey, task);
+  if (!wake.fromOk) {
+    warn(
+      `the wake of ${JSON.stringify(canon(ticketKey))} goes without its ${FROM_MARK} line: not a key the page can open`,
+    );
+  }
+  if (!WAKE_SCRIPT) {
+    throw new Error(
+      `no TinkerClaw checkout holds ${WAKE_REL}: set OPENCLAW_TINKERCLAW_ROOT, or send with --no-wake`,
+    );
+  }
+  run("systemctl", ["--user", "stop", unit], { encoding: "utf8" });
+  fs.rmSync(ready, { force: true });
+  // The wake resolves `ws` from this package.json: the checkout's own, where its node_modules are.
+  const setenv = [`--setenv=OPENCLAW_WS_REQUIRE_BASE=${path.join(ROOT, "package.json")}`];
+  if (env.OPENCLAW_GATEWAY_URL) {
+    setenv.push(`--setenv=OPENCLAW_GATEWAY_URL=${env.OPENCLAW_GATEWAY_URL}`);
+  }
+  const r = run(
+    "systemd-run",
+    [
+      "--user",
+      `--unit=${unit}`,
+      "--collect",
+      "-p",
+      `StandardOutput=append:${log}`,
+      "-p",
+      `StandardError=append:${log}`,
+      ...setenv,
+      process.execPath,
+      WAKE_SCRIPT,
+      "--watch",
+      canon(ticketKey),
+      "--wake",
+      canon(rootKey),
+      "--ready-file",
+      ready,
+      "--brief",
+      // 2026-12-05: the bubble in the mega-chat carries the ticket's name; without it the watcher read the session
+      // label of a chat the page had not named yet and titled the bubble "New chat".
+      ...(label ? ["--label", label] : []),
+      // FORK 2026-12-06 (report acts, round 2): the task in his words rides on the wake, a second line. The
+      // service manager expands `$` in a unit's arguments, so each one is doubled (checked: systemd 257 keeps
+      // the line break and turns `$$` into `$`).
+      // FORK 2026-12-06 (report open, C7): always a message now, since every wake names its ticket.
+      "--message",
+      wake.message.replace(/\$/g, () => "$$"),
+      "--timeout",
+      String(Math.round(hours * 3600)),
+    ],
+    { encoding: "utf8" },
+  );
+  if (r?.error || r?.status !== 0) {
+    const why = (r?.error?.message ?? r?.stderr ?? r?.stdout ?? "").trim().split("\n").at(-1);
+    return { ok: false, unit, log, why: `systemd-run failed: ${why || `exit ${r?.status}`}` };
+  }
+  for (let i = 0; i < 240; i++) {
+    try {
+      if (fs.statSync(ready).size > 0) {
+        return { ok: true, unit, log };
+      }
+    } catch {}
+    await sleep(250);
+  }
+  return { ok: false, unit, log, why: "the watcher did not reach the gateway within 60 s" };
+}
+
+export function disarmWake(unit, { run = spawnSync } = {}) {
+  run("systemctl", ["--user", "stop", unit], { encoding: "utf8" });
+}
+
+// ─── commands ───
+
+const AGENT_MARK = /^\s*⟦AGENT:[^⟧]*⟧/;
+const markOf = (label) => `⟦AGENT:${label.replace(/[⟦⟧\n]/g, "").slice(0, 60) || "Root"}⟧`;
+
+// FORK 2026-12-06 (report acts, round 2): the task line a ticket's wake carries, the ask as he put it.
+const TASK_MAX = 140;
+/** A task line: one line, no `⟦` or `⟧`, at most 140 characters cut at a word end; "" when it reads as a command. */
+export const taskLineOf = (text) =>
+  oneLine(String(text ?? "").replace(/[⟦⟧]/g, " "), TASK_MAX, { wordEnd: true });
+const QUOTED_RE = /"([^"]*)"|“([^”]*)”/g;
+
+/**
+ * The task line a brief carries when the butler passed no --ask: the first passage in double quotes (straight or
+ * curly) of 12 characters or more, its first sentence (to the first `.`, `?` or `!` before a space or the end, or
+ * to the first line break), cleaned by taskLineOf. "" when the brief quotes no such passage.
+ */
+export function askLineOf(messageText) {
+  for (const m of String(messageText ?? "").matchAll(QUOTED_RE)) {
+    const passage = (m[1] ?? m[2]).trim();
+    if (passage.length < 12) {
+      continue;
+    }
+    const line = passage.split("\n")[0];
+    return taskLineOf(/^.*?[.?!](?=\s|$)/.exec(line)?.[0] ?? line);
+  }
+  return "";
+}
+
+function textOf(m) {
+  const c = m?.content;
+  if (typeof c === "string") {
+    return c;
+  }
+  return Array.isArray(c)
+    ? c
+        .map((b) =>
+          typeof b === "string" ? b : b?.type === "text" || b?.type == null ? (b?.text ?? "") : "",
+        )
+        .join("")
+    : (m?.text ?? "");
+}
+
+const minute = (ms) => new Date(ms).toISOString().slice(0, 16).replace("T", " ") + "Z";
+function ago(ms, now) {
+  const m = Math.round((now - ms) / 60_000);
+  return m < 60
+    ? `${m} min ago`
+    : m < 2880
+      ? `${Math.round(m / 60)} h ago`
+      : `${Math.round(m / 1440)} d ago`;
+}
+
+/** Live fields from two read-only calls (sessions.list, sessions.preview), or null when the gateway is away. */
+async function liveFields(gw, keys) {
+  let rows;
+  try {
+    rows = (await gw.call("sessions.list", {}))?.sessions;
+  } catch (e) {
+    return { why: e.message };
+  }
+  const byKey = new Map((Array.isArray(rows) ? rows : []).map((r) => [canon(r?.key), r]));
+  const prompts = new Map();
+  if (keys.length) {
+    try {
+      const res = await gw.call("sessions.preview", {
+        keys: keys.slice(0, 64),
+        limit: 20,
+        maxChars: 200,
+      });
+      for (const p of res?.previews ?? []) {
+        const last = (p?.items ?? []).findLast(
+          (i) => i?.role === "user" && !/^\s*⟦/.test(i.text ?? ""),
+        );
+        if (last?.text?.trim()) {
+          prompts.set(canon(p.key), last.text.trim().replace(/\s+/g, " ").slice(0, 120));
+        }
+      }
+    } catch {} // the prompt is optional; busy and activity still stand
+  }
+  return { byKey, prompts };
+}
+
+/** In a turn right now: true or false from its sessions.list row, null with no row. */
+const isBusy = (row) => (row ? (row.run ? row.run.live === true : row.status === "running") : null);
+
+/**
+ * FORK 2026-12-06: the last line of `send`. The butler's reply names what runs beside the new task (contract
+ * rule 4), so the tool prints it from one read-only sessions.list and the butler does not guess.
+ */
+async function busyBesideLine(ctx, me, key, deps) {
+  const live = await liveFields(deps.gw, []);
+  if (live.why) {
+    return `busy beside it: unknown (${live.why})`;
+  }
+  const names = ticketsOf(ctx, me)
+    .filter((t) => t.key !== canon(key) && isBusy(live.byKey.get(t.key)) === true)
+    .map((t) => t.title ?? ((live.byKey.get(t.key)?.label || "").trim() || t.key));
+  return `busy beside it: ${names.length ? names.join(" · ") : "none"}`;
+}
+
+/**
+ * FORK 2026-12-08 (butler flow study, a private note): 15 lanes of one
+ * area died at start on a Claude usage limit, and failed lanes were restarted within minutes 19 times (12 failed
+ * again). `send` prints whether a Claude seat has room, so the brief can say "wait for the reset" before the
+ * ticket starts lanes. The real CLI passes `seatRoom`; without it (tests) no line is printed.
+ */
+function seatRoomLine(deps) {
+  if (typeof deps.seatRoom !== "function") {
+    return null;
+  }
+  const r = deps.seatRoom();
+  if (!r) {
+    return null;
+  }
+  if (r.room) {
+    return "Claude seat: room for new Claude lanes";
+  }
+  const why = r.full.length ? ` (${r.full.join("; ")})` : "";
+  return `Claude seat: NO ROOM${why}. A Claude lane started now dies at start: tell the ticket to wait for the reset or use a flat seat (Grok, GPT), never to retry`;
+}
+
+/** The seat keeper's `room` answer, or null when the keeper is not installed or did not answer in 5 s. */
+export function readSeatRoom(script) {
+  if (!script || !fs.existsSync(script)) {
+    return null;
+  }
+  const r = spawnSync("python3", ["-I", script, "room"], { encoding: "utf8", timeout: 5000 });
+  if (r.error || (r.status !== 0 && r.status !== 1)) {
+    return null;
+  }
+  const full = (r.stdout ?? "")
+    .split("\n")
+    .filter((l) => l.startsWith("FULL "))
+    .map((l) => l.slice(5).trim());
+  return { room: r.status === 0, full };
+}
+
+/**
+ * FORK 2026-12-08 (butler flow study): 8 times a ticket ended its turn with work still open, no job of its own
+ * running, and nobody wrote to it for more than an hour (median 187 min, 69 h in all); the butler noticed after
+ * 71 to 447 min, twice never. The sweep marks such a ticket so the butler pushes it or says why it waits.
+ */
+const OPEN_WORK_RE =
+  /\b(not (?:yet|done|merged|installed|live|finished|run)|still (?:running|open|owed|to do|missing)|next (?:round|step)|I will|will (?:run|start|send|report|install|finish)|waiting (?:for|on)|owed|blocked|remaining|left to do|pending)\b/i;
+const NOTHING_OPEN_RE = /\bnothing (?:further |else |more )?(?:is )?(?:owed|open|pending|left)\b/i;
+const WAITS_ON_OWNER_RE =
+  /\bpanel\b|waiting for (?:you|him|his|the owner)|your (?:ok|call|answer|choice|word)/i;
+export const STALL_QUIET_MS = 3_600_000;
+
+/** The first line of an answer's last part that names open work, or "" when none does. */
+export function openWorkOf(text) {
+  // A choices or points block is his decision or his topics, not work the ticket still owes.
+  const tail = sweepTextOf(text)
+    .replace(/^[ \t]*```(?:choices|points)[^\n]*\n[\s\S]*?\n[ \t]*```[ \t]*$/gm, "")
+    .slice(-2000);
+  if (NOTHING_OPEN_RE.test(tail)) {
+    return "";
+  }
+  // Work that waits for the owner is on his panel, not stalled.
+  const lines = tail.split("\n");
+  const i = lines.findIndex(
+    (l) => OPEN_WORK_RE.test(l) && !NOTHING_OPEN_RE.test(l) && !WAITS_ON_OWNER_RE.test(l),
+  );
+  if (i < 0) {
+    return "";
+  }
+  const flat = (l) =>
+    l
+      .replace(/<[^>]*>/g, " ")
+      .replace(/[*#]/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+  // A bare heading ("**Still open:**") says nothing alone: take the line under it.
+  const head = flat(lines[i]);
+  const under =
+    /:?$/.test(head) && head.split(" ").length <= 4 ? lines.slice(i + 1).find((l) => l.trim()) : "";
+  return (under ? `${head} ${flat(under)}` : head).slice(0, 140);
+}
+
+/** Chats with a long job running now: `lj-<id>/state.json` moved in the last 6 h and says running. */
+export function runningJobChats(root, now) {
+  const out = new Set();
+  let names = [];
+  try {
+    names = fs.readdirSync(root).filter((n) => n.startsWith("lj-"));
+  } catch {
+    return out;
+  }
+  for (const n of names) {
+    const file = path.join(root, n, "state.json");
+    try {
+      if (now - fs.statSync(file).mtimeMs > 6 * 3_600_000) {
+        continue;
+      }
+      const st = JSON.parse(fs.readFileSync(file, "utf8"));
+      if (st?.status === "running" && typeof st.session === "string") {
+        out.add(canon(st.session));
+      }
+    } catch {} // a job writing its state right now; the next sweep reads it
+  }
+  return out;
+}
+
+async function cmdList(ctx, me, area, flags, deps) {
+  const tickets = ticketsOf(ctx, me);
+  const live = await liveFields(
+    deps.gw,
+    tickets.map((t) => t.key),
+  );
+  const rows = tickets.map((t) => {
+    const row = live.byKey?.get(t.key);
+    const lastAt = row ? (row.run?.lastActiveAt ?? row.updatedAt ?? null) : null;
+    const pin = typeof row?.modelOverride === "string" ? row.modelOverride.trim() : "";
+    const lastModel = typeof row?.model === "string" ? row.model.trim() : "";
+    return {
+      key: t.key,
+      title: t.title ?? ((row?.label || row?.cookiePhrase || "").trim() || null),
+      tab: t.open ? "open" : t.pending ? "pending" : "asleep",
+      busy: isBusy(row),
+      model: lastModel || null,
+      modelOverride: pin || null,
+      lastActivityAt: typeof lastAt === "number" ? lastAt : null,
+      lastPrompt: live.prompts?.get(t.key) ?? null,
+    };
+  });
+  rows.sort(
+    (a, b) =>
+      (a.tab === "open" ? 0 : 1) - (b.tab === "open" ? 0 : 1) ||
+      (b.lastActivityAt ?? -1) - (a.lastActivityAt ?? -1) ||
+      (a.key < b.key ? -1 : a.key > b.key ? 1 : 0),
+  );
+  if (flags.json) {
+    deps.out(
+      JSON.stringify(
+        { area, root: canon(me), gateway: live.why ? "unknown" : "ok", tickets: rows },
+        null,
+        2,
+      ),
+    );
+    return 0;
+  }
+  deps.out(`tickets of the area ${area.name} (root ${canon(me)}): ${rows.length}`);
+  for (const r of rows) {
+    const busy = r.busy === null ? "busy ?" : r.busy ? "busy" : "idle";
+    const model = r.modelOverride || "Auto";
+    const last =
+      r.lastActivityAt === null
+        ? "last ?"
+        : `last ${minute(r.lastActivityAt)} (${ago(r.lastActivityAt, deps.now())})`;
+    const prompt = r.lastPrompt ? ` | prompt: ${r.lastPrompt}` : "";
+    deps.out(
+      `${r.key} | ${r.title ?? "(untitled)"} | ${r.tab} | ${busy} | ${model} | ${last}${prompt}`,
+    );
+  }
+  if (!rows.length) {
+    deps.out('no ticket yet: open one with `open "<title>"`');
+  }
+  if (live.why) {
+    deps.out(`gateway: no answer (${live.why}); busy and last activity unknown`);
+  }
+  return 0;
+}
+
+const SWEEP_DAYS = 7;
+const SWEEP_CHARS = 2000;
+const SWEEP_NEW_CHARS = 12_000;
+const SWEEP_NEW_HEAD = 4000;
+
+/**
+ * FORK 2026-12-06 (sweep delta): what the caller needs of a ticket's last answer. Left out: a first line that
+ * is the spoken line (a bold name, then italics) and every `html-render` card. The card repeats the text, and
+ * with the cut to 600 + 1400 characters it took the place of the answer's own closing lines, where a ticket
+ * says what is still open. When nothing else is left, the whole text stands. `read` always gives the whole.
+ */
+export function sweepTextOf(raw) {
+  const whole = String(raw ?? "").trim();
+  const kept = whole
+    .replace(/^[ \t]*```html-render[^\n]*\n[\s\S]*?\n[ \t]*```[ \t]*$/gm, "")
+    .replace(/^\s*\*\*[^*\n]{1,40}:\*\*[ \t]*\*[^\n]*\*[ \t]*(?:\n|$)/, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  return kept || whole;
+}
+
+/**
+ * FORK 2026-12-06: contract rule 0 in one call. The last answer of every ticket active in the last 7 days,
+ * newest first, a long one cut to its first 600 and last 1400 characters (`read` gives the whole). Before this
+ * the butler paid one `list` and one `read` per ticket on every turn. A ticket whose tab is asleep is swept
+ * too and marked: the same day a sleeping ticket held three questions for the owner that the sweep of open
+ * tabs did not show, and rule 0 exists for the ticket he did not open.
+ *
+ * FORK 2026-12-06 (sweep delta): a ticket that is idle and has not moved since the caller's previous sweep
+ * prints its one line, marked unchanged, and its history is not read: the caller read that answer then.
+ * `--all` prints every answer again, for a caller that no longer holds them (after a compaction). Before
+ * this every sweep printed every answer again (24 KB for 14 tickets on the day of the change) with the panel
+ * last, and a caller that cut the output to keep its context small lost the panel and paid a second call.
+ *
+ * FORK 2026-12-06 (new answer whole): an answer that moved since the caller's previous sweep is new to the
+ * caller. It gets 12,000 characters (first 4,000, last 8,000) and ` | new` on its line: a wake needs the
+ * waking ticket's answer whole, to hold it against the ask, and with the middle cut the butler judged a cut
+ * answer or paid a `read` after the sweep. An answer printed again keeps the 2,000 cut (`--all`, a busy
+ * ticket that has not moved, a caller's first sweep).
+ */
+async function cmdSweep(paths, ctx, me, area, deps, all = false) {
+  const live = await liveFields(deps.gw, []);
+  if (live.why) {
+    deps.err(`no session list from the gateway (${live.why}); nothing was swept`);
+    return 4;
+  }
+  const now = deps.now();
+  const rows = ticketsOf(ctx, me)
+    .map((t) => {
+      const row = live.byKey.get(t.key);
+      const lastAt = row?.run?.lastActiveAt ?? row?.updatedAt ?? null;
+      return { key: t.key, title: t.title, row, lastAt, asleep: !t.open };
+    })
+    .filter((r) => typeof r.lastAt === "number" && now - r.lastAt < SWEEP_DAYS * 86_400_000)
+    .toSorted((a, b) => b.lastAt - a.lastAt);
+  // The mark of the previous sweep, taken once: the tickets below and the panel section both look back to it.
+  const { previous } = takeSweepMark(pendingDirFor(paths.desk), canon(me), now);
+  let unchanged = 0;
+  const asleep = rows.filter((r) => r.asleep).length;
+  // Open work per ticket, kept beside the sweep mark: an unchanged answer is not read again, and a stall is
+  // exactly a ticket whose answer stays unchanged. Only the real CLI passes `longjobRoot`.
+  const openFile = path.join(pendingDirFor(paths.desk), "sweep-open.json");
+  const openSeen = deps.longjobRoot ? (readJson(openFile) ?? {}) : {};
+  const jobs = deps.longjobRoot ? runningJobChats(deps.longjobRoot, now) : new Set();
+  deps.out(
+    `sweep of the area ${area.name}: ${rows.length} tickets active in the last ${SWEEP_DAYS} days (${asleep} asleep)`,
+  );
+  for (const r of rows) {
+    const running = isBusy(r.row);
+    const busy = running ? "busy" : "idle";
+    const title = r.title ?? ((r.row?.label || r.row?.cookiePhrase || "").trim() || "(untitled)");
+    const same = !all && previous !== null && !running && r.lastAt <= previous;
+    const fresh = typeof previous === "number" && r.lastAt > previous;
+    const marks = `${r.asleep ? " | asleep" : ""}${same ? " | unchanged" : ""}${fresh ? " | new" : ""}`;
+    const seen = openSeen[r.key];
+    const open = seen && seen.at === r.lastAt ? seen.open : "";
+    const stalled =
+      deps.longjobRoot && !running && open && now - r.lastAt > STALL_QUIET_MS && !jobs.has(r.key)
+        ? ` | ⚠ open work, quiet ${ago(r.lastAt, now).replace(/ ago$/, "")}, no job running: "${open}"`
+        : "";
+    deps.out(`--- ${r.key} | ${title} | ${busy} | last ${ago(r.lastAt, now)}${marks}${stalled}`);
+    if (same) {
+      unchanged += 1;
+      continue;
+    }
+    let text;
+    try {
+      const res = await deps.gw.call("chat.history", {
+        sessionKey: r.key,
+        limit: 40,
+        maxChars: 30_000,
+      });
+      const last = (res?.messages ?? []).findLast(
+        (m) => m?.role === "assistant" && textOf(m).trim(),
+      );
+      text = sweepTextOf(textOf(last));
+      if (deps.longjobRoot) {
+        openSeen[r.key] = { at: r.lastAt, open: openWorkOf(textOf(last)) };
+      }
+    } catch (e) {
+      deps.out(`(no history: ${e.message})`);
+      continue;
+    }
+    const room = fresh ? SWEEP_NEW_CHARS : SWEEP_CHARS;
+    if (text.length > room) {
+      const head = fresh ? SWEEP_NEW_HEAD : 600;
+      const cut = text.length - room;
+      text = `${text.slice(0, head)}\n[… ${cut} characters cut; \`read ${r.key}\` gives all …]\n${text.slice(head - room)}`;
+    }
+    deps.out(text || "(no answer yet)");
+  }
+  if (deps.longjobRoot) {
+    try {
+      fs.writeFileSync(openFile, JSON.stringify(openSeen));
+    } catch {} // the mark is a hint; the next sweep reads the answers again
+  }
+  if (unchanged) {
+    deps.out(
+      `${unchanged} unchanged since your last sweep (${ago(previous, now)}): you read their last answers then; \`sweep --all\` prints every answer again`,
+    );
+  }
+  const since = panelSection(paths, ctx, me, area, now, previous, deps);
+  dismissedSection(paths, me, since, deps);
+  return 0;
+}
+
+// ─── need: the decisions on the panel of the area's mega-chat ───
+
+const PANEL_FIRST_SWEEP_MS = 86_400_000;
+const PANEL_KEEP_MS = 14 * 86_400_000;
+const pad2 = (n) => String(n).padStart(2, "0");
+
+/** "YYYY-MM-DD HH:MM" in this process's local time -> ms, or null when it is not such a time. */
+export function parseLocalMinute(s) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})$/.exec(String(s ?? "").trim());
+  if (!m) {
+    return null;
+  }
+  const [y, mo, d, h, mi] = m.slice(1).map(Number);
+  const t = new Date(y, mo - 1, d, h, mi);
+  const same =
+    t.getFullYear() === y &&
+    t.getMonth() === mo - 1 &&
+    t.getDate() === d &&
+    t.getHours() === h &&
+    t.getMinutes() === mi;
+  return same ? t.getTime() : null;
+}
+
+const localMinute = (ms) => {
+  const t = new Date(ms);
+  return `${t.getFullYear()}-${pad2(t.getMonth() + 1)}-${pad2(t.getDate())} ${pad2(t.getHours())}:${pad2(t.getMinutes())}`;
+};
+
+/** Ticket key -> the name the tool shows (its title, else the key). */
+function ticketNamer(ctx, rootKey) {
+  const titles = new Map(ticketsOf(ctx, rootKey).map((t) => [t.key, t.title]));
+  return (key) => titles.get(key) ?? key;
+}
+
+const optionLabel = (item, i) => item.options?.[i]?.label ?? `option ${i + 1}`;
+
+function itemLine(item, nameOf, now) {
+  const before = item.before ? ` | before ${localMinute(Date.parse(item.before))}` : "";
+  return `${item.id} | ${nameOf(item.ticket)} | ${item.title} | ${ago(Date.parse(item.at), now)}${before}`;
+}
+
+/**
+ * FORK 2026-12-06 (pending decisions): the sweep's last section. The butler sees what waits on the panel and
+ * what the owner answered there since its previous sweep, so it does not ask him again. -> the time it looked
+ * back to (the previous sweep, or 24 h for the first), which the section after it reads too.
+ */
+function panelSection(paths, ctx, me, area, now, previous, deps) {
+  const dir = pendingDirFor(paths.desk);
+  const nameOf = ticketNamer(ctx, me);
+  const items = readArea(dir, area.id).items;
+  const open = sortOpen(items.filter((i) => i.state === "open"));
+  if (open.length) {
+    deps.out(`Panel: ${open.length} waiting`);
+    for (const i of open) {
+      deps.out(`- ${itemLine(i, nameOf, now)}`);
+    }
+  } else {
+    deps.out("Panel: nothing waits");
+  }
+  const since = previous ?? now - PANEL_FIRST_SWEEP_MS;
+  answeredLines(items, since, now, deps);
+  dismissedCardLines(items, hiddenGuards(dir)[area.id] ?? {}, nameOf, since, now, deps);
+  return since;
+}
+
+/**
+ * FORK 2026-12-06 (need dismiss, C8): the cards he dismissed on the panel since the previous sweep (same mark as
+ * the answers), then the guard cards he hid. Seen, not answered: the butler must not file them again by habit,
+ * and hiding a guard card released nothing (this tool cannot know whether the step is still held).
+ */
+function dismissedCardLines(items, hidden, nameOf, since, now, deps) {
+  const items2 = items
+    .filter((i) => i.state === "dismissed" && endedAt(i) > since)
+    .toSorted((a, b) => endedAt(a) - endedAt(b));
+  const guards = Object.values(hidden)
+    .filter((h) => Date.parse(h.at) > since)
+    .toSorted((a, b) => Date.parse(a.at) - Date.parse(b.at));
+  if (!items2.length && !guards.length) {
+    return;
+  }
+  deps.out(
+    "He dismissed on the panel since your last sweep (seen, not answered: do not file again; go on with your default where the work allows):",
+  );
+  for (const i of items2) {
+    const before = i.before ? ` | before ${localMinute(Date.parse(i.before))}` : "";
+    deps.out(`- ${ago(endedAt(i), now)} | ${nameOf(i.ticket)} | ${i.title}${before}`);
+  }
+  for (const h of guards) {
+    deps.out(
+      `- ${ago(Date.parse(h.at), now)} | ${nameOf(h.ticket)} | ${h.title || "(a held step)"} | guard card hidden: nothing was released or refused`,
+    );
+  }
+}
+
+/** The panel items he answered after `since`, oldest first, under their heading. */
+function answeredLines(items, since, now, deps) {
+  const answered = items
+    .filter((i) => i.state === "answered" && Date.parse(i.answer?.at ?? "") > since)
+    .toSorted((a, b) => Date.parse(a.answer.at) - Date.parse(b.answer.at));
+  if (answered.length) {
+    deps.out("Answered since your last sweep:");
+    for (const i of answered) {
+      deps.out(
+        `- ${i.title} → ${optionLabel(i, i.answer.option)} (${ago(Date.parse(i.answer.at), now)})`,
+      );
+    }
+  }
+}
+
+/** Who calls `need`: an area's root, or a ticket of an area that has a root. Null for anyone else. */
+export function callerOf(ctx, me) {
+  if (!me || !ctx.book) {
+    return null;
+  }
+  const rootArea = rootAreaOf(ctx.book, me);
+  if (rootArea) {
+    return { kind: "root", areaId: rootArea, root: canon(me) };
+  }
+  for (const [areaId, root] of rootsOf(ctx.book)) {
+    if (isTicketOf(ctx, me, root)) {
+      return { kind: "ticket", areaId, root };
+    }
+  }
+  return null;
+}
+
+const PLAIN_WHY = {
+  busy: "the panel file stayed locked for 2 s; try again",
+  unreadable: "the panel file cannot be read, so nothing is written over it",
+  "bad-area": "the area id is not a slug",
+};
+const plainWhy = (why) => PLAIN_WHY[why] ?? why;
+
+/** The item's spec from flags or from a JSON file. -> { spec } or { why }. */
+function needSpec(args, flags) {
+  if (args.length === 0) {
+    return {
+      spec: {
+        title: flags.title ?? "",
+        why: flags.why ?? "",
+        ticket: flags.ticket,
+        before: flags.before,
+        again: flags.again,
+        options: flags.options,
+      },
+    };
+  }
+  let doc;
+  try {
+    doc = JSON.parse(fs.readFileSync(args[0], "utf8"));
+  } catch (e) {
+    return { why: `cannot read the item file ${args[0]}: ${e.code ?? e.message}` };
+  }
+  const options = isObj(doc) ? doc.options : undefined;
+  if (!Array.isArray(options) || !options.every((o) => typeof o === "string")) {
+    return {
+      why: `the item file ${args[0]} must hold {title, why, ticket?, before?, again?, options: ["<line>", …]}`,
+    };
+  }
+  const str = (v) => (typeof v === "string" ? v : null);
+  return {
+    spec: {
+      title: str(doc.title) ?? "",
+      why: str(doc.why) ?? "",
+      ticket: str(doc.ticket),
+      before: str(doc.before),
+      // a non-string `again` goes through, and the store refuses it as bad-again
+      again: doc.again,
+      options,
+    },
+  };
+}
+
+function needAdd(dir, ctx, me, caller, area, args, flags, deps) {
+  const now = deps.now();
+  const got = needSpec(args, flags);
+  if (got.why) {
+    deps.err(got.why);
+    return 1;
+  }
+  const spec = got.spec;
+  let ticket;
+  if (caller.kind === "root") {
+    if (!spec.ticket) {
+      deps.err(
+        "a root files for one of its tickets: pass --ticket <key>, the ticket whose chat gets his answer",
+      );
+      return 1;
+    }
+    ticket = canon(ticketKeyOf(ctx, spec.ticket, me));
+    if (!isTicketOf(ctx, ticket, me)) {
+      deps.err(
+        `${ticket} is not a ticket of the area ${area.name}: open a ticket with \`open\`, or move that chat into this area on the page`,
+      );
+      return 2;
+    }
+  } else {
+    if (spec.ticket && canon(spec.ticket) !== canon(me)) {
+      deps.err(
+        `a ticket files only for itself: --ticket must be its own key (${canon(me)}) or left out; nothing was filed`,
+      );
+      return 2;
+    }
+    ticket = canon(me);
+  }
+  let before = null;
+  if (spec.before) {
+    const t = parseLocalMinute(spec.before);
+    if (t === null) {
+      deps.err(
+        `--before "${spec.before}" is not a local time like 2026-12-09 15:00; nothing was filed`,
+      );
+      return 1;
+    }
+    if (t <= now) {
+      deps.err(`--before ${spec.before} is in the past; nothing was filed`);
+      return 1;
+    }
+    before = new Date(t).toISOString();
+  }
+  const lines = spec.options.map(parseOptionLine);
+  const rec = lines.findIndex((o) => o.recommended);
+  const r = addItem(
+    dir,
+    {
+      area: area.id,
+      ticket,
+      title: spec.title,
+      why: spec.why,
+      options: lines.map((o) => ({ label: o.label, text: o.text })),
+      recommended: rec < 0 ? null : rec,
+      before,
+      by: canon(me),
+      again: spec.again,
+    },
+    now,
+  );
+  if (!r.ok && r.why === "dismissed") {
+    dismissedRefusal(dir, area, r, now, deps);
+    return 1;
+  }
+  if (!r.ok) {
+    deps.err(
+      r.why === "bad-again"
+        ? "nothing was filed: --again must be one plain line saying why the question is back, not empty and not a command"
+        : `nothing was filed: ${plainWhy(r.why)}`,
+    );
+    return 1;
+  }
+  const labels = r.item.options
+    .map((o, i) => `${o.label}${i === r.item.recommended ? " (recommended)" : ""}`)
+    .join(" · ");
+  if (r.reopened) {
+    deps.out(
+      `filed again on the panel of the area ${area.name}: he sees "${r.item.title}" with ${labels}, and why it is back: "${r.item.again}"`,
+    );
+    deps.out(r.item.id);
+    return 0;
+  }
+  deps.out(
+    `${r.replaced ? "replaced" : "filed"} on the panel of the area ${area.name}: he sees "${r.item.title}" with ${labels}`,
+  );
+  deps.out(r.item.id);
+  return 0;
+}
+
+/**
+ * FORK 2026-12-06 (need dismiss, C8): what `need add` says when he dismissed the same question. Plain words, so
+ * the agent goes on with its default instead of filing it again by habit.
+ */
+function dismissedRefusal(dir, area, r, now, deps) {
+  const at = Date.parse(r.at);
+  const old = readArea(dir, area.id).items.find((i) => i.id === r.id);
+  const rec =
+    old && Number.isInteger(old.recommended) ? old.options?.[old.recommended]?.label : null;
+  const goOn = rec
+    ? `Go on with the option it recommended (${rec}) or your own default, where the work allows; otherwise wait.`
+    : "Go on with your own default where the work allows; otherwise wait.";
+  deps.err(
+    `nothing was filed: he dismissed this question on the panel ${ago(at, now)} (${localMinute(at)}, item ${r.id}).`,
+  );
+  deps.err("Dismissed is seen, not answered: he read it and chose not to answer it.");
+  deps.err(goOn);
+  deps.err(
+    'File it again only when it blocks work or has a closing time: the same need add with --again "<why it is back>". He sees that line on the card.',
+  );
+}
+
+function needList(dir, ctx, me, caller, area, flags, deps) {
+  const now = deps.now();
+  const all = readArea(dir, area.id).items;
+  const mine = caller.kind === "ticket" ? all.filter((i) => i.ticket === canon(me)) : all;
+  const open = sortOpen(mine.filter((i) => i.state === "open"));
+  const endAt = endedAt;
+  const closed = flags.all
+    ? mine
+        .filter((i) => i.state !== "open" && now - endAt(i) < PANEL_KEEP_MS)
+        .toSorted((a, b) => endAt(b) - endAt(a))
+    : [];
+  if (flags.json) {
+    deps.out(
+      JSON.stringify(
+        {
+          area: area.id,
+          scope: caller.kind === "ticket" ? canon(me) : "area",
+          open,
+          ...(flags.all ? { closed } : {}),
+        },
+        null,
+        2,
+      ),
+    );
+    return 0;
+  }
+  const nameOf = ticketNamer(ctx, caller.root);
+  const whose = caller.kind === "ticket" ? " from this ticket" : "";
+  deps.out(`panel of the area ${area.name}: ${open.length} waiting${whose}`);
+  for (const i of open) {
+    // C8: an item filed again shows why it is back
+    deps.out(`${itemLine(i, nameOf, now)}${i.again ? ` | again: ${i.again}` : ""}`);
+  }
+  if (flags.all) {
+    deps.out(`answered, dropped or dismissed in the last 14 days: ${closed.length}`);
+    for (const i of closed) {
+      const head = `${i.id} | ${nameOf(i.ticket)} | ${i.title}`;
+      if (i.state === "answered") {
+        deps.out(
+          `${head} | answered with option ${i.answer.option + 1}, ${optionLabel(i, i.answer.option)}: "${i.answer.text}" ${ago(endAt(i), now)}`,
+        );
+      } else if (i.state === "dismissed") {
+        deps.out(`${head} | dismissed ${ago(endAt(i), now)}`);
+      } else {
+        const why = i.dropped?.why ? `: ${i.dropped.why}` : "";
+        deps.out(`${head} | dropped ${ago(endAt(i), now)} by ${i.dropped?.by ?? "?"}${why}`);
+      }
+    }
+  }
+  return 0;
+}
+
+function needDrop(dir, me, caller, area, id, flags, deps) {
+  const item = readArea(dir, area.id).items.find((i) => i.id === id);
+  if (!item) {
+    if (findItem(dir, id)) {
+      deps.err(`${id} is not on the panel of the area ${area.name}: it belongs to another area`);
+      return 2;
+    }
+    deps.err(`no item ${id} on the panel of the area ${area.name}: \`need list\` shows the ids`);
+    return 1;
+  }
+  if (caller.kind === "ticket" && item.ticket !== canon(me)) {
+    deps.err(
+      `${id} was filed for another ticket of the area ${area.name}: a ticket drops only its own`,
+    );
+    return 2;
+  }
+  const r = dropItem(dir, area.id, id, canon(me), flags.why ?? "", deps.now());
+  if (!r.ok) {
+    deps.err(
+      r.why === "not-open"
+        ? `${id} was answered or dropped already: nothing to drop`
+        : `nothing was dropped: ${plainWhy(r.why)}`,
+    );
+    return 1;
+  }
+  deps.out(`dropped ${id}: "${item.title}" left the panel`);
+  return 0;
+}
+
+function cmdNeed(paths, ctx, me, caller, area, sub, args, flags, deps) {
+  const dir = pendingDirFor(paths.desk);
+  if (sub === "add") {
+    return needAdd(dir, ctx, me, caller, area, args, flags, deps);
+  }
+  if (sub === "list") {
+    return needList(dir, ctx, me, caller, area, flags, deps);
+  }
+  return needDrop(dir, me, caller, area, args[0], flags, deps);
+}
+
+/**
+ * FORK 2026-12-07 (wake from a ticket): a ticket arms the butler's wake on its own key toward its area's root, so
+ * the root hears when this turn ends. Code, not prompt: the same armWake `send` uses, one path. The label is the
+ * ticket's title as the tab or the pending request knows it, else "".
+ */
+async function cmdWake(ctx, me, flags, deps) {
+  const caller = callerOf(ctx, me);
+  if (!caller || caller.kind !== "ticket") {
+    deps.err(
+      !me
+        ? "not a ticket: TC_SESSION_KEY is empty; run this from a ticket of an area that has a root"
+        : caller
+          ? `not a ticket: ${me} is the root of an area; wake is for a ticket, which arms the wake toward its root`
+          : `not a ticket: ${me} is not a ticket of any area that has a root (the area switch must be on and the area book must name the root)`,
+    );
+    return 2;
+  }
+  const title =
+    ticketsOf(ctx, caller.root)
+      .find((t) => t.key === canon(me))
+      ?.title?.trim() || "";
+  const task = flags.task === null ? "" : taskLineOf(flags.task);
+  let wake;
+  try {
+    wake = await deps.armWake({
+      ticketKey: me,
+      rootKey: caller.root,
+      label: title,
+      ...(task ? { task } : {}),
+    });
+  } catch (e) {
+    wake = { ok: false, why: e?.message ?? String(e), log: "" };
+  }
+  if (!wake?.ok) {
+    deps.err(
+      `the wake could not be armed (${wake?.why}; log ${wake?.log}): nothing is armed; try again`,
+    );
+    return 3;
+  }
+  deps.out("the butler is woken when this turn ends");
+  return 0;
+}
+
+async function cmdOpen(paths, me, area, title, flags, deps) {
+  let sid = "";
+  for (let n = deps.now(); n; n = Math.floor(n / 36)) {
+    sid = "0123456789abcdefghijklmnopqrstuvwxyz"[n % 36] + sid;
+  }
+  const want = `agent:main:tinker:${sid}`;
+  let res;
+  try {
+    // No model: the owner's default and Thalamus decide. The label stays unique for the gateway.
+    const model =
+      flags.model && flags.model !== "auto"
+        ? { model: flags.model, ...(flags.paid ? { paidModelOk: true } : {}) }
+        : {};
+    res = await deps.gw.call(
+      "sessions.create",
+      { key: want, label: `${title.slice(0, 200)} ${sid.slice(-4)}`, ...model },
+      60_000,
+    );
+  } catch (e) {
+    deps.err(`the gateway did not create the chat (${e.message}); nothing was filed`);
+    return 4;
+  }
+  const key = canon(typeof res?.key === "string" ? res.key : want);
+  fileTicketRequest(paths, { rootKey: me, key, title, now: deps.now() });
+  rememberOpen(paths, { rootKey: me, key, now: deps.now() });
+  deps.out(
+    `ticket opened in the area ${area.name}: "${title}"; an open page draws its tab, a closed one at its next load`,
+  );
+  deps.out(key);
+  return 0;
+}
+
+async function cmdSend(paths, me, area, key, file, flags, deps) {
+  let message;
+  try {
+    message = fs.readFileSync(file, "utf8");
+  } catch (e) {
+    deps.err(`cannot read the message file ${file}: ${e.code ?? e.message}`);
+    return 1;
+  }
+  if (!message.trim()) {
+    deps.err(`the message file ${file} is empty`);
+    return 1;
+  }
+  const opened = recentOpens(paths, deps.now()).find(
+    (o) => o.root === canon(me) && o.key === canon(key),
+  );
+  let ctx;
+  for (let t = 1; ; t++) {
+    ctx = loadContext(paths);
+    if (isTicketOf(ctx, key, me)) {
+      break;
+    }
+    if (!opened) {
+      deps.err(
+        `${canon(key)} is not a ticket of the area ${area.name}: open a ticket with \`open\`, or move that chat into this area on the page`,
+      );
+      return 2;
+    }
+    if (t >= TRIES) {
+      deps.err(
+        `${canon(key)} was opened ${Math.round((deps.now() - opened.at) / 1000)} s ago and the page is still filing it in ${area.name}; nothing was sent, try again in a minute`,
+      );
+      return 4;
+    }
+    await deps.sleep(RETRY_MS);
+  }
+  if (chainSlaves(ctx.desk).has(canon(key))) {
+    deps.err(
+      `${canon(key)} is the slave of another chat's chain: its master briefs it; nothing was sent`,
+    );
+    return 2;
+  }
+  if (flags.model) {
+    // As the page's model picker sets it; "auto" gives the choice back to the owner's default and Thalamus.
+    try {
+      await deps.gw.call("sessions.patch", {
+        key: canon(key),
+        model: flags.model === "auto" ? null : flags.model,
+        ...(flags.paid ? { paidModelOk: true } : {}),
+      });
+    } catch (e) {
+      deps.err(
+        `the gateway did not set the model ${flags.model} on ${canon(key)} (${e.message}); nothing was sent`,
+      );
+      return 4;
+    }
+  }
+  const asleep = !openTabOf(ctx.desk, key);
+  let wake = null;
+  if (!flags.noWake) {
+    const ticketTitle = ticketsOf(ctx, me)
+      .find((t) => t.key === canon(key))
+      ?.title?.trim();
+    const task = taskLineOf(flags.ask ?? askLineOf(message));
+    wake = await deps.armWake({
+      ticketKey: key,
+      rootKey: me,
+      label: ticketTitle || undefined,
+      ...(task ? { task } : {}),
+    });
+    if (wake.ok && task) {
+      wake.task = task;
+    }
+    if (!wake.ok) {
+      deps.err(
+        `the wake could not be armed (${wake.why}; log ${wake.log}): nothing was sent; try again, or pass --no-wake for a question you answer in this turn`,
+      );
+      return 3;
+    }
+  }
+  const rootTitle = openTabOf(ctx.desk, me)?.title;
+  const label = (typeof rootTitle === "string" && rootTitle.trim()) || area.name;
+  const params = {
+    key: canon(key),
+    message: AGENT_MARK.test(message) ? message : `${markOf(label)} ${message}`,
+    fromSessionKey: canon(me),
+    idempotencyKey: `ticket-${crypto.randomUUID()}`,
+    ...(flags.thinking ? { thinking: flags.thinking } : {}),
+  };
+  let res;
+  for (let t = 1; ; t++) {
+    try {
+      res = await deps.gw.call("sessions.send", params, 60_000);
+      break;
+    } catch (e) {
+      if (e.kind !== "refused") {
+        deps.err(
+          `no answer from the gateway to the send (${e.message}); it may have landed: \`read ${canon(key)}\` before sending again${wake ? ` (the wake ${wake.unit} stays armed)` : ""}`,
+        );
+        return 4;
+      }
+      if (t >= TRIES) {
+        if (wake) {
+          deps.disarmWake(wake.unit);
+        }
+        deps.err(`the gateway refused the send ${TRIES} times, nothing was sent: ${e.message}`);
+        return 4;
+      }
+      await deps.sleep(RETRY_MS);
+    }
+  }
+  let card = "";
+  if (asleep && pendingFor(loadContext(paths).requests, me, key).length === 0) {
+    fileTicketRequest(paths, { rootKey: me, key, now: deps.now() });
+    card = "; asleep, so its card was asked back on the page";
+  } else if (asleep) {
+    card = "; asleep, its card is already asked back on the page";
+  }
+  const run = typeof res?.runId === "string" ? ` (run ${res.runId})` : "";
+  deps.out(`sent to ${canon(key)}${run}${card}`);
+  deps.out(
+    wake
+      ? `wake armed: unit ${wake.unit}, log ${wake.log}; its turn end wakes this chat${wake.task ? ` with the task line "${wake.task}"` : ""} (stop: systemctl --user stop ${wake.unit})`
+      : "no wake (--no-wake): read the answer with `read` in this turn",
+  );
+  deps.out(await busyBesideLine(ctx, me, key, deps));
+  const seat = seatRoomLine(deps);
+  if (seat) {
+    deps.out(seat);
+  }
+  return 0;
+}
+
+async function cmdRead(ctx, me, area, key, n, deps) {
+  if (!isTicketOf(ctx, key, me)) {
+    deps.err(
+      `${canon(key)} is not a ticket of the area ${area.name}: open a ticket with \`open\`, or move that chat into this area on the page`,
+    );
+    return 2;
+  }
+  let res;
+  try {
+    res = await deps.gw.call("chat.history", {
+      sessionKey: canon(key),
+      limit: Math.min(1000, Math.max(40, n * 10)),
+      maxChars: 30_000,
+    });
+  } catch (e) {
+    deps.err(`the gateway did not give the history of ${canon(key)}: ${e.message}`);
+    return 4;
+  }
+  const answers = (res?.messages ?? [])
+    .filter((m) => m?.role === "assistant" && textOf(m).trim())
+    .slice(-n);
+  if (!answers.length) {
+    deps.out(`no answer yet in ${canon(key)}`);
+    return 0;
+  }
+  answers.forEach((m, i) => {
+    const at = typeof m.timestamp === "number" ? ` · ${minute(m.timestamp)}` : "";
+    deps.out(`--- answer ${i + 1} of ${answers.length}${at}`);
+    deps.out(textOf(m).trim());
+  });
+  return 0;
+}
+
+// ─── report: the reports in the butler's own chat, folded or open (2026-12-06, report acts round 2) ───
+
+const REPORT_ROWS = 200;
+/** Local wall time as `11:05`, "--:--" when unknown. */
+const hhmm = (ms) => {
+  if (!Number.isFinite(ms)) {
+    return "--:--";
+  }
+  const d = new Date(ms);
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+};
+
+/** The marks of the caller's own chat, whichever form of its key the page wrote: key -> { mark, sessions }. */
+function marksOfChat(dir, me) {
+  const out = new Map();
+  for (const [session, marks] of Object.entries(readMarkInfo(dir))) {
+    if (canon(session) !== canon(me)) {
+      continue;
+    }
+    for (const [key, mark] of Object.entries(marks)) {
+      const had = out.get(key);
+      if (!had || mark.at > had.mark.at) {
+        out.set(key, { mark, sessions: [...(had?.sessions ?? []), session] });
+      } else {
+        had.sessions.push(session);
+      }
+    }
+  }
+  return out;
+}
+
+const foldedLine = (mark) =>
+  mark.by === "butler"
+    ? `collapsed by you (${mark.why}) ${hhmm(mark.at)}`
+    : `dismissed by him ${hhmm(mark.at)}`;
+const reportName = (r) => [r.label, r.task || r.title].filter(Boolean).join(" · ");
+
+/** The complete reports of the caller's chat with their marks, oldest first; { why } when the gateway fails. */
+async function chatReports(dir, me, deps) {
+  let res;
+  try {
+    res = await deps.gw.call("chat.history", { sessionKey: canon(me), limit: REPORT_ROWS });
+  } catch (e) {
+    return { why: `the gateway did not give this chat's history: ${e.message}` };
+  }
+  // The caller runs this from its own turn, so its last exchange is still being written.
+  const marks = marksOfChat(dir, me);
+  const reports = reportsOf(res?.messages ?? [], { tailInFlight: true })
+    .filter((r) => r.key)
+    .map((r) => ({ ...r, mark: marks.get(r.key)?.mark ?? null }));
+  return { reports, marks };
+}
+
+async function reportList(dir, me, flags, deps) {
+  const got = await chatReports(dir, me, deps);
+  if (got.why) {
+    deps.err(got.why);
+    return 4;
+  }
+  const folded = got.reports.filter((r) => r.mark);
+  const shown = flags.all ? got.reports : got.reports.filter((r) => !r.mark);
+  if (flags.json) {
+    deps.out(
+      JSON.stringify(
+        {
+          chat: canon(me),
+          reports: shown.map((r) => ({
+            key: r.key,
+            at: r.at,
+            // FORK 2026-12-06 (report open, C7): `from` is the ticket's key on the wake (null when it names
+            // none); who opened the report, which round 2 gave as `from`, is `label`.
+            from: r.from,
+            label: r.label,
+            task: r.task,
+            title: r.title,
+            state: !r.mark ? "open" : r.mark.by === "butler" ? "collapsed" : "dismissed",
+            ...(r.mark ? { mark: r.mark } : {}),
+          })),
+          folded: folded.length,
+        },
+        null,
+        2,
+      ),
+    );
+    return 0;
+  }
+  if (got.reports.length === 0) {
+    deps.out("no reports in this chat yet");
+    return 0;
+  }
+  for (const r of shown) {
+    deps.out(
+      `${r.key}  ${hhmm(r.at)}  ${reportName(r)}  —  ${r.mark ? foldedLine(r.mark) : "open"}`,
+    );
+  }
+  if (!flags.all) {
+    deps.out(
+      `${shown.length} open; ${folded.length} folded${folded.length ? " (report list --all shows them)" : ""}`,
+    );
+  }
+  return 0;
+}
+
+async function reportCollapse(dir, me, keys, flags, deps) {
+  if (!MARK_WHYS.includes(flags.why)) {
+    deps.err(`--why must be one of ${MARK_WHYS.join(", ")}; nothing was folded`);
+    return 1;
+  }
+  const got = await chatReports(dir, me, deps);
+  if (got.why) {
+    deps.err(`${got.why}; nothing was folded`);
+    return 4;
+  }
+  const byKey = new Map(got.reports.map((r) => [r.key, r]));
+  const unknown = keys.filter((k) => !byKey.has(k));
+  if (unknown.length) {
+    deps.err(
+      `no report ${unknown.join(", ")} in this chat (\`report list --all\` shows the keys); nothing was folded`,
+    );
+    return 1;
+  }
+  const now = deps.now();
+  for (const key of new Set(keys)) {
+    const r = byKey.get(key);
+    if (r.mark) {
+      deps.out(`${key} is already folded: ${foldedLine(r.mark)}`);
+      continue;
+    }
+    const set = setRead(dir, canon(me), key, true, now, {
+      by: "butler",
+      why: flags.why,
+      ...(flags.note !== null ? { note: flags.note } : {}),
+      title: r.label,
+      task: r.task || r.title,
+    });
+    if (!set.ok) {
+      deps.err(`${key} was not folded: ${PLAIN_MARK_WHY[set.why] ?? set.why}`);
+      return 1;
+    }
+    deps.out(`collapsed ${key}: ${reportName(r)} (${flags.why}); he opens it with a tap`);
+  }
+  return 0;
+}
+
+const PLAIN_MARK_WHY = {
+  busy: "the marks file stayed locked for 2 s; try again",
+  unreadable: "the marks file cannot be read, so nothing is written over it",
+};
+
+function reportOpen(dir, me, keys, deps) {
+  const marks = marksOfChat(dir, me);
+  const unknown = keys.filter((k) => !marks.has(k));
+  if (unknown.length) {
+    deps.err(`${unknown.join(", ")} is not folded in this chat; nothing was opened`);
+    return 1;
+  }
+  for (const key of new Set(keys)) {
+    for (const session of marks.get(key).sessions) {
+      const r = setRead(dir, session, key, false, deps.now());
+      if (!r.ok) {
+        deps.err(`${key} was not opened: ${PLAIN_MARK_WHY[r.why] ?? r.why}`);
+        return 1;
+      }
+    }
+    deps.out(`opened ${key}: he sees it whole again`);
+  }
+  return 0;
+}
+
+function cmdReport(paths, me, sub, keys, flags, deps) {
+  const dir = pendingDirFor(paths.desk);
+  if (sub === "list") {
+    return reportList(dir, me, flags, deps);
+  }
+  if (sub === "collapse") {
+    return reportCollapse(dir, me, keys, flags, deps);
+  }
+  return reportOpen(dir, me, keys, deps);
+}
+
+/**
+ * FORK 2026-12-06 (report acts, round 2): the sweep's section after the panel. The reports he dismissed in this
+ * chat since the previous sweep: he has seen them, so the butler does not raise them again without a reason.
+ */
+function dismissedSection(paths, me, since, deps) {
+  const entries = [...marksOfChat(pendingDirFor(paths.desk), me)]
+    .filter(([, { mark }]) => mark.by === "owner" && mark.at > since)
+    .toSorted(([, a], [, b]) => a.mark.at - b.mark.at);
+  if (!entries.length) {
+    return;
+  }
+  deps.out(
+    "He dismissed since your last sweep (seen: raise again only what blocks work or has a closing time):",
+  );
+  for (const [key, { mark }] of entries) {
+    deps.out(`  ${hhmm(mark.at)}  ${[mark.title || key, mark.task].filter(Boolean).join(" · ")}`);
+  }
+}
+
+/** The flags of `need` that take a value; --option repeats. */
+const NEED_VALUE_FLAGS = {
+  "--title": "title",
+  "--why": "why",
+  "--ticket": "ticket",
+  "--before": "before",
+  "--note": "note",
+  "--ask": "ask",
+  "--again": "again",
+  "--task": "task",
+};
+/** Which `need` flags each subcommand takes. */
+const NEED_FLAGS = {
+  add: ["title", "why", "ticket", "before", "options", "again"],
+  list: ["all", "json"],
+  drop: ["why"],
+};
+
+function parseArgs(argv) {
+  const flags = {
+    json: false,
+    noWake: false,
+    thinking: null,
+    model: null,
+    all: false,
+    title: null,
+    why: null,
+    ticket: null,
+    before: null,
+    note: null,
+    ask: null,
+    again: null,
+    task: null,
+    options: [],
+    yes: false,
+    idle: false,
+  };
+  const pos = [];
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--json") {
+      flags.json = true;
+    } else if (a === "--all") {
+      flags.all = true;
+    } else if (a === "--option") {
+      const v = argv[++i];
+      if (v === undefined) {
+        return null;
+      }
+      flags.options.push(v);
+    } else if (Object.hasOwn(NEED_VALUE_FLAGS, a)) {
+      const v = argv[++i];
+      if (v === undefined) {
+        return null;
+      }
+      flags[NEED_VALUE_FLAGS[a]] = v;
+    } else if (a === "--no-wake") {
+      flags.noWake = true;
+    } else if (a === "--yes") {
+      flags.yes = true;
+    } else if (a === "--idle") {
+      flags.idle = true;
+    } else if (a === "--thinking") {
+      flags.thinking = argv[++i] ?? "";
+      if (!flags.thinking) {
+        return null;
+      }
+    } else if (a === "--paid") {
+      flags.paid = true;
+    } else if (a === "--model") {
+      flags.model = argv[++i] ?? "";
+      if (!flags.model) {
+        return null;
+      }
+    } else if (a.startsWith("--")) {
+      return null;
+    } else {
+      pos.push(a);
+    }
+  }
+  // Pay-per-token models (DeepInfra, OpenRouter, Moonshot, any Kimi) cost far more than the flat seats
+  // (owner, 2026-12-08): a butler names one only with --paid, never as a stand-in while Claude is out.
+  // `model <key> <id>` and `model --idle <id>` carry the model as a positional, so they are checked too.
+  const named = pos[0] === "model" ? [flags.model, pos[pos.length - 1]] : [flags.model];
+  const paid = named.find((m) => isPayPerTokenModelId(m));
+  if (paid && !flags.paid) {
+    process.stderr.write(
+      `refused: ${paid} is pay-per-token (billed per token, far dearer than the flat seats); name it only when the owner asked, with --paid\n`,
+    );
+    process.exit(2);
+  }
+  return { cmd: pos[0], args: pos.slice(1), flags };
+}
+
+/** A model id billed per token from the owner's money: a DeepInfra, OpenRouter or Moonshot route, or any Kimi
+ *  (the `kimi` alias included). Same rule as isPayPerTokenModel in src/shared/thalamus-supply.ts. */
+export function isPayPerTokenModelId(id) {
+  const m = typeof id === "string" ? id.trim() : "";
+  return /^(deepinfra|openrouter|moonshot)\//i.test(m) || /kimi/i.test(m);
+}
+
+/** The flags of need, report and send --ask set on this command line. */
+function needFlagsSet(flags) {
+  return Object.entries({
+    all: flags.all,
+    title: flags.title !== null,
+    why: flags.why !== null,
+    ticket: flags.ticket !== null,
+    before: flags.before !== null,
+    options: flags.options.length > 0,
+    note: flags.note !== null,
+    ask: flags.ask !== null,
+    again: flags.again !== null,
+    task: flags.task !== null,
+    idle: flags.idle,
+  })
+    .filter(([, on]) => on)
+    .map(([k]) => k);
+}
+
+/** need add (flags, or one file and no item flags) | need list | need drop <id>, each with only its own flags. */
+function needUsageOk(args, flags) {
+  const [sub, ...rest] = args;
+  const allowed = NEED_FLAGS[sub];
+  if (!allowed) {
+    return false;
+  }
+  const set = needFlagsSet(flags);
+  if (flags.json && !allowed.includes("json")) {
+    set.push("json");
+  }
+  if (!set.every((k) => allowed.includes(k)) || flags.noWake || flags.thinking || flags.model) {
+    return false;
+  }
+  if (sub === "add") {
+    return rest.length === 0 || (rest.length === 1 && set.length === 0);
+  }
+  return sub === "list" ? rest.length === 0 : rest.length === 1 && rest[0].trim() !== "";
+}
+
+/** Which `report` flags each subcommand takes. */
+const REPORT_FLAGS = { list: ["all", "json"], collapse: ["why", "note"], open: [] };
+
+/** report list | report collapse <key…> --why <why> [--note] | report open <key…>, each with only its own flags. */
+function reportUsageOk(args, flags) {
+  const [sub, ...keys] = args;
+  const allowed = REPORT_FLAGS[sub];
+  if (!allowed || flags.noWake || flags.thinking || flags.model) {
+    return false;
+  }
+  const set = needFlagsSet(flags);
+  if (flags.json) {
+    set.push("json");
+  }
+  if (!set.every((k) => allowed.includes(k))) {
+    return false;
+  }
+  if (sub === "list") {
+    return keys.length === 0;
+  }
+  return (
+    keys.length > 0 &&
+    keys.every((k) => k.trim() !== "") &&
+    (sub !== "collapse" || flags.why !== null)
+  );
+}
+
+/** -> exit code. deps: { env, gw, armWake, disarmWake, sleep, now, out, err }. */
+// ─── ticket controls (FORK 2026-12-08) ───
+// The same verbs as the ticket card's controls on the page (tinker-ui tickets-rail.ts): stop a ticket that is
+// thinking (its turn and the child runs it started), set its model or effort, close its tab, delete it, and read
+// each ticket's tokens. Only a ticket of the caller's own area, from the area's root.
+
+const CONTROL_CMDS = new Set(["stop", "model", "effort", "close", "delete", "usage"]);
+
+/** usage: no key; stop, close: a key; model, effort: a key and a value; model --idle: a value; delete: a key and --yes. */
+function controlUsageOk(cmd, args, flags) {
+  const extra =
+    flags.noWake ||
+    flags.thinking ||
+    flags.model ||
+    flags.all ||
+    (cmd !== "delete" && flags.yes) ||
+    (cmd !== "model" && flags.idle);
+  if (extra || (cmd !== "usage" && flags.json)) {
+    return false;
+  }
+  if (cmd === "usage") {
+    return args.length === 0;
+  }
+  if (cmd === "model" && flags.idle) {
+    return args.length === 1 && !!args[0].trim();
+  }
+  if (cmd === "model" || cmd === "effort") {
+    return args.length === 2 && !!args[1].trim() && !flags.idle;
+  }
+  return args.length === 1;
+}
+
+/** Stop the ticket's turn, then its running child runs. Returns {aborted, killed} or null when the gateway failed. */
+async function stopTicket(key, deps) {
+  let aborted = false;
+  try {
+    const r = await deps.gw.call("chat.abort", { sessionKey: key });
+    aborted = r?.aborted === true;
+  } catch (e) {
+    deps.err(`the gateway did not stop ${key}: ${e.message}`);
+    return null;
+  }
+  let killed = 0;
+  let tasks = 0;
+  try {
+    const r = await deps.gw.call("fork.subagents.stopChat", { sessionKey: key });
+    killed = Number(r?.killed) || 0;
+    tasks = Number(r?.tasks) || 0;
+  } catch (e) {
+    deps.err(`the turn of ${key} is stopped, its helpers maybe not: ${e.message}`);
+  }
+  return { aborted, killed, tasks };
+}
+
+/** Pin every idle ticket of the area; a busy ticket is left. Gateway unknown busy is left too. */
+async function cmdModelIdle(ctx, me, area, value, deps) {
+  const v = value.trim();
+  const auto = v.toLowerCase() === "auto";
+  const tickets = ticketsOf(ctx, me);
+  const live = await liveFields(
+    deps.gw,
+    tickets.map((t) => t.key),
+  );
+  if (live.why) {
+    deps.err(`the gateway did not list tickets (${live.why}); nothing was pinned`);
+    return 4;
+  }
+  const idle = [];
+  const busy = [];
+  const unknown = [];
+  for (const t of tickets) {
+    const b = isBusy(live.byKey?.get(t.key));
+    if (b === true) {
+      busy.push(t);
+    } else if (b === false) {
+      idle.push(t);
+    } else {
+      unknown.push(t);
+    }
+  }
+  let ok = 0;
+  for (const t of idle) {
+    try {
+      await deps.gw.call("sessions.patch", {
+        key: t.key,
+        model: auto ? null : v,
+        ...(deps.flags?.paid ? { paidModelOk: true } : {}),
+      });
+      ok += 1;
+    } catch (e) {
+      deps.err(`the gateway did not set the model of ${t.key} to ${v}: ${e.message}`);
+      return 4;
+    }
+  }
+  const shown = auto ? "Auto" : v.replace(/^.*\//, "");
+  const left = busy.length + unknown.length;
+  const leftBit = left
+    ? `; left ${busy.length} busy${unknown.length ? `, ${unknown.length} unknown` : ""}`
+    : "";
+  deps.out(`pinned ${ok} idle ticket${ok === 1 ? "" : "s"} to ${shown}${leftBit}`);
+  return 0;
+}
+
+async function cmdControl(paths, me, cmd, key, value, deps) {
+  if (cmd === "stop") {
+    const r = await stopTicket(key, deps);
+    if (!r) {
+      return 4;
+    }
+    deps.out(
+      r.aborted || r.killed || r.tasks
+        ? `stopped ${key}: ${r.aborted ? "its turn" : "no turn was running"}, ${r.killed} helper${r.killed === 1 ? "" : "s"}, ${r.tasks} background job${r.tasks === 1 ? "" : "s"}`
+        : `${key} was not thinking and had no helper or background job running; nothing to stop`,
+    );
+    return 0;
+  }
+  if (cmd === "model" || cmd === "effort") {
+    const v = value.trim();
+    const auto = v.toLowerCase() === "auto";
+    const patch =
+      cmd === "model"
+        ? { key, model: auto ? null : v, ...(deps.flags?.paid ? { paidModelOk: true } : {}) }
+        : { key, thinkingLevel: auto ? null : v };
+    let res;
+    try {
+      res = await deps.gw.call("sessions.patch", patch);
+    } catch (e) {
+      deps.err(`the gateway did not set the ${cmd} of ${key} to ${v}: ${e.message}`);
+      return 4;
+    }
+    if (cmd === "effort") {
+      deps.out(
+        auto
+          ? `${key}: effort Auto (Thalamus sets it each turn)`
+          : `${key}: effort ${res?.entry?.thinkingLevel ?? v} on every turn from the next one`,
+      );
+    } else if (auto) {
+      deps.out(`${key}: model Auto (Thalamus picks it each turn)`);
+    } else if (!res?.entry?.modelOverride) {
+      // A patch to the default model stores no pin: it clears the override (sessions-patch.ts isDefault).
+      deps.out(
+        `${key}: ${v} is the default model, so no pin is stored: the ticket is on Auto and Thalamus may still pick another model`,
+      );
+    } else {
+      deps.out(`${key}: model ${res.entry.modelOverride} from the next turn`);
+    }
+    return 0;
+  }
+  if (cmd === "close") {
+    fileControlRequest(paths, { rootKey: me, key, now: deps.now() });
+    deps.out(
+      `${key}: its tab closes (an open page within seconds, a closed one at its next load); the chat is kept and wakes from Asleep`,
+    );
+    return 0;
+  }
+  // delete
+  if (!deps.flags?.yes) {
+    deps.err(
+      `delete removes ${key} from its area for good (the transcript is archived, not erased): add --yes to do it`,
+    );
+    return 1;
+  }
+  const r = await stopTicket(key, deps);
+  if (!r) {
+    return 4;
+  }
+  fileControlRequest(paths, { rootKey: me, key, now: deps.now() });
+  try {
+    await deps.gw.call("sessions.delete", { key, deleteTranscript: false }, 120_000);
+  } catch (e) {
+    deps.err(`the gateway did not delete ${key}: ${e.message}`);
+    return 4;
+  }
+  deps.out(
+    `deleted ${key}${r.aborted || r.killed ? ` (stopped first: ${r.aborted ? "its turn, " : ""}${r.killed} helper${r.killed === 1 ? "" : "s"})` : ""}; its transcript is archived`,
+  );
+  return 0;
+}
+
+/** A close request for the page, written as fileTicketRequest writes a ticket one. */
+export function fileControlRequest(paths, { rootKey, key, now }) {
+  const reqs = readJson(paths.requests)?.requests;
+  const r = {
+    id: crypto.randomBytes(6).toString("hex"),
+    op: "close",
+    masterKey: canon(rootKey),
+    slaveKey: canon(key),
+    at: new Date(now).toISOString(),
+  };
+  const tmp = `${paths.requests}.${process.pid}.tmp`;
+  fs.writeFileSync(
+    tmp,
+    JSON.stringify({ requests: [...(Array.isArray(reqs) ? reqs : []), r] }, null, 2),
+  );
+  fs.renameSync(tmp, paths.requests);
+  return r;
+}
+
+const localDay = (ms) => new Date(ms).toLocaleDateString("sv-SE");
+
+/**
+ * Each chat's tokens from one sessions.usage answer, as the page's ticketUsageOf counts them: days since..today, the
+ * share of every claude-code chat's tokens, and the seat estimate (share x the seat's week in use).
+ */
+export function usageByKey(rows, { today, since, seatWeek }) {
+  const sums = (Array.isArray(rows) ? rows : []).flatMap((r) => {
+    const key = typeof r?.key === "string" ? canon(r.key) : "";
+    if (!key) {
+      return [];
+    }
+    let day = 0;
+    let week = 0;
+    for (const d of r.usage?.dailyBreakdown ?? []) {
+      const t = Number(d?.tokens) || 0;
+      if (typeof d?.date !== "string" || d.date < since || d.date > today) {
+        continue;
+      }
+      week += t;
+      if (d.date === today) {
+        day += t;
+      }
+    }
+    return [{ key, today: day, week, claude: r.modelProvider === "claude-code" }];
+  });
+  const total = sums.reduce((n, x) => n + (x.claude ? x.week : 0), 0);
+  return new Map(
+    sums.map((x) => {
+      const share = x.claude && total > 0 ? x.week / total : null;
+      const seat = share !== null && seatWeek !== null ? Math.round(share * seatWeek) : null;
+      return [x.key, { today: x.today, week: x.week, share, seat }];
+    }),
+  );
+}
+
+const tok = (n) => {
+  if (n < 1000) {
+    return String(Math.round(n));
+  }
+  const [d, u] = n >= 1e9 ? [1e9, "B"] : n >= 1e6 ? [1e6, "M"] : [1e3, "k"];
+  const v = n / d;
+  return `${v >= 10 ? Math.round(v) : Math.round(v * 10) / 10}${u}`;
+};
+
+async function cmdUsage(ctx, me, area, flags, deps) {
+  const tickets = ticketsOf(ctx, me);
+  let week = null;
+  try {
+    const b = await deps.gw.call("budget.usage", {}, 60_000);
+    week = b?.claude?.limits?.seven_day ?? null;
+  } catch (e) {
+    deps.err(`no seat reading (${e.message}); shares only`);
+  }
+  const now = deps.now();
+  const resets = typeof week?.resets_at === "string" ? Date.parse(week.resets_at) : NaN;
+  const since = localDay(Number.isFinite(resets) ? resets - 7 * 86_400_000 : now - 6 * 86_400_000);
+  const today = localDay(now);
+  const seatWeek =
+    typeof week?.utilization === "number" && Number.isFinite(week.utilization)
+      ? Math.round(week.utilization)
+      : null;
+  let res;
+  try {
+    res = await deps.gw.call(
+      "sessions.usage",
+      { startDate: since, endDate: today, limit: 2000 },
+      180_000,
+    );
+  } catch (e) {
+    deps.err(`the gateway did not give the usage: ${e.message}`);
+    return 4;
+  }
+  const by = usageByKey(res?.sessions, { today, since, seatWeek });
+  const rows = tickets
+    .map((t) => ({
+      key: t.key,
+      title: t.title ?? null,
+      ...(by.get(t.key) ?? { today: 0, week: 0, share: null, seat: null }),
+    }))
+    .toSorted((a, b) => b.week - a.week);
+  if (flags.json) {
+    deps.out(JSON.stringify({ area, since, today, seatWeek, tickets: rows }, null, 2));
+    return 0;
+  }
+  const areaShare = rows.reduce((n, r) => n + (r.share ?? 0), 0);
+  deps.out(
+    `tokens of the area ${area.name}'s tickets since ${since} (the Claude week; ${seatWeek === null ? "seat reading unknown" : `the seat's week is ${seatWeek} % used`}); together ${Math.round(areaShare * 100)} % of every Claude chat's tokens`,
+  );
+  for (const r of rows) {
+    const share = r.share === null ? "not Claude" : `${Math.round(r.share * 100)} %`;
+    const seat = r.seat === null ? "" : ` | ≈${r.seat} % of the seat`;
+    deps.out(
+      `${r.key} | ${r.title ?? "(untitled)"} | today ${tok(r.today)} | week ${tok(r.week)} | ${share}${seat}`,
+    );
+  }
+  return 0;
+}
+
+export async function main(argv, deps) {
+  const p = parseArgs(argv);
+  const { cmd, args = [], flags } = p ?? {};
+  const ok =
+    p &&
+    (cmd === "need"
+      ? needUsageOk(args, flags)
+      : cmd === "report"
+        ? reportUsageOk(args, flags)
+        : needFlagsSet(flags).every(
+            (k) =>
+              (cmd === "send" && k === "ask") ||
+              (cmd === "sweep" && k === "all") ||
+              (cmd === "wake" && k === "task") ||
+              (cmd === "model" && k === "idle"),
+          ) &&
+          ((cmd === "plan" &&
+            args.length === 1 &&
+            !flags.model &&
+            !flags.thinking &&
+            !flags.paid &&
+            !flags.noWake) ||
+            (cmd === "sweep" && args.length === 0) ||
+            (cmd === "wake" &&
+              args.length === 0 &&
+              !flags.json &&
+              !flags.noWake &&
+              !flags.thinking &&
+              !flags.model) ||
+            (cmd === "list" && args.length === 0) ||
+            (CONTROL_CMDS.has(cmd) && controlUsageOk(cmd, args, flags)) ||
+            (cmd === "open" && args.length === 1 && args[0].trim()) ||
+            (cmd === "send" && args.length === 2) ||
+            (cmd === "read" &&
+              (args.length === 1 || (args.length === 2 && /^[1-9]\d*$/.test(args[1]))))));
+  if (!ok) {
+    deps.err(USAGE);
+    return 1;
+  }
+  const paths = pathsFrom(deps.env);
+  const me = canon(deps.env.TC_SESSION_KEY);
+  const ctx = loadContext(paths);
+  if (cmd === "wake") {
+    return cmdWake(ctx, me, flags, deps);
+  }
+  if (cmd === "need") {
+    const caller = callerOf(ctx, me);
+    if (!caller) {
+      deps.err(
+        me
+          ? `not a root or a ticket: ${me} is neither the root chat of an area nor one of its tickets (the area switch must be on and the area book must name the root), so it has no panel`
+          : "not a root or a ticket: TC_SESSION_KEY is empty; run this from an area's root chat or one of its tickets",
+      );
+      return 2;
+    }
+    const a = ctx.book.areas.find((x) => isObj(x) && x.id === caller.areaId);
+    const area = {
+      id: caller.areaId,
+      name: (typeof a?.name === "string" && a.name.trim()) || caller.areaId,
+    };
+    return cmdNeed(paths, ctx, me, caller, area, args[0], args.slice(1), flags, deps);
+  }
+  const areaId = me && ctx.book ? rootAreaOf(ctx.book, me) : null;
+  if (!areaId) {
+    deps.err(
+      me
+        ? `not a root: ${me} is not the root chat of any area (the area switch must be on and the area book must name it), so it has no tickets`
+        : "not a root: TC_SESSION_KEY is empty; run this from an area's root chat",
+    );
+    return 2;
+  }
+  const a = ctx.book.areas.find((x) => isObj(x) && x.id === areaId);
+  const area = { id: areaId, name: (typeof a?.name === "string" && a.name.trim()) || areaId };
+  if (cmd === "plan") {
+    try {
+      const input = JSON.parse(fs.readFileSync(args[0], "utf8"));
+      const live = await liveFields(deps.gw, []);
+      if (live.why) {
+        throw new Error(`cannot plan against current ticket state: ${live.why}`);
+      }
+      const now = deps.now();
+      const jobs = deps.longjobRoot ? runningJobChats(deps.longjobRoot, now) : new Set();
+      const tickets = ticketsOf(ctx, me).map((ticket) => {
+        const row = live.byKey.get(ticket.key);
+        return {
+          key: ticket.key,
+          title: ticket.title ?? row?.label ?? row?.cookiePhrase,
+          updatedAt: row?.run?.lastActiveAt ?? row?.updatedAt,
+          busy: jobs.has(ticket.key) ? true : isBusy(row),
+        };
+      });
+      deps.out(JSON.stringify(planCoordination(input, tickets, now), null, 2));
+      return 0;
+    } catch (error) {
+      deps.err(`plan: ${error.message}`);
+      return 4;
+    }
+  }
+  if (cmd === "sweep") {
+    return cmdSweep(paths, ctx, me, area, deps, flags.all);
+  }
+  if (cmd === "report") {
+    return cmdReport(paths, me, args[0], args.slice(1), flags, deps);
+  }
+  if (cmd === "list") {
+    return cmdList(ctx, me, area, flags, deps);
+  }
+  if (cmd === "open") {
+    return cmdOpen(paths, me, area, args[0].trim(), flags, deps);
+  }
+  if (cmd === "usage") {
+    return cmdUsage(ctx, me, area, flags, deps);
+  }
+  if (cmd === "model" && flags.idle) {
+    return cmdModelIdle(ctx, me, area, args[0], { ...deps, flags });
+  }
+  const key = ticketKeyOf(ctx, args[0], me);
+  if (CONTROL_CMDS.has(cmd)) {
+    if (!isTicketOf(ctx, key, me)) {
+      deps.err(
+        `${canon(key)} is not a ticket of the area ${area.name}: nothing was changed (\`list\` names them)`,
+      );
+      return 2;
+    }
+    return cmdControl(paths, me, cmd, canon(key), args[1], { ...deps, flags });
+  }
+  if (cmd === "send") {
+    return cmdSend(paths, me, area, key, args[1], flags, deps);
+  }
+  return cmdRead(ctx, me, area, key, Number(args[1] ?? 1), deps);
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href) {
+  const gw = lazyGateway(process.env);
+  let code = 1;
+  try {
+    code = await main(process.argv.slice(2), {
+      env: process.env,
+      gw,
+      armWake: (o) => armWake({ ...o, env: process.env }),
+      disarmWake: (unit) => disarmWake(unit),
+      sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+      now: () => Date.now(),
+      out: (line) => console.log(line),
+      err: (line) => console.error(line),
+      seatRoom: () =>
+        readSeatRoom(
+          process.env.OPENCLAW_SEAT_ROOM_SCRIPT ||
+            path.join(os.homedir(), ".openclaw", "workspace", "scripts", "claude-seat-vault.py"),
+        ),
+      longjobRoot:
+        process.env.OPENCLAW_LONGJOB_ROOT ||
+        path.join(os.homedir(), ".openclaw", "canvas", "documents"),
+    });
+  } catch (e) {
+    console.error(`openclaw-ticket: ${e?.message ?? e}`);
+  }
+  await gw.close();
+  process.exit(code);
+}

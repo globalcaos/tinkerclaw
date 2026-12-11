@@ -51,7 +51,28 @@ export interface AmygdalaConfig {
   };
   /** Progressive activation (2026-10-15): a rule Sonnet's reviews find worth it acts on its own (earned.ts). */
   earned: EarnedConfig;
+  /**
+   * FORK 2026-12-05 (stand-in.ts): a Claude model answers Jev's questions for one step before a tool call when Jev is on
+   * and silent (breaker open, timeout, error). With no Jev token it never runs.
+   */
+  standIn: StandInConfig;
 }
+
+/** FORK 2026-12-05: the stand-in judge (stand-in.ts). */
+export interface StandInConfig {
+  mode: "off" | "on";
+  /** `claude-code/<model>`, run through the guard's embedded runner with no tools. */
+  model: string;
+  timeoutMs: number;
+  hourlyCap: number;
+}
+
+export const DEFAULT_STAND_IN: StandInConfig = {
+  mode: "on",
+  model: "claude-code/claude-sonnet-5-5",
+  timeoutMs: 12_000,
+  hourlyCap: 30,
+};
 
 /** Claude only: the fact check reads tool output, which no other provider may see. */
 export const DEFAULT_FACT_CHECK_LADDER = [
@@ -119,6 +140,7 @@ export function parseConfig(raw: Raw): AmygdalaConfig {
   const review = obj(r.review);
   const earned = obj(r.earned);
   const factCheck = obj(r.factCheck);
+  const standIn = obj(r.standIn);
   const factLadder = Array.isArray(factCheck.ladder)
     ? factCheck.ladder.filter(
         (x): x is string => typeof x === "string" && x.startsWith("claude-code/"),
@@ -187,6 +209,16 @@ export function parseConfig(raw: Raw): AmygdalaConfig {
       minUseful: num(earned.minUseful, DEFAULT_EARNED.minUseful),
       maxHarmful: num(earned.maxHarmful, DEFAULT_EARNED.maxHarmful),
       judge: str(earned.judge, DEFAULT_EARNED.judge),
+    },
+    standIn: {
+      mode: standIn.mode === "off" ? "off" : DEFAULT_STAND_IN.mode,
+      // Claude only, as the fact check: the stand-in reads the same state Jev would, through the guard's own runner.
+      model:
+        typeof standIn.model === "string" && standIn.model.startsWith("claude-code/")
+          ? standIn.model
+          : DEFAULT_STAND_IN.model,
+      timeoutMs: num(standIn.timeoutMs, DEFAULT_STAND_IN.timeoutMs),
+      hourlyCap: num(standIn.hourlyCap, DEFAULT_STAND_IN.hourlyCap),
     },
   };
 }

@@ -39,6 +39,15 @@ describe("duckduckgo web search provider", () => {
     expect(applied.plugins?.entries?.duckduckgo?.enabled).toBe(true);
   });
 
+  it("marks query as required in the tool schema", () => {
+    // A model that leaves query out must be stopped by the schema, not by a
+    // "query required" error after the call (Kimi-K3 sent four such calls, 2026-12-06).
+    const tool = createDuckDuckGoWebSearchProvider().createTool({
+      config: { test: true },
+    } as never);
+    expect((tool?.parameters as { required?: string[] }).required).toEqual(["query"]);
+  });
+
   it("maps generic tool arguments into DuckDuckGo search params", async () => {
     const provider = createDuckDuckGoWebSearchProvider();
     const tool = provider.createTool({

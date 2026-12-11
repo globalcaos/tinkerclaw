@@ -1,0 +1,55 @@
+{
+  "version": 1,
+  "about": "A sample heavy-rules file for tinkerclaw-heavy-guard (rule language: README.md). Copy it to ~/.openclaw/heavy-rules.json and adapt the routes to the tools your machines have.",
+  "prefilter": "ffmpeg|vitest|vite|tsc|pnpm|npm|npx|yarn|docker|latex|latexmk|blender",
+  "exempt": {
+    "programs": "^(ssh|scp|rsync|systemd-run|offload|minion)$",
+    "text": "#\\s*pi-only\\b"
+  },
+  "routes": {
+    "minion": {
+      "hosts": ["spark"],
+      "instead": "cd {cwd} && minion test -- {cmd}",
+      "say": "runs on a bigger machine with the project's own packages"
+    },
+    "offload": {
+      "hosts": ["build1", "spark"],
+      "instead": "cd {cwd} && offload --name {name} -- {cmd}",
+      "say": "the folder travels, the output and the exit code come back"
+    }
+  },
+  "rules": [
+    {
+      "id": "node-test-build",
+      "route": "minion",
+      "why": "a Node test run or build",
+      "match": "^(vitest|tsdown)( |$)|^vite( -\\S+)* build( |$)|^tsc( .*)? (-b|--build)( |$)"
+    },
+    {
+      "id": "node-test-build",
+      "route": "minion",
+      "why": "a Node test run or build",
+      "match": "^(pnpm|npm|yarn)( -\\S+)* (run )?(build|test)(:\\S*)?( |$)|^(pnpm|npm|yarn|npx)( -\\S+)* (exec )?vitest( |$)"
+    },
+    {
+      "id": "ffmpeg-encode",
+      "route": "offload",
+      "why": "an ffmpeg re-encode",
+      "match": "^ffmpeg( |$)",
+      "unless": " -(c|codec|c:v|vcodec) copy( |$)| -(frames:v|vframes) [1-3]( |$)|^ffmpeg -(version|h|help)( |$)"
+    },
+    {
+      "id": "docker-build-run",
+      "route": "offload",
+      "why": "a docker build or container run",
+      "match": "^docker( -\\S+)* (build|run|compose( -\\S+)* (up|build))( |$)"
+    },
+    {
+      "id": "latex",
+      "route": "offload",
+      "why": "a LaTeX build",
+      "match": "^(pdflatex|xelatex|lualatex|latexmk)( |$)"
+    },
+    { "id": "blender", "route": "offload", "why": "a Blender job", "match": "^blender( |$)" }
+  ]
+}

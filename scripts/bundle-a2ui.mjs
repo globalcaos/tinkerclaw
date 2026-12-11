@@ -12,7 +12,7 @@ const hashFile = path.join(rootDir, "src", "canvas-host", "a2ui", ".bundle.hash"
 const outputFile = path.join(rootDir, "src", "canvas-host", "a2ui", "a2ui.bundle.js");
 const a2uiRendererDir = path.join(rootDir, "vendor", "a2ui", "renderers", "lit");
 const a2uiAppDir = path.join(rootDir, "apps", "shared", "OpenClawKit", "Tools", "CanvasA2UI");
-const uiPackageFile = path.join(rootDir, "ui", "package.json");
+const uiPackageFile = path.join(rootDir, "tinker-ui", "package.json");
 const repoInputPaths = [uiPackageFile, a2uiRendererDir, a2uiAppDir];
 const ignoredBundleHashInputPrefixes = ["vendor/a2ui/renderers/lit/dist"];
 const relativeRepoInputPaths = repoInputPaths.map((inputPath) =>
@@ -65,7 +65,7 @@ export function getLocalRolldownCliCandidates(repoRoot = rootDir) {
 
 export function getBundleHashRepoInputPaths(repoRoot = rootDir) {
   return [
-    path.join(repoRoot, "ui", "package.json"),
+    path.join(repoRoot, "tinker-ui", "package.json"),
     path.join(repoRoot, "vendor", "a2ui", "renderers", "lit"),
     path.join(repoRoot, "apps", "shared", "OpenClawKit", "Tools", "CanvasA2UI"),
   ];

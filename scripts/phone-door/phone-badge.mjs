@@ -4,7 +4,12 @@
 // Same rule as tinker-ui/src/tab-attention.ts, on the same data: a chat is unread when its session's last
 // final (the gateway row's endedAt, or the page's own stamp `f` if newer) is after `s`, the moment the owner
 // last saw it; a chat with no record yet is not. Read from the shared page state (tinker-ui-state.json: the
-// open tabs and the "tab:seen" choice) and the gateway's session rows. On a change it sends
+// open tabs and the "tab:seen" choice) and the gateway's session rows.
+// 2026-12-06 (tinker-ui.md §5.8BI): the number counts the chats that wait for the OWNER. With the area switch on, a
+// chat of an area that has a root chat (its butler) is a TICKET: the butler reads its answer, not the owner, so it is
+// left out (the page's area tabs, window title and phone header dot do the same: areas.ts ownerReviewIds). The book
+// is the "areas:book" choice, read as extensions/tinkerclaw-megachat/butler-contract.ts reads it; no book, a
+// corrupt one or the switch off: every unread chat counts, as before. On a change it sends
 // jarvis.badge {count, titles} to the phone (apps/android JarvisBadge.kt); node.invoke wakes a sleeping app
 // through FCM. Light on the Pi: sessions.list for the last few minutes every 10 s, the full list every 5 min.
 //
@@ -44,7 +49,68 @@ const RETRY_FAILED_MS = 10 * 60_000;
 const stamp = (x) => (typeof x === "number" && Number.isFinite(x) && x > 0 ? x : undefined);
 export const keyMatches = (a, b) => a === b || a.endsWith(":" + b) || b.endsWith(":" + a);
 
-/** The open tabs with an unread result, in tab order: [{key, title}]. `endedAt(key)` = the row's endedAt or undefined. */
+const isRecord = (x) => typeof x === "object" && x !== null && !Array.isArray(x);
+const own = (o, k) => (Object.prototype.hasOwnProperty.call(o, k) ? o[k] : undefined);
+
+/** `tinker:x` and `agent:main:tinker:x` are one chat; the area book keys every chat by the long form. */
+export function canonKey(key) {
+  const k = typeof key === "string" ? key.trim() : "";
+  return !k || k.startsWith("agent:") ? k : `agent:main:${k}`;
+}
+
+/**
+ * 2026-12-06 (tinker-ui.md §5.8BI): tab → is it a BUTLER TICKET. With the switch on, a chat whose area (its tab's
+ * entry in the book, then its session's, then Main) has a root, and that is no area's root. Main never has a root; a
+ * key named root of two areas is the first one's root (butler-contract.ts readAreaView). No book, a corrupt book or
+ * the switch off: nothing is a ticket.
+ */
+export function butlerTicketTest(uiState) {
+  const none = () => false;
+  let book;
+  try {
+    book = JSON.parse(String(uiState?.choices?.["areas:book"] ?? ""));
+  } catch {
+    return none;
+  }
+  if (!isRecord(book) || book.on !== true || !Array.isArray(book.areas)) {
+    return none;
+  }
+  const areaIds = book.areas.flatMap((a) =>
+    isRecord(a) && typeof a.id === "string" ? [a.id] : [],
+  );
+  const rawRoots = isRecord(book.roots) ? book.roots : {};
+  const rooted = new Set(); // the areas that have a root
+  const rootKeys = new Set();
+  for (const id of areaIds) {
+    const v = id === "main" ? undefined : own(rawRoots, id);
+    const key = typeof v === "string" ? canonKey(v) : "";
+    if (key && !rootKeys.has(key) && !rooted.has(id)) {
+      rootKeys.add(key);
+      rooted.add(id);
+    }
+  }
+  if (rooted.size === 0) {
+    return none;
+  }
+  const bookTabs = isRecord(book.tabs) ? book.tabs : {};
+  const chats = isRecord(book.chats) ? book.chats : {};
+  const hasArea = (id) => typeof id === "string" && areaIds.includes(id);
+  return (tab) => {
+    const k = canonKey(tab?.sessionKey);
+    if (!k || rootKeys.has(k)) {
+      return false;
+    }
+    const byTab = typeof tab.id === "string" ? own(bookTabs, tab.id) : undefined;
+    const bySession = own(chats, k);
+    const area = hasArea(byTab) ? byTab : hasArea(bySession) ? bySession : "main";
+    return rooted.has(area);
+  };
+}
+
+/**
+ * The open tabs with an unread result that waits for the owner, in tab order: [{key, title}]. A butler ticket's
+ * answer is its root's to read (butlerTicketTest). `endedAt(key)` = the row's endedAt or undefined.
+ */
 export function unreadTabs(uiState, endedAt) {
   let seen = {};
   try {
@@ -52,12 +118,16 @@ export function unreadTabs(uiState, endedAt) {
   } catch {
     seen = {};
   }
+  const isTicket = butlerTicketTest(uiState);
   const out = [];
   const done = new Set();
   for (const tab of Array.isArray(uiState?.tabs) ? uiState.tabs : []) {
     const key = tab && typeof tab.sessionKey === "string" ? tab.sessionKey : "";
     if (!key || done.has(key)) continue;
     done.add(key);
+    if (isTicket(tab)) {
+      continue; // its area's butler reads it
+    }
     const rec = seen[key];
     const s = stamp(rec?.s);
     if (s === undefined) continue; // never seen on any screen: nothing is news yet

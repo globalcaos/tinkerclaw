@@ -6,6 +6,7 @@ import { resolveBundledPluginsDir } from "./bundled-dir.js";
 import { normalizePluginsConfig } from "./config-state.js";
 import { hasOptionalMissingPluginManifestFile } from "./installed-plugin-index-manifest.js";
 import {
+  getPersistedInstalledPluginIndexWriteGeneration,
   inspectPersistedInstalledPluginIndex,
   readPersistedInstalledPluginIndexSync,
   resolveInstalledPluginIndexStorePath,
@@ -57,14 +58,17 @@ const DERIVED_SNAPSHOT_CACHE_MS = 60_000;
 // sat stale from 2026-09-23 to 2026-10-15 without a trace.
 const warnedFallbackCodes = new Set<string>();
 const log = createSubsystemLogger("plugins/registry");
+// `writeGeneration` (FORK 2026-12-08, §14-R1): a persisted index written by this process (an install, an
+// uninstall, a refresh) drops every derived result made before it, instead of serving it out its minute.
 const derivedSnapshotCache = new Map<
   string,
-  { expiresAt: number; result: PluginRegistrySnapshotResult }
+  { expiresAt: number; writeGeneration: number; result: PluginRegistrySnapshotResult }
 >();
 
 export function clearPluginRegistrySnapshotCache(): void {
   derivedSnapshotCache.clear();
   comparablePathCache.clear();
+  persistedSourceCheckMemo = new WeakMap();
 }
 
 export const DISABLE_PERSISTED_PLUGIN_REGISTRY_ENV = "OPENCLAW_DISABLE_PERSISTED_PLUGIN_REGISTRY";
@@ -86,6 +90,28 @@ export type GetPluginRecordParams = LoadPluginRegistryParams & {
 function hasEnvFlag(env: NodeJS.ProcessEnv, name: string): boolean {
   const value = env[name]?.trim().toLowerCase();
   return Boolean(value && value !== "0" && value !== "false" && value !== "no");
+}
+
+// FORK 2026-12-08 (bug-log `plugin-registry-key-stat-storm`, turn-latency.md §14-R1): the check below ran up to four
+// existsSync per enabled plugin on every persisted-registry lookup (200 ms of a 47.7 s profile on the Pi). The
+// persisted index is now one object per file version (installed-plugin-index-store.ts), so the verdict is kept per
+// index object for PERSISTED_SOURCE_RECHECK_MS. A plugin's files deleted by hand, without an uninstall or a
+// refresh, are noticed within the window; an uninstall or refresh rewrites the index, a new object, checked at once.
+const PERSISTED_SOURCE_RECHECK_MS = 5_000;
+let persistedSourceCheckMemo = new WeakMap<
+  InstalledPluginIndex,
+  { missing: boolean; expiresAt: number }
+>();
+
+function hasMissingPersistedPluginSourceCached(index: InstalledPluginIndex): boolean {
+  const now = Date.now();
+  const memo = persistedSourceCheckMemo.get(index);
+  if (memo && memo.expiresAt > now) {
+    return memo.missing;
+  }
+  const missing = hasMissingPersistedPluginSource(index);
+  persistedSourceCheckMemo.set(index, { missing, expiresAt: now + PERSISTED_SOURCE_RECHECK_MS });
+  return missing;
 }
 
 function hasMissingPersistedPluginSource(index: InstalledPluginIndex): boolean {
@@ -207,9 +233,10 @@ export function loadPluginRegistrySnapshotWithMetadata(
   const persistedReadsEnabled = !disabledByCaller && !disabledByEnv;
   const persistedInstallRecordReadsEnabled = !disabledByEnv;
   const derivedCacheKey = disabledByEnv ? null : resolveDerivedSnapshotCacheKey(params, env);
+  const writeGeneration = getPersistedInstalledPluginIndexWriteGeneration();
   if (derivedCacheKey) {
     const cached = derivedSnapshotCache.get(derivedCacheKey);
-    if (cached && cached.expiresAt > Date.now()) {
+    if (cached && cached.expiresAt > Date.now() && cached.writeGeneration === writeGeneration) {
       return cached.result;
     }
   }
@@ -227,7 +254,7 @@ export function loadPluginRegistrySnapshotWithMetadata(
           message:
             "Persisted plugin registry policy does not match current config; using derived plugin index. Run `openclaw plugins registry --refresh` to update the persisted registry.",
         });
-      } else if (hasMissingPersistedPluginSource(persistedIndex)) {
+      } else if (hasMissingPersistedPluginSourceCached(persistedIndex)) {
         diagnostics.push({
           level: "warn",
           code: "persisted-registry-stale-source",
@@ -284,6 +311,7 @@ export function loadPluginRegistrySnapshotWithMetadata(
   if (derivedCacheKey) {
     derivedSnapshotCache.set(derivedCacheKey, {
       expiresAt: Date.now() + DERIVED_SNAPSHOT_CACHE_MS,
+      writeGeneration,
       result,
     });
   }

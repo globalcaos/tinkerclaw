@@ -46,6 +46,14 @@ export const OUTBOX_REPLAY_GRACE_MS = 15_000;
  *  2026-09-24). prompt-state.ts imports this number, so it has one owner. */
 export const OUTBOX_MAX_ATTEMPTS = 8;
 
+export type OutboxDiscussReply = {
+  area: string;
+  id: string;
+  title: string;
+  at: string;
+  round: number;
+};
+
 export type OutboxEntry = {
   /** The `clientMsgId` of the user bubble AND the gateway `idempotencyKey`. Stable across every
    *  replay: that is what makes a replay safe rather than a duplicate turn. */
@@ -54,6 +62,8 @@ export type OutboxEntry = {
   /** The RAW text the user typed — never the injected prompt. A replay re-derives the injection,
    *  so a prompt cannot be re-sent with a stale amygdala/fractal preamble. */
   text: string;
+  /** Card revisions explicitly addressed by this composer send. */
+  discussReplies?: OutboxDiscussReply[];
   /** When the user pressed enter (ms epoch). */
   ts: number;
   /** How many times this entry has been handed to the transport. */
@@ -445,7 +455,7 @@ function persistOutbox(
 export function enqueueOutbox(
   store: OutboxStore,
   entry: Pick<OutboxEntry, "id" | "sessionKey" | "text" | "ts"> &
-    Partial<Pick<OutboxEntry, "sentAfterSeq" | "sentEpoch" | "retryOf">>,
+    Partial<Pick<OutboxEntry, "sentAfterSeq" | "sentEpoch" | "retryOf" | "discussReplies">>,
 ): boolean {
   // FORK 2026-09-24 (U4) — a Resend travels under a NEW key. An entry that names itself as the
   // prompt it re-sends would be the old key going out again, which the gateway's dedupe cache only

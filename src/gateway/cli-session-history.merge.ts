@@ -406,6 +406,76 @@ export function hasValueWithin(sorted: readonly number[], t: number, w: number):
   return lo < sorted.length && (sorted[lo] ?? 0) <= t + w;
 }
 
+/** Sorted ascending: is there a value in (lo, hi)? Empty when hi <= lo. */
+export function hasValueStrictlyBetween(
+  sorted: readonly number[],
+  lo: number,
+  hi: number,
+): boolean {
+  if (hi <= lo) {
+    return false;
+  }
+  let left = 0;
+  let right = sorted.length;
+  while (left < right) {
+    const mid = (left + right) >>> 1;
+    if ((sorted[mid] ?? 0) <= lo) {
+      left = mid + 1;
+    } else {
+      right = mid;
+    }
+  }
+  return left < sorted.length && (sorted[left] ?? 0) < hi;
+}
+
+/**
+ * FORK 2026-12-04 (agent:main:tinker:mx96ymob): a 5-minute window is one TURN, not one
+ * five-minute clock. A later user prompt starts a new turn, so an import (or a local
+ * answer) on the other side of that prompt is not a re-providing of the earlier one.
+ * Time alone dropped a 10 kB design study that sat 3 minutes before the next prompt;
+ * the later spawn's tool-loop then "covered" it, and both copies vanished from chat.history.
+ */
+export function coversAssistantSlot(
+  sortedUserTs: readonly number[],
+  a: number,
+  b: number,
+  windowMs: number,
+): boolean {
+  if (Math.abs(a - b) > windowMs) {
+    return false;
+  }
+  return !hasValueStrictlyBetween(sortedUserTs, Math.min(a, b), Math.max(a, b));
+}
+
+/** True when some timestamp in `sortedOtherTs` covers `t` in the same turn. */
+export function hasCoveringAssistantTimestamp(
+  sortedOtherTs: readonly number[],
+  sortedUserTs: readonly number[],
+  t: number,
+  windowMs: number,
+): boolean {
+  let lo = 0;
+  let hi = sortedOtherTs.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if ((sortedOtherTs[mid] ?? 0) < t - windowMs) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  for (let i = lo; i < sortedOtherTs.length; i++) {
+    const other = sortedOtherTs[i] ?? 0;
+    if (other > t + windowMs) {
+      break;
+    }
+    if (coversAssistantSlot(sortedUserTs, t, other, windowMs)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function insertSorted<T extends number | string>(sorted: T[], value: T): void {
   let lo = 0;
   let hi = sorted.length;
@@ -629,9 +699,10 @@ function compareHistoryMessages(a: HistoryMergeEntry, b: HistoryMergeEntry): num
 //      local session's earliest message by more than IMPORT_PREHISTORY_GRACE_MS.
 //      This excludes pre-compaction history that the local session never saw.
 //   2. Assistant-slot coverage: if local already has an assistant message within
-//      ASSISTANT_SLOT_COVER_MS of an imported assistant message, the import is a
-//      redundant spawn response — suppress it even when the texts differ. Another
-//      model's answer covers nothing (isOtherModelAnswer).
+//      ASSISTANT_SLOT_COVER_MS of an imported assistant message AND no user prompt
+//      sits between them, the import is a redundant spawn response — suppress it even
+//      when the texts differ. Another model's answer covers nothing (isOtherModelAnswer).
+//      FORK 2026-12-04: a later user prompt starts a new turn; time alone is not enough.
 //      User-role messages are intentionally left to text-dedup only (we still
 //      want to pull in cc-bridge gateway injections like "Continue from where you
 //      left off." for context continuity).
@@ -775,6 +846,17 @@ export function mergeImportedChatHistoryMessages(params: {
     }
 
     const localAssistantTsSorted = localAssistantTs.toSorted((a, b) => a - b);
+    const localUserTsSorted: number[] = [];
+    for (const msg of params.localMessages) {
+      if (resolveComparableRole(msg) !== "user") {
+        continue;
+      }
+      const userTs = resolveComparableTimestamp(msg);
+      if (userTs !== undefined) {
+        localUserTsSorted.push(userTs);
+      }
+    }
+    localUserTsSorted.sort((a, b) => a - b);
     filteredImports = params.importedMessages.filter((imported) => {
       const ts = resolveComparableTimestamp(imported);
       // layer 1: prehistory gate (messages without a timestamp always pass; skipped
@@ -782,9 +864,17 @@ export function mergeImportedChatHistoryMessages(params: {
       if (importOverlapsLocalSpan && ts !== undefined && ts < importFloor) {
         return false;
       }
-      // layer 2: assistant slot coverage (FORK 2026-11-28: a binary search, same answer as the scan)
+      // layer 2: assistant slot coverage (FORK 2026-11-28: a binary search, same answer as the scan;
+      // FORK 2026-12-04: a later user prompt starts a new turn)
       if (resolveComparableRole(imported) === "assistant" && ts !== undefined) {
-        if (hasValueWithin(localAssistantTsSorted, ts, ASSISTANT_SLOT_COVER_MS)) {
+        if (
+          hasCoveringAssistantTimestamp(
+            localAssistantTsSorted,
+            localUserTsSorted,
+            ts,
+            ASSISTANT_SLOT_COVER_MS,
+          )
+        ) {
           return false;
         }
       }

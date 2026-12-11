@@ -35,6 +35,7 @@ const SearxngSearchSchema = {
     },
   },
   additionalProperties: false,
+  required: ["query"],
 } satisfies Record<string, unknown>;
 
 export function createSearxngWebSearchProvider(): WebSearchProviderPlugin {

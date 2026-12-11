@@ -109,6 +109,9 @@ beforeEach(() => {
   quotaMocks.resolveQuotaAwareAutoModel.mockReset();
   quotaMocks.resolveQuotaAwareAutoModel.mockReturnValue(null);
   delete process.env.OPENCLAW_THALAMUS_ROUTING;
+  // OFFLOAD v2 (2026-12-08): these tests read the board's own keys (openai-codex/<id>); the rename to the
+  // codex runtime (codex/<id>) has its own tests at the end of this file.
+  process.env.OPENCLAW_GPT_RUNTIME = "embedded";
   // Never the operator's own files: without these the suite read ~/.openclaw/thalamus-tier-defaults.json
   // (pinned from the model picker on 2026-09-23) and failed 4 tests on that machine only.
   const none = mkdtempSync(join(tmpdir(), "thalamus-none-"));
@@ -122,6 +125,7 @@ beforeEach(() => {
 
 afterEach(() => {
   delete process.env.OPENCLAW_THALAMUS_ROUTING;
+  delete process.env.OPENCLAW_GPT_RUNTIME;
   delete process.env.OPENCLAW_ORCA_BIAS_FILE;
   delete process.env.OPENCLAW_THALAMUS_DEFAULTS_FILE;
   delete process.env.OPENCLAW_THALAMUS_COOLING_FILE;
@@ -471,5 +475,76 @@ describe("createModelSelectionState THALAMUS task effort", () => {
     expect(handPicked.provider).toBe("google");
     expect(handPicked.model).toBe("gemini-4-carbon");
     expect(handPicked.thalamusRoute).toBeUndefined();
+  });
+});
+
+// OFFLOAD v2 (2026-12-08): on the codex runtime a routed ChatGPT-seat model runs as codex/<id> (the codex
+// app-server unit), its fallback chain too; a model the user named is never renamed.
+describe("createModelSelectionState THALAMUS GPT runtime", () => {
+  function writeSuggestions(content: unknown): void {
+    writeFileSync(process.env.OPENCLAW_THALAMUS_DEFAULTS_FILE!, JSON.stringify(content));
+    clearThalamusTierDefaultsCache();
+  }
+
+  // The codex runtime needs the app-server unit in the config (src/shared/gpt-runtime.ts).
+  const unitCfg = (): OpenClawConfig =>
+    ({
+      ...makeCfg(),
+      plugins: {
+        entries: {
+          codex: {
+            enabled: true,
+            config: { appServer: { transport: "websocket", url: "ws://127.0.0.1:4731" } },
+          },
+        },
+      },
+    }) as unknown as OpenClawConfig;
+
+  it("runs a routed openai-codex model as codex/<id> when the app-server unit is configured", async () => {
+    delete process.env.OPENCLAW_GPT_RUNTIME;
+    writeBias(6);
+    writeSuggestions({ smart: { model: LUNA } });
+
+    const state = await createState({ cfg: unitCfg() });
+
+    expect(`${state.thalamusRoute?.provider}/${state.thalamusRoute?.model}`).toBe(
+      "codex/gpt-5.6-luna",
+    );
+    expect(`${state.provider}/${state.model}`).toBe("codex/gpt-5.6-luna");
+    expect(state.thalamusRoute?.chain.some((key) => key.startsWith("openai-codex/"))).toBe(false);
+  });
+
+  it("keeps openai-codex/<id> when OPENCLAW_GPT_RUNTIME=embedded", async () => {
+    process.env.OPENCLAW_GPT_RUNTIME = "embedded";
+    writeBias(6);
+    writeSuggestions({ smart: { model: LUNA } });
+
+    const state = await createState({ cfg: unitCfg() });
+
+    expect(`${state.provider}/${state.model}`).toBe(LUNA);
+  });
+
+  // Review 2026-12-08: without the unit the codex harness would start the managed binary inside the gateway and a
+  // model it does not serve would fall through to Claude on every GPT turn.
+  it("keeps openai-codex/<id> when the app-server unit is not configured", async () => {
+    delete process.env.OPENCLAW_GPT_RUNTIME;
+    writeBias(6);
+    writeSuggestions({ smart: { model: LUNA } });
+
+    const state = await createState({});
+
+    expect(`${state.provider}/${state.model}`).toBe(LUNA);
+    expect(state.thalamusRoute?.chain.some((key) => key.startsWith("codex/"))).toBe(false);
+  });
+
+  it("never renames a model the user named", async () => {
+    delete process.env.OPENCLAW_GPT_RUNTIME;
+    writeBias(6);
+    writeSuggestions({ smart: { model: LUNA } });
+
+    const state = await createState({ cfg: unitCfg(), hasModelDirective: true });
+
+    expect(state.thalamusRoute).toBeUndefined();
+    expect(state.provider).toBe(AUTO_PROVIDER);
   });
 });

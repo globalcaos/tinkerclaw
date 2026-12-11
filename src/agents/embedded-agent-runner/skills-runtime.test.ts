@@ -38,7 +38,10 @@ describe("resolveEmbeddedRunSkillEntries", () => {
 
     expect(result.shouldLoadSkillEntries).toBe(true);
     expect(loadWorkspaceSkillEntriesSpy).toHaveBeenCalledTimes(1);
-    expect(loadWorkspaceSkillEntriesSpy).toHaveBeenCalledWith("/tmp/workspace", { config });
+    expect(loadWorkspaceSkillEntriesSpy).toHaveBeenCalledWith("/tmp/workspace", {
+      config,
+      reuseUnchanged: true,
+    });
   });
 
   it("threads agentId through live skill loading", () => {
@@ -55,6 +58,7 @@ describe("resolveEmbeddedRunSkillEntries", () => {
     expect(loadWorkspaceSkillEntriesSpy).toHaveBeenCalledWith("/tmp/workspace", {
       config: {},
       agentId: "writer",
+      reuseUnchanged: true,
     });
   });
 
@@ -94,6 +98,7 @@ describe("resolveEmbeddedRunSkillEntries", () => {
 
     expect(loadWorkspaceSkillEntriesSpy).toHaveBeenCalledWith("/tmp/workspace", {
       config: runtimeConfig,
+      reuseUnchanged: true,
     });
   });
 
@@ -134,6 +139,7 @@ describe("resolveEmbeddedRunSkillEntries", () => {
 
     expect(loadWorkspaceSkillEntriesSpy).toHaveBeenCalledWith("/tmp/workspace", {
       config: callerConfig,
+      reuseUnchanged: true,
     });
   });
 

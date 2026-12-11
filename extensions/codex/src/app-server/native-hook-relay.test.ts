@@ -14,6 +14,7 @@ describe("Codex native hook relay config", () => {
 
     expect(config).toEqual({
       "features.codex_hooks": true,
+      bypass_hook_trust: true,
       "hooks.PreToolUse": [
         {
           matcher: null,
@@ -88,6 +89,7 @@ describe("Codex native hook relay config", () => {
       }),
     ).toEqual({
       "features.codex_hooks": true,
+      bypass_hook_trust: true,
       "hooks.PermissionRequest": [
         {
           matcher: null,
@@ -96,7 +98,7 @@ describe("Codex native hook relay config", () => {
               type: "command",
               command:
                 "openclaw hooks relay --provider codex --relay-id relay-1 --event permission_request",
-              timeout: 5,
+              timeout: 30,
               async: false,
               statusMessage: "OpenClaw native hook relay",
             },

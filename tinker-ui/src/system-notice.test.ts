@@ -168,3 +168,15 @@ describe("stripRecallPack: both pack heads, typed text untouched", () => {
     expect(stripRecallPack(typed)).toBe(typed);
   });
 });
+
+it("attributes a replayed crash envelope after a stamped recall pack to the gateway", () => {
+  const prompt =
+    "## Retrieved Memory Context\n\nHidden context\n" +
+    '[Wed 2026-12-09 00:23 GMT+1] __ERR_ENV__:{"kind":"error","headline":"The assistant process crashed"}';
+  expect(detectSystemNotice(prompt)).toMatchObject({
+    who: "the gateway",
+    headline: "The assistant process crashed",
+    detail: "",
+  });
+  expect(detectSystemNotice("I saw __ERR_ENV__: in the log")).toBeNull();
+});

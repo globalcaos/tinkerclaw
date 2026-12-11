@@ -91,9 +91,17 @@ function buildGatewaySessionSnapshot(params: {
  * (...) + 1`) is NOT that number — it counts non-message entries (prompt-key markers) and
  * runtime-context-only rows that the message projection silently drops before it bumps `seq`, so a
  * positional index runs ahead of the true seq the moment either has appeared earlier in the branch.
- * `read` is already the SAME cached, index-backed call `chat.history` itself makes (Task 5), so this
- * costs nothing extra beyond the lookup.
+ * `read` is the SAME cached, index-backed call `chat.history` itself makes (Task 5). After an
+ * append it is a read-cache miss that projects the whole branch, so it runs only for a session with
+ * a by-key message subscriber (FORK 2026-12-09, see the handler below).
  */
+function readCursorForSeq(sessionKey: string): SessionMessagesRead | undefined {
+  const { entry, storePath } = loadSessionEntry(sessionKey);
+  return entry?.sessionId
+    ? readSessionMessagesWithCursor(entry.sessionId, storePath, entry.sessionFile)
+    : undefined;
+}
+
 function resolveMessageSeqFromCursorRead(
   read: SessionMessagesRead | undefined,
   messageId: string | undefined,
@@ -126,21 +134,34 @@ export function createTranscriptUpdateBroadcastHandler(params: {
     for (const connId of params.sessionEventSubscribers.getAll()) {
       connIds.add(connId);
     }
-    for (const connId of params.sessionMessageSubscribers.get(sessionKey)) {
+    const messageSubscribers = params.sessionMessageSubscribers.get(sessionKey);
+    for (const connId of messageSubscribers) {
       connIds.add(connId);
     }
     if (connIds.size === 0) {
       return;
     }
-    const { entry, storePath } = loadSessionEntry(sessionKey);
-    // Same cached, index-backed read `chat.history` serves cursors from (Task 5) — an append just
-    // ahead of this call is a guaranteed cache miss, but the TranscriptIndex beneath it tail-parses
-    // only the bytes appended since its last refresh, never the whole transcript again.
-    const cursorRead = entry?.sessionId
-      ? readSessionMessagesWithCursor(entry.sessionId, storePath, entry.sessionFile)
-      : undefined;
+    // FORK 2026-12-09 (gateway RAM, lane CHURN; bug-log `session-push-projects-whole-transcript`)
+    // — the seq is computed only for a session someone subscribed to BY KEY
+    // (`sessions.messages.subscribe`). Finding it means projecting the whole branch (every row,
+    // the usage marks, the stranded-prompt scan): an append is always a read-cache miss, so every
+    // append of every session paid a cost that grows with the transcript, about one projection per
+    // transcript line written, the longest root chats first. The all-sessions subscribers
+    // (`sessions.subscribe`: every Tinker tab, the MCP channel bridge) never needed it: the Tinker
+    // page strips `messageSeq`/`epoch` from `sessions.changed` (session-rows-live.ts ENVELOPE_KEYS)
+    // and its `session.message` handler reads only the role, text and idempotency key; the row it
+    // draws for a prompt typed on another screen now carries `__openclaw.id` without a seq, like
+    // the page's own prompt bubble, and the next `chat.history` reply stamps its seq by identity
+    // (history-paging.ts stampReplySeqs). The MCP bridge's queue keeps `messageSeq` optional.
+    const cursorRead = messageSubscribers.size > 0 ? readCursorForSeq(sessionKey) : undefined;
     const epoch = cursorRead?.epoch ?? null;
     const messageSeq = resolveMessageSeqFromCursorRead(cursorRead, update.messageId);
+    const cursorFields = cursorRead
+      ? {
+          epoch,
+          ...(typeof messageSeq === "number" ? { messageSeq } : {}),
+        }
+      : {};
     const sessionSnapshot = buildGatewaySessionSnapshot({
       sessionRow: loadGatewaySessionRow(sessionKey),
       includeSession: true,
@@ -156,9 +177,8 @@ export function createTranscriptUpdateBroadcastHandler(params: {
         {
           sessionKey,
           message,
-          epoch,
+          ...cursorFields,
           ...(typeof update.messageId === "string" ? { messageId: update.messageId } : {}),
-          ...(typeof messageSeq === "number" ? { messageSeq } : {}),
           ...sessionSnapshot,
         },
         connIds,
@@ -176,9 +196,8 @@ export function createTranscriptUpdateBroadcastHandler(params: {
         sessionKey,
         phase: "message",
         ts: Date.now(),
-        epoch,
+        ...cursorFields,
         ...(typeof update.messageId === "string" ? { messageId: update.messageId } : {}),
-        ...(typeof messageSeq === "number" ? { messageSeq } : {}),
         ...sessionSnapshot,
       },
       sessionEventConnIds,

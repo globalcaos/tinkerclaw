@@ -4,8 +4,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   dragProgress,
   edgeOf,
+  edgeTarget,
   glowColorFromStyle,
   initPhoneMode,
+  keyboardUp,
   lockAxis,
   phoneModeWanted,
   phoneQueryFlag,
@@ -41,6 +43,20 @@ describe("pure rules", () => {
     expect(edgeOf(412, 412)).toBe("right");
   });
 
+  it("picks the panel of the half of the screen an edge drag starts in, the upper tab's from the top", () => {
+    expect(edgeTarget("left", 100, 800, true)).toBe("nav");
+    expect(edgeTarget("left", 700, 800, true)).toBe("exec");
+    expect(edgeTarget("right", 100, 800, true)).toBe("tickets");
+    expect(edgeTarget("right", 700, 800, true)).toBe("panels");
+    // no tickets drawer: the whole right edge is the panels'
+    expect(edgeTarget("right", 100, 800, false)).toBe("panels");
+    expect(edgeTarget("left", 100, 800, false)).toBe("nav");
+    // the half line belongs to the bottom half
+    expect(edgeTarget("left", 399, 800, true)).toBe("nav");
+    expect(edgeTarget("left", 400, 800, true)).toBe("exec");
+    expect(edgeTarget("right", 400, 800, true)).toBe("panels");
+  });
+
   it("locks an axis only after 10px, and to the dominant one", () => {
     expect(lockAxis(6, 6)).toBeNull();
     expect(lockAxis(12, 3)).toBe("x");
@@ -67,6 +83,15 @@ describe("pure rules", () => {
     expect(settleDrawer(0.95, -0.5, true)).toBe(false);
   });
 
+  it("takes the keyboard as up only with a field focused and the screen 150px shorter", () => {
+    expect(keyboardUp(true, 500, 900)).toBe(true);
+    expect(keyboardUp(true, 750, 900)).toBe(true);
+    expect(keyboardUp(true, 760, 900)).toBe(false);
+    // the page focuses the composer when it loads, with no keyboard
+    expect(keyboardUp(true, 900, 900)).toBe(false);
+    expect(keyboardUp(false, 500, 900)).toBe(false);
+  });
+
   it("takes the solid colour out of the tab glow", () => {
     expect(glowColorFromStyle("#D9775780")).toBe("#D97757");
     expect(glowColorFromStyle(" #abcdef ")).toBe("#abcdef");
@@ -84,12 +109,13 @@ const SKELETON = `
   </nav>
   <div class="topbar">
     <div class="tab-bar" id="tab-bar"><div class="tab-bar-scroll" id="tab-bar-scroll"></div></div>
-    <div class="topbar-controls"><div class="toolbox"><span id="tb-voice"></span></div></div>
+    <div class="topbar-controls"><div class="toolbox"><span id="tb-voice-ctl" class="voice-ctl" hidden></span></div></div>
     <span id="after-controls"></span>
   </div>
   <div class="chat-area"></div>
-  <div class="right-panels"><div class="rpanel" id="sessions-panel"><div id="sessions-list">
+  <div class="right-panels"><div id="tickets-rail"><button type="button" class="tk-add" data-tk-new="tinkerclaw">+</button></div><div class="rpanel" id="sessions-panel"><div id="sessions-list">
     <div class="session-row" data-session-key="k1"><span class="session-label">One</span><button class="session-delete-btn">x</button></div>
+    <button type="button" class="proj-add" data-proj-new-chat="tinkerclaw">+ New chat</button>
   </div></div></div>
 </div>`;
 
@@ -127,6 +153,7 @@ describe("initPhoneMode", () => {
     document.body.className = "";
     document.documentElement.className = "";
     sessionStorage.clear();
+    localStorage.clear();
     mq = { matches: false, listeners: [] };
     installMatchMedia(mq);
     tabs = [
@@ -144,7 +171,7 @@ describe("initPhoneMode", () => {
         activeId = id;
       }),
       closeTab: vi.fn(),
-      newTab: vi.fn(),
+      newMegaChat: vi.fn(),
       openSessions: vi.fn(),
     };
   });
@@ -211,6 +238,40 @@ describe("initPhoneMode", () => {
     expect(back?.nextElementSibling?.id).toBe("after-controls");
   });
 
+  it("takes the reading controls out of the drawer onto the page, and puts them back in the toolbox (2026-12-07)", () => {
+    ctl = initPhoneMode(deps);
+    mq.matches = true;
+    mq.listeners.forEach((fn) => fn());
+    const v = document.getElementById("tb-voice-ctl")!;
+    // In the drawer they slid off screen with it and could not be touched while the voice read.
+    expect(v.parentElement).toBe(document.body);
+    expect(v.closest("nav.sidebar")).toBeNull();
+    mq.matches = false;
+    mq.listeners.forEach((fn) => fn());
+    expect(v.parentElement?.classList.contains("toolbox")).toBe(true);
+  });
+
+  it("carries the corner lights to the drawer's foot, after the toolbox, and back to their place", () => {
+    document
+      .querySelector("nav.sidebar")!
+      .insertAdjacentHTML("afterend", '<div class="status-lights" id="status-lights"></div>');
+    ctl = initPhoneMode(deps);
+    mq.matches = true;
+    mq.listeners.forEach((fn) => fn());
+    const slot = document.querySelector("nav.sidebar .phone-drawer-tools")!;
+    expect(slot.lastElementChild?.id).toBe("status-lights");
+    expect(slot.firstElementChild?.classList.contains("topbar-controls")).toBe(true);
+    mq.matches = false;
+    mq.listeners.forEach((fn) => fn());
+    const lights = document.getElementById("status-lights")!;
+    expect(lights.previousElementSibling?.matches("nav.sidebar")).toBe(true);
+    expect(lights.parentElement?.id).toBe("app");
+    // and again, a fold after an unfold
+    mq.matches = true;
+    mq.listeners.forEach((fn) => fn());
+    expect(document.querySelector("nav.sidebar .phone-drawer-tools #status-lights")).not.toBeNull();
+  });
+
   it("switches on inside the Android app (html.jarvis-app)", async () => {
     ctl = initPhoneMode(deps);
     document.documentElement.classList.add("jarvis-app");
@@ -267,6 +328,23 @@ describe("initPhoneMode", () => {
       phoneTabsChanged();
       expect(elsewhere.hidden).toBe(true);
       expect(sheet().querySelector(".phone-unread-dot")).toBeNull();
+    });
+
+    // FORK 2026-12-06 (§5.8BI) — a butler ticket's unread answer is its root's to read: its row keeps the dot, the
+    // header dot does not light for it; it lights for an unread root.
+    it("keeps the header dot dark when only butler tickets are unread, and lights it for a root", () => {
+      const unread = new Set(["tab-b"]);
+      const tickets = new Set(["tab-b"]);
+      deps.isUnread = (id: string) => unread.has(id);
+      deps.waitsForOwner = (id: string) => unread.has(id) && !tickets.has(id);
+      phoneTabsChanged();
+      const elsewhere = header().querySelector<HTMLElement>(".phone-unread-elsewhere")!;
+      expect(elsewhere.hidden).toBe(true);
+      ctl.toggleSheet(true);
+      expect(sheet().querySelector('[data-phone-tab="tab-b"] .phone-unread-dot')).not.toBeNull();
+      unread.add("tab-main"); // the root chat's own answer
+      phoneTabsChanged();
+      expect(elsewhere.hidden).toBe(false);
     });
 
     it("re-renders when the tab array changes", () => {
@@ -353,11 +431,190 @@ describe("initPhoneMode", () => {
       expect(deps.switchToTab).not.toHaveBeenCalled();
     });
 
-    it("+ New chat and the header + both open a new chat", () => {
+    // 2026-12-05 (mega-chat phase 2): with the area tabs on, the same chats under their area's heading.
+    it("groups the chats under their areas in area order, with no heading for an area without a chat", () => {
+      deps.areaGroups = () => [
+        { id: "work", name: "Work", icon: "🏭", tabIds: ["tab-b"] },
+        { id: "main", name: "Main", icon: "🏠", tabIds: ["tab-main", "tab-a"] },
+      ];
+      ctl.toggleSheet(true);
+      const list = [...sheet().querySelectorAll<HTMLElement>(".phone-sheet-list > *")].slice(1);
+      expect(
+        list.map((el) =>
+          el.classList.contains("phone-sheet-area") ? `# ${el.textContent}` : el.dataset.phoneTab,
+        ),
+      ).toEqual(["# 🏭Work1▾", "tab-b", "# 🏠Main2▾", "tab-main", "tab-a"]);
+      // A heading is not a chat: a tap on it switches nothing.
+      list[0].click();
+      expect(deps.switchToTab).not.toHaveBeenCalled();
+      // Off again: one flat list, as before.
+      deps.areaGroups = () => null;
+      ctl.render();
+      expect(sheet().querySelectorAll(".phone-sheet-area")).toHaveLength(0);
+      expect(sheet().querySelectorAll("[data-phone-tab]")).toHaveLength(3);
+    });
+
+    // 2026-12-06 (the owner): the mega-chat's row IS the area's header, so the area's name shows once.
+    it("draws an area's mega-chat as the area's header row, with no second heading and no ✕", () => {
+      deps.areaGroups = () => [
+        { id: "work", name: "Work", icon: "🏭", tabIds: ["tab-a", "tab-b"], rootId: "tab-b" },
+      ];
+      ctl.toggleSheet(true);
+      expect(sheet().querySelectorAll(".phone-sheet-area")).toHaveLength(0);
+      const rows = [...sheet().querySelectorAll<HTMLElement>("[data-phone-tab]")];
+      expect(rows.map((r) => r.dataset.phoneTab)).toEqual(["tab-b", "tab-a"]);
+      expect(rows[0].classList.contains("phone-sheet-head")).toBe(true);
+      expect(rows[0].dataset.phoneArea).toBe("work");
+      expect(rows[0].querySelector("[data-phone-close]")).toBeNull();
+      expect(rows[0].querySelector('[data-phone-fold="work"]')).not.toBeNull();
+      expect(rows[1].classList.contains("phone-sheet-head")).toBe(false);
+      expect(rows[1].querySelector('[data-phone-close="tab-a"]')).not.toBeNull();
+    });
+
+    it("a Zen chat as an area's header shows its name next to the Zen icon", () => {
+      deps.isZenTab = (id: string) => id === "tab-main";
+      deps.areaGroups = () => [
+        { id: "main", name: "Main", icon: "🏠", tabIds: ["tab-main", "tab-a"], rootId: "tab-main" },
+        { id: "work", name: "Work", icon: "🏭", tabIds: ["tab-b"], rootId: null },
+      ];
+      ctl.toggleSheet(true);
+      const head = sheet().querySelector<HTMLElement>(
+        '[data-phone-tab="tab-main"] .phone-sheet-title',
+      )!;
+      expect(head.querySelector(".zen-title-icon")).not.toBeNull();
+      expect(head.textContent).toBe("🏠 Main");
+    });
+
+    // 2026-12-05/06: the chat menu folds an area's chats under its mega-chat.
+    it("folds an area's tickets under its header and unfolds them, without opening a chat", () => {
+      deps.areaGroups = () => [
+        { id: "work", name: "Work", icon: "🏭", tabIds: ["tab-a", "tab-b"], rootId: "tab-b" },
+        // As the app gives it (rootTabOf): Main's root is the home chat.
+        { id: "main", name: "Main", icon: "🏠", tabIds: ["tab-main"], rootId: "tab-main" },
+      ];
+      ctl.toggleSheet(true);
+      const ids = () =>
+        [...sheet().querySelectorAll<HTMLElement>("[data-phone-tab]")].map(
+          (r) => r.dataset.phoneTab,
+        );
+      expect(ids()).toEqual(["tab-b", "tab-a", "tab-main"]);
+      const fold = () =>
+        sheet().querySelector<HTMLElement>(
+          '[data-phone-tab="tab-b"] button[data-phone-fold="work"]',
+        );
+      expect(fold()?.getAttribute("aria-expanded")).toBe("true");
+      expect(fold()?.textContent).toBe("1▾");
+      // An area with nothing to fold has no fold.
+      expect(sheet().querySelectorAll("button[data-phone-fold]")).toHaveLength(1);
+      fold()!.click();
+      expect(ids()).toEqual(["tab-b", "tab-main"]);
+      expect(fold()?.textContent).toBe("1▸");
+      expect(sheet().querySelector('[data-phone-sum="work"]')?.textContent).toBe("1 chatall quiet");
+      expect(deps.switchToTab).not.toHaveBeenCalled();
+      expect(document.body.classList.contains("phone-sheet-open")).toBe(true);
+      // Still folded after a re-render and after a reload of the page.
+      phoneTabsChanged();
+      expect(ids()).toEqual(["tab-b", "tab-main"]);
+      ctl.destroy();
+      ctl = initPhoneMode(deps);
+      ctl.toggleSheet(true);
+      expect(ids()).toEqual(["tab-b", "tab-main"]);
+      // The header row itself still opens the mega-chat.
+      sheet().querySelector<HTMLElement>('[data-phone-tab="tab-b"] .phone-sheet-title')!.click();
+      expect(deps.switchToTab).toHaveBeenCalledWith("tab-b");
+      // A tap on the summary line unfolds.
+      ctl.toggleSheet(true);
+      sheet().querySelector<HTMLElement>('[data-phone-sum="work"]')!.click();
+      expect(ids()).toEqual(["tab-b", "tab-a", "tab-main"]);
+    });
+
+    it("folded, the summary counts chats, thinking, blocked, waiting and new from their own signals", () => {
+      tabs.push({ id: "tab-c", title: "Charlie" }, { id: "tab-d", title: "Delta" });
+      const unread = new Set(["tab-a", "tab-c"]);
+      deps.isUnread = (id: string) => unread.has(id);
+      // tab-b runs (beforeEach); the area holds two held steps (an Allow waits) and a question for him.
+      deps.areaWaits = (areaId: string) =>
+        areaId === "work" ? { blocked: 2, asks: 1, pending: 0 } : null;
+      deps.areaGroups = () => [
+        {
+          id: "work",
+          name: "Work",
+          icon: "🏭",
+          tabIds: ["tab-main", "tab-a", "tab-b", "tab-c", "tab-d"],
+          rootId: "tab-main",
+        },
+      ];
+      ctl.toggleSheet(true);
+      sheet().querySelector<HTMLElement>("button[data-phone-fold]")!.click();
+      const parts = [...sheet().querySelectorAll<HTMLElement>(".phone-sum-part")].map(
+        (e) => e.textContent,
+      );
+      expect(parts).toEqual(["4 chats", "1 thinking", "2 blocked", "1 waiting", "2 new"]);
+      unread.clear();
+      running.clear();
+      deps.areaWaits = () => ({ blocked: 0, asks: 0, pending: 0 });
+      phoneTabsChanged();
+      expect(
+        [...sheet().querySelectorAll<HTMLElement>(".phone-sum-part")].map((e) => e.textContent),
+      ).toEqual(["4 chats", "all quiet"]);
+    });
+
+    // FORK 2026-12-06 (pending decisions, tinker-ui.md §5.8BK): the store's open decision of a ticket waits for him.
+    // Each decision counts, not each chat: two on one ticket are 2 waiting, so blocked + waiting is the panel's count.
+    it("folded, the pending panel's open decisions count as waiting, one each", () => {
+      tabs.push({ id: "tab-c", title: "Charlie" });
+      running.clear();
+      // The panel's list for the area: two store decisions on one ticket, a guard ask and a guard hold.
+      const asked: string[] = [];
+      deps.areaWaits = (areaId: string) => {
+        asked.push(areaId);
+        return { blocked: 1, asks: 1, pending: 2 };
+      };
+      deps.areaGroups = () => [
+        {
+          id: "work",
+          name: "Work",
+          icon: "🏭",
+          tabIds: ["tab-main", "tab-a", "tab-b", "tab-c"],
+          rootId: "tab-main",
+        },
+      ];
+      ctl.toggleSheet(true);
+      sheet().querySelector<HTMLElement>("button[data-phone-fold]")!.click();
+      expect(
+        [...sheet().querySelectorAll<HTMLElement>(".phone-sum-part")].map((e) => e.textContent),
+      ).toEqual(["3 chats", "1 blocked", "3 waiting"]);
+      expect(asked).toContain("work");
+    });
+
+    it("an area whose mega-chat is not open, or that lost its root link, folds from its heading", () => {
+      tabs.push({ id: "tab-c", title: "Charlie" });
+      deps.areaGroups = () => [
+        { id: "work", name: "Work", icon: "🏭", tabIds: ["tab-a", "tab-b"], rootId: "tab-x" },
+        { id: "lost", name: "Lost", icon: "🔬", tabIds: ["tab-c"], rootId: null },
+      ];
+      ctl.toggleSheet(true);
+      for (const id of ["work", "lost"]) {
+        const fold = sheet().querySelector<HTMLElement>(
+          `.phone-sheet-area button[data-phone-fold="${id}"]`,
+        )!;
+        expect(fold.querySelector(".phone-fold-chev")?.textContent).toBe("▾");
+        fold.click();
+      }
+      expect(sheet().querySelectorAll("[data-phone-tab]")).toHaveLength(0);
+      expect(sheet().querySelector('[data-phone-sum="work"] .phone-sum-chats')?.textContent).toBe(
+        "2 chats",
+      );
+      expect(sheet().querySelector('[data-phone-sum="lost"] .phone-sum-chats')?.textContent).toBe(
+        "1 chat",
+      );
+    });
+
+    it("the chat list plus and header alias both request a mega-chat", () => {
       ctl.toggleSheet(true);
       sheet().querySelector<HTMLElement>('[data-phone-act="new"]')!.click();
       document.getElementById("phone-new-btn")!.click();
-      expect(deps.newTab).toHaveBeenCalledTimes(2);
+      expect(deps.newMegaChat).toHaveBeenCalledTimes(2);
     });
 
     it("the tab list starts with the button row, 📄 included, and has no All chats… (the architect 2026-10-21)", () => {
@@ -393,10 +650,409 @@ describe("initPhoneMode", () => {
       expect(document.body.classList.contains("phone-right-open")).toBe(false);
     });
 
+    it("🎯 in the header presses the exec panel's rim handle and lights up while exec mode is on", () => {
+      // What app.ts mounts on desktop (panels/panel-handle.ts): a button that flips exec mode.
+      const app = document.getElementById("app")!;
+      const handle = document.createElement("button");
+      handle.id = "rim-exec";
+      handle.addEventListener("click", () => app.classList.toggle("exec-mode"));
+      app.appendChild(handle);
+      const exec = document.getElementById("phone-exec-btn")!;
+      exec.click();
+      expect(app.classList.contains("exec-mode")).toBe(true);
+      expect(exec.classList.contains("tb-active")).toBe(true);
+      exec.click();
+      expect(app.classList.contains("exec-mode")).toBe(false);
+      expect(exec.classList.contains("tb-active")).toBe(false);
+    });
+
+    // 2026-12-05 (mega-chat v2 on the phone): ☰, ⋯ and 🎯 became tabs on the panels' rims.
+    describe("rim tabs", () => {
+      const tab = (id: string) => document.getElementById(id) as HTMLButtonElement;
+      const isOn = (cls: string) => document.body.classList.contains(cls);
+      const flush = () => new Promise((r) => setTimeout(r, 0));
+      /** What app.ts mounts on desktop (panels/panel-handle.ts): a button that flips exec mode. */
+      const stubRimExec = () => {
+        const app = document.getElementById("app")!;
+        const handle = document.createElement("button");
+        handle.id = "rim-exec";
+        const pressed = vi.fn(() => app.classList.toggle("exec-mode"));
+        handle.addEventListener("click", pressed);
+        app.appendChild(handle);
+        return { app, pressed };
+      };
+
+      it("are three wooden handles on the screen's edges, the header buttons kept as hidden aliases", () => {
+        for (const [id, rim] of [
+          ["phone-tab-nav", "right"],
+          ["phone-tab-panels", "left"],
+          ["phone-tab-exec", "right"],
+        ] as const) {
+          const el = tab(id);
+          expect(el.parentElement, id).toBe(document.body);
+          expect(el.hidden, id).toBe(false);
+          // the desktop handle's look (base.css .rim-handle, look.css) and chevron
+          expect(el.classList.contains("rim-handle"), id).toBe(true);
+          expect(el.classList.contains(`rim-handle--${rim}`), id).toBe(true);
+          expect(el.classList.contains("phone-rim-tab"), id).toBe(true);
+          expect(el.querySelector("svg.rim-chevron"), id).not.toBeNull();
+          expect(el.getAttribute("aria-expanded"), id).toBe("false");
+          // no hover on a phone: a tap must not leave a tooltip behind
+          expect(el.hasAttribute("data-hint"), id).toBe(false);
+        }
+        for (const id of ["phone-menu-btn", "phone-more-btn", "phone-exec-btn"]) {
+          expect(header().querySelector(`#${id}`), id).not.toBeNull();
+        }
+        mq.matches = false;
+        mq.listeners.forEach((fn) => fn());
+        expect(tab("phone-tab-nav").hidden).toBe(true);
+        expect(tab("phone-tab-panels").hidden).toBe(true);
+        expect(tab("phone-tab-exec").hidden).toBe(true);
+      });
+
+      it("the nav and panels tabs open and close their drawer, one at a time, and turn their chevron", () => {
+        tab("phone-tab-nav").click();
+        expect(isOn("phone-left-open")).toBe(true);
+        expect(tab("phone-tab-nav").getAttribute("aria-expanded")).toBe("true");
+        expect(tab("phone-tab-nav").classList.contains("rim-handle--closed")).toBe(false);
+        tab("phone-tab-panels").click();
+        expect(isOn("phone-left-open")).toBe(false);
+        expect(isOn("phone-right-open")).toBe(true);
+        expect(tab("phone-tab-nav").getAttribute("aria-expanded")).toBe("false");
+        expect(tab("phone-tab-panels").getAttribute("aria-expanded")).toBe("true");
+        tab("phone-tab-panels").click();
+        expect(isOn("phone-right-open")).toBe(false);
+        expect(tab("phone-tab-panels").classList.contains("rim-handle--closed")).toBe(true);
+      });
+
+      it("a drawer a swipe opened or the backdrop closed shows on its tab too", () => {
+        document.dispatchEvent(pointer("pointerdown", 5, 300, 0));
+        document.dispatchEvent(pointer("pointermove", 30, 302, 50));
+        document.dispatchEvent(pointer("pointermove", 200, 304, 400));
+        document.dispatchEvent(pointer("pointerup", 200, 304, 600));
+        expect(tab("phone-tab-nav").getAttribute("aria-expanded")).toBe("true");
+        document.querySelector<HTMLElement>(".phone-backdrop")!.click();
+        expect(tab("phone-tab-nav").getAttribute("aria-expanded")).toBe("false");
+      });
+
+      it("the tab rides the drawer's rim under the finger, and its release is not a second press", () => {
+        const nav = tab("phone-tab-nav");
+        document.dispatchEvent(pointer("pointerdown", 5, 300, 0));
+        document.dispatchEvent(pointer("pointermove", 30, 302, 50));
+        document.dispatchEvent(pointer("pointermove", 200, 304, 400));
+        const m = /^translateX\(([\d.]+)px\)$/.exec(nav.style.transform);
+        expect(m).not.toBeNull();
+        expect(Number(m![1])).toBeGreaterThan(0);
+        document.dispatchEvent(pointer("pointerup", 200, 304, 600));
+        expect(nav.style.transform).toBe("");
+        expect(isOn("phone-left-open")).toBe(true);
+        // the click a browser may send at the end of a swipe that started on the tab
+        nav.click();
+        expect(isOn("phone-left-open")).toBe(true);
+      });
+
+      it("the exec tab presses #rim-exec, lights the 🎯 alias, and Back closes exec after the drawers", () => {
+        const { app, pressed } = stubRimExec();
+        const back = (window as Window & { __jarvisBack?: () => boolean }).__jarvisBack!;
+        tab("phone-tab-exec").click();
+        expect(pressed).toHaveBeenCalledTimes(1);
+        expect(app.classList.contains("exec-mode")).toBe(true);
+        expect(isOn("phone-exec-open")).toBe(true);
+        expect(tab("phone-tab-exec").getAttribute("aria-expanded")).toBe("true");
+        expect(document.getElementById("phone-exec-btn")!.classList.contains("tb-active")).toBe(
+          true,
+        );
+        ctl.openDrawer("right");
+        expect(back()).toBe(true);
+        expect(isOn("phone-right-open")).toBe(false);
+        expect(app.classList.contains("exec-mode")).toBe(true);
+        expect(back()).toBe(true);
+        expect(app.classList.contains("exec-mode")).toBe(false);
+        expect(isOn("phone-exec-open")).toBe(false);
+        expect(tab("phone-tab-exec").getAttribute("aria-expanded")).toBe("false");
+        expect(back()).toBe(false);
+        expect(pressed).toHaveBeenCalledTimes(2);
+      });
+
+      it("follows exec mode turned on elsewhere (the desktop handle, a reload)", async () => {
+        const { app } = stubRimExec();
+        app.classList.add("exec-mode");
+        await flush();
+        expect(isOn("phone-exec-open")).toBe(true);
+        expect(tab("phone-tab-exec").getAttribute("aria-expanded")).toBe("true");
+      });
+
+      it("from another page the exec tab brings the chat back with exec mode on, not off", async () => {
+        const { app, pressed } = stubRimExec();
+        app.classList.add("exec-mode");
+        const chatNav = document.querySelector<HTMLElement>('.nav-btn[data-tab="chat"]')!;
+        chatNav.addEventListener("click", () => chatNav.classList.add("nav-active"));
+        chatNav.classList.remove("nav-active");
+        await flush();
+        // its panel is not on screen there, so its tab reads closed
+        expect(tab("phone-tab-exec").getAttribute("aria-expanded")).toBe("false");
+        expect(isOn("phone-exec-open")).toBe(false);
+        tab("phone-tab-exec").click();
+        expect(chatNav.classList.contains("nav-active")).toBe(true);
+        expect(pressed).not.toHaveBeenCalled();
+        expect(app.classList.contains("exec-mode")).toBe(true);
+        expect(tab("phone-tab-exec").getAttribute("aria-expanded")).toBe("true");
+      });
+
+      it("hide while the keyboard is up; the composer focused at load does not hide them", async () => {
+        document.querySelector(".chat-area")!.innerHTML = "<textarea></textarea>";
+        const ta = document.querySelector("textarea")!;
+        const tall = window.innerHeight;
+        const setHeight = (h: number) => {
+          Object.defineProperty(window, "innerHeight", { value: h, configurable: true });
+          window.dispatchEvent(new Event("resize"));
+        };
+        try {
+          ta.focus();
+          await flush();
+          expect(isOn("phone-keyboard")).toBe(false);
+          setHeight(tall - 300);
+          expect(isOn("phone-keyboard")).toBe(true);
+          ta.blur();
+          await flush();
+          expect(isOn("phone-keyboard")).toBe(false);
+        } finally {
+          setHeight(tall);
+        }
+      });
+    });
+
+    describe("tickets drawer", () => {
+      const tab = (id: string) => document.getElementById(id) as HTMLButtonElement;
+      const isOn = (cls: string) => document.body.classList.contains(cls);
+      const flush = () => new Promise((r) => setTimeout(r, 0));
+      const RAIL =
+        `<aside id="tickets-rail" class="tk-rail"><div class="tk-head-slot">` +
+        `<button type="button" class="tk-add" data-tk-new="area-1">+</button></div><div class="tk-list">` +
+        `<div class="tk-w" role="button" tabindex="0" data-tk-tab="tab-b"><span class="tk-title">Bravo</span>` +
+        `<button type="button" class="tk-c" data-tk-rename="tab-b">Rename</button>` +
+        `<button type="button" class="tk-c tk-sw" role="switch" aria-checked="false" data-tk-slave="tab-b">Slave</button>` +
+        `<button type="button" class="tk-c tk-sleep" data-tk-sleep="tab-b">Close</button></div>` +
+        `<div class="tk-w" role="button" tabindex="0" data-tk-job="job-1"><span class="tk-title">Job</span>` +
+        `<button type="button" class="tk-rm" data-tk-rm="job-1">×</button></div>` +
+        `<button type="button" class="tk-nap" data-tk-wake="k9">Nap</button>` +
+        `<button type="button" class="tk-nap tk-nap--more" data-tk-more="area-1">+3</button>` +
+        `</div></aside>`;
+      /** What app.ts does with the area switch on: the rail in #app, and #app.tk-on. */
+      const areasOn = async () => {
+        const app = document.getElementById("app")!;
+        app.insertAdjacentHTML("beforeend", RAIL);
+        app.classList.add("tk-on");
+        await flush();
+      };
+      const swipe = (x0: number, x1: number, y: number) => {
+        document.dispatchEvent(pointer("pointerdown", x0, y, 0));
+        document.dispatchEvent(pointer("pointermove", x0 + (x1 > x0 ? 25 : -25), y + 2, 50));
+        document.dispatchEvent(pointer("pointermove", x1, y + 4, 400));
+        document.dispatchEvent(pointer("pointerup", x1, y + 4, 600));
+      };
+      const fromRight = (y: number) => swipe(window.innerWidth - 5, window.innerWidth - 250, y);
+      const top = () => Math.round(window.innerHeight * 0.25);
+      const bottom = () => Math.round(window.innerHeight * 0.75);
+      const tapIn = async (sel: string) => {
+        document.querySelector<HTMLElement>(`#tickets-rail ${sel}`)!.click();
+        await flush();
+      };
+
+      it("has its tab only while the area switch is on, on the right rim above the panels tab", async () => {
+        expect(tab("phone-tab-tickets").hidden).toBe(true);
+        await areasOn();
+        const el = tab("phone-tab-tickets");
+        expect(el.hidden).toBe(false);
+        expect(el.classList.contains("phone-rim-tab")).toBe(true);
+        expect(el.classList.contains("rim-handle--left")).toBe(true);
+        expect(el.getAttribute("aria-controls")).toBe("tickets-rail");
+        expect(el.hasAttribute("data-hint")).toBe(false);
+        el.click();
+        expect(isOn("phone-tickets-open")).toBe(true);
+        // the switch goes off with the drawer open: the drawer closes and the tab goes
+        document.getElementById("app")!.classList.remove("tk-on");
+        await flush();
+        expect(isOn("phone-tickets-open")).toBe(false);
+        expect(tab("phone-tab-tickets").hidden).toBe(true);
+        el.click();
+        expect(isOn("phone-tickets-open")).toBe(false);
+        // phone mode off: hidden too
+        document.getElementById("app")!.classList.add("tk-on");
+        await flush();
+        expect(tab("phone-tab-tickets").hidden).toBe(false);
+        mq.matches = false;
+        mq.listeners.forEach((fn) => fn());
+        expect(tab("phone-tab-tickets").hidden).toBe(true);
+      });
+
+      it("its tab opens and closes the drawer, and one drawer is open at a time", async () => {
+        await areasOn();
+        tab("phone-tab-tickets").click();
+        expect(isOn("phone-tickets-open")).toBe(true);
+        expect(tab("phone-tab-tickets").getAttribute("aria-expanded")).toBe("true");
+        tab("phone-tab-tickets").click();
+        expect(isOn("phone-tickets-open")).toBe(false);
+        tab("phone-tab-tickets").click();
+        tab("phone-tab-panels").click();
+        expect(isOn("phone-tickets-open")).toBe(false);
+        expect(isOn("phone-right-open")).toBe(true);
+        tab("phone-tab-tickets").click();
+        expect(isOn("phone-right-open")).toBe(false);
+        expect(isOn("phone-tickets-open")).toBe(true);
+        tab("phone-tab-nav").click();
+        expect(isOn("phone-tickets-open")).toBe(false);
+        expect(isOn("phone-left-open")).toBe(true);
+        tab("phone-tab-tickets").click();
+        ctl.toggleSheet(true);
+        expect(isOn("phone-tickets-open")).toBe(false);
+        tab("phone-tab-tickets").click();
+        expect(isOn("phone-tickets-open")).toBe(true);
+        const back = (window as Window & { __jarvisBack?: () => boolean }).__jarvisBack!;
+        expect(back()).toBe(true);
+        expect(isOn("phone-tickets-open")).toBe(false);
+        tab("phone-tab-tickets").click();
+        expect(ctl.closeAll()).toBe(true);
+        expect(ctl.closeAll()).toBe(false);
+      });
+
+      it("a right-edge drag opens tickets from the top half and the panels from the bottom half", async () => {
+        await areasOn();
+        document.dispatchEvent(pointer("pointerdown", window.innerWidth - 5, top(), 0));
+        document.dispatchEvent(pointer("pointermove", window.innerWidth - 30, top(), 50));
+        document.dispatchEvent(pointer("pointermove", window.innerWidth - 200, top(), 400));
+        // the drawer and its own tab follow the finger
+        expect(isOn("phone-tickets-drag")).toBe(true);
+        expect(isOn("phone-right-drag")).toBe(false);
+        expect(document.getElementById("tickets-rail")!.style.transform).toMatch(/^translateX\(/);
+        expect(tab("phone-tab-tickets").style.transform).toMatch(/^translateX\(-/);
+        document.dispatchEvent(pointer("pointerup", window.innerWidth - 200, top(), 600));
+        expect(isOn("phone-tickets-open")).toBe(true);
+        expect(isOn("phone-tickets-drag")).toBe(false);
+        expect(document.getElementById("tickets-rail")!.style.transform).toBe("");
+        expect(tab("phone-tab-tickets").style.transform).toBe("");
+        // an open drawer closes with a drag from anywhere, the bottom half included
+        swipe(150, 380, bottom());
+        expect(isOn("phone-tickets-open")).toBe(false);
+        fromRight(bottom());
+        expect(isOn("phone-right-open")).toBe(true);
+        expect(isOn("phone-tickets-open")).toBe(false);
+      });
+
+      it("without tickets the whole right edge opens the panels", () => {
+        fromRight(top());
+        expect(isOn("phone-right-open")).toBe(true);
+        expect(isOn("phone-tickets-open")).toBe(false);
+      });
+
+      it("a left-edge drag opens the nav drawer from the top half and turns exec mode on from the bottom half", () => {
+        const app = document.getElementById("app")!;
+        const handle = document.createElement("button");
+        handle.id = "rim-exec";
+        const pressed = vi.fn(() => app.classList.toggle("exec-mode"));
+        handle.addEventListener("click", pressed);
+        app.appendChild(handle);
+        swipe(5, 250, top());
+        expect(isOn("phone-left-open")).toBe(true);
+        ctl.closeAll();
+        const exec = tab("phone-tab-exec");
+        document.dispatchEvent(pointer("pointerdown", 5, bottom(), 0));
+        document.dispatchEvent(pointer("pointermove", 30, bottom(), 50));
+        document.dispatchEvent(pointer("pointermove", 200, bottom(), 400));
+        // no drawer follows: the exec tab does, with its slide off
+        expect(isOn("phone-left-drag")).toBe(false);
+        expect(document.querySelector<HTMLElement>("nav.sidebar")!.style.transform).toBe("");
+        const m = /^translateX\(([\d.]+)px\)$/.exec(exec.style.transform);
+        expect(m).not.toBeNull();
+        expect(Number(m![1])).toBeGreaterThan(0);
+        expect(exec.style.transition).toBe("none");
+        document.dispatchEvent(pointer("pointerup", 200, bottom(), 600));
+        expect(pressed).toHaveBeenCalledTimes(1);
+        expect(app.classList.contains("exec-mode")).toBe(true);
+        expect(isOn("phone-exec-open")).toBe(true);
+        expect(isOn("phone-left-open")).toBe(false);
+        expect(exec.style.transform).toBe("");
+        expect(exec.style.transition).toBe("");
+        // its release is not a second press of the tab
+        exec.click();
+        expect(app.classList.contains("exec-mode")).toBe(true);
+        // exec mode on screen: the bottom-left drag is not ours, and it does not open the nav drawer either
+        swipe(5, 250, bottom());
+        expect(pressed).toHaveBeenCalledTimes(1);
+        expect(isOn("phone-left-open")).toBe(false);
+        expect(app.classList.contains("exec-mode")).toBe(true);
+      });
+
+      it("a short bottom-left pull snaps back and leaves exec mode off", () => {
+        const app = document.getElementById("app")!;
+        document.dispatchEvent(pointer("pointerdown", 5, bottom(), 0));
+        document.dispatchEvent(pointer("pointermove", 30, bottom(), 200));
+        document.dispatchEvent(pointer("pointermove", 50, bottom(), 400));
+        document.dispatchEvent(pointer("pointerup", 50, bottom(), 600));
+        expect(app.classList.contains("exec-mode")).toBe(false);
+        expect(tab("phone-tab-exec").style.transform).toBe("");
+      });
+
+      it("a card, a job card, the + and a wake chip close the drawer and show the chat", async () => {
+        await areasOn();
+        const chatNav = document.querySelector<HTMLElement>('.nav-btn[data-tab="chat"]')!;
+        chatNav.addEventListener("click", () => chatNav.classList.add("nav-active"));
+        for (const sel of [
+          ".tk-title",
+          '[data-tk-job="job-1"] .tk-title',
+          "[data-tk-new]",
+          "[data-tk-wake]",
+        ]) {
+          chatNav.classList.remove("nav-active");
+          ctl.closeAll();
+          tab("phone-tab-tickets").click();
+          await tapIn(sel);
+          expect(isOn("phone-tickets-open"), sel).toBe(false);
+          expect(chatNav.classList.contains("nav-active"), sel).toBe(true);
+        }
+      });
+
+      it("a card's controls leave the drawer open; +n opens Projects in the panels drawer", async () => {
+        await areasOn();
+        tab("phone-tab-tickets").click();
+        for (const sel of [
+          "[data-tk-rename]",
+          "[data-tk-slave]",
+          "[data-tk-sleep]",
+          "[data-tk-rm]",
+        ]) {
+          await tapIn(sel);
+          expect(isOn("phone-tickets-open"), sel).toBe(true);
+        }
+        // the field a Rename puts on the card takes its own taps
+        document
+          .querySelector(".tk-title")!
+          .insertAdjacentHTML("beforeend", '<input type="text" class="tk-rename">');
+        await tapIn(".tk-rename");
+        expect(isOn("phone-tickets-open")).toBe(true);
+        await tapIn("[data-tk-more]");
+        expect(isOn("phone-tickets-open")).toBe(false);
+        expect(isOn("phone-right-open")).toBe(true);
+      });
+    });
+
     it("a view picked in the left drawer closes it", () => {
       ctl.openDrawer("left");
       document.querySelector<HTMLElement>('.nav-btn[data-tab="overview"]')!.click();
       expect(document.body.classList.contains("phone-left-open")).toBe(false);
+    });
+
+    it("the ⚙ at the drawer's foot opens its card and leaves the drawer open", () => {
+      // What settings-button.ts puts in the column's foot.
+      document
+        .querySelector("nav.sidebar")!
+        .insertAdjacentHTML(
+          "beforeend",
+          '<div class="nav-foot"><button class="nav-btn nav-card-btn" id="nav-settings"></button></div>',
+        );
+      ctl.openDrawer("left");
+      document.querySelector<HTMLElement>("#nav-settings")!.click();
+      expect(document.body.classList.contains("phone-left-open")).toBe(true);
     });
 
     it("the projects' list opens inside the left drawer; a project picked in it closes it", () => {
@@ -427,6 +1083,18 @@ describe("initPhoneMode", () => {
       document.querySelector<HTMLElement>(".session-label")!.click();
       await new Promise((r) => setTimeout(r, 0));
       expect(document.body.classList.contains("phone-right-open")).toBe(false);
+    });
+
+    // 2026-12-06: three empty "New chat" tabs in ten seconds on the phone. The drawer covers the screen,
+    // so a new chat made from it opened unseen and the tap was repeated.
+    it("a new chat made in the right drawer closes it: the tickets' + and the Projects' + New chat", async () => {
+      for (const sel of [".tk-add", ".proj-add"]) {
+        ctl.openDrawer("right");
+        expect(document.body.classList.contains("phone-right-open")).toBe(true);
+        document.querySelector<HTMLElement>(sel)!.click();
+        await new Promise((r) => setTimeout(r, 0));
+        expect(document.body.classList.contains("phone-right-open"), sel).toBe(false);
+      }
     });
 
     it("__jarvisBack closes the top layer and says whether it did", () => {

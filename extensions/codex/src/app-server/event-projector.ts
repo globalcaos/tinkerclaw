@@ -1,5 +1,4 @@
 import type { AssistantMessage, Usage } from "@mariozechner/pi-ai";
-import { SessionManager } from "@mariozechner/pi-coding-agent";
 import {
   classifyAgentHarnessTerminalOutcome,
   embeddedAgentLog,
@@ -9,6 +8,7 @@ import {
   formatToolProgressOutput,
   inferToolMetaFromArgs,
   normalizeUsage,
+  openSessionManagerOnce,
   runAgentHarnessAfterCompactionHook,
   runAgentHarnessBeforeCompactionHook,
   TOOL_PROGRESS_OUTPUT_MAX_CHARS,
@@ -762,7 +762,7 @@ export class CodexAppServerEventProjector {
 
   private readMirroredSessionMessages(): AgentMessage[] {
     try {
-      return SessionManager.open(this.params.sessionFile).buildSessionContext().messages;
+      return openSessionManagerOnce(this.params.sessionFile).buildSessionContext().messages;
     } catch {
       return [];
     }

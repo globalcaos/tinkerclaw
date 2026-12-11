@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "../../../../..");
-const uiRoot = path.resolve(repoRoot, "ui");
+const uiRoot = path.resolve(repoRoot, "tinker-ui");
 const fromHere = (p) => path.resolve(here, p);
 const outputFile = path.resolve(
   here,

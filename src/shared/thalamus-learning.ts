@@ -54,7 +54,8 @@ export type OutcomeFact = {
   stepKind: StepKind;
   /** The route key of the model that ANSWERED (`provider/model`), never the pick. */
   rungKey: string;
-  outcome: "done" | "retry" | "stuck" | "refused" | "check" | "error";
+  /** `retried` is the older spelling some rows carry (the 2026-12-11 audit); it counts as `retry`. */
+  outcome: "done" | "retry" | "retried" | "stuck" | "corrected" | "refused" | "check" | "error";
   refused: boolean;
   input: number;
   cacheRead: number;
@@ -121,7 +122,15 @@ export function aggregate(facts: readonly OutcomeFact[]): Map<string, EstimateKe
     };
     c.n += 1;
     if (f.outcome === "done" && !f.refused) c.wins += 1;
-    if (f.outcome === "retry" || f.outcome === "stuck") c.retries += 1;
+    // 2026-12-11: the store and the audit write "retried" and "corrected"; counting only "retry"/"stuck" left the
+    // retries column at 0 for every rung.
+    if (
+      f.outcome === "retry" ||
+      f.outcome === "retried" ||
+      f.outcome === "stuck" ||
+      f.outcome === "corrected"
+    )
+      c.retries += 1;
     if (f.refused || f.outcome === "refused") c.refusals += 1;
     c.costSum += costFromCounts(f) ?? 0;
     c.timeSum += Math.max(0, f.durationMs) / 1000;

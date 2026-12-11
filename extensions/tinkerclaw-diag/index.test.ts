@@ -86,6 +86,30 @@ describe("tinkerclaw-diag registration", () => {
     expect(typeof p.active_handles).toBe("object");
   });
 
+  it("diag.heap lists every registered worker with its own heap (FORK 2026-12-09)", async () => {
+    const { Worker } = await import("node:worker_threads");
+    const key = Symbol.for("openclaw.workerRegistry");
+    const g = globalThis as Record<symbol, unknown>;
+    const saved = g[key];
+    const w = new Worker("setInterval(() => {}, 1000)", { eval: true });
+    try {
+      await new Promise((resolve) => w.once("online", resolve));
+      g[key] = { workers: new Map([[w, { name: "test-worker", threadId: w.threadId }]]) };
+      const res = await call("diag.heap");
+      const p = res.payload as {
+        workers: Array<{ name: string; heap?: { used_heap_size: number } }>;
+        breakdown: unknown;
+      };
+      expect(p.workers).toHaveLength(1);
+      expect(p.workers[0].name).toBe("test-worker");
+      expect(p.workers[0].heap?.used_heap_size).toBeGreaterThan(0);
+      expect("breakdown" in p).toBe(true);
+    } finally {
+      g[key] = saved;
+      await w.terminate();
+    }
+  });
+
   it.each([
     [{ seconds: 0 }, /seconds must be an integer from 1 to 120/],
     [{ seconds: 121 }, /seconds must be an integer from 1 to 120/],

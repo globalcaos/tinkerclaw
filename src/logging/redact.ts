@@ -1,6 +1,8 @@
 import { compileConfigRegex } from "../security/config-regex.js";
+import { getLoggingConfigSnapshot, type LoggingConfig } from "./config-snapshot.js";
 import { readLoggingConfig } from "./config.js";
 import { replacePatternBounded } from "./redact-bounded.js";
+import { loggingState } from "./state.js";
 
 export type RedactSensitiveMode = "off" | "tools";
 type RedactPattern = string | RegExp;
@@ -76,9 +78,38 @@ function parsePattern(raw: RedactPattern): RegExp | null {
   return compileConfigRegex(raw, "gi")?.regex ?? null;
 }
 
+function compilePatterns(source: readonly RedactPattern[]): RegExp[] {
+  return Object.freeze(
+    source.map(parsePattern).filter((re): re is RegExp => Boolean(re)),
+  ) as RegExp[];
+}
+
+// FORK 2026-12-08 (offload v2, R3): compiling the pattern list ran 20 parsePattern calls (a regex
+// match plus a cache lookup each) on every redaction, several times per log line. The compiled
+// lists are kept: the defaults once, a caller's own array by identity, checked element by element
+// so an array changed in place is compiled again. The lists are frozen because they are shared.
+let compiledDefaultPatterns: RegExp[] | undefined;
+const compiledCallerPatterns = new WeakMap<
+  readonly RedactPattern[],
+  { source: RedactPattern[]; compiled: RegExp[] }
+>();
+
 function resolvePatterns(value?: RedactPattern[]): RegExp[] {
-  const source = value?.length ? value : DEFAULT_REDACT_PATTERNS;
-  return source.map(parsePattern).filter((re): re is RegExp => Boolean(re));
+  if (!value?.length) {
+    compiledDefaultPatterns ??= compilePatterns(DEFAULT_REDACT_PATTERNS);
+    return compiledDefaultPatterns;
+  }
+  const cached = compiledCallerPatterns.get(value);
+  if (
+    cached &&
+    cached.source.length === value.length &&
+    cached.source.every((entry, index) => entry === value[index])
+  ) {
+    return cached.compiled;
+  }
+  const compiled = compilePatterns(value);
+  compiledCallerPatterns.set(value, { source: [...value], compiled });
+  return compiled;
 }
 
 function maskToken(token: string): string {
@@ -120,27 +151,98 @@ function redactText(text: string, patterns: RegExp[]): string {
   return next;
 }
 
+function currentLoggingConfig(): LoggingConfig {
+  return getLoggingConfigSnapshot(loggingState.overrideSettings).config(readLoggingConfig);
+}
+
 function resolveConfigRedaction(): RedactOptions {
-  const cfg = readLoggingConfig();
+  const cfg = currentLoggingConfig();
   return {
     mode: normalizeMode(cfg?.redactSensitive),
     patterns: cfg?.redactPatterns,
   };
 }
 
-export function resolveRedactOptions(options?: RedactOptions): ResolvedRedactOptions {
-  const resolved = options ?? resolveConfigRedaction();
-  const mode = normalizeMode(resolved.mode);
+const REDACT_OFF: ResolvedRedactOptions = Object.freeze({
+  mode: "off",
+  patterns: Object.freeze([]) as unknown as RegExp[],
+}) as ResolvedRedactOptions;
+
+function resolveGivenRedactOptions(options: RedactOptions): ResolvedRedactOptions {
+  const mode = normalizeMode(options.mode);
   if (mode === "off") {
-    return {
-      mode,
-      patterns: [],
-    };
+    return REDACT_OFF;
   }
   return {
     mode,
-    patterns: resolvePatterns(resolved.patterns),
+    patterns: resolvePatterns(options.patterns),
   };
+}
+
+// The options the logging config asks for, rebuilt only when the config snapshot hands back a
+// different `logging` block (readLoggingConfig keeps one object per config path).
+let configRedactOptions: {
+  config: LoggingConfig;
+  resolved: ResolvedRedactOptions;
+} | null = null;
+
+function resolveConfigRedactOptions(): ResolvedRedactOptions {
+  const config = currentLoggingConfig();
+  if (configRedactOptions && configRedactOptions.config === config) {
+    return configRedactOptions.resolved;
+  }
+  const resolved = Object.freeze(
+    resolveGivenRedactOptions({
+      mode: normalizeMode(config?.redactSensitive),
+      patterns: config?.redactPatterns,
+    }),
+  ) as ResolvedRedactOptions;
+  configRedactOptions = { config, resolved };
+  return resolved;
+}
+
+export function resolveRedactOptions(options?: RedactOptions): ResolvedRedactOptions {
+  return options ? resolveGivenRedactOptions(options) : resolveConfigRedactOptions();
+}
+
+// FORK 2026-12-08 (offload v2, R3): one log line reached redaction up to ten times with the same
+// few strings (the message for the diagnostic record and again for the console, the same
+// attribute keys and logger names on every line), each a full pass of every pattern. Redaction is
+// a pure function of (text, resolved options), so recent results are reused while the resolved
+// options object is the same one. Short strings go in a small map, a longer one in a single slot
+// (the message, redacted for the diagnostic record and then for the console line).
+const REDACT_MEMO_SHORT_MAX_CHARS = 256;
+const REDACT_MEMO_MAX_ENTRIES = 512;
+let redactMemoFor: ResolvedRedactOptions | null = null;
+const redactMemoShort = new Map<string, string>();
+let redactMemoLongText: string | null = null;
+let redactMemoLongResult = "";
+
+function redactWithMemo(text: string, resolved: ResolvedRedactOptions): string {
+  if (redactMemoFor !== resolved) {
+    redactMemoFor = resolved;
+    redactMemoShort.clear();
+    redactMemoLongText = null;
+  }
+  if (text.length <= REDACT_MEMO_SHORT_MAX_CHARS) {
+    const hit = redactMemoShort.get(text);
+    if (hit !== undefined) {
+      return hit;
+    }
+    const result = redactText(text, resolved.patterns);
+    if (redactMemoShort.size >= REDACT_MEMO_MAX_ENTRIES) {
+      redactMemoShort.clear();
+    }
+    redactMemoShort.set(text, result);
+    return result;
+  }
+  if (redactMemoLongText === text) {
+    return redactMemoLongResult;
+  }
+  const result = redactText(text, resolved.patterns);
+  redactMemoLongText = text;
+  redactMemoLongResult = result;
+  return result;
 }
 
 export function redactSensitiveText(text: string, options?: RedactOptions): string {
@@ -154,7 +256,7 @@ export function redactSensitiveText(text: string, options?: RedactOptions): stri
   if (!resolved.patterns.length) {
     return text;
   }
-  return redactText(text, resolved.patterns);
+  return options ? redactText(text, resolved.patterns) : redactWithMemo(text, resolved);
 }
 
 export function redactToolDetail(detail: string): string {
@@ -165,6 +267,13 @@ export function redactToolDetail(detail: string): string {
   return redactSensitiveText(detail, resolved);
 }
 
+// The merged pattern list for redactToolPayloadText, kept per `logging` block so the compiled
+// list is reused (a fresh array per call would miss the compiled-pattern cache every time).
+let toolPayloadPatterns: {
+  config: LoggingConfig;
+  patterns: RedactPattern[] | undefined;
+} | null = null;
+
 // Forces tools-mode regardless of `logging.redactSensitive` (which governs log
 // output, not UI surfaces), and merges user `logging.redactPatterns` with the
 // built-in defaults so both apply.
@@ -172,13 +281,18 @@ export function redactToolPayloadText(text: string): string {
   if (!text) {
     return text;
   }
-  const cfg = readLoggingConfig();
-  const userPatterns = cfg?.redactPatterns;
-  const patterns =
-    userPatterns && userPatterns.length > 0
-      ? [...userPatterns, ...DEFAULT_REDACT_PATTERNS]
-      : undefined;
-  return redactSensitiveText(text, { mode: "tools", patterns });
+  const cfg = currentLoggingConfig();
+  if (!toolPayloadPatterns || toolPayloadPatterns.config !== cfg) {
+    const userPatterns = cfg?.redactPatterns;
+    toolPayloadPatterns = {
+      config: cfg,
+      patterns:
+        userPatterns && userPatterns.length > 0
+          ? [...userPatterns, ...DEFAULT_REDACT_PATTERNS]
+          : undefined,
+    };
+  }
+  return redactSensitiveText(text, { mode: "tools", patterns: toolPayloadPatterns.patterns });
 }
 
 export function getDefaultRedactPatterns(): string[] {

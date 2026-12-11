@@ -2,8 +2,12 @@
  * FORK 2026-09-23 (plan task 16) — the engram FTS worker thread's entry point.
  *
  * Spawned by fts-worker-client.ts; everything it does is in fts-worker-core.ts. Requests are
- * answered one at a time, in arrival order: each is one synchronous `ftsSearch` over this
- * thread's own parsed copy of the event file.
+ * answered one at a time, in arrival order: each is one synchronous search over the event file's
+ * on-disk index (FORK 2026-12-09: this thread no longer holds a parsed copy of the file).
+ *
+ * FORK 2026-12-09: between requests the thread extends any index still being built, one step per
+ * turn of its event loop (`pump`), so the first build of a large file never runs inside a request
+ * for longer than FTS_WORKER_REQUEST_BUILD_MS and a request waits behind at most one step.
  *
  * FORK 2026-09-25 (TINKER_UI_DESIGN_BIBLE/logging.md §4.9, §9 step 5): it also answers a `stats`
  * probe with its OWN isolate's heap statistics. The thread shares the gateway's RSS, so its heap is
@@ -27,6 +31,27 @@ if (!parentPort) {
 }
 const port = parentPort;
 const handle = createFtsWorkerHandler();
+
+let pumping = false;
+function pumpOnce(): void {
+  let more = false;
+  try {
+    more = handle.pump();
+  } catch {
+    more = false;
+  }
+  if (more) {
+    setImmediate(pumpOnce); // messages that arrived meanwhile are delivered before it runs
+  } else {
+    pumping = false;
+  }
+}
+function pumpLater(): void {
+  if (!pumping) {
+    pumping = true;
+    setImmediate(pumpOnce);
+  }
+}
 
 function isStatsRequest(
   message: FtsWorkerRequest | FtsWorkerStatsRequest,
@@ -61,4 +86,5 @@ port.on("message", (message: FtsWorkerRequest | FtsWorkerStatsRequest) => {
     return;
   }
   port.postMessage(handle(message));
+  pumpLater();
 });

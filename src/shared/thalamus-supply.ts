@@ -40,6 +40,8 @@
  * type-only edge is one refactor away from becoming a value edge that breaks the bundle from a
  * file nobody debugging the chart would think to open. `UsageWindowEntry` is assignable to this.
  */
+import { billingRoute } from "./account-billing.js";
+
 export type SupplyWindowInput = {
   /** Human window name as the PROVIDER names it: "5-hour", "7-day", "Weekly", "monthly". */
   label: string;
@@ -62,6 +64,7 @@ export type SupplyId =
   | "xai"
   | "google"
   | "openrouter"
+  | "deepinfra"
   | "unknown";
 
 /** How a supply is paid for. Decides whether unspent balance expires — see `shadowPrice`. */
@@ -72,6 +75,8 @@ const PROVIDER_SUPPLY: Readonly<Record<string, SupplyId>> = {
   anthropic: "anthropic",
   "claude-code": "anthropic",
   "openai-codex": "openai",
+  // OFFLOAD v2 (2026-12-08): codex/<id> is the same ChatGPT seat run by the codex app-server (gpt-runtime.ts).
+  codex: "openai",
   openai: "openai",
   chatgpt: "openai",
   "github-copilot": "copilot",
@@ -81,6 +86,8 @@ const PROVIDER_SUPPLY: Readonly<Record<string, SupplyId>> = {
   "google-gemini-cli": "google",
   gemini: "google",
   openrouter: "openrouter",
+  deepinfra: "deepinfra",
+  moonshot: "deepinfra",
 };
 
 /** Snapshot `windows` keys → supply. The budget panel keys by fetcher name, not by config
@@ -112,6 +119,9 @@ const SUPPLY_KIND: Readonly<Record<SupplyId, SupplyKind>> = {
   // special case anywhere else: a metered supply can never be cheap-by-deadline, so it can
   // never win on the burn term, only on genuine merit.
   openrouter: "metered",
+  // METERED (2026-12-08). DeepInfra (Kimi) is billed per token and costs far more than the flat
+  // seats. While Claude was out, eight tickets ran on it for hours; it is never an automatic pick.
+  deepinfra: "metered",
   unknown: "metered",
 };
 
@@ -127,7 +137,17 @@ export const SECOND_OPINION_ONLY_SUPPLIES: ReadonlySet<SupplyId> = new Set<Suppl
 /** Supplies kept without prepaid credit by default unless explicitly enabled. */
 export const UNFUNDED_BY_DEFAULT_SUPPLIES: ReadonlySet<SupplyId> = new Set<SupplyId>([
   "openrouter",
+  "deepinfra",
 ]);
+
+/**
+ * A model billed per token from the owner's own money (DeepInfra, OpenRouter, Moonshot, any Kimi).
+ * Nothing pins or routes to one unless the owner named it (2026-12-08): the ticket tool asks for
+ * --paid, sessions.patch for `paidModelOk`, and Thalamus keeps these supplies unfunded.
+ */
+export function isPayPerTokenModel(provider: string | undefined, model?: string): boolean {
+  return billingRoute(provider ?? "", model) === "metered";
+}
 
 export function isSecondOpinionOnlyKey(key: string): boolean {
   return SECOND_OPINION_ONLY_SUPPLIES.has(supplyOfKey(key));

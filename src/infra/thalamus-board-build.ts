@@ -14,12 +14,12 @@
 // model-selection.ts). Passing the function keeps that import exactly where it was.
 
 import { modelKey, normalizeModelRef } from "../agents/model-selection.js";
-import { providerQuotaExhaustion } from "../agents/quota-aware-auto-model.js";
 import { relCostLookup } from "../shared/rel-cost-table.js";
 import type { thalamusCandidates } from "../shared/thalamus-candidates.js";
-import { frontierRungsFor, type RouteSuggestion } from "../shared/thalamus-frontier.js";
-import { isSecondOpinionOnlyKey, supplyStates } from "../shared/thalamus-supply.js";
+import { frontierRungsFor, peerOf, type RouteSuggestion } from "../shared/thalamus-frontier.js";
+import { supplyStates } from "../shared/thalamus-supply.js";
 import { readThalamusTierDefaults, thalamusTierForBias } from "./thalamus-tier-defaults.js";
+import { isIncludedAutoRoute, type BillingRouteView } from "./usage-snapshot-store.js";
 
 export type ThalamusCandidatesFn = typeof thalamusCandidates;
 
@@ -61,7 +61,7 @@ export function thalamusSuggestionFor(
 export type ThalamusBoardParts = {
   reachable: ReturnType<ThalamusCandidatesFn>;
   rungs: ReturnType<typeof frontierRungsFor>;
-  /** Pay-per-call rungs (Google) kept off `rungs` by the subscription cost ceiling, for last-resort second opinions. */
+  /** No automatic paid second opinions. */
   secondOpinionRungs: ReturnType<typeof frontierRungsFor>;
   supplies: ReturnType<typeof supplyStates>;
   contextWindowFor: (key: string) => number | undefined;
@@ -81,37 +81,28 @@ export function buildThalamusBoardParts(input: {
   nowMs: number;
   allowedModelKeys?: ReadonlySet<string>;
   suggestedModelKey?: string;
+  billingForKey: (key: string) => BillingRouteView;
   /** `{provider, id, contextWindow}` rows from the live model catalog. */
   windowRows: Iterable<{ provider: string; id: string; contextWindow?: number }>;
 }): ThalamusBoardParts {
+  const catalog = Object.fromEntries(
+    Object.entries(input.catalog).filter(([key]) => isIncludedAutoRoute(input.billingForKey(key))),
+  );
   const reachable = input.thalamusCandidates({
-    catalog: input.catalog,
+    catalog,
     snapshot: input.snapshot,
     nowMs: input.nowMs,
     relCostFor: (key: string) => relCostLookup(key),
     suggestedModelKey: input.suggestedModelKey,
-    allowedModelKeys:
-      input.allowedModelKeys && input.allowedModelKeys.size > 0
-        ? input.allowedModelKeys
-        : undefined,
+    suggestedPeerKey: input.suggestedModelKey ? peerOf(input.suggestedModelKey) : undefined,
+    allowedModelKeys: input.allowedModelKeys?.size ? input.allowedModelKeys : undefined,
   });
   const rungs = reachable.considered.flatMap((c) =>
     c.relCost === undefined ? [] : frontierRungsFor(c.key, c.intelligenceIndex, c.relCost),
   );
-  // Pay-per-call models (Google) are dearer than the 1.5x subscription ceiling, so `thalamusCandidates`
-  // excludes them from `rungs`. Build their rungs separately so a cross-family second opinion can still
-  // reach them strictly when no subscription family outside the builder's survives.
-  const allowFilter =
-    input.allowedModelKeys && input.allowedModelKeys.size > 0 ? input.allowedModelKeys : undefined;
-  const secondOpinionRungs = Object.entries(input.catalog).flatMap(([key, entry]) => {
-    if (!isSecondOpinionOnlyKey(key)) return [];
-    if (allowFilter && !allowFilter.has(key)) return [];
-    const slash = key.indexOf("/");
-    const provider = slash > 0 ? key.slice(0, slash) : key;
-    if (providerQuotaExhaustion(input.snapshot, provider, input.nowMs) !== null) return [];
-    const rc = relCostLookup(key);
-    return rc === undefined ? [] : frontierRungsFor(key, entry.intelligenceIndex, rc);
-  });
+  // Automatic critic calls are still calls. Approval for a primary is not
+  // approval to open another billing route in a fallback or second opinion.
+  const secondOpinionRungs: ReturnType<typeof frontierRungsFor> = [];
   const supplies = supplyStates(input.snapshot?.windows, input.nowMs);
   const ctxByKey = new Map<string, number>();
   for (const row of input.windowRows) {

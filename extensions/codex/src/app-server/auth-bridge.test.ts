@@ -137,7 +137,7 @@ describe("bridgeCodexAppServerStartOptions", () => {
         }),
       ).resolves.toEqual({
         ...startOptions,
-        clearEnv: ["FOO", "CODEX_API_KEY", "OPENAI_API_KEY"],
+        clearEnv: ["FOO", "OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL"],
       });
       expect(startOptions.clearEnv).toEqual(["FOO"]);
       await expect(fs.access(path.join(agentDir, "harness-auth"))).rejects.toMatchObject({
@@ -173,7 +173,7 @@ describe("bridgeCodexAppServerStartOptions", () => {
         }),
       ).resolves.toEqual({
         ...startOptions,
-        clearEnv: ["FOO", "CODEX_API_KEY", "OPENAI_API_KEY"],
+        clearEnv: ["FOO", "OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL"],
       });
     } finally {
       await fs.rm(agentDir, { recursive: true, force: true });
@@ -202,14 +202,16 @@ describe("bridgeCodexAppServerStartOptions", () => {
         }),
       ).resolves.toEqual({
         ...startOptions,
-        clearEnv: ["FOO", "CODEX_API_KEY", "OPENAI_API_KEY"],
+        clearEnv: ["FOO", "OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL"],
       });
     } finally {
       await fs.rm(agentDir, { recursive: true, force: true });
     }
   });
 
-  it("keeps an inherited OpenAI API key for an explicit Codex api-key profile", async () => {
+  // FORK 2026-12-08 (offload v2 review): the env keys go whatever the profile; an api-key profile reaches codex
+  // through account/login/start, never through the child's environment.
+  it("clears the env keys for an explicit Codex api-key profile too", async () => {
     const agentDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-codex-app-server-"));
     const startOptions = createStartOptions({ clearEnv: ["FOO"] });
     try {
@@ -229,7 +231,23 @@ describe("bridgeCodexAppServerStartOptions", () => {
           agentDir,
           authProfileId: "openai-codex:work",
         }),
-      ).resolves.toBe(startOptions);
+      ).resolves.toEqual({
+        ...startOptions,
+        clearEnv: ["FOO", "OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL"],
+      });
+    } finally {
+      await fs.rm(agentDir, { recursive: true, force: true });
+    }
+  });
+
+  it("clears the env keys with no auth profile at all", async () => {
+    const agentDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-codex-app-server-"));
+    try {
+      await expect(
+        bridgeCodexAppServerStartOptions({ startOptions: createStartOptions(), agentDir }),
+      ).resolves.toMatchObject({
+        clearEnv: ["OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL"],
+      });
     } finally {
       await fs.rm(agentDir, { recursive: true, force: true });
     }
@@ -375,161 +393,36 @@ describe("bridgeCodexAppServerStartOptions", () => {
     }
   });
 
-  it("falls back to CODEX_API_KEY when no auth profile and no Codex account is available", async () => {
-    const agentDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-codex-app-server-"));
-    const request = vi.fn(async (method: string) => {
-      if (method === "account/read") {
-        return { account: null, requiresOpenaiAuth: true };
+  // FORK 2026-12-08 (offload v2 review): the upstream fallback logged codex in with OPENAI_API_KEY / CODEX_API_KEY
+  // from the environment, the metered key. With no profile codex keeps its own login; nothing is sent.
+  for (const transport of ["stdio", "websocket"] as const) {
+    it(`never logs codex in from the environment's API keys (${transport})`, async () => {
+      const agentDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-codex-app-server-"));
+      const request = vi.fn(async (method: string) => {
+        if (method === "account/read") {
+          return { account: null, requiresOpenaiAuth: true };
+        }
+        return { type: "apiKey" };
+      });
+      vi.stubEnv("CODEX_API_KEY", "codex-env-api-key");
+      vi.stubEnv("OPENAI_API_KEY", "openai-env-api-key");
+      try {
+        await applyCodexAppServerAuthProfile({
+          client: { request } as never,
+          agentDir,
+          startOptions: createStartOptions(
+            transport === "websocket"
+              ? { transport, url: "ws://127.0.0.1:1455" }
+              : { env: { CODEX_API_KEY: "configured-codex-api-key" } },
+          ),
+        });
+
+        expect(request).not.toHaveBeenCalled();
+      } finally {
+        await fs.rm(agentDir, { recursive: true, force: true });
       }
-      return { type: "apiKey" };
     });
-    vi.stubEnv("CODEX_API_KEY", "codex-env-api-key");
-    vi.stubEnv("OPENAI_API_KEY", "openai-env-api-key");
-    try {
-      await applyCodexAppServerAuthProfile({
-        client: { request } as never,
-        agentDir,
-        startOptions: createStartOptions({
-          env: { CODEX_API_KEY: "configured-codex-api-key" },
-        }),
-      });
-
-      expect(request).toHaveBeenNthCalledWith(1, "account/read", { refreshToken: false });
-      expect(request).toHaveBeenNthCalledWith(2, "account/login/start", {
-        type: "apiKey",
-        apiKey: "configured-codex-api-key",
-      });
-    } finally {
-      await fs.rm(agentDir, { recursive: true, force: true });
-    }
-  });
-
-  it("falls back to OPENAI_API_KEY when CODEX_API_KEY is not set", async () => {
-    const agentDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-codex-app-server-"));
-    const request = vi.fn(async (method: string) => {
-      if (method === "account/read") {
-        return { account: null, requiresOpenaiAuth: true };
-      }
-      return { type: "apiKey" };
-    });
-    vi.stubEnv("CODEX_API_KEY", "");
-    vi.stubEnv("OPENAI_API_KEY", "openai-env-api-key");
-    try {
-      await applyCodexAppServerAuthProfile({
-        client: { request } as never,
-        agentDir,
-        startOptions: createStartOptions(),
-      });
-
-      expect(request).toHaveBeenNthCalledWith(1, "account/read", { refreshToken: false });
-      expect(request).toHaveBeenNthCalledWith(2, "account/login/start", {
-        type: "apiKey",
-        apiKey: "openai-env-api-key",
-      });
-    } finally {
-      await fs.rm(agentDir, { recursive: true, force: true });
-    }
-  });
-
-  it("keeps an existing app-server ChatGPT account over env API-key fallback", async () => {
-    const agentDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-codex-app-server-"));
-    const request = vi.fn(async (method: string) => {
-      if (method === "account/read") {
-        return {
-          account: { type: "chatgpt", email: "codex@example.test", planType: "plus" },
-          requiresOpenaiAuth: true,
-        };
-      }
-      return { type: "apiKey" };
-    });
-    vi.stubEnv("CODEX_API_KEY", "codex-env-api-key");
-    try {
-      await applyCodexAppServerAuthProfile({
-        client: { request } as never,
-        agentDir,
-        startOptions: createStartOptions(),
-      });
-
-      expect(request).toHaveBeenCalledTimes(1);
-      expect(request).toHaveBeenCalledWith("account/read", { refreshToken: false });
-    } finally {
-      await fs.rm(agentDir, { recursive: true, force: true });
-    }
-  });
-
-  it("skips env API-key fallback when app-server does not require OpenAI auth", async () => {
-    const agentDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-codex-app-server-"));
-    const request = vi.fn(async (method: string) => {
-      if (method === "account/read") {
-        return { account: null, requiresOpenaiAuth: false };
-      }
-      return { type: "apiKey" };
-    });
-    vi.stubEnv("CODEX_API_KEY", "codex-env-api-key");
-    try {
-      await applyCodexAppServerAuthProfile({
-        client: { request } as never,
-        agentDir,
-        startOptions: createStartOptions(),
-      });
-
-      expect(request).toHaveBeenCalledTimes(1);
-      expect(request).toHaveBeenCalledWith("account/read", { refreshToken: false });
-    } finally {
-      await fs.rm(agentDir, { recursive: true, force: true });
-    }
-  });
-
-  it("honors clearEnv before env API-key fallback", async () => {
-    const agentDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-codex-app-server-"));
-    const request = vi.fn(async (method: string) => {
-      if (method === "account/read") {
-        return { account: null, requiresOpenaiAuth: true };
-      }
-      return { type: "apiKey" };
-    });
-    vi.stubEnv("CODEX_API_KEY", "codex-env-api-key");
-    vi.stubEnv("OPENAI_API_KEY", "openai-env-api-key");
-    try {
-      await applyCodexAppServerAuthProfile({
-        client: { request } as never,
-        agentDir,
-        startOptions: createStartOptions({
-          clearEnv: ["CODEX_API_KEY", "OPENAI_API_KEY"],
-        }),
-      });
-
-      expect(request).not.toHaveBeenCalled();
-    } finally {
-      await fs.rm(agentDir, { recursive: true, force: true });
-    }
-  });
-
-  it("does not send env API-key fallback to websocket app-server connections", async () => {
-    const agentDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-codex-app-server-"));
-    const request = vi.fn(async (method: string) => {
-      if (method === "account/read") {
-        return { account: null, requiresOpenaiAuth: true };
-      }
-      return { type: "apiKey" };
-    });
-    vi.stubEnv("CODEX_API_KEY", "codex-env-api-key");
-    vi.stubEnv("OPENAI_API_KEY", "openai-env-api-key");
-    try {
-      await applyCodexAppServerAuthProfile({
-        client: { request } as never,
-        agentDir,
-        startOptions: createStartOptions({
-          transport: "websocket",
-          url: "ws://127.0.0.1:1455",
-        }),
-      });
-
-      expect(request).not.toHaveBeenCalled();
-    } finally {
-      await fs.rm(agentDir, { recursive: true, force: true });
-    }
-  });
+  }
 
   it("applies an OpenAI Codex token profile backed by a secret ref", async () => {
     const agentDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-codex-app-server-"));

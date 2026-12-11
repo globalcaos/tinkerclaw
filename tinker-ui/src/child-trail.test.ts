@@ -89,6 +89,40 @@ describe("childTrailEntries: a child's history as trail entries", () => {
     expect(e[4]).toMatchObject({ t: "result", id: "tu1", content: "a.ts\nb.ts", isError: false });
   });
 
+  // FORK 2026-12-06 (report acts, round 2)
+  it("a wake's ⟦TASK⟧ line never shows raw in the trail", () => {
+    const e = childTrailEntries([
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "⟦AGENT:x⟧ turn finished, continue\n⟦TASK⟧ check the parser" },
+        ],
+      },
+    ]);
+    expect(e).toEqual([
+      expect.objectContaining({ t: "prompt", text: "⟦AGENT:x⟧ turn finished, continue" }),
+    ]);
+  });
+
+  // FORK 2026-12-06 (report open, round 3)
+  it("a wake's ⟦FROM⟧ line and its session key never show in the trail", () => {
+    const e = childTrailEntries([
+      {
+        role: "user",
+        content: [
+          {
+            type: "text",
+            text: "⟦AGENT:x⟧ turn finished, continue\n⟦FROM⟧ agent:main:tinker:abc123\n⟦TASK⟧ check the parser",
+          },
+        ],
+      },
+    ]);
+    expect(e).toEqual([
+      expect.objectContaining({ t: "prompt", text: "⟦AGENT:x⟧ turn finished, continue" }),
+    ]);
+    expect(JSON.stringify(e)).not.toContain("agent:main:tinker:abc123");
+  });
+
   it("reads every tool-block spelling, results in rows of their own, and errors", () => {
     const e = childTrailEntries([
       {

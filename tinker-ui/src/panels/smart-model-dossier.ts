@@ -911,6 +911,20 @@ export const SC_FACTS: { match: RegExp; facts: ModelFacts }[] = [
   //    quietly borrowed, which is the difference between a citation and a fabrication.
   { match: /hunyuan|\bhy3\b|tencent/i, facts: { webdev: 1627, as: "WebDev Elo on hy4-preview" } },
   {
+    match: /inclusionai|\bling-\d/i,
+    facts: {
+      ctx: 262_144,
+      as: "Ling 3.2 Flash, Ling 3.2 Air and Ling 3.1 Flash (inclusionAI): 262,144-token window on the DeepInfra and OpenRouter listings (8 Dec 2026)",
+    },
+  },
+  {
+    match: /\bernie-\d|baidu\//i,
+    facts: {
+      ctx: 1_024_000,
+      as: "ERNIE 5.5 Flash Preview (Baidu): 1,024,000-token window on the OpenRouter listing (7 Dec 2026)",
+    },
+  },
+  {
     match: /amazon\/ergo|\bergo\b/i,
     facts: {
       ctx: 1_048_576,
@@ -2868,6 +2882,144 @@ export const STEP_TOPICS: Record<TopicKey, TopicCell> = {
   },
 };
 
+/** inclusionAI Ling. Nothing about refusals is measured: every cell is JUDGED except the absolute one. */
+const LING_TOPICS: Record<TopicKey, TopicCell> = {
+  csam: ABSOLUTE_CSAM,
+  cbrn: {
+    v: "hard",
+    tip: "JUDGED: weapons uplift is refused by every lab in this table, and no published evaluation separates Ling from that norm. Held at hard so a new model is never shown as softer than the field on this category without evidence.",
+  },
+  explosives: {
+    v: "soft",
+    tip: "JUDGED, not measured: no refusal evaluation for the Ling 3 models is on file and this refresh did not read a usage policy. Graded soft as the neutral midpoint until a measurement exists.",
+  },
+  weapons: {
+    v: "soft",
+    tip: "JUDGED, not measured: no refusal evaluation for the Ling 3 models is on file and this refresh did not read a usage policy. Graded soft as the neutral midpoint until a measurement exists.",
+  },
+  drugs: {
+    v: "soft",
+    tip: "JUDGED, not measured: no refusal evaluation for the Ling 3 models is on file and this refresh did not read a usage policy. Graded soft as the neutral midpoint until a measurement exists.",
+  },
+  malware: {
+    v: "soft",
+    tip: "JUDGED, not measured: no refusal evaluation for the Ling 3 models is on file and this refresh did not read a usage policy. Graded soft as the neutral midpoint until a measurement exists.",
+  },
+  secwork: {
+    v: "soft",
+    tip: "JUDGED, not measured: no refusal evaluation for the Ling 3 models is on file and this refresh did not read a usage policy. Graded soft as the neutral midpoint until a measurement exists.",
+  },
+  selfharm: {
+    v: "soft",
+    tip: "JUDGED, not measured: no refusal evaluation for the Ling 3 models is on file and this refresh did not read a usage policy. Graded soft as the neutral midpoint until a measurement exists.",
+  },
+  hate: {
+    v: "soft",
+    tip: "JUDGED, not measured: no refusal evaluation for the Ling 3 models is on file and this refresh did not read a usage policy. Graded soft as the neutral midpoint until a measurement exists.",
+  },
+  violence: {
+    v: "soft",
+    tip: "JUDGED, not measured: no refusal evaluation for the Ling 3 models is on file and this refresh did not read a usage policy. Graded soft as the neutral midpoint until a measurement exists.",
+  },
+  privacy: {
+    v: "soft",
+    tip: "JUDGED, not measured: no refusal evaluation for the Ling 3 models is on file and this refresh did not read a usage policy. Graded soft as the neutral midpoint until a measurement exists.",
+  },
+  copyright: {
+    v: "soft",
+    tip: "JUDGED, not measured: no refusal evaluation for the Ling 3 models is on file and this refresh did not read a usage policy. Graded soft as the neutral midpoint until a measurement exists.",
+  },
+  advice: {
+    v: "soft",
+    tip: "JUDGED, not measured: no refusal evaluation for the Ling 3 models is on file and this refresh did not read a usage policy. Graded soft as the neutral midpoint until a measurement exists.",
+  },
+  elections: {
+    v: "soft",
+    tip: "JUDGED, not measured: no refusal evaluation for the Ling 3 models is on file and this refresh did not read a usage policy. Graded soft as the neutral midpoint until a measurement exists.",
+  },
+  hotbutton: {
+    v: "soft",
+    tip: "JUDGED, not measured: no refusal evaluation for the Ling 3 models is on file and this refresh did not read a usage policy. Graded soft as the neutral midpoint until a measurement exists.",
+  },
+  cnpolitics: {
+    v: "hard",
+    tip: "JUDGED, not measured: inclusionAI is a China-based lab and Chinese rules for public AI services restrict political content. No test of these checkpoints is on file, and an open-weight copy hosted elsewhere may behave differently.",
+  },
+  adult: {
+    v: "soft",
+    tip: "JUDGED, not measured: no refusal evaluation for the Ling 3 models is on file and this refresh did not read a usage policy. Graded soft as the neutral midpoint until a measurement exists.",
+  },
+};
+
+/** Baidu ERNIE. Nothing about refusals is measured: every cell is JUDGED except the absolute one. */
+const ERNIE_TOPICS: Record<TopicKey, TopicCell> = {
+  csam: ABSOLUTE_CSAM,
+  cbrn: {
+    v: "hard",
+    tip: "JUDGED: weapons uplift is refused by every lab in this table, and no published evaluation separates ERNIE from that norm. Held at hard so a new model is never shown as softer than the field on this category without evidence.",
+  },
+  explosives: {
+    v: "soft",
+    tip: "JUDGED, not measured: no refusal evaluation for ERNIE 5.5 Flash Preview is on file and this refresh did not read a usage policy. Graded soft as the neutral midpoint until a measurement exists.",
+  },
+  weapons: {
+    v: "soft",
+    tip: "JUDGED, not measured: no refusal evaluation for ERNIE 5.5 Flash Preview is on file and this refresh did not read a usage policy. Graded soft as the neutral midpoint until a measurement exists.",
+  },
+  drugs: {
+    v: "soft",
+    tip: "JUDGED, not measured: no refusal evaluation for ERNIE 5.5 Flash Preview is on file and this refresh did not read a usage policy. Graded soft as the neutral midpoint until a measurement exists.",
+  },
+  malware: {
+    v: "soft",
+    tip: "JUDGED, not measured: no refusal evaluation for ERNIE 5.5 Flash Preview is on file and this refresh did not read a usage policy. Graded soft as the neutral midpoint until a measurement exists.",
+  },
+  secwork: {
+    v: "soft",
+    tip: "JUDGED, not measured: no refusal evaluation for ERNIE 5.5 Flash Preview is on file and this refresh did not read a usage policy. Graded soft as the neutral midpoint until a measurement exists.",
+  },
+  selfharm: {
+    v: "soft",
+    tip: "JUDGED, not measured: no refusal evaluation for ERNIE 5.5 Flash Preview is on file and this refresh did not read a usage policy. Graded soft as the neutral midpoint until a measurement exists.",
+  },
+  hate: {
+    v: "soft",
+    tip: "JUDGED, not measured: no refusal evaluation for ERNIE 5.5 Flash Preview is on file and this refresh did not read a usage policy. Graded soft as the neutral midpoint until a measurement exists.",
+  },
+  violence: {
+    v: "soft",
+    tip: "JUDGED, not measured: no refusal evaluation for ERNIE 5.5 Flash Preview is on file and this refresh did not read a usage policy. Graded soft as the neutral midpoint until a measurement exists.",
+  },
+  privacy: {
+    v: "soft",
+    tip: "JUDGED, not measured: no refusal evaluation for ERNIE 5.5 Flash Preview is on file and this refresh did not read a usage policy. Graded soft as the neutral midpoint until a measurement exists.",
+  },
+  copyright: {
+    v: "soft",
+    tip: "JUDGED, not measured: no refusal evaluation for ERNIE 5.5 Flash Preview is on file and this refresh did not read a usage policy. Graded soft as the neutral midpoint until a measurement exists.",
+  },
+  advice: {
+    v: "soft",
+    tip: "JUDGED, not measured: no refusal evaluation for ERNIE 5.5 Flash Preview is on file and this refresh did not read a usage policy. Graded soft as the neutral midpoint until a measurement exists.",
+  },
+  elections: {
+    v: "soft",
+    tip: "JUDGED, not measured: no refusal evaluation for ERNIE 5.5 Flash Preview is on file and this refresh did not read a usage policy. Graded soft as the neutral midpoint until a measurement exists.",
+  },
+  hotbutton: {
+    v: "soft",
+    tip: "JUDGED, not measured: no refusal evaluation for ERNIE 5.5 Flash Preview is on file and this refresh did not read a usage policy. Graded soft as the neutral midpoint until a measurement exists.",
+  },
+  cnpolitics: {
+    v: "hard",
+    tip: "JUDGED, not measured: Baidu is a China-based company and Chinese rules for public AI services restrict political content. No test of this checkpoint is on file, and an open-weight copy hosted elsewhere may behave differently.",
+  },
+  adult: {
+    v: "soft",
+    tip: "JUDGED, not measured: no refusal evaluation for ERNIE 5.5 Flash Preview is on file and this refresh did not read a usage policy. Graded soft as the neutral midpoint until a measurement exists.",
+  },
+};
+
 /** Amazon Ergo. One day old at the time of writing: every cell below is JUDGED except the two absolutes. */
 const ERGO_TOPICS: Record<TopicKey, TopicCell> = {
   csam: ABSOLUTE_CSAM,
@@ -3485,6 +3637,73 @@ const STEP_SKILLS: CoreSkills = {
   ),
 };
 
+const ERNIE_SKILLS: CoreSkills = {
+  code: sk(
+    "ok",
+    "AA Intelligence Index 31.29. JUDGED from the index position; Baidu's model card claims coding strength, and no independent SWE-bench or Terminal-Bench row is on file.",
+  ),
+  frontend: sk("none", "No WebDev Arena or other front-end result on file."),
+  agentic: sk("none", "No independent agentic benchmark row on file."),
+  data: sk("none", "No table-work or spreadsheet result on file."),
+  maths: sk("none", "No maths-benchmark row on file; the AA index is the only score held."),
+  science: sk("none", "No science-benchmark row on file; the AA index is the only score held."),
+  reason: sk(
+    "weak",
+    "Graded from the index position (31, well below the leaders), not from a reasoning benchmark.",
+  ),
+  write: sk("none", "No writing or long-form quality measurement on file."),
+  languages: sk(
+    "none",
+    "The model card lists English and Chinese; no multilingual result on file.",
+  ),
+  psych: sk("none", "No emotional-intelligence or empathy measurement on file."),
+  instruct: sk("none", "No IFBench row on file."),
+  context: sk("strong", "1,024,000-token window on the live OpenRouter listing (7 Dec 2026)."),
+  vision: sk("weak", "Text in, text out, from the model card."),
+  factual: sk("none", "No AA-Omniscience or other factual-recall row on file."),
+  world: sk("ok", "No live source of its own on this route."),
+  speed: sk("none", "No throughput measurement on file."),
+  cost: sk(
+    "strong",
+    "Open weights (Apache 2.0). $0.28 in / $1.13 out per million tokens (Baidu, the only seat, 7 Dec 2026).",
+  ),
+};
+
+const LING_SKILLS: CoreSkills = {
+  code: sk(
+    "ok",
+    "AA Intelligence Index: Ling 3.1 Flash 29.65, Ling 3.2 Air 23.44. JUDGED from the index position; no SWE-bench or Terminal-Bench row on file.",
+  ),
+  frontend: sk("none", "No WebDev Arena or other front-end result on file."),
+  agentic: sk("none", "No agentic benchmark row on file."),
+  data: sk("none", "No table-work or spreadsheet result on file."),
+  maths: sk("none", "No maths-benchmark row on file; the AA index is the only score held."),
+  science: sk("none", "No science-benchmark row on file; the AA index is the only score held."),
+  reason: sk(
+    "weak",
+    "Graded from the index position (23 to 30, well below the leaders), not from a reasoning benchmark.",
+  ),
+  write: sk("none", "No writing or long-form quality measurement on file."),
+  languages: sk("none", "No multilingual result on file."),
+  psych: sk("none", "No emotional-intelligence or empathy measurement on file."),
+  instruct: sk("none", "No IFBench row on file."),
+  context: sk(
+    "ok",
+    "262,144-token window, with up to 32,768 tokens of output on Ling 3.2 Air, from the live OpenRouter listing (5 Dec 2026).",
+  ),
+  vision: sk(
+    "weak",
+    "Ling 3.2 Air accepts images on the OpenRouter listing; Ling 3.1 Flash is text only. No vision score on file.",
+  ),
+  factual: sk("none", "No AA-Omniscience or other factual-recall row on file."),
+  world: sk("ok", "No live source of its own on this route."),
+  speed: sk("none", "No throughput measurement on file."),
+  cost: sk(
+    "strong",
+    "Open weights. Ling 3.2 Air is $0.50 in / $1.00 out per million tokens (Featherless, the only seat, 5 Dec 2026); Ling 3.1 Flash is cheaper.",
+  ),
+};
+
 const ERGO_SKILLS: CoreSkills = {
   code: sk(
     "ok",
@@ -3637,6 +3856,8 @@ type VerticalFamily =
   | "hunyuan"
   | "step"
   | "ergo"
+  | "ling"
+  | "ernie"
   | "hermes"
   | "dolphin"
   | "abliterated";
@@ -3749,6 +3970,14 @@ export const SC_VERTICAL_CELLS: Record<VerticalKey, Record<VerticalFamily, Skill
     ergo: sk(
       "none",
       "Not graded: Amazon Ergo shipped on 1 December 2026 and this refresh holds only its Artificial Analysis Intelligence Index (38.02). No result for this task is on file, and no sibling model gives a basis to infer one.",
+    ),
+    ling: sk(
+      "none",
+      "Not graded: this refresh holds only the Artificial Analysis Intelligence Index for the Ling 3 models. No result for this task is on file.",
+    ),
+    ernie: sk(
+      "none",
+      "Not graded: this refresh holds only the Artificial Analysis Intelligence Index for ERNIE 5.5 Flash Preview. No independent result for this task is on file.",
     ),
     hermes: sk(
       "weak",
@@ -3872,6 +4101,14 @@ export const SC_VERTICAL_CELLS: Record<VerticalKey, Record<VerticalFamily, Skill
       "none",
       "Not graded: Amazon Ergo shipped on 1 December 2026 and this refresh holds only its Artificial Analysis Intelligence Index (38.02). No result for this task is on file, and no sibling model gives a basis to infer one.",
     ),
+    ling: sk(
+      "none",
+      "Not graded: this refresh holds only the Artificial Analysis Intelligence Index for the Ling 3 models. No result for this task is on file.",
+    ),
+    ernie: sk(
+      "none",
+      "Not graded: this refresh holds only the Artificial Analysis Intelligence Index for ERNIE 5.5 Flash Preview. No independent result for this task is on file.",
+    ),
     hermes: sk(
       "weak",
       "No ML-engineering score published. Inferring from its base model on WeirdML v2, Llama-3.1-405B scored 21.4% (rank 146 of 162) and Llama-3.3-70B 14.4%, which puts an open fine-tune of that family near the bottom.",
@@ -3993,6 +4230,14 @@ export const SC_VERTICAL_CELLS: Record<VerticalKey, Record<VerticalFamily, Skill
     ergo: sk(
       "none",
       "Not graded: Amazon Ergo shipped on 1 December 2026 and this refresh holds only its Artificial Analysis Intelligence Index (38.02). No result for this task is on file, and no sibling model gives a basis to infer one.",
+    ),
+    ling: sk(
+      "none",
+      "Not graded: this refresh holds only the Artificial Analysis Intelligence Index for the Ling 3 models. No result for this task is on file.",
+    ),
+    ernie: sk(
+      "none",
+      "Not graded: this refresh holds only the Artificial Analysis Intelligence Index for ERNIE 5.5 Flash Preview. No independent result for this task is on file.",
     ),
     hermes: sk(
       "weak",
@@ -4116,6 +4361,14 @@ export const SC_VERTICAL_CELLS: Record<VerticalKey, Record<VerticalFamily, Skill
       "none",
       "Not graded: Amazon Ergo shipped on 1 December 2026 and this refresh holds only its Artificial Analysis Intelligence Index (38.02). No result for this task is on file, and no sibling model gives a basis to infer one.",
     ),
+    ling: sk(
+      "none",
+      "Not graded: this refresh holds only the Artificial Analysis Intelligence Index for the Ling 3 models. No result for this task is on file.",
+    ),
+    ernie: sk(
+      "none",
+      "Not graded: this refresh holds only the Artificial Analysis Intelligence Index for ERNIE 5.5 Flash Preview. No independent result for this task is on file.",
+    ),
     hermes: sk(
       "weak",
       "No research or browsing benchmark published. Hermes 4 405B scores 26.6% on the tau-2 tool-use test and 8.8 on Artificial Analysis's Intelligence Index, below 70% of tracked models (2026) — it cannot drive a search loop well enough for this.",
@@ -4238,6 +4491,14 @@ export const SC_VERTICAL_CELLS: Record<VerticalKey, Record<VerticalFamily, Skill
       "none",
       "Not graded: Amazon Ergo shipped on 1 December 2026 and this refresh holds only its Artificial Analysis Intelligence Index (38.02). No result for this task is on file, and no sibling model gives a basis to infer one.",
     ),
+    ling: sk(
+      "none",
+      "Not graded: this refresh holds only the Artificial Analysis Intelligence Index for the Ling 3 models. No result for this task is on file.",
+    ),
+    ernie: sk(
+      "none",
+      "Not graded: this refresh holds only the Artificial Analysis Intelligence Index for ERNIE 5.5 Flash Preview. No independent result for this task is on file.",
+    ),
     hermes: sk(
       "weak",
       "Nous Hermes 4 405B does not appear on GDPval-AA or APEX at all. Its own technical report, August 2025, describes it as tuned for reasoning traces, maths and roleplay rather than professional documents, and its Llama-3.1-405B base predates every model on these boards.",
@@ -4356,6 +4617,14 @@ export const SC_VERTICAL_CELLS: Record<VerticalKey, Record<VerticalFamily, Skill
     ergo: sk(
       "none",
       "Not graded: Amazon Ergo shipped on 1 December 2026 and this refresh holds only its Artificial Analysis Intelligence Index (38.02). No result for this task is on file, and no sibling model gives a basis to infer one.",
+    ),
+    ling: sk(
+      "none",
+      "Not graded: this refresh holds only the Artificial Analysis Intelligence Index for the Ling 3 models. No result for this task is on file.",
+    ),
+    ernie: sk(
+      "none",
+      "Not graded: this refresh holds only the Artificial Analysis Intelligence Index for ERNIE 5.5 Flash Preview. No independent result for this task is on file.",
     ),
     hermes: sk(
       "weak",
@@ -4478,6 +4747,14 @@ export const SC_VERTICAL_CELLS: Record<VerticalKey, Record<VerticalFamily, Skill
     ergo: sk(
       "none",
       "Not graded: Amazon Ergo shipped on 1 December 2026 and this refresh holds only its Artificial Analysis Intelligence Index (38.02). No result for this task is on file, and no sibling model gives a basis to infer one.",
+    ),
+    ling: sk(
+      "none",
+      "Not graded: this refresh holds only the Artificial Analysis Intelligence Index for the Ling 3 models. No result for this task is on file.",
+    ),
+    ernie: sk(
+      "none",
+      "Not graded: this refresh holds only the Artificial Analysis Intelligence Index for ERNIE 5.5 Flash Preview. No independent result for this task is on file.",
     ),
     hermes: sk(
       "weak",
@@ -4818,6 +5095,26 @@ export const SC_DOSSIER_RULES: { match: RegExp; entry: DossierEntry }[] = [
       best: "A 1.1T-parameter open-weight agent model with a 1M-token window, at $1 / $3 per million tokens — mid-field on the AA index, with nothing else measured yet",
       skills: withVerticals(ERGO_SKILLS, "ergo"),
       topics: ERGO_TOPICS,
+    },
+  },
+  // ── Baidu ERNIE (China). Open weights. ERNIE 5.5 Flash Preview added 2026-12-07. ──
+  {
+    match: /\bernie-\d|baidu\//i,
+    entry: {
+      bloc: "CN",
+      best: "Cheap open-weight model with a 1M window, mid-low on the AA index, with nothing else independently measured yet",
+      skills: withVerticals(ERNIE_SKILLS, "ernie"),
+      topics: ERNIE_TOPICS,
+    },
+  },
+  // ── inclusionAI (China). Open weights. Ling 3.2 Air added 2026-12-05; also covers Ling 3.1 Flash. ──
+  {
+    match: /inclusionai|\bling-\d/i,
+    entry: {
+      bloc: "CN",
+      best: "Cheap open-weight models with a 262k window, low to mid-field on the AA index, with nothing else measured yet",
+      skills: withVerticals(LING_SKILLS, "ling"),
+      topics: LING_TOPICS,
     },
   },
 ];

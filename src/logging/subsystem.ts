@@ -5,13 +5,14 @@ import { isVerbose } from "../global-state.js";
 import { defaultRuntime, type OutputRuntimeEnv, type RuntimeEnv } from "../runtime.js";
 import { normalizeLowercaseStringOrEmpty } from "../shared/string-coerce.js";
 import { clearActiveProgressLine } from "../terminal/progress-line.js";
+import { getLoggingConfigSnapshot, type LoggingConfigSnapshot } from "./config-snapshot.js";
 import {
   formatConsoleTimestamp,
   getConsoleSettings,
   shouldLogSubsystemToConsole,
 } from "./console.js";
 import { type LogLevel, levelToMinLevel } from "./levels.js";
-import { getChildLogger, isFileLogLevelEnabled } from "./logger.js";
+import { getChildLogger, getLogger, isFileLogLevelEnabled } from "./logger.js";
 import { redactSensitiveText } from "./redact.js";
 import { loggingState } from "./state.js";
 
@@ -331,11 +332,57 @@ function logToFile(
   }
 }
 
+// FORK 2026-12-08 (offload v2, R3): getConsoleSettings re-reads the logging config (config path
+// probes included) on every call, and emitLog called it on every line. Its answer is kept while
+// the logging config snapshot is the same object and nothing it depends on moved: the cached
+// console settings (reset by resetLogger/setLoggerOverride), verbose mode, OPENCLAW_TEST_CONSOLE.
+let consoleSettingsMemo: {
+  snapshot: LoggingConfigSnapshot;
+  settings: ReturnType<typeof getConsoleSettings>;
+  verbose: boolean;
+  testConsoleEnv: string | undefined;
+} | null = null;
+
+function getConsoleSettingsForLine(): ReturnType<typeof getConsoleSettings> {
+  const snapshot = getLoggingConfigSnapshot(loggingState.overrideSettings);
+  const memo = consoleSettingsMemo;
+  if (
+    memo !== null &&
+    memo.snapshot === snapshot &&
+    memo.settings === loggingState.cachedConsoleSettings &&
+    memo.verbose === isVerbose() &&
+    memo.testConsoleEnv === process.env.OPENCLAW_TEST_CONSOLE
+  ) {
+    return memo.settings;
+  }
+  const settings = getConsoleSettings();
+  consoleSettingsMemo = {
+    snapshot,
+    settings,
+    verbose: isVerbose(),
+    testConsoleEnv: process.env.OPENCLAW_TEST_CONSOLE,
+  };
+  return settings;
+}
+
 export function createSubsystemLogger(subsystem: string): SubsystemLogger {
   const resolvedSubsystem = normalizeSubsystemLabel(subsystem);
 
+  // One tslog child per subsystem logger, made again only when the base logger is rebuilt
+  // (getChildLogger built a new child, with its settings copy, on every line).
+  let fileLoggerCache: { base: unknown; child: TsLogger<LogObj> } | null = null;
+  const getFileLogger = (): TsLogger<LogObj> => {
+    const base = getLogger();
+    if (fileLoggerCache?.base === base) {
+      return fileLoggerCache.child;
+    }
+    const child = getChildLogger({ subsystem: resolvedSubsystem });
+    fileLoggerCache = { base, child };
+    return child;
+  };
+
   const emitLog = (level: LogLevel, message: string, meta?: Record<string, unknown>) => {
-    const consoleSettings = getConsoleSettings();
+    const consoleSettings = getConsoleSettingsForLine();
     const consoleEnabled =
       shouldLogToConsole(level, { level: consoleSettings.level }) &&
       shouldLogSubsystemToConsole(resolvedSubsystem);
@@ -355,7 +402,7 @@ export function createSubsystemLogger(subsystem: string): SubsystemLogger {
       fileMeta = Object.keys(rest).length > 0 ? rest : undefined;
     }
     if (fileEnabled) {
-      logToFile(getChildLogger({ subsystem: resolvedSubsystem }), level, message, fileMeta);
+      logToFile(getFileLogger(), level, message, fileMeta);
     }
     if (!consoleEnabled) {
       return;
@@ -388,7 +435,7 @@ export function createSubsystemLogger(subsystem: string): SubsystemLogger {
     subsystem: resolvedSubsystem,
     isEnabled(level, target = "any") {
       const isConsoleEnabled =
-        shouldLogToConsole(level, { level: getConsoleSettings().level }) &&
+        shouldLogToConsole(level, { level: getConsoleSettingsForLine().level }) &&
         shouldLogSubsystemToConsole(resolvedSubsystem);
       const isFileEnabled = isFileLogLevelEnabled(level);
       if (target === "console") {
@@ -419,10 +466,10 @@ export function createSubsystemLogger(subsystem: string): SubsystemLogger {
     },
     raw(message) {
       if (isFileLogLevelEnabled("info")) {
-        logToFile(getChildLogger({ subsystem: resolvedSubsystem }), "info", message, { raw: true });
+        logToFile(getFileLogger(), "info", message, { raw: true });
       }
       if (
-        shouldLogToConsole("info", { level: getConsoleSettings().level }) &&
+        shouldLogToConsole("info", { level: getConsoleSettingsForLine().level }) &&
         shouldLogSubsystemToConsole(resolvedSubsystem)
       ) {
         if (

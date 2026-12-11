@@ -124,3 +124,76 @@ describe("awayLine (2026-12-01)", () => {
     assert.equal(awayLine(rows, new Set(), "c", 0), null);
   });
 });
+
+// 2026-12-06 (tinker-ui.md §5.8BI): with the area switch on, a chat of an area that has a root (its butler) is a
+// TICKET; the butler reads its answer, so the icon's number leaves it out. The same vectors as tinker-ui areas.test.ts.
+describe("unreadTabs and the butler tickets (2026-12-06)", () => {
+  const ROOT = "agent:main:tinker:root-a";
+  const TABS = [
+    { id: "t-root", sessionKey: ROOT, title: "Root A" }, // 1
+    { id: "t-ticket", sessionKey: "agent:main:tinker:chat-1", title: "Chat 1" }, // 2
+    { id: "tab-main", sessionKey: "agent:main:main", title: "Home" }, // 3
+    { id: "t-main2", sessionKey: "agent:main:tinker:chat-2", title: "Chat 2" }, // 4
+    { id: "t-b", sessionKey: "agent:main:tinker:chat-3", title: "Chat 3" }, // 5
+    { id: "t-filed", sessionKey: "agent:main:tinker:filed", title: "Chat 4" }, // 7
+    { id: "t-short", sessionKey: "tinker:x", title: "Chat 5" }, // 8
+  ];
+  const bookOf = (over = {}) => ({
+    v: 1,
+    at: 1,
+    on: true,
+    areas: [
+      { id: "main", name: "Main", icon: "🏠" },
+      { id: "area-a", name: "Area A", icon: "📁" },
+      { id: "area-b", name: "Area B", icon: "📁" },
+    ],
+    tabs: { "t-root": "area-a", "t-ticket": "area-a", "t-b": "area-b", "t-main2": "main" },
+    chats: { "agent:main:tinker:filed": "area-a", "agent:main:tinker:x": "area-a" },
+    roots: { "area-a": ROOT },
+    ...over,
+  });
+  // every chat seen at 100 and answered at 200: all unread
+  const withBook = (book, tabs = TABS) => ({
+    tabs,
+    choices: {
+      "tab:seen": JSON.stringify(Object.fromEntries(tabs.map((t) => [t.sessionKey, { s: 100 }]))),
+      ...(book === undefined
+        ? {}
+        : { "areas:book": typeof book === "string" ? book : JSON.stringify(book) }),
+    },
+  });
+  const titles = (state) => unreadTabs(state, () => 200).map((u) => u.title);
+  const ALL = TABS.map((t) => t.title);
+
+  it("counts the root, Main and a rootless area; leaves out the tickets, by tab, by session or short key (1-5, 7, 8)", () => {
+    assert.deepEqual(titles(withBook(bookOf())), ["Root A", "Home", "Chat 2", "Chat 3"]);
+  });
+
+  it("6. the switch off: every chat counts", () => {
+    assert.deepEqual(titles(withBook(bookOf({ on: false }))), ALL);
+  });
+
+  it("fails open: no book, a corrupt book, a book with no areas list", () => {
+    assert.deepEqual(titles(withBook(undefined)), ALL);
+    assert.deepEqual(titles(withBook("{not json")), ALL);
+    assert.deepEqual(titles(withBook({ on: true, areas: "nope" })), ALL);
+  });
+
+  it("a root open under the short key is still the root", () => {
+    const tabs = [{ id: "t-root", sessionKey: "tinker:root-a", title: "Root A" }];
+    assert.deepEqual(titles(withBook(bookOf(), tabs)), ["Root A"]);
+  });
+
+  it("Main never has a root; a key named root of two areas is the first one's", () => {
+    const main = bookOf({ roots: { main: "agent:main:main" } });
+    assert.deepEqual(titles(withBook(main)), ALL);
+    const twice = bookOf({ roots: { "area-a": ROOT, "area-b": ROOT } });
+    // area B has no root of its own, so its chat counts; area A's tickets still do not
+    assert.deepEqual(titles(withBook(twice)), ["Root A", "Home", "Chat 2", "Chat 3"]);
+  });
+
+  it("never drops the root of another area filed in a rooted one", () => {
+    const two = bookOf({ roots: { "area-a": ROOT, "area-b": "agent:main:tinker:chat-1" } });
+    assert.deepEqual(titles(withBook(two)), ["Root A", "Chat 1", "Home", "Chat 2"]);
+  });
+});

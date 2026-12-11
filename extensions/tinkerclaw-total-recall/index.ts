@@ -22,6 +22,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
+import { getHeapStatistics } from "node:v8";
 import { Type, type Static } from "@sinclair/typebox";
 import { emitAgentEvent } from "openclaw/plugin-sdk/agent-harness-runtime";
 import {
@@ -136,10 +137,261 @@ function writeSharedState(): void {
   );
 }
 
-// -- Per-session pipeline cache --
+// -- Per-session memory, bounded (FORK 2026-12-09, gateway-memory lane BOUNDS) --
+//
+// What this plugin keeps per chat: its event store (a line index since 2026-12-09, see
+// event-store.ts), its ingestion pipeline (which owns that same store) and its last retrieval pack.
+// They used to live in three Maps that only a forget ever emptied, so the gateway held every chat
+// touched since its start (~40-80 MB plus ~50 MB a day, measured 12-09). A megachat root lives
+// longest, but RAM must follow the chats that are ACTIVE, not every chat ever opened.
+//
+// So one entry per chat, keyed by its last use, dropped when:
+//   - idle past the pack's own freshness window (PACK_REBUILD_MAX_AGE_MS, 30 min). A chat
+//     quiet that long gets its pack rebuilt on its next turn anyway, so dropping it costs
+//     one re-index of its store file there and nothing else (the pack is persisted on disk);
+//   - the least recently used, while all entries together exceed the byte budget: a share of the
+//     V8 heap limit, so the bound follows the heap the gateway runs with; the ceiling only caps a
+//     very large heap. The chat being served is never dropped for the budget.
+// Every drop is logged, and `total-recall.session-memory` reports the bytes on diag.caches.
+//
+// Alternatives rejected: a cap on the NUMBER of chats (one long root and fifty small chats are not
+// the same memory); a timer per chat (a sweep on each use plus one unref'd interval does it);
+// keeping the three Maps with three policies (a pipeline and the store it writes must leave
+// together, or a second store opens the same file and serves a stale index).
 
-const pipelineCache = new Map<string, IngestionPipeline>();
-const storeCache = new Map<string, EventStore>();
+type SessionMemory = {
+  store?: EventStore;
+  pipeline?: IngestionPipeline;
+  pack?: CachedPack;
+};
+
+/** Pack text is counted at two bytes a char (it may hold non-Latin-1 text) plus this per entry. */
+const PACK_ENTRY_OVERHEAD_BYTES = 256;
+const SESSION_MEMORY_HEAP_SHARE = 0.01;
+const SESSION_MEMORY_CEILING_BYTES = 128 * 1024 * 1024;
+
+export function sessionMemoryBudgetBytes(): number {
+  return Math.min(
+    SESSION_MEMORY_CEILING_BYTES,
+    Math.floor(getHeapStatistics().heap_size_limit * SESSION_MEMORY_HEAP_SHARE),
+  );
+}
+
+export function sessionMemoryBytes(mem: SessionMemory): number {
+  let bytes = mem.store?.heldBytes?.() ?? 0;
+  const pipelineStore = mem.pipeline?.eventStore;
+  if (pipelineStore && pipelineStore !== mem.store) {
+    bytes += pipelineStore.heldBytes?.() ?? 0;
+  }
+  if (mem.pack) {
+    bytes += mem.pack.pack.length * 2 + PACK_ENTRY_OVERHEAD_BYTES;
+  }
+  return bytes;
+}
+
+export interface SessionMemoryCache {
+  /** The entry, without counting as a use (the scheduler's cold check, the prewarm). */
+  peek(sessionKey: string): SessionMemory | undefined;
+  /** Use the entry (created empty if absent): `change` may fill it; then the bounds apply. */
+  use<T>(sessionKey: string, change: (mem: SessionMemory) => T): T;
+  /** Drop entries idle past the window (the interval and every use call this). */
+  sweep(nowMs?: number): void;
+  clear(reason: string): void;
+  readonly size: number;
+  report(): {
+    entries: number;
+    bytes: number;
+    limitBytes: number;
+    evictions: number;
+    stores: number;
+    pipelines: number;
+    packs: number;
+  };
+}
+
+export function createSessionMemoryCache(options: {
+  idleMs: number;
+  budgetBytes: () => number;
+  sizeOf?: (mem: SessionMemory) => number;
+  now?: () => number;
+  log: (message: string) => void;
+}): SessionMemoryCache {
+  const sizeOf = options.sizeOf ?? sessionMemoryBytes;
+  const now = options.now ?? Date.now;
+  /** Insertion order = least recently used first: a use moves its entry to the end. */
+  const entries = new Map<string, { mem: SessionMemory; lastUsedMs: number }>();
+  let evictions = 0;
+
+  function evict(nowMs: number, keep: string | undefined): void {
+    const idle: string[] = [];
+    for (const [key, entry] of entries) {
+      if (nowMs - entry.lastUsedMs <= options.idleMs) {
+        break; // LRU order: everything after this was used more recently
+      }
+      if (key !== keep) {
+        entries.delete(key);
+        idle.push(key);
+      }
+    }
+    let total = 0;
+    for (const entry of entries.values()) {
+      total += sizeOf(entry.mem);
+    }
+    const budget = options.budgetBytes();
+    const over: string[] = [];
+    if (total > budget) {
+      for (const [key, entry] of entries) {
+        if (total <= budget) {
+          break;
+        }
+        if (key === keep) {
+          continue;
+        }
+        total -= sizeOf(entry.mem);
+        entries.delete(key);
+        over.push(key);
+      }
+    }
+    if (idle.length === 0 && over.length === 0) {
+      return;
+    }
+    evictions += idle.length + over.length;
+    const names = (keys: string[]) =>
+      keys.slice(0, 5).join(",") + (keys.length > 5 ? `,+${keys.length - 5}` : "");
+    options.log(
+      `[total-recall] session memory dropped ${idle.length + over.length}` +
+        (idle.length > 0 ? ` idle>${Math.round(options.idleMs / 60_000)}m=[${names(idle)}]` : "") +
+        (over.length > 0 ? ` over-budget=[${names(over)}]` : "") +
+        ` kept=${entries.size} held=${Math.round(total / 1024)}KiB` +
+        ` budget=${Math.round(budget / 1024)}KiB`,
+    );
+  }
+
+  return {
+    peek: (sessionKey) => entries.get(sessionKey)?.mem,
+    use(sessionKey, change) {
+      const nowMs = now();
+      let entry = entries.get(sessionKey);
+      if (entry) {
+        entries.delete(sessionKey);
+      } else {
+        entry = { mem: {}, lastUsedMs: nowMs };
+      }
+      entry.lastUsedMs = nowMs;
+      entries.set(sessionKey, entry);
+      const out = change(entry.mem);
+      evict(nowMs, sessionKey);
+      return out;
+    },
+    sweep(nowMs = now()) {
+      evict(nowMs, undefined);
+    },
+    clear(reason) {
+      if (entries.size > 0) {
+        options.log(`[total-recall] session memory cleared ${entries.size} (${reason})`);
+      }
+      entries.clear();
+    },
+    get size() {
+      return entries.size;
+    },
+    report() {
+      let bytes = 0;
+      let stores = 0;
+      let pipelines = 0;
+      let packs = 0;
+      for (const { mem } of entries.values()) {
+        bytes += sizeOf(mem);
+        stores += mem.store ? 1 : 0;
+        pipelines += mem.pipeline ? 1 : 0;
+        packs += mem.pack ? 1 : 0;
+      }
+      return {
+        entries: entries.size,
+        bytes,
+        limitBytes: options.budgetBytes(),
+        evictions,
+        stores,
+        pipelines,
+        packs,
+      };
+    },
+  };
+}
+
+const sessionMemory = createSessionMemoryCache({
+  // PACK_REBUILD_MAX_AGE_MS: read when a sweep runs, never at module load.
+  get idleMs() {
+    return PACK_REBUILD_MAX_AGE_MS;
+  },
+  budgetBytes: sessionMemoryBudgetBytes,
+  log: (message) => {
+    console.log(message);
+  },
+});
+
+/** One unref'd sweep every quarter window, so a gateway gone quiet still lets go of its chats. */
+let sessionSweepTimer: ReturnType<typeof setInterval> | undefined;
+
+function ensureSessionSweep(): void {
+  if (sessionSweepTimer) {
+    return;
+  }
+  sessionSweepTimer = setInterval(() => {
+    sessionMemory.sweep();
+    sweepTranscriptIndexes();
+  }, PACK_REBUILD_MAX_AGE_MS / 4);
+  sessionSweepTimer.unref?.();
+}
+
+function stopSessionSweep(): void {
+  if (sessionSweepTimer) {
+    clearInterval(sessionSweepTimer);
+    sessionSweepTimer = undefined;
+  }
+}
+
+// diag.caches rows, through the table the core publishes on globalThis (src/infra/cache-accounting.ts;
+// the tinkerclaw-diag plugin reads it the same way), so this plugin needs no core import.
+type CacheRowReport = {
+  entries: number;
+  bytes: number;
+  limitBytes: number | null;
+  bytesBasis?: "file" | "utf8" | "estimate";
+  evictions?: number;
+  note?: string;
+};
+
+function registerCacheRow(name: string, report: () => CacheRowReport): void {
+  const key = Symbol.for("openclaw.cacheAccounting");
+  const g = globalThis as Record<
+    symbol,
+    { reporters: Map<string, () => CacheRowReport> } | undefined
+  >;
+  let state = g[key];
+  if (!state) {
+    state = { reporters: new Map() };
+    g[key] = state;
+  }
+  state.reporters.set(name, report);
+}
+
+registerCacheRow("total-recall.session-memory", () => {
+  const r = sessionMemory.report();
+  return {
+    entries: r.entries,
+    bytes: r.bytes,
+    limitBytes: r.limitBytes,
+    bytesBasis: "estimate",
+    evictions: r.evictions,
+    note:
+      `${r.stores} stores (line indexes), ${r.pipelines} pipelines, ${r.packs} packs (the shared ` +
+      "bank's store is held apart, on engram.event-stores); dropped " +
+      `after ${PACK_REBUILD_MAX_AGE_MS / 60_000} min idle or least recently used over the budget ` +
+      "(1% of the heap limit). A pipeline's dedupe memo is engram.store-content-index's row once " +
+      "ingestion uses it, else not counted here",
+  };
+});
 
 // tinkerclaw-forget moves this epoch after it rewrites files. An event store reads its file once
 // and never again, and packs and the bank seed are built from those stores, so everything memoised
@@ -153,9 +405,8 @@ function dropCachesAfterForget(): void {
     return;
   }
   seenForgetEpoch = epoch;
-  storeCache.clear();
-  pipelineCache.clear();
-  packCache.clear();
+  sessionMemory.clear("forget rewrote files");
+  ccStore = undefined;
   sharedBankSeed = undefined;
   sharedBankSeedLoaded = false;
   ccStoreStamp = "";
@@ -163,27 +414,50 @@ function dropCachesAfterForget(): void {
 
 function getOrCreatePipeline(sessionKey: string): IngestionPipeline {
   dropCachesAfterForget();
-  let pipeline = pipelineCache.get(sessionKey);
-  if (!pipeline) {
-    pipeline = createIngestionPipeline({
-      baseDir: ENGRAM_BASE_DIR,
-      sessionKey,
-    });
-    pipelineCache.set(sessionKey, pipeline);
-    storeCache.set(sessionKey, pipeline.eventStore);
-  }
-  return pipeline;
+  ensureSessionSweep();
+  return sessionMemory.use(sessionKey, (mem) => {
+    if (!mem.pipeline) {
+      mem.pipeline = createIngestionPipeline({
+        baseDir: ENGRAM_BASE_DIR,
+        sessionKey,
+      });
+      // The pipeline writes through its own store; readers must see that one, not a second
+      // store over the same file whose index would miss the pipeline's appends.
+      mem.store = mem.pipeline.eventStore;
+    }
+    return mem.pipeline;
+  });
 }
 
 function getOrCreateStore(sessionKey: string): EventStore {
   dropCachesAfterForget();
-  let store = storeCache.get(sessionKey);
-  if (!store) {
-    store = createEventStore({ baseDir: ENGRAM_BASE_DIR, sessionKey });
-    storeCache.set(sessionKey, store);
-  }
-  return store;
+  ensureSessionSweep();
+  return sessionMemory.use(
+    sessionKey,
+    (mem) => (mem.store ??= createEventStore({ baseDir: ENGRAM_BASE_DIR, sessionKey })),
+  );
 }
+
+/** The session's cached pack, without counting as a use of the session. */
+function cachedPack(sessionKey: string): CachedPack | undefined {
+  return sessionMemory.peek(sessionKey)?.pack;
+}
+
+/** What `packWriter` and the cold path write packs through: the per-session memory above. */
+const packCache: PackCacheLike = {
+  get: cachedPack,
+  set(sessionKey, entry) {
+    sessionMemory.use(sessionKey, (mem) => {
+      mem.pack = entry;
+    });
+  },
+  delete(sessionKey) {
+    const mem = sessionMemory.peek(sessionKey);
+    if (mem) {
+      mem.pack = undefined;
+    }
+  },
+};
 
 // -- engram.search gateway handler (FORK 2026-08-02) --------------------------
 //
@@ -357,9 +631,55 @@ export async function handleEngramSearch({
 /** How long a call waits for the background catch-up before searching what is indexed. */
 const TRANSCRIPT_CATCHUP_WAIT_MS = 1500;
 
-const transcriptIndexes = new Map<string, { index: TranscriptIndex; catchUp: TranscriptCatchUp }>();
+/**
+ * FORK 2026-12-09 (gateway-memory lane BOUNDS): one open transcript index (a SQLite file under
+ * engram/, plus its background catch-up) per agent that called `recall`. It stayed open for the
+ * process life; now one not used for TRANSCRIPT_INDEX_IDLE_MS is closed (the file keeps every row,
+ * so the next call reopens it warm) unless a call is still using it. Each open one is counted at
+ * SQLite's default page cache (2 MiB), an estimate, on diag.caches.
+ */
+type TranscriptIndexEntry = {
+  index: TranscriptIndex;
+  catchUp: TranscriptCatchUp;
+  lastUsedMs: number;
+  inUse: number;
+};
+const transcriptIndexes = new Map<string, TranscriptIndexEntry>();
+const TRANSCRIPT_INDEX_EST_BYTES = 2 * 1024 * 1024;
+let transcriptIndexEvictions = 0;
 
-function transcriptIndexFor(agentId: string, sessionsDir: string) {
+/** Same window as the per-session memory: a recall quiet that long reopens the index from disk. */
+function transcriptIndexIdleMs(): number {
+  return PACK_REBUILD_MAX_AGE_MS;
+}
+
+function closeTranscriptIndex(agentId: string, entry: TranscriptIndexEntry): void {
+  transcriptIndexes.delete(agentId);
+  entry.catchUp.stop();
+  entry.index.close();
+}
+
+export function sweepTranscriptIndexes(nowMs: number = Date.now()): void {
+  const closed: string[] = [];
+  for (const [agentId, entry] of transcriptIndexes) {
+    if (entry.inUse === 0 && nowMs - entry.lastUsedMs > transcriptIndexIdleMs()) {
+      closeTranscriptIndex(agentId, entry);
+      closed.push(agentId);
+    }
+  }
+  if (closed.length > 0) {
+    transcriptIndexEvictions += closed.length;
+    console.log(
+      `[total-recall] transcript index closed idle>${Math.round(transcriptIndexIdleMs() / 60_000)}m ` +
+        `agents=[${closed.join(",")}] open=${transcriptIndexes.size}`,
+    );
+  }
+}
+
+function transcriptIndexFor(agentId: string, sessionsDir: string): TranscriptIndexEntry {
+  const nowMs = Date.now();
+  sweepTranscriptIndexes(nowMs);
+  ensureSessionSweep();
   let entry = transcriptIndexes.get(agentId);
   if (!entry) {
     // resolveStateDir(), not ENGRAM_BASE_DIR: os.homedir() ignores a test's HOME inside a vitest
@@ -367,19 +687,34 @@ function transcriptIndexFor(agentId: string, sessionsDir: string) {
     // real ~/.openclaw/engram. In the gateway both resolve to ~/.openclaw/engram.
     const dbPath = transcriptIndexPath(join(resolveStateDir(), "engram"), agentId);
     const index = openTranscriptIndex(dbPath);
-    entry = { index, catchUp: createTranscriptCatchUp({ index, sessionsDir }) };
+    entry = {
+      index,
+      catchUp: createTranscriptCatchUp({ index, sessionsDir }),
+      lastUsedMs: nowMs,
+      inUse: 0,
+    };
     transcriptIndexes.set(agentId, entry);
   }
+  entry.lastUsedMs = nowMs;
   return entry;
 }
 
 function closeTranscriptIndexes(): void {
-  for (const { index, catchUp } of transcriptIndexes.values()) {
-    catchUp.stop();
-    index.close();
+  for (const [agentId, entry] of transcriptIndexes) {
+    closeTranscriptIndex(agentId, entry);
   }
-  transcriptIndexes.clear();
 }
+
+registerCacheRow("total-recall.transcript-indexes", () => ({
+  entries: transcriptIndexes.size,
+  bytes: transcriptIndexes.size * TRANSCRIPT_INDEX_EST_BYTES,
+  limitBytes: null,
+  bytesBasis: "estimate",
+  evictions: transcriptIndexEvictions,
+  note:
+    "open SQLite transcript indexes (one per agent that called recall), counted at the default " +
+    `page cache; closed after ${transcriptIndexIdleMs() / 60_000} min unused`,
+}));
 
 export type TranscriptRecallOutput = {
   scope: "session" | "all";
@@ -441,24 +776,33 @@ export async function runTranscriptRecall(
   const mayReachAll = ctx.senderIsOwner === true && ctx.sandboxed !== true;
   const scope: "session" | "all" = mayReachAll && params.scope !== "session" ? "all" : "session";
 
-  const { index, catchUp } = transcriptIndexFor(agentId, sessionsDir);
-  if (scope === "all") {
-    // Warm index: only appended bytes, done in milliseconds. Cold index (first call ever): the
-    // pass keeps running in the background and this call searches what is indexed by then.
-    catchUp.kick();
-    await Promise.race([
-      catchUp.idle(),
-      new Promise<void>((resolve) => setTimeout(resolve, TRANSCRIPT_CATCHUP_WAIT_MS).unref?.()),
-    ]);
+  const entry = transcriptIndexFor(agentId, sessionsDir);
+  const { index, catchUp } = entry;
+  // Held while this call reads it, so an idle sweep never closes it under the await below.
+  entry.inUse += 1;
+  let result: Awaited<ReturnType<typeof recallTranscripts>>;
+  try {
+    if (scope === "all") {
+      // Warm index: only appended bytes, done in milliseconds. Cold index (first call ever): the
+      // pass keeps running in the background and this call searches what is indexed by then.
+      catchUp.kick();
+      await Promise.race([
+        catchUp.idle(),
+        new Promise<void>((resolve) => setTimeout(resolve, TRANSCRIPT_CATCHUP_WAIT_MS).unref?.()),
+      ]);
+    }
+    result = await recallTranscripts({
+      index,
+      query: params.query,
+      scope,
+      sessionFile,
+      sessionKey: ctx.sessionKey,
+      limit: params.limit ?? 10,
+    });
+  } finally {
+    entry.inUse -= 1;
+    entry.lastUsedMs = Date.now();
   }
-  const result = await recallTranscripts({
-    index,
-    query: params.query,
-    scope,
-    sessionFile,
-    sessionKey: ctx.sessionKey,
-    limit: params.limit ?? 10,
-  });
 
   const keyOf = new Map<string, string>();
   for (const [key, entry] of Object.entries(store)) {
@@ -529,7 +873,16 @@ export interface CachedPack {
    */
   seeded?: true;
 }
-const packCache = new Map<string, CachedPack>();
+
+/**
+ * Where packs are cached. FORK 2026-12-09: the per-session memory (SessionMemoryCache), not a Map
+ * of its own, so a chat's pack leaves with its store; a Map still fits (the writer's tests use one).
+ */
+export interface PackCacheLike {
+  get(sessionKey: string): CachedPack | undefined;
+  set(sessionKey: string, entry: CachedPack): unknown;
+  delete(sessionKey: string): unknown;
+}
 
 // -- Persisted pack (FORK 2026-09-03) -----------------------------------------
 //
@@ -730,6 +1083,14 @@ function recordSharedBankSeed(seed: SharedBankSeed): void {
 // pack rebuild, and rebuilds are already throttled to 20 events / 30 min.
 let ccStoreStamp = "";
 
+/**
+ * FORK 2026-12-09: the shared bank's store, held apart from the per-chat memory. Every chat reads
+ * it, so it is not one chat's to drop when that chat goes quiet: after a quiet half hour the next
+ * prompt would rebuild its index (a pass over a 300 MB file) on the prompt hook. It is one store
+ * whatever the number of chats, and it holds a line index only (engram.event-stores reports it).
+ */
+let ccStore: EventStore | undefined;
+
 /** Delay before the background load; 0 switches it off. */
 const CC_PREWARM_DELAY_MS = (() => {
   const v = Number(process.env.OPENCLAW_TOTAL_RECALL_PREWARM_MS ?? 20_000);
@@ -747,7 +1108,7 @@ function scheduleCcStorePrewarm(logger: {
   ccPrewarmScheduled = true;
   const t = setTimeout(() => {
     void (async () => {
-      if (storeCache.has(CC_EXPERIENCE_SESSION_KEY)) {
+      if (ccStore) {
         return;
       }
       const lease = await acquireSideRun({ kind: "prewarm", id: "total-recall:cc-experience" });
@@ -755,7 +1116,7 @@ function scheduleCcStorePrewarm(logger: {
         return;
       }
       try {
-        if (storeCache.has(CC_EXPERIENCE_SESSION_KEY)) {
+        if (ccStore) {
           return;
         }
         const startedAt = Date.now();
@@ -776,6 +1137,7 @@ function scheduleCcStorePrewarm(logger: {
 }
 
 function getCcExperienceStore(): EventStore {
+  dropCachesAfterForget();
   const p = join(ENGRAM_BASE_DIR, "events", `${CC_EXPERIENCE_SESSION_KEY}.jsonl`);
   let stamp = "absent";
   try {
@@ -788,15 +1150,15 @@ function getCcExperienceStore(): EventStore {
     // FORK 2026-11-28: the file is append-only and reached 146 MB; parsing it whole again on the
     // gateway's event loop after every sync took seconds. A loaded store reads only what was
     // appended (and reloads itself in full if the file was replaced or shrank).
-    const loaded = storeCache.get(CC_EXPERIENCE_SESSION_KEY);
-    if (loaded?.syncFromDisk) {
-      loaded.syncFromDisk();
+    if (ccStore?.syncFromDisk) {
+      ccStore.syncFromDisk();
     } else {
-      storeCache.delete(CC_EXPERIENCE_SESSION_KEY);
+      ccStore = undefined;
     }
     ccStoreStamp = stamp;
   }
-  return getOrCreateStore(CC_EXPERIENCE_SESSION_KEY);
+  ccStore ??= createEventStore({ baseDir: ENGRAM_BASE_DIR, sessionKey: CC_EXPERIENCE_SESSION_KEY });
+  return ccStore;
 }
 
 // -- Claude Code experience (FORK 2026-07-29) ---------------------------------
@@ -1197,7 +1559,7 @@ export interface PackWriter {
 }
 
 export function createPackWriter(options: {
-  cache: Map<string, CachedPack>;
+  cache: PackCacheLike;
   persist: (sessionKey: string, entry: CachedPack) => void;
   log: (message: string) => void;
 }): PackWriter {
@@ -1823,6 +2185,7 @@ export default definePluginEntry({
     // fallback, so it is left as is (final fix wave, T16 minor).
     // -------------------------------------------------------------------
     api.on("gateway_stop", async () => {
+      stopSessionSweep();
       await shutdownFtsWorker();
       closeTranscriptIndexes();
     });

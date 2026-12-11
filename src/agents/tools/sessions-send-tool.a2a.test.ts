@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CallGatewayOptions } from "../../gateway/call.js";
 import { setActivePluginRegistry } from "../../plugins/runtime.js";
 import { createSessionConversationTestRegistry } from "../../test-utils/session-conversation-registry.js";
+import { runAgentStep } from "./agent-step.js";
 import { runSessionsSendA2AFlow, __testing } from "./sessions-send-tool.a2a.js";
 
 vi.mock("../run-wait.js", () => ({
@@ -30,6 +31,22 @@ describe("runSessionsSendA2AFlow announce delivery", () => {
   afterEach(() => {
     __testing.setDepsForTest();
     vi.restoreAllMocks();
+  });
+
+  it("does not feed a failed worker reply into another chat or announce it", async () => {
+    vi.mocked(runAgentStep).mockClear();
+    await runSessionsSendA2AFlow({
+      targetSessionKey: "agent:main:discord:group:dev",
+      displayKey: "agent:main:discord:group:dev",
+      requesterSessionKey: "agent:main:tinker:owner",
+      message: "Worker task",
+      announceTimeoutMs: 10_000,
+      maxPingPongTurns: 2,
+      roundOneReply: '__ERR_ENV__:{"kind":"error","headline":"Process crashed"}',
+    });
+
+    expect(runAgentStep).not.toHaveBeenCalled();
+    expect(gatewayCalls).toEqual([]);
   });
 
   it("passes threadId through to gateway send for Telegram forum topics", async () => {

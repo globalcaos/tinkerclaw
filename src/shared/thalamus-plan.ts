@@ -42,6 +42,7 @@ import {
   clampBiasIdx,
   classifyTaskDomain,
   isReservedKey,
+  peerOf,
   thalamusRoute,
   type FrontierRung,
   type RouteSuggestion,
@@ -98,6 +99,55 @@ export type PlanSuggestion =
   | { state: "ignored"; key: string; reason: "not-on-board" };
 
 /** A cooling supply changed this turn's pick: what the board would have run if it were open. */
+/** The stop's suggestion handed to its peer on another flat seat, and why (2026-12-08). */
+export type PeerSwap = {
+  from: string;
+  to: string;
+  why: "unavailable" | "more-room" | "incumbent" | "first";
+};
+
+/**
+ * How much further behind its pace the peer's seat must be before a NEW chat goes there. `shadow` runs -1..+1
+ * (thalamus-supply.ts); 0.1 is a tenth of a window, so two seats near the same pace keep the suggestion.
+ */
+export const PEER_ROOM_MARGIN = 0.1;
+
+/**
+ * Which of a suggestion and its peer runs (2026-12-08: Sol ranks like Opus, Astra like Fable).
+ *   1. Only the peer survived the vetoes (limit, cooling, spent): the peer.
+ *   2. The chat's last turn ran on one of the two: that one, so a running chat never flips seats.
+ *   3. A new chat: the peer when its seat is at least PEER_ROOM_MARGIN further behind its pace; unknown never wins.
+ * With `first` (a supply id, 2026-12-08 18:27 GPT first), rules 2 and 3 give way to one rule: the side on that
+ * supply runs whenever its rung survived the vetoes, and a chat on the other side moves at its next turn. Rule 1
+ * still sends a turn the first seat cannot run to the other side: that is the fallback.
+ * Pure: every input is an argument.
+ */
+export function choosePeer(i: {
+  suggestion: RouteSuggestion | undefined;
+  pricedKeys: ReadonlySet<string>;
+  supplies: ReadonlyMap<SupplyId, SupplyState>;
+  incumbentKey?: string;
+  first?: SupplyId;
+}): PeerSwap | undefined {
+  const s = i.suggestion?.key;
+  const peer = s ? peerOf(s) : undefined;
+  if (!s || !peer || !i.pricedKeys.has(peer)) return undefined;
+  if (!i.pricedKeys.has(s)) return { from: s, to: peer, why: "unavailable" };
+  if (i.first) {
+    return supplyOfKey(peer) === i.first && supplyOfKey(s) !== i.first
+      ? { from: s, to: peer, why: "first" }
+      : undefined;
+  }
+  if (i.incumbentKey === s) return undefined;
+  if (i.incumbentKey === peer) return { from: s, to: peer, why: "incumbent" };
+  const own = i.supplies.get(supplyOfKey(s));
+  const other = i.supplies.get(supplyOfKey(peer));
+  if (!own || !other || other.spent || other.binding === undefined) return undefined;
+  return other.shadow <= own.shadow - PEER_ROOM_MARGIN
+    ? { from: s, to: peer, why: "more-room" }
+    : undefined;
+}
+
 export type CoolingShift = {
   from: { key: string; effort: string };
   supply: SupplyId;
@@ -128,6 +178,8 @@ export type ThalamusPlan = {
   supplies: SupplyState[];
   /** Present when a suggestion was given. */
   suggestion?: PlanSuggestion;
+  /** Present when the suggestion's peer on another seat ran instead (2026-12-08). */
+  peer?: PeerSwap;
   /** Present when a cooling supply moved the pick off what the open board would have run. */
   coolingShift?: CoolingShift;
   /** One line a human reads. */
@@ -149,6 +201,13 @@ export type ThalamusPlanParams = {
   coolingUntil?: ReadonlyMap<SupplyId, number>;
   /** The architect's suggestion for the dial's stop (model, effort). Auto turns only; the caller guarantees it. */
   suggestion?: RouteSuggestion;
+  /**
+   * GPT FIRST (2026-12-08 18:27): the supply whose side of a peer pair runs whenever it can. Undefined = the 16:00
+   * rule (more room against pace, running chats stay). The reply path passes THALAMUS_PEER_FIRST.
+   */
+  peerFirst?: SupplyId;
+  /** The `provider/model` this session ran its last turn on, when known: a running chat stays on its peer's seat. */
+  incumbentKey?: string;
   /**
    * Models excluded before pricing (e.g. `provider-exhausted`). When the suggestion lands here,
    * it is "moved/spent" — not "ignored/not-on-board" — so the card names the real cause.
@@ -285,8 +344,18 @@ export function thalamusPlan(params: ThalamusPlanParams): ThalamusPlan | undefin
         ? params.supplies.get(supply)?.binding?.resetAtMs
         : undefined;
 
+  // ── the peer (2026-12-08): Sol stands in for Opus and Astra for Fable when their seat should carry the turn ──
+  const peer = choosePeer({
+    suggestion: params.suggestion,
+    pricedKeys: new Set(priced.map((r) => r.key)),
+    supplies: params.supplies,
+    incumbentKey: params.incumbentKey,
+    first: params.peerFirst,
+  });
+
   // ── the suggestion: it runs only when its rung survived the vetoes; otherwise say which veto removed it ──
-  let suggestion = params.suggestion;
+  let suggestion =
+    peer && params.suggestion ? { ...params.suggestion, key: peer.to } : params.suggestion;
   let suggestionMiss: PlanSuggestion | undefined;
   if (suggestion && !priced.some((r) => r.key === suggestion!.key)) {
     const v = vetoes.find((x) => x.key === suggestion!.key);
@@ -347,7 +416,18 @@ export function thalamusPlan(params: ThalamusPlanParams): ThalamusPlan | undefin
     });
     return r ? { route: r, reservedReason } : undefined;
   };
-  const decided = decide(priced, suggestion);
+  // GPT FIRST: a rung whose peer on the first seat is also on the board leaves the pick (it stays in `priced`, so the
+  // recovery chain below still holds it as the fallback). Without this a domain winner off the dial's suggestion
+  // could still land on the other seat.
+  const firstSupply = params.peerFirst;
+  const pickPool = firstSupply
+    ? priced.filter((r) => {
+        if (supplyOfKey(r.key) === firstSupply) return true;
+        const p = peerOf(r.key);
+        return !(p && supplyOfKey(p) === firstSupply && priced.some((x) => x.key === p));
+      })
+    : priced;
+  const decided = decide(pickPool, suggestion);
   if (!decided) return undefined;
   const { route, reservedReason } = decided;
 
@@ -477,6 +557,15 @@ export function thalamusPlan(params: ThalamusPlanParams): ThalamusPlan | undefin
         : coolingShift
           ? `${reasonBase} · ${coolingShift.supply} cooling moved the pick off ${coolingShift.from.key}`
           : reasonBase;
+  const peerWhy = {
+    unavailable: "its seat cannot run it",
+    "more-room": "its seat has more room against its pace",
+    first: "its seat goes first",
+    incumbent: "this chat already runs there",
+  };
+  const reasonWithPeer = peer
+    ? `${reason} · peer ${peer.to} for ${peer.from} (${peerWhy[peer.why]})`
+    : reason;
 
   return {
     route,
@@ -495,7 +584,8 @@ export function thalamusPlan(params: ThalamusPlanParams): ThalamusPlan | undefin
     supplies: [...params.supplies.values()],
     ...(suggestionOutcome ? { suggestion: suggestionOutcome } : {}),
     ...(coolingShift ? { coolingShift } : {}),
-    reason,
+    ...(peer ? { peer } : {}),
+    reason: reasonWithPeer,
   };
 }
 

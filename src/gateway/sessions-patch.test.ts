@@ -57,6 +57,7 @@ async function applySubagentModelPatch(cfg: OpenClawConfig) {
       patch: {
         key: KIMI_SUBAGENT_KEY,
         model: SUBAGENT_MODEL,
+        paidModelOk: true,
       },
       loadGatewayModelCatalog: async () => [
         { provider: "anthropic", id: "claude-sonnet-4-6", name: "sonnet" },
@@ -107,6 +108,34 @@ function createAllowlistedAnthropicModelCfg(): OpenClawConfig {
 }
 
 describe("gateway sessions patch", () => {
+  test("refuses a pay-per-token model without the owner's word, pins it with it", async () => {
+    const catalog = async () => [
+      { provider: "deepinfra", id: "moonshotai/Kimi-K3", name: "Kimi K3" },
+      { provider: "openrouter", id: "some/model", name: "x" },
+    ];
+    expectPatchError(
+      await runPatch({
+        patch: { key: MAIN_SESSION_KEY, model: "deepinfra/moonshotai/Kimi-K3" },
+        loadGatewayModelCatalog: catalog,
+      }),
+      "pay-per-token",
+    );
+    expectPatchError(
+      await runPatch({
+        patch: { key: MAIN_SESSION_KEY, model: "openrouter/some/model" },
+        loadGatewayModelCatalog: catalog,
+      }),
+      "pay-per-token",
+    );
+    const entry = expectPatchOk(
+      await runPatch({
+        patch: { key: MAIN_SESSION_KEY, model: "deepinfra/moonshotai/Kimi-K3", paidModelOk: true },
+        loadGatewayModelCatalog: catalog,
+      }),
+    );
+    expect(entry.providerOverride).toBe("deepinfra");
+  });
+
   afterEach(() => {
     resetPluginRuntimeStateForTest();
   });
@@ -483,9 +512,10 @@ describe("gateway sessions patch", () => {
     });
 
     const entry = await applySubagentModelPatch(cfg);
-    // Selected model matches the target agent default, so no override is stored.
-    expect(entry.providerOverride).toBeUndefined();
-    expect(entry.modelOverride).toBeUndefined();
+    // A paid choice is kept even when it matches the default: only the pin carries approval.
+    expect(entry.providerOverride).toBe("synthetic");
+    expect(entry.modelOverride).toBe("hf:moonshotai/Kimi-K2.5");
+    expect(entry.approvedPaidModel).toBe("synthetic/hf:moonshotai/Kimi-K2.5");
   });
 
   test("allows target agent subagents.model for subagent session even when missing from global allowlist", async () => {

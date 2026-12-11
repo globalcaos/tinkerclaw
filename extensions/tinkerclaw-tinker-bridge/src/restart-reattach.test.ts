@@ -2,12 +2,30 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { onAgentEvent } from "openclaw/plugin-sdk/agent-harness-runtime";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+// The lines this module logs, to read the `source=` of a decision back.
+const logged = vi.hoisted(() => [] as string[]);
+vi.mock("openclaw/plugin-sdk/runtime-env", async () => {
+  const actual = await vi.importActual<typeof import("openclaw/plugin-sdk/runtime-env")>(
+    "openclaw/plugin-sdk/runtime-env",
+  );
+  return {
+    ...actual,
+    createSubsystemLogger: () => ({
+      info: (line: string) => logged.push(line),
+      warn: (line: string) => logged.push(line),
+      error: () => {},
+      debug: () => {},
+    }),
+  };
+});
 import {
   adoptLeftoverWorkers,
   createBridgeDrainParticipant,
   markReattachClaimed,
   resumedTurnFields,
+  UNCLAIMED_TURN_WARN_MS,
 } from "./restart-reattach.js";
 import { createClaudeCodeStreamFn } from "./stream.js";
 import { setSystemdUnitAnswerForTest } from "./systemd-run.js";
@@ -32,7 +50,11 @@ async function waitFor(check: () => boolean, ms = 4000): Promise<void> {
   }
 }
 
-type Reattach = { pending: Map<string, { unit: string; state: string }>; ready?: Promise<void> };
+type Reattach = {
+  pending: Map<string, { unit: string; state: string }>;
+  ready?: Promise<void>;
+  endedSubagentTurns?: Set<string>;
+};
 function reattachRegistry(): Reattach {
   return (globalThis as Record<symbol, Reattach>)[Symbol.for("openclaw.bridgeReattach")];
 }
@@ -124,6 +146,8 @@ beforeEach(() => {
   previousCgroupRoot = process.env.TINKERCLAW_CGROUP_ROOT;
   process.env.TINKERCLAW_CGROUP_ROOT = cgroupDir;
   reattachRegistry()?.pending.clear();
+  reattachRegistry()?.endedSubagentTurns?.clear();
+  logged.length = 0;
   pool = new SessionWorkerPool();
 });
 
@@ -237,6 +261,127 @@ describe("cc-bridge restart reattach", () => {
     await waitFor(() => calls.some((c) => c[0] === "kill" && c[1] === "--signal=SIGKILL"));
     fs.writeFileSync(path.join(dir, "exit"), "137");
     await expect(result).rejects.toThrow(/reason=\[frozen worker could not be thawed\]/);
+  });
+
+  // Live 2026-12-05: a restart froze a sub-agent mid-turn; the next gateway adopted its unit "with a
+  // turn in flight (frozen=true)" and no line named it again. Nothing dispatches a run for a
+  // sub-agent after a restart, so the unit stayed frozen 26 minutes, holding a file lock and 607 MiB.
+  it("ends a sub-agent's turn the restart cut instead of keeping it: thawed, stopped, dir gone, one line with source=", async () => {
+    const child = "agent:main:subagent:0b5c9e1a-1111-4222-8333-944455556666";
+    const dir = leftover("tinkerclaw-worker-s1", {
+      openclawSessionKey: child,
+      turn: { startOffset: 0, startedAt: 1 },
+      frozenAt: 5,
+    });
+    const { calls, run } = fakeSystemctl({
+      "tinkerclaw-worker-s1": { active: true, frozen: true },
+    });
+
+    const report = await adoptLeftoverWorkers(pool, { run });
+
+    expect(report).toEqual({ adopted: 0, pendingTurns: 0, removed: 1 });
+    expect(reattachRegistry()?.pending.has(child)).toBeFalsy();
+    expect(reattachRegistry().endedSubagentTurns?.has(child)).toBe(true); // core tells its parent
+    expect(pool.get("tinker-sp-s1")).toBeUndefined();
+    expect(calls.filter((c) => c[0] !== "show").map((c) => c.join(" "))).toEqual([
+      "thaw tinkerclaw-worker-s1",
+      "stop --no-block tinkerclaw-worker-s1",
+    ]);
+    expect(fs.existsSync(dir)).toBe(false);
+    const decided = logged.filter(
+      (l) => l.includes("tinkerclaw-worker-s1") && l.includes("source="),
+    );
+    expect(decided).toHaveLength(1);
+    expect(decided[0]).toContain(child);
+    expect(decided[0]).toContain("source=adoption-scan");
+  });
+
+  it("kills a sub-agent's cut turn whose unit will not thaw, so its stop never waits on a frozen cgroup", async () => {
+    const dir = leftover("tinkerclaw-worker-s2", {
+      openclawSessionKey: "agent:main:subagent:5e6f7a8b-2222-4333-8444-a55566667777",
+      turn: { startOffset: 0, startedAt: 1 },
+    });
+    const { calls, run } = systemdLostTrack(null); // thaw refused, no cgroup file to fall back on
+
+    const report = await adoptLeftoverWorkers(pool, { run });
+
+    expect(report.removed).toBe(1);
+    expect(calls.filter((c) => c[0] !== "show").map((c) => c.join(" "))).toEqual([
+      "thaw tinkerclaw-worker-s2",
+      "kill --signal=SIGKILL tinkerclaw-worker-s2",
+      "stop --no-block tinkerclaw-worker-s2",
+    ]);
+    expect(fs.existsSync(dir)).toBe(false);
+  });
+
+  it("keeps a chat's frozen turn for its run while the same scan ends a sub-agent's", async () => {
+    leftover(
+      "tinkerclaw-worker-m1",
+      { turn: { startOffset: 0, startedAt: 1 }, frozenAt: 5 },
+      MESSAGE_START + MESSAGE_STOP_TOOL,
+    );
+    leftover("tinkerclaw-worker-s3", {
+      openclawSessionKey: "agent:main:subagent:9a8b7c6d-3333-4444-8555-b66677778888",
+      turn: { startOffset: 0, startedAt: 1 },
+    });
+    const { calls, run } = fakeSystemctl({
+      "tinkerclaw-worker-m1": { active: true, frozen: true },
+      "tinkerclaw-worker-s3": { active: true, frozen: true },
+    });
+
+    const report = await adoptLeftoverWorkers(pool, { run });
+
+    expect(report).toEqual({ adopted: 1, pendingTurns: 1, removed: 1 });
+    expect(reattachRegistry().endedSubagentTurns?.has("agent:main:tinker:m1")).toBeFalsy();
+    expect(reattachRegistry().pending.get("agent:main:tinker:m1")).toEqual({
+      unit: "tinkerclaw-worker-m1",
+      state: "pending",
+    });
+    const worker = pool.get("tinker-sp-m1") as ClaudeCodeWorker;
+    expect(worker.hasPendingTurn()).toBe(true);
+    expect(calls.some((c) => c[0] === "stop" && c.includes("tinkerclaw-worker-m1"))).toBe(false);
+    // its run takes it: replayed from the start, thawed, settled on its result
+    const result = worker.resumeTurn();
+    fs.appendFileSync(
+      path.join(runtimeDir, "tinkerclaw-workers", "tinkerclaw-worker-m1", "out"),
+      RESULT,
+    );
+    await expect(result).resolves.toMatchObject({ type: "result", result: "done" });
+    expect(calls.some((c) => c[0] === "thaw" && c[1] === "tinkerclaw-worker-m1")).toBe(true);
+    expect(worker.hasPendingTurn()).toBe(false);
+  });
+
+  it("warns once per unit, and stops nothing, when an adopted turn is still untaken 5 minutes after the scan", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      leftover("tinkerclaw-worker-w1", { turn: { startOffset: 0, startedAt: 1 } });
+      leftover("tinkerclaw-worker-w2", { turn: { startOffset: 0, startedAt: 1 } });
+      leftover("tinkerclaw-worker-w3", { turn: { startOffset: 0, startedAt: 1 } });
+      const { calls, run } = fakeSystemctl({
+        "tinkerclaw-worker-w1": { active: true, frozen: true },
+        "tinkerclaw-worker-w2": { active: true, frozen: true },
+        "tinkerclaw-worker-w3": { active: true, frozen: true },
+      });
+      await adoptLeftoverWorkers(pool, { run });
+      // w3's run takes its turn in time: no warning for it
+      void (pool.get("tinker-sp-w3") as ClaudeCodeWorker).resumeTurn().catch(() => undefined);
+      const warnings = () => logged.filter((l) => l.includes("source=pending-turn-watch"));
+
+      vi.advanceTimersByTime(UNCLAIMED_TURN_WARN_MS - 1);
+      expect(warnings()).toEqual([]);
+      vi.advanceTimersByTime(1);
+      expect(warnings()).toHaveLength(2);
+      expect(warnings().find((l) => l.includes("tinkerclaw-worker-w1"))).toMatch(
+        /session agent:main:tinker:w1, age 300 s/,
+      );
+      expect(warnings().some((l) => l.includes("tinkerclaw-worker-w2"))).toBe(true);
+      vi.advanceTimersByTime(UNCLAIMED_TURN_WARN_MS * 3);
+      expect(warnings()).toHaveLength(2);
+      expect(calls.some((c) => c[0] === "stop" || c[0] === "kill")).toBe(false);
+      expect((pool.get("tinker-sp-w1") as ClaudeCodeWorker).hasPendingTurn()).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("holds a live turn at the end of the API call that is streaming, then releases it", async () => {

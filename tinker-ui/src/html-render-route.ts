@@ -6,6 +6,15 @@ export function htmlRenderNeedsFrame(raw: string): boolean {
   return /<(script|style)[\s>]/i.test(raw);
 }
 
+// FORK 2026-12-06 (choice buttons): how the inline path cleans a card (app.ts htmlRenderInline). The
+// defaults keep `<button>`, `class` and `data-*`, so a card could forge a choice button whose tap
+// speaks for the owner. Without these two attributes a forged one carries no text and settleChoices
+// never makes it live; the tap delegate also refuses any button inside `.chat-html-inline`.
+export const HTML_CARD_PURIFY = {
+  ADD_ATTR: ["target"],
+  FORBID_ATTR: ["data-choices", "data-choice-send"],
+};
+
 // What the page really drew, for the snapshot sidecar: a card can sit in the DOM with no height (a closed
 // fold, a clipped parent), or stay as source when its fence was cut. The text alone proves neither.
 export function htmlCardCensus(root: Pick<ParentNode, "querySelectorAll">): {

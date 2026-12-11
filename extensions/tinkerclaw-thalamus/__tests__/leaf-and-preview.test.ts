@@ -2,7 +2,11 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { getLeafModelResolver, type ThalamusBoardLike } from "openclaw/plugin-sdk/fork-thalamus";
+import {
+  getLeafModelResolver,
+  supplyOfKey,
+  type ThalamusBoardLike,
+} from "openclaw/plugin-sdk/fork-thalamus";
 import { afterEach, describe, expect, it } from "vitest";
 import { NOW, R, supplies } from "../../../src/shared/thalamus-v4.test-support.js";
 import type { AgentEventLike } from "../src/cache-feed.js";
@@ -124,6 +128,33 @@ describe("the leaf resolver in the runtime", () => {
       const out = getLeafModelResolver()!.resolve({ prompt: `${PROMPT} ${i}` });
       expect(out?.model).toBe("claude-code/claude-opus-5");
     }
+  });
+
+  it("routes workers and leaves within their own pair, with contextual effort and live cooling", async () => {
+    const opus = { ...R.opus, key: "claude-code/claude-opus-5-5", effort: "high" };
+    const sol = { ...opus, key: "openai-codex/gpt-6.2-sol" };
+    const sonnet = { ...R.sonnet, key: "claude-code/claude-sonnet-5-5", effort: "low" };
+    const terra = { ...sonnet, key: "openai-codex/gpt-6.1-terra" };
+    const rungs = [opus, sol, sonnet, terra, { ...terra, effort: "high" }, R.grok];
+    const full = { ...board(), rungs, cooling: new Set<ReturnType<typeof supplyOfKey>>() };
+    const t = make(
+      { mode: "enforce", enforce: { orchestrateAuto: true, ownModelChoices: true } },
+      {
+        readBoard: () => full,
+      },
+    );
+    await t.rt.start();
+    const resolver = getLeafModelResolver()!;
+    full.cooling.add(supplyOfKey(opus.key));
+    expect(
+      resolver.resolve({ site: "subagent", role: "worker", prompt: "Debug the regression" }),
+    ).toEqual({ model: sol.key, thinking: "high" });
+    expect(resolver.resolve({ role: "slave", prompt: "List the files" })).toEqual({
+      model: terra.key,
+      thinking: "low",
+    });
+    full.cooling.add(supplyOfKey(sol.key));
+    expect(resolver.resolve({ role: "slave", prompt: "List the files" })).toBeUndefined();
   });
 
   it("can be widened by config, and only then picks another provider", async () => {

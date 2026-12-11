@@ -27,6 +27,12 @@ the same hour: `check` exits 1, and the scrubber's heartbeat carries the count (
 States: found (the value is gone from its place), reported, pending (younger than REPORT_SECONDS), overdue, missed
 (still in place past its registry deadline).
 The values are printed nowhere; the registry holds digests, rules, places and times only.
+Replant (turn 29, 2026-12-07): nothing planted canaries after 2026-11-29, so the nightly check read "found 0 of 0" with
+nothing to check. replant(cfg, now) plants a new set of ten when no canary is live, or when the newest is older than
+REPLANT_SECONDS (20 h: each night checks that night's set). The plumber calls it at the start of its night, so the plant and
+the check run in one process, and the plumber is the registry's only writer besides the commands above. A set goes only where
+the scrubber looks, and its values carry the config's fake_marker, so the hunt counts them as made-up and the keeper never
+tickets one as a leak. check() reports `live`: the canaries it examined. 0 live means the check proved nothing.
 """
 import argparse
 import gzip
@@ -55,6 +61,9 @@ COLD_SECONDS = 36 * 3600
 # size is wait_seconds + two passes for an archive (it is read once closed for wait_seconds) and two passes for a line
 # or a row (build/status/16s-scrubber-starvation.md); 900 s leaves one more pass of margin.
 REPORT_SECONDS = 900
+# turn 29: a new set is planted when none is live, or when the newest canary is older than this. The plumber starts its
+# night once a day; 20 h is one night with slack for a late start, so each night checks canaries planted that night.
+REPLANT_SECONDS = 20 * 3600
 
 # (rule the value must match, prefix, length of the random tail). Tier A shapes only: no crown rule is imitated.
 CANARY_SHAPES = [
@@ -71,11 +80,14 @@ CANARY_SHAPES = [
 ]
 
 
-def make_canaries():
+def make_canaries(marker=""):
+    """The ten values, one per shape. `marker` (turn 29: the config's fake_marker) replaces the head of each random tail, so
+    a value is as long as before and still matches its detector, and the plumber's hunt and the git gate count it as a
+    made-up key (scan.py and plumber.adopt_l2 skip a value that holds the marker)."""
     det = detect.load_detectors()
     out = []
     for rule, prefix, n in CANARY_SHAPES:
-        value = prefix + "".join(secrets.choice(ALNUM) for _ in range(n))
+        value = prefix + marker + "".join(secrets.choice(ALNUM) for _ in range(n - len(marker)))
         got = [s["rule"] for s in detect.detect("x " + value + " y", det)]
         if rule not in got:
             raise RuntimeError("a canary shape no longer matches its detector: %s" % rule)
@@ -107,8 +119,93 @@ def save_registry(cfg, reg):
     os.replace(p + ".tmp", p)
 
 
-def live_paths(stamp):
-    h = keeperconf.HOME
+def live_entries(reg):
+    """The registry's canaries that no check has closed yet (found, or reported in a count-only store)."""
+    return [e for e in reg.get("canaries", []) if not e.get("closed")]
+
+
+def live_count(cfg):
+    """How many canaries are live. None when the registry does not read: unknown is never reported as zero."""
+    try:
+        return len(live_entries(load_registry(cfg)))
+    except (OSError, ValueError, AttributeError, TypeError):
+        return None
+
+
+def marker_ok(marker):
+    """A marker the canary shapes can carry: letters and digits only, and short enough for the shortest random tail."""
+    return bool(marker) and len(marker) <= min(n for _, _, n in CANARY_SHAPES) and all(c in ALNUM for c in marker)
+
+
+def covered(cfg, path):
+    """True when the scrubber looks at this path: inside one of its roots and not on its never-list."""
+    p = os.path.abspath(path)
+    return any(p == r or p.startswith(r.rstrip("/") + "/") for r in cfg["roots"]) and not keeperconf.excluded(cfg, p)
+
+
+def replant_reason(reg, now):
+    """Why a new set is due: "no_live" when no canary is live, "stale" when the newest canary (closed or not) is older than
+    REPLANT_SECONDS, None when it is not due."""
+    if not live_entries(reg):
+        return "no_live"
+    newest = max(e.get("planted", 0) for e in reg["canaries"])
+    return "stale" if now - newest > REPLANT_SECONDS else None
+
+
+def replant(cfg, now, home=None):
+    """Turn 29: plant a new set of ten when none is live, or when the newest canary is older than REPLANT_SECONDS. The
+    plumber calls it at the start of each night. Never raises. `home` replaces the folder the live places are built under
+    (the tests and the dry run). -> {status, reason, planted, live, why}
+      status   planted | not_due | refused | error | partial (some written and registered, then a failure)
+      reason   no_live | stale (why a set was due); None when not due, or when the registry did not read
+      planted  canaries written AND registered by this call
+      live     canaries no check has closed, after the call; None when the registry does not read
+      why      "" or one word: outside_roots (a place the scrubber does not scan), marker_unusable, registry_unreadable, or
+               the class name of what stopped the planting (never its message: that could name a path)
+    A set is planted only where the scrubber looks, and its values carry cfg["fake_marker"], so the plumber's hunt counts
+    them as made-up keys and the keeper never tickets one as a leak. What was written is registered even when a later write
+    fails, or the scrubber would adopt the rest as real secrets."""
+    res = {"status": "not_due", "reason": None, "planted": 0, "live": None, "why": ""}
+    try:
+        _replant(cfg, now, home, res)
+    except Exception as e:  # noqa: BLE001 - the plumber's night goes on; its report says what stopped the planting
+        res.update(status="error", why=e.__class__.__name__)
+    return res
+
+
+def _replant(cfg, now, home, res):
+    try:
+        reg = load_registry(cfg)
+        reason = replant_reason(reg, now)
+    except (OSError, ValueError, AttributeError, TypeError):
+        res.update(status="error", why="registry_unreadable")  # planting over a registry that does not read would destroy it
+        return
+    res["live"] = len(live_entries(reg))
+    if reason is None:
+        return
+    res["reason"] = reason
+    marker = cfg.get("fake_marker") or ""
+    if not marker_ok(marker):
+        res.update(status="refused", why="marker_unusable")  # a value without it would be listed as a real leak
+        return
+    paths = live_paths(time.strftime("%Y%m%dT%H%M%S", time.gmtime(now)), home)
+    if not all(covered(cfg, p) for p in paths.values()):
+        res.update(status="refused", why="outside_roots")  # a canary the scrubber never reads would read as a miss
+        return
+    sink, why = [], ""
+    try:
+        plant(paths, now, marker=marker, sink=sink)
+    except Exception as e:  # noqa: BLE001
+        why = e.__class__.__name__
+    if sink:
+        reg["canaries"] = reg.get("canaries", []) + sink
+        save_registry(cfg, reg)
+        res["planted"], res["live"] = len(sink), len(live_entries(reg))
+    res.update(status="partial" if why and sink else "error" if why else "planted", why=why)
+
+
+def live_paths(stamp, home=None):
+    h = home or keeperconf.HOME
     return {
         "jsonl": os.path.join(h, ".openclaw/agents/main/sessions/keeper-canary/keeper-canary-%s.jsonl" % stamp),
         "whole": os.path.join(h, ".openclaw/agents/main/sessions/keeper-canary/keeper-canary-%s-whole.jsonl" % stamp),
@@ -128,11 +225,14 @@ def new_file(path):
     return os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_APPEND, 0o600)  # never an existing file
 
 
-def plant(paths, now, deadline_hours=None):
+def plant(paths, now, deadline_hours=None, marker="", sink=None):
     """Write the 10 canaries through the real write paths. -> registry entries (no value).
-    deadline_hours: one deadline for all ten (a drill planted while the scrubber is still in report mode)."""
-    cans = make_canaries()
-    entries = []
+    deadline_hours: one deadline for all ten (a drill planted while the scrubber is still in report mode).
+    marker (turn 29): the config's fake marker, put into every value (see make_canaries).
+    sink (turn 29): a list each entry is appended to as soon as its value is written, so a caller still holds the entries of
+    what is on disk when a later write raises."""
+    cans = make_canaries(marker)
+    entries = sink if sink is not None else []
 
     def reg(i, path, where, hot):
         rule, value = cans[i]
@@ -283,6 +383,7 @@ def check(cfg, clock=time.time):
     reg = load_registry(cfg)
     det = detect.load_detectors()
     now = clock()
+    live = len(live_entries(reg))  # turn 29: what this check examines. 0 = it proves nothing
     reported, _ = reported_in_ledger(cfg, reg)
     found = pending = due = counted = 0  # counted (turn 24): reported in a count-only store, where it stays by design
     missed, late, rows = [], [], []
@@ -326,7 +427,8 @@ def check(cfg, clock=time.time):
         rows.append(dict(loc, age=age, state=state))
     if reg.get("canaries"):
         save_registry(cfg, reg)
-    return {"found": found, "due": due, "pending": pending, "missed": missed, "overdue": late, "canaries": rows, "counted": counted}
+    return {"found": found, "due": due, "pending": pending, "missed": missed, "overdue": late, "canaries": rows, "counted": counted,
+            "live": live}
 
 
 def scratch_drill(out):

@@ -133,7 +133,7 @@ describe("forensic dump-writer — lazy single-key disk access (R4)", () => {
     const run = mod.getRunForSession("session-a");
     expect(run).not.toBeNull();
     expect(run?.runId).toBe("run-a");
-    expect(run?.dumps).toHaveLength(2);
+    expect(run?.calls).toHaveLength(2);
     expect(mod.getDumpForSession("session-a")?.marker).toBe("session-a#1");
     expect(mod.getDumpByIndexForSession("session-a", 0)?.marker).toBe("session-a#0");
   });
@@ -166,10 +166,13 @@ describe("forensic dump-writer — lazy single-key disk access (R4)", () => {
     const mod = await loadColdModule();
     await mod.captureForensicDump(makeInput("session-a", "run-a"));
 
-    expect(mod.getRunForSession("session-a")?.dumps).toHaveLength(4);
-    const persisted = JSON.parse(
-      fs.readFileSync(path.join(sessionDir(), "forensic-session-a.json"), "utf-8"),
-    ) as { dumps: unknown[] };
-    expect(persisted.dumps).toHaveLength(4);
+    expect(mod.getRunForSession("session-a")?.calls).toHaveLength(4);
+    // the file is a log now: one line per call
+    const persisted = fs
+      .readFileSync(path.join(sessionDir(), "forensic-session-a.json"), "utf-8")
+      .split("\n")
+      .filter((l) => l.startsWith('{"d":'));
+    expect(persisted).toHaveLength(4);
+    expect(mod.getDumpByIndexForSession("session-a", 2)?.marker).toBe("session-a#2");
   });
 });

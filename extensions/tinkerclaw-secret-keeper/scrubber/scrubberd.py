@@ -510,6 +510,7 @@ class Scrubber:
             self.state.save()  # the ledger offset the canary count read up to
         except (OSError, ValueError, KeyError, TypeError):
             overdue = None  # a registry that does not read is reported as unknown, never as zero
+        live = canary.live_count(cfg)  # turn 29: canaries no check has closed (None = unknown); 0 = nothing to prove recall
         # hot lag: the oldest transcript or log change still unread (what the bound is about); the backlog: any class
         due, now = data["due"], self.clock()
         oldest_line, oldest = data.first_noticed(("t", "l")), data.first_noticed()
@@ -553,7 +554,7 @@ class Scrubber:
         summary = {"status": "complete" if complete else "incomplete", "time": utc_iso(self.now),
                    "seconds": round(self.monotonic() - start, 2), "counts": self.counts,
                    "sweep_age_seconds": rep["sweep_age_seconds"], "hot_lag_seconds": hot_lag, "backlog_seconds": backlog,
-                   "due": rep["due"], "poisoned": len(poison), "canaries_overdue": overdue,
+                   "due": rep["due"], "poisoned": len(poison), "canaries_overdue": overdue, "canaries_live": live,
                    "backlog_files": len(data["backlog"]), "backlog_bytes": left, "backlog_eta_seconds": eta,
                    "backlog_bytes_this_pass": self.backlog_bytes, "backlog_seconds_this_pass": round(self.backlog_secs, 2),
                    "backlog_why": why, "backlog_stalled_passes": data.get("backlog_stall", 0),
@@ -1265,6 +1266,7 @@ def heartbeat_payload(cfg, res):
     # turn 16: what the pass covered. Integers or None (unknown), never text; the keeper's sweep_stale alarm reads them
     cover = {k: res.get(src) for k, src in (("sweep_age", "sweep_age_seconds"), ("hot_lag", "hot_lag_seconds"), ("due", "due"),
                                             ("poisoned", "poisoned"), ("canaries_overdue", "canaries_overdue"),
+                                            ("canaries_live", "canaries_live"),
                                             ("backlog_files", "backlog_files"), ("unconfirmed", "unconfirmed"),
                                             ("quota_blocked", "quota_blocked"))}
     return {"op": "scrubber_heartbeat", "status": status, "pass_time": res.get("time"), "seconds": res.get("seconds"), **cover,
@@ -1480,6 +1482,11 @@ def main(argv=None):
             co = last.get("canaries_overdue")
             out.msg("canaries", **({"count": co} if co is not None else {"status": "unknown"}), kind="overdue")
             out.counters("counts", last.get("counts", {}))
+        # turn 29: canaries live now, read from the registry (also before any pass); none live = recall is unproven
+        n = canary.live_count(cfg)
+        out.msg("canaries", **({"count": n} if n is not None else {"status": "unknown"}), kind="live")
+        if n == 0:
+            out.msg("canaries", status="none_live")
         small = statedb.read_maps(cfg["state_db"], cfg["state_file"], ("poison", "backups"))  # no lock, no import
         for k in sorted(small["poison"]):
             out.msg("poisoned", path=k, time=small["poison"][k]["since"])

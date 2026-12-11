@@ -115,7 +115,12 @@ const OPENCLAW = process.env.OPENCLAW_DIR || path.join(homedir(), ".openclaw");
 // name, so R9 can read them for the first time; they were as unwatched before. The third is config, not code:
 // cron:b3bd4481 (amygdala-overseer) last ran on 2026-11-30 and is now disabled. No forgotten signal; the fix
 // for the tools is a per-tool signal at the core tool seam. observability.md section 8 has the record.
-export const BLIND_CAP = 167;
+// 2026-12-11: 167 -> 173, measured on the publish cut. Diffing the --blind ids of fca5dc0843e8 (where 167 was set)
+// and develop, scored against the same config, names one code row: ui.panel.panel-handle, a new tinker-ui module,
+// BLIND by R16 like every UI module. The other five are config, not code: cron:0ef3b1fe, cron:239779e7,
+// cron:98af4478, cron:bedf29bb and cron:fd258e98 ran until 2026-12-09..11 and are now disabled (R10). No forgotten
+// signal; the UI fix is still the UI liveness signal. observability.md section 8 has the record.
+export const BLIND_CAP = 173;
 // 2026-08-05: 377 -> 358, pulled down in the same session that earned it. What moved it:
 // fractal-reflection's first instruments and per-hook liveness at the registerTypedHook seam.
 // 2026-09-07: 358 -> 145 after the scorer was taught about noteRpcDispatch(req.method), the

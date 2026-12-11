@@ -290,6 +290,24 @@ async function rebootAfter(
 }
 
 describe("main-session restart recovery - the phantom resume loop", () => {
+  it("does not replay a metered pin as an explicit restart model", async () => {
+    const interruptedAt = Date.now() - 30_000;
+    const sessionsDir = await seedRestartInterruptedSession(interruptedAt);
+    await writeStore(sessionsDir, {
+      "agent:main:main": runningAbortedEntry(interruptedAt, {
+        providerOverride: "deepinfra",
+        modelOverride: "Qwen/example",
+        modelOverrideSource: "user",
+      }),
+    });
+    const result = await recoverRestartAbortedMainSessions({ stateDir: tmpDir });
+    expect(result.recovered).toBe(1);
+    expect(agentDispatches()).toHaveLength(1);
+    const dispatch = agentDispatches()[0] as { params: Record<string, unknown> };
+    expect(dispatch.params).not.toHaveProperty("provider");
+    expect(dispatch.params).not.toHaveProperty("model");
+  });
+
   // DEFECT 1. The prompt is delivered before the RPC acks, so a missed ack is
   // "dispatched", never "failed". Reporting `failed` is what arms the retry.
   it("counts a dispatch-ack timeout as recovered, not failed", async () => {

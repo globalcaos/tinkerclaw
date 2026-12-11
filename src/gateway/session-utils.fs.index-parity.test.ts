@@ -514,6 +514,16 @@ describe("readSessionMessages index/legacy parity after an append (tail-parse)",
     const { before, after } = expectIncrementalParity("inc-branch", BRANCH_SWITCH_TREE, 4);
     expect(after.epoch).not.toBe(before.epoch);
   });
+
+  // FORK 2026-12-08 (offload v2, lane H; bug-log `chat-history-tail-projects-whole-transcript`): the
+  // tree projection remembers each message's served row, so a re-read after an append hands back
+  // the SAME row objects for the rows that did not change (the parity above holds them equal to a
+  // cold legacy read), and the projection and the chat.history memo see them as unchanged.
+  it("plain append: unchanged rows keep their identity", () => {
+    const { before, after } = expectIncrementalParity("inc-identity", COMPACTION_TREE, 4);
+    const kept = before.messages.filter((row) => after.messages.includes(row));
+    expect(kept.length).toBeGreaterThan(0);
+  });
 });
 
 describe("readSessionMessagesWithCursor", () => {

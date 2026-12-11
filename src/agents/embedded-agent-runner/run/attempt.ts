@@ -41,6 +41,7 @@ import {
 } from "../../../plugins/provider-runtime.js";
 import { getPluginToolMeta } from "../../../plugins/tools.js";
 import { isAcpSessionKey, isSubagentSessionKey } from "../../../routing/session-key.js";
+import { openSessionManagerOnce } from "../../../sessions/transcript-open-once.js";
 import { normalizeOptionalLowercaseString } from "../../../shared/string-coerce.js";
 import { normalizeOptionalString } from "../../../shared/string-coerce.js";
 import {
@@ -255,6 +256,7 @@ export { buildContextEnginePromptCacheInfo } from "./attempt.context-engine-help
 import {
   resolveAttemptWorkspaceBootstrapRouting,
   shouldStripBootstrapFromEmbeddedContext,
+  withoutBootstrapContextFile,
 } from "./attempt-bootstrap-routing.js";
 export { shouldStripBootstrapFromEmbeddedContext } from "./attempt-bootstrap-routing.js";
 import { wrapStreamFnWithLedger } from "../../../forensic/llm-ledger.js";
@@ -908,7 +910,7 @@ export async function runEmbeddedAttempt(
       targetWorkspaceDir: effectiveWorkspace,
     });
     const contextFiles = shouldStripBootstrapFromContext
-      ? remappedContextFiles.filter((file) => !/(^|[\\/])BOOTSTRAP\.md$/iu.test(file.path.trim()))
+      ? withoutBootstrapContextFile(remappedContextFiles)
       : remappedContextFiles;
     const bootstrapFilesForInjectionStats = shouldStripBootstrapFromContext
       ? hookAdjustedBootstrapFiles.filter((file) => file.name !== DEFAULT_BOOTSTRAP_FILENAME)
@@ -1425,8 +1427,9 @@ export async function runEmbeddedAttempt(
       await turnSpan(params.runId, "session-prewarm", () => prewarmSessionFile(params.sessionFile));
       // SYNC and on the loop: measured at 99ms on a quiet turn, and it grows with the
       // transcript. Spanned with the sync variant so it cannot hide inside its neighbours.
+      // FORK 2026-12-09 (gateway RAM, megachat root lane): one whole-file parse, not pi's two.
       const openedSessionManager = turnSpanSync(params.runId, "session-open", () =>
-        SessionManager.open(params.sessionFile),
+        openSessionManagerOnce(params.sessionFile),
       );
       sessionManager = guardSessionManager(openedSessionManager, {
         agentId: sessionAgentId,
@@ -2169,6 +2172,8 @@ export async function runEmbeddedAttempt(
             // itself; tinker-bridge keys and writes its system prompt from this prefix and sends the rest per turn.
             __openclawStablePromptChars: systemPromptStableChars(context.systemPrompt),
             ...(continuation ? { __openclawContinuation: continuation } : {}),
+            // FORK 2026-12-05 (params.providerToolsOff): the bridge starts its worker with no tools at all.
+            ...(params.providerToolsOff === true ? { __openclawToolsOff: true } : {}),
           } as typeof options;
           return piped(model, context, pipedOptions);
         };

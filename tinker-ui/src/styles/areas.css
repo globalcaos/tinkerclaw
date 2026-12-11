@@ -1,0 +1,305 @@
+/* FORK 2026-12-05 (mega-chat phase 2, bible 5.88; tinker-ui.md "Area tabs"). The area tabs, their second line and the
+   chat head. Every rule hangs from body.areas-on (app.ts sets it while the area switch is on) or from an element only
+   area mode draws, so with the switch off the page is exactly as before. The phone (body.phone) keeps its own layout:
+   its dropdown groups the chats instead (phone.css). */
+
+:root {
+  /* "To review" wears the colour a result waiting to be read has worn since 2026-11-03 (the green glow under an unread
+     tab's icon, base.css .tab-unread), so one signal keeps one colour. */
+  --area-review: #3fb950;
+  /* The chat head's height; the Gantt chart starts below it. */
+  --chat-head-h: 36px;
+}
+
+/* ── the top bar grows downwards by the second line: 82px → 98px ──
+   The agent name keeps its row (the tabs' row grows from 32 to 48px) and the logo keeps its size. Everything that was
+   placed off the top bar's 82px moves by the same 16px. */
+body.areas-on:not(.phone) #app {
+  grid-template-rows: 98px 3fr minmax(0, 1fr);
+}
+body.areas-on:not(.phone) #app.bottom-collapsed {
+  grid-template-rows: 98px 3fr minmax(0, 0fr);
+}
+body.areas-on:not(.phone) .context-timeline,
+body.areas-on:not(.phone) .bottom-right-panel {
+  height: calc((100vh - 98px) / 4);
+}
+body.areas-on:not(.phone) .exec-panel {
+  top: 98px;
+  bottom: calc((100% - 98px) * 0.25);
+}
+body.areas-on:not(.phone) #app.bottom-collapsed .exec-panel {
+  bottom: 0;
+}
+body.areas-on:not(.phone) #projects-list {
+  top: 98px;
+}
+
+/* ── the two-line area tab ──
+   The same .tab box as a chat tab (wood, corner radius, the active look, the thinking sweep), two lines tall. */
+.tab.area-tab {
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 3px;
+  height: 48px;
+  min-width: 120px;
+  padding: 0 14px;
+  cursor: pointer;
+}
+.area-tab .area-l1 {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  max-width: 100%;
+}
+.area-tab .area-l1 .tab-icon {
+  font-size: 15px;
+}
+.area-tab .area-l1 .zen-title-icon {
+  width: 16px;
+  height: 16px;
+}
+.area-tab .area-l1 .tab-title {
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  max-width: 170px;
+}
+/* A result waiting: the green glow under the icon an unread chat tab has, without its bar. */
+.area-tab.area-review .area-l1 .tab-icon {
+  filter: drop-shadow(0 0 3px rgba(63, 185, 80, 0.75));
+}
+
+.area-tab .area-l2 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 14px;
+  max-width: 100%;
+  overflow: hidden;
+  font-size: 10.5px;
+  line-height: 14px;
+  white-space: nowrap;
+}
+.area-pill {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 3px;
+}
+.area-pill .area-n {
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.area-dot {
+  flex: 0 0 6px;
+  width: 6px;
+  height: 6px;
+  margin-right: 2px;
+  border-radius: 50%;
+}
+.area-pill--review {
+  margin-left: -4px;
+  padding: 0 5px 0 4px;
+  border-radius: 7px;
+  color: var(--area-review);
+  cursor: pointer;
+}
+.area-pill--review:hover {
+  background: color-mix(in srgb, var(--area-review) 18%, transparent);
+}
+.area-pill--review .area-dot {
+  background: var(--area-review);
+  box-shadow: 0 0 5px 1px color-mix(in srgb, var(--area-review) 65%, transparent);
+}
+.area-pill--thinking {
+  color: var(--text);
+  opacity: 0.85;
+}
+.area-pill--thinking .area-dot {
+  background: var(--area-think, #d97757);
+  box-shadow: 0 0 5px var(--area-think, #d97757);
+  animation: area-breathe 1.8s ease-in-out infinite;
+}
+.area-pill--quiet {
+  color: var(--muted);
+  opacity: 0.55;
+}
+.area-pill--quiet .area-n {
+  font-weight: 500;
+}
+.area-pill--empty {
+  font-style: italic;
+}
+/* Narrower than its line: the words go, the dot and the number stay (app.ts fitAreaLines). */
+.area-tab.area-tight .area-pill--review .area-w,
+.area-tab.area-tight .area-pill--thinking .area-w {
+  display: none;
+}
+@keyframes area-breathe {
+  0%,
+  100% {
+    opacity: 0.45;
+    transform: scale(0.8);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.1);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .area-pill--thinking .area-dot {
+    animation: none;
+    opacity: 1;
+  }
+}
+
+/* ── the chat head: area › chat on the left, 📊 ⋯ ✕ on the right ──
+   No fill of its own: the active area tab runs on into it as it runs on into the chat; a hairline closes it. */
+.chat-area > .chat-head {
+  display: flex;
+  flex: 0 0 var(--chat-head-h);
+  align-items: center;
+  gap: 10px;
+  height: var(--chat-head-h);
+  padding: 0 8px 0 14px;
+  border-bottom: 1px solid rgba(193, 154, 107, 0.16);
+  font-size: 13px;
+  color: var(--text);
+  /* over the Gantt chart's cover (z-index 5), which starts below it */
+  z-index: 6;
+}
+.chat-area > .chat-head[hidden] {
+  display: none;
+}
+body.areas-on:not(.phone) .chat-area > .gantt-view {
+  top: var(--chat-head-h);
+}
+.chat-head-path {
+  display: flex;
+  flex: 0 1 auto;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  overflow: hidden;
+}
+.chat-head-area {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.chat-head-area .zen-title-icon {
+  width: 15px;
+  height: 15px;
+}
+.chat-head-sep {
+  flex: 0 0 auto;
+  color: var(--muted);
+  opacity: 0.6;
+  font-size: 15px;
+  line-height: 1;
+}
+.chat-head-chat {
+  display: inline-flex;
+  flex: 0 1 auto;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  font-weight: 600;
+}
+.chat-head-chat .tab-icon {
+  font-size: 15px;
+}
+.chat-head-chat .tab-title {
+  flex: 0 1 auto;
+  max-width: none;
+}
+/* What the chat's tab carried (base.css, the .tab-scoped originals): the frozen name's ice blue, the dashes of an
+   auto-name being written, the italic of a detached chat. */
+.chat-head-chat.tab-frozen .tab-title {
+  color: #8fc1e3;
+}
+.chat-head-chat.tab-renaming .tab-title {
+  background-image: repeating-linear-gradient(
+    90deg,
+    var(--muted, #8b949e) 0 3px,
+    transparent 3px 8px
+  );
+  background-size: 8px 1px;
+  background-repeat: repeat-x;
+  background-position: 0 100%;
+  padding-bottom: 2px;
+  animation: tab-rename-crawl 0.5s linear infinite;
+}
+.chat-head-chat.tab-unattached .tab-title {
+  font-style: italic;
+  opacity: 0.7;
+}
+@media (prefers-reduced-motion: reduce) {
+  .chat-head-chat.tab-renaming .tab-title {
+    animation: none;
+  }
+}
+/* The slot another strip fills; empty, it only pushes the buttons to the right. */
+.chat-head-mid {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  min-width: 0;
+}
+.chat-head-btns {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 2px;
+}
+.chat-head-btn {
+  width: 28px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 15px;
+  line-height: 1;
+  opacity: 0.75;
+  cursor: pointer;
+  transition:
+    background 0.12s,
+    color 0.12s,
+    opacity 0.12s;
+}
+.chat-head-btn:hover {
+  background: rgba(0, 0, 0, 0.25);
+  color: var(--text);
+  opacity: 1;
+}
+.chat-head-btn--on {
+  background: var(--surface2);
+  color: var(--accent);
+  opacity: 1;
+}
+.chat-head-close:hover {
+  background: rgba(239, 68, 68, 0.15);
+  color: var(--red);
+}
+
+/* ── the area menus: a small heading, and the chat's own area not pressable ── */
+.exec-context-menu .exec-context-head {
+  padding: 4px 10px 6px;
+  font-size: 10.5px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: #8b8b95;
+}
+.exec-context-menu .exec-context-item:disabled {
+  opacity: 0.5;
+  cursor: default;
+  background: transparent;
+}

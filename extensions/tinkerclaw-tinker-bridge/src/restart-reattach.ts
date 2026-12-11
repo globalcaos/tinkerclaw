@@ -17,10 +17,15 @@
  * `gateway_start` fires after the channel sidecars, which took more than two minutes, while boot
  * recovery had already timed out waiting and resumed the chat by prompt in a second worker.
  *
+ * A SUB-AGENT's turn is the exception (FORK 2026-12-05, bug-log `restart-frozen-subagent-turn`): a
+ * restart ends a sub-agent's run, boot recovery skips sub-agent sessions, so no run ever takes its
+ * frozen turn. The scan ends that worker instead of adopting it (endCutSubagentTurn).
+ *
  * Core's registries are reached by their global keys: a bundled extension may not import core.
  */
 import fs from "node:fs";
 import path from "node:path";
+import { isSubagentSessionKey } from "openclaw/plugin-sdk/agent-harness-runtime";
 import { createSubsystemLogger } from "openclaw/plugin-sdk/runtime-env";
 import { canStartSystemdUnit } from "./systemd-run.js";
 import type { SessionWorkerPool } from "./worker-pool.js";
@@ -42,7 +47,12 @@ const log = createSubsystemLogger("tinkerclaw-tinker-bridge");
 // ── core's reattach registry (src/infra/bridge-reattach.ts) ──────────────────────────────────────
 
 type ReattachEntry = { unit: string; state: "pending" | "claimed" };
-type ReattachState = { pending: Map<string, ReattachEntry>; scan?: () => Promise<unknown> };
+type ReattachState = {
+  pending: Map<string, ReattachEntry>;
+  scan?: () => Promise<unknown>;
+  /** Sub-agent sessions whose cut turn the scan ended (endCutSubagentTurn); core tells the parent. */
+  endedSubagentTurns?: Set<string>;
+};
 
 function reattachState(): ReattachState {
   const g = globalThis as Record<symbol, ReattachState | undefined>;
@@ -125,6 +135,60 @@ export function ensureAdoptionScan(): Promise<AdoptReport> {
 /** A dir with no meta is either a stray or a spawn of THIS process between mkdir and meta. */
 const STRAY_DIR_MIN_AGE_MS = 5 * 60_000;
 
+/** How long an adopted turn may wait for its run before the backstop says so (log only). */
+export const UNCLAIMED_TURN_WARN_MS = 5 * 60_000;
+
+/**
+ * FORK 2026-12-05 (bug-log `restart-frozen-subagent-turn`; lifecycles.md L4b) — end the worker of a
+ * sub-agent turn a restart cut. Skill gateway-restart: a restart ends the runs in flight and does
+ * not resume sub-agents (their parent dispatches again); boot recovery skips sub-agent sessions
+ * (core shouldSkipMainRecovery). So nothing takes this turn, and kept as "a turn in flight" it was
+ * never evicted: live 2026-12-05 a frozen sub-agent unit held a file lock and 607 MiB for 26 minutes.
+ * Thawed first, because a frozen cgroup holds the stop's SIGTERM; a unit that will not thaw gets
+ * SIGKILL, the one signal a frozen cgroup does not hold. Its dir goes like a dead worker's.
+ */
+async function endCutSubagentTurn(
+  meta: WorkerMeta,
+  dir: string,
+  frozen: boolean,
+  run: UnitCommand,
+): Promise<void> {
+  const thawed = frozen ? await thawUnit(meta.unit, run) : true;
+  if (!thawed) {
+    await run(["kill", "--signal=SIGKILL", meta.unit]);
+  }
+  await run(["stop", "--no-block", meta.unit]);
+  removeWorkerDir(dir);
+  if (meta.openclawSessionKey) {
+    (reattachState().endedSubagentTurns ??= new Set()).add(meta.openclawSessionKey);
+  }
+  log.warn(
+    `[reattach] ended ${meta.unit}: a sub-agent turn the restart cut, which no run takes after a restart (session ${meta.openclawSessionKey ?? "?"}, frozen=${frozen}${thawed ? "" : ", thaw failed: SIGKILL"}) source=adoption-scan`,
+  );
+}
+
+/**
+ * Backstop, log only: an adopted turn no run has taken UNCLAIMED_TURN_WARN_MS after the scan says
+ * so once, naming its unit. It is not stopped: a chat's turn is taken by its next prompt, however
+ * late. The 2026-12-05 sub-agent unit stayed frozen 26 minutes with no line naming it.
+ */
+function watchUnclaimedTurn(
+  worker: ClaudeCodeWorker,
+  unit: string,
+  session: string | undefined,
+): void {
+  const adoptedAt = Date.now();
+  const timer = setTimeout(() => {
+    if (!worker.hasPendingTurn() || !worker.isAlive()) {
+      return;
+    }
+    log.warn(
+      `[reattach] ${unit} still holds a frozen turn no run took (session ${session ?? "?"}, age ${Math.round((Date.now() - adoptedAt) / 1000)} s since the adoption scan); it stays frozen until a run of that session takes it source=pending-turn-watch`,
+    );
+  }, UNCLAIMED_TURN_WARN_MS);
+  timer.unref?.();
+}
+
 export async function adoptLeftoverWorkers(
   pool: SessionWorkerPool,
   opts: { run?: UnitCommand; root?: string } = {},
@@ -181,6 +245,11 @@ export async function adoptLeftoverWorkers(
       report.removed += 1;
       continue;
     }
+    if (meta.turn && isSubagentSessionKey(meta.openclawSessionKey)) {
+      await endCutSubagentTurn(meta, dir, state.frozen, run);
+      report.removed += 1;
+      continue;
+    }
     let worker: ClaudeCodeWorker;
     try {
       worker = ClaudeCodeWorker.adopt(meta, dir, state.frozen, run);
@@ -201,6 +270,7 @@ export async function adoptLeftoverWorkers(
       log.info(
         `[reattach] adopted ${meta.unit} with a turn in flight (session ${meta.openclawSessionKey ?? "?"}, frozen=${state.frozen})`,
       );
+      watchUnclaimedTurn(worker, meta.unit, meta.openclawSessionKey);
     } else {
       if (state.frozen) {
         await worker.releaseHold(); // frozen between turns: nothing to replay

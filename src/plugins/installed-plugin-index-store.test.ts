@@ -1,13 +1,17 @@
 import fs from "node:fs";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PluginCandidate } from "./discovery.js";
 import {
+  clearPersistedInstalledPluginIndexReadCache,
+  getPersistedInstalledPluginIndexWriteGeneration,
   inspectPersistedInstalledPluginIndex,
   readPersistedInstalledPluginIndex,
+  readPersistedInstalledPluginIndexSync,
   refreshPersistedInstalledPluginIndex,
   resolveInstalledPluginIndexStorePath,
   writePersistedInstalledPluginIndex,
+  writePersistedInstalledPluginIndexSync,
 } from "./installed-plugin-index-store.js";
 import type { InstalledPluginIndex } from "./installed-plugin-index.js";
 import { cleanupTrackedTempDirs, makeTrackedTempDir } from "./test-helpers/fs-fixtures.js";
@@ -331,5 +335,101 @@ describe("installed plugin index persistence", () => {
       },
       plugins: [],
     });
+  });
+});
+
+// FORK 2026-12-08 (turn-latency.md §14-R1): the sync read is memoized per file stat signature.
+describe("readPersistedInstalledPluginIndexSync memo", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    clearPersistedInstalledPluginIndexReadCache();
+  });
+
+  function settleClock(offsetMs = 10_000) {
+    // A file changed less than 2 s ago is never memoized; hold the clock past that.
+    return vi.spyOn(Date, "now").mockReturnValue(Date.now() + offsetMs);
+  }
+
+  it("hands out the same parsed index while the file is unchanged", () => {
+    const stateDir = makeTempDir();
+    writePersistedInstalledPluginIndexSync(createIndex(), { stateDir });
+    settleClock();
+    const first = readPersistedInstalledPluginIndexSync({ stateDir });
+    const second = readPersistedInstalledPluginIndexSync({ stateDir });
+
+    expect(first).toMatchObject({ policyHash: "policy-v1" });
+    expect(second).toBe(first);
+  });
+
+  it("re-reads a file changed inside the racy window on every call", () => {
+    const stateDir = makeTempDir();
+    writePersistedInstalledPluginIndexSync(createIndex(), { stateDir });
+    const first = readPersistedInstalledPluginIndexSync({ stateDir });
+    const second = readPersistedInstalledPluginIndexSync({ stateDir });
+
+    expect(second).toEqual(first);
+    expect(second).not.toBe(first);
+  });
+
+  it("sees a write by this process on the next read and bumps the write generation", async () => {
+    const stateDir = makeTempDir();
+    writePersistedInstalledPluginIndexSync(createIndex(), { stateDir });
+    settleClock();
+    const first = readPersistedInstalledPluginIndexSync({ stateDir });
+    const generation = getPersistedInstalledPluginIndexWriteGeneration();
+
+    writePersistedInstalledPluginIndexSync(createIndex({ policyHash: "policy-v2" }), { stateDir });
+    expect(getPersistedInstalledPluginIndexWriteGeneration()).toBe(generation + 1);
+    expect(readPersistedInstalledPluginIndexSync({ stateDir })?.policyHash).toBe("policy-v2");
+
+    await writePersistedInstalledPluginIndex(createIndex({ policyHash: "policy-v3" }), {
+      stateDir,
+    });
+    expect(getPersistedInstalledPluginIndexWriteGeneration()).toBe(generation + 2);
+    expect(readPersistedInstalledPluginIndexSync({ stateDir })?.policyHash).toBe("policy-v3");
+    expect(first?.policyHash).toBe("policy-v1");
+  });
+
+  it("sees a write by another process (a plain rewrite of the file) on the next read", () => {
+    const stateDir = makeTempDir();
+    const filePath = resolveInstalledPluginIndexStorePath({ stateDir });
+    writePersistedInstalledPluginIndexSync(createIndex(), { stateDir });
+    // An old mtime, so the rewrite below cannot share it inside one coarse timestamp tick.
+    const past = new Date(Date.now() - 60_000);
+    fs.utimesSync(filePath, past, past);
+    const clock = settleClock();
+    const first = readPersistedInstalledPluginIndexSync({ stateDir });
+    expect(readPersistedInstalledPluginIndexSync({ stateDir })).toBe(first);
+
+    // Same inode, same size, new mtime: what an in-place editor save looks like.
+    const raw = fs.readFileSync(filePath, "utf8").replace("policy-v1", "policy-v9");
+    fs.writeFileSync(filePath, raw, "utf8");
+    clock.mockReturnValue(Date.now() + 20_000);
+
+    const next = readPersistedInstalledPluginIndexSync({ stateDir });
+    expect(next).not.toBe(first);
+    expect(next?.policyHash).toBe("policy-v9");
+  });
+
+  it("returns null once the file is deleted", () => {
+    const stateDir = makeTempDir();
+    const filePath = resolveInstalledPluginIndexStorePath({ stateDir });
+    writePersistedInstalledPluginIndexSync(createIndex(), { stateDir });
+    settleClock();
+    expect(readPersistedInstalledPluginIndexSync({ stateDir })).not.toBeNull();
+
+    fs.rmSync(filePath);
+    expect(readPersistedInstalledPluginIndexSync({ stateDir })).toBeNull();
+  });
+
+  it("reads the file once for many lookups", () => {
+    const stateDir = makeTempDir();
+    writePersistedInstalledPluginIndexSync(createIndex(), { stateDir });
+    settleClock();
+    const parse = vi.spyOn(JSON, "parse");
+    for (let i = 0; i < 1_000; i += 1) {
+      readPersistedInstalledPluginIndexSync({ stateDir });
+    }
+    expect(parse).toHaveBeenCalledTimes(1);
   });
 });

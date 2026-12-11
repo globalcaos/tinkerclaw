@@ -33,76 +33,139 @@ function defaultSessionMapPath(homeDir?: string): string {
   return path.join(home, ".openclaw", "tinker-bridge", "session-map.json");
 }
 
-// FORK 2026-09-21 — parsed-map cache, validated by fs.statSync mtimeMs+size (the
+// FORK 2026-09-21 — parsed-map cache, validated by fs.statSync (the
 // src/config/sessions/store-cache.ts shadow-cache pattern). Every chat.history call for a
 // tinker-bridge-served session hit readSessionMapFile — and again on the [duprep-history]
 // logging branch — and the live file is 1.86 MB, so each call was a full sync read + JSON.parse
 // on the gateway's event loop. The cached object is shared across calls and MUST be treated as
 // READ-ONLY; this module only iterates it (any future mutator must clone first or invalidate).
 // There is no write path in this module (it is a read-only adapter — the writer is the
-// tinker-bridge extension in another process), so invalidation is purely the stat check: a
-// cross-process rewrite changes mtime/size and forces a re-read. A write landing between our
-// statSync and readFileSync is cached under the older stat and self-heals on the next call's
-// stat mismatch.
-type SessionMapCacheEntry = { map: SessionMap; mtimeMs: number; sizeBytes: number };
-const SESSION_MAP_CACHE = new Map<string, SessionMapCacheEntry>();
+// tinker-bridge extension), so invalidation is purely the stat check: a rewrite changes the
+// stat and forces a re-read. A write landing between our statSync and readFileSync is cached
+// under the older stat and self-heals on the next call's stat mismatch.
+//
+// FORK 2026-12-08 (perf/ov2-r4) — what one call may cost: a statSync and a Map lookup, nothing
+// that grows with the map.
+//   * The key is (mtimeMs, size, ino). An atomic writer (temp file + rename) gives every version
+//     a new inode, so a rewrite of equal size inside one mtime tick is still a new file.
+//   * `hasEntries` is decided once per parse. loadSessionMap asked it with
+//     `for (const _key in map) return map;` on every call, believing that stops at the first key.
+//     It does not: V8 collects every key of the object before the loop's first turn, and a
+//     JSON.parse'd 25k-key object has no enum cache. That line was 1.38 s of a 47.7 s main-thread
+//     profile on 2026-12-08 (975 ticks on the one line), from chat.history and its prewarm, while
+//     the file itself was read 0 times in the window. 1.87 ms per call on the Spark, 25k keys.
+//   * A same-tick rewrite. The bridge rewrites the file in place (writeFileSync: same inode), and
+//     a rebind keeps its size (a UUID for a UUID, a 13-digit time for another). If the gateway
+//     read the first version inside the mtime tick of the second, the stat matches and the old
+//     map would be served until the next write. A file written less than RECHECK_WINDOW_MS before
+//     we read it is therefore read once more when that window has passed (git's "racily clean"
+//     rule): at most one extra parse per bridge write, and a missed rewrite is seen within 1 s.
+//   * A torn read. A read during the bridge's in-place write can see half a file. That read keeps
+//     the last good map (the old code served {} and fell back to the legacy June map for a call,
+//     so a tab's import vanished for one poll), cached under the torn read's stat, which the
+//     finished write changes.
+const RECHECK_WINDOW_MS = 1_000;
 
-/** Test seam: disk-read counter + cache reset. Never used by production code paths. */
+type CachedSessionMap = {
+  map: SessionMap;
+  /** Whether the map holds at least one key; loadSessionMap's "fall back to the legacy file?" test. */
+  hasEntries: boolean;
+};
+type SessionMapCacheEntry = CachedSessionMap & {
+  mtimeMs: number;
+  sizeBytes: number;
+  ino: number;
+  /** Set when the file was written within RECHECK_WINDOW_MS of our read: re-read once after it. */
+  recheckAtMs: number | undefined;
+};
+const SESSION_MAP_CACHE = new Map<string, SessionMapCacheEntry>();
+const NO_SESSION_MAP: CachedSessionMap = Object.freeze({
+  map: Object.freeze({}) as SessionMap,
+  hasEntries: false,
+});
+
+/**
+ * Test seam: disk/parse/key-scan counters, the clock the recheck window reads, and a cache reset.
+ * Production code only counts into it and reads `now`; nothing outside tests may set it.
+ */
 export const __tinkerBridgeSessionMapCacheTesting = {
   diskReads: 0,
+  parses: 0,
+  /** Whole-map key enumerations (one per parse since 2026-12-08; one per CALL before). */
+  keyScans: 0,
+  now: (): number => Date.now(),
   clear(): void {
     SESSION_MAP_CACHE.clear();
     this.diskReads = 0;
+    this.parses = 0;
+    this.keyScans = 0;
+    this.now = () => Date.now();
   },
 };
 
-function readSessionMapFile(mapPath: string): SessionMap {
+function hasAnyKey(map: SessionMap): boolean {
+  __tinkerBridgeSessionMapCacheTesting.keyScans += 1;
+  for (const _key in map) {
+    return true;
+  }
+  return false;
+}
+
+function readSessionMapFile(mapPath: string): CachedSessionMap {
   let stat: fs.Stats;
   try {
     stat = fs.statSync(mapPath);
   } catch {
     SESSION_MAP_CACHE.delete(mapPath);
-    return {};
+    return NO_SESSION_MAP;
   }
+  const testing = __tinkerBridgeSessionMapCacheTesting;
   const cached = SESSION_MAP_CACHE.get(mapPath);
-  if (cached && cached.mtimeMs === stat.mtimeMs && cached.sizeBytes === stat.size) {
-    return cached.map;
+  if (
+    cached &&
+    cached.mtimeMs === stat.mtimeMs &&
+    cached.sizeBytes === stat.size &&
+    cached.ino === stat.ino &&
+    (cached.recheckAtMs === undefined || testing.now() < cached.recheckAtMs)
+  ) {
+    return cached;
   }
-  let txt: string;
+  const readAtMs = testing.now();
+  let map: SessionMap | undefined;
   try {
-    __tinkerBridgeSessionMapCacheTesting.diskReads += 1;
-    txt = fs.readFileSync(mapPath, "utf8");
+    testing.diskReads += 1;
+    const txt = fs.readFileSync(mapPath, "utf8");
+    testing.parses += 1;
+    const parsed: unknown = JSON.parse(txt);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      map = parsed as SessionMap;
+    }
   } catch {
-    SESSION_MAP_CACHE.delete(mapPath);
-    return {};
+    // A torn or unreadable file: keep the last good map below.
   }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(txt);
-  } catch {
-    SESSION_MAP_CACHE.delete(mapPath);
-    return {};
-  }
-  if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-    const map = parsed as SessionMap;
-    SESSION_MAP_CACHE.set(mapPath, { map, mtimeMs: stat.mtimeMs, sizeBytes: stat.size });
-    return map;
-  }
-  SESSION_MAP_CACHE.delete(mapPath);
-  return {};
+  const entry: SessionMapCacheEntry = {
+    map: map ?? cached?.map ?? NO_SESSION_MAP.map,
+    hasEntries: map ? hasAnyKey(map) : (cached?.hasEntries ?? false),
+    mtimeMs: stat.mtimeMs,
+    sizeBytes: stat.size,
+    ino: stat.ino,
+    recheckAtMs:
+      stat.mtimeMs + RECHECK_WINDOW_MS > readAtMs ? stat.mtimeMs + RECHECK_WINDOW_MS : undefined,
+  };
+  SESSION_MAP_CACHE.set(mapPath, entry);
+  return entry;
 }
 
 function loadSessionMap(homeDir: string | undefined): SessionMap {
-  const map = readSessionMapFile(defaultSessionMapPath(homeDir));
-  // FORK 2026-11-28: "has any key" without listing all ~25k of them on every call.
-  for (const _key in map) {
-    return map;
+  const current = readSessionMapFile(defaultSessionMapPath(homeDir));
+  if (current.hasEntries) {
+    return current.map;
   }
   // FORK 2026-06-20 (cc-bridge → tinker-bridge rename): read the legacy
   // ~/.openclaw/cc-bridge/session-map.json until the tinker-bridge extension's one-time
   // migration writes the new path. Resolution is by openclawSessionId, so the rekey is irrelevant.
   const home = homeDir?.trim() || process.env.HOME || os.homedir();
-  return readSessionMapFile(path.join(home, ".openclaw", "cc-bridge", "session-map.json"));
+  return readSessionMapFile(path.join(home, ".openclaw", "cc-bridge", "session-map.json")).map;
 }
 
 /**

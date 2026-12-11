@@ -109,9 +109,18 @@ export class LabelService {
   driversOf(decisionId: string): { situation: Situation | undefined; questionIds: string[] } {
     const d = this.store.getDecision(decisionId);
     if (!d) return { situation: undefined, questionIds: [] };
+    // FORK 2026-12-05: a driver a stand-in answered in Jev's place (stand-in.ts) teaches Jev's cut-offs nothing.
+    const standIn = new Set(
+      d.standIn
+        ? this.store
+            .queryVerdicts({ situationId: d.situationId, withStandIn: true })
+            .filter((v) => v.standIn !== undefined)
+            .map((v) => v.questionId)
+        : [],
+    );
     return {
       situation: this.store.situationRecord(d.situationId),
-      questionIds: parseDrivers(d.reasonCode),
+      questionIds: parseDrivers(d.reasonCode).filter((q) => !standIn.has(q)),
     };
   }
 }

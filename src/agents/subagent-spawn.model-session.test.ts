@@ -45,6 +45,22 @@ describe("spawnSubagentDirect runtime model persistence", () => {
     );
   });
 
+  it.each(["deepinfra/Qwen/test", "openrouter/vendor/model", "kimi"])(
+    "rejects %s before persisting or starting a child",
+    async (model) => {
+      const result = await spawnSubagentDirect(
+        { task: "test", model },
+        { agentSessionKey: "agent:main:main" },
+      );
+      expect(result).toMatchObject({
+        status: "forbidden",
+        error: expect.stringContaining("pay-per-token"),
+      });
+      expect(updateSessionStoreMock).not.toHaveBeenCalled();
+      expect(callGatewayMock).not.toHaveBeenCalled();
+    },
+  );
+
   it("persists runtime model fields on the child session before starting the run", async () => {
     const operations: string[] = [];
     callGatewayMock.mockImplementation(async (opts: { method?: string }) => {

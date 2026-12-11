@@ -33,6 +33,7 @@ import {
   listSubagentRunsForController,
   resolveSubagentSessionStatus,
 } from "../agents/subagent-registry-read.js";
+import { withSubagentRunsReadScope } from "../agents/subagent-registry-state.js";
 import {
   RECENT_ENDED_SUBAGENT_CHILD_SESSION_MS,
   shouldKeepSubagentRunChildLink,
@@ -1959,25 +1960,39 @@ export function loadGatewaySessionRow(
   if (!freshestMatch) {
     return null;
   }
-  return buildGatewaySessionRow({
-    cfg,
-    storePath,
-    store: rawStore,
-    key: canonicalKey,
-    entry: structuredClone(freshestMatch.entry),
-    now: options?.now,
-    includeDerivedTitles: options?.includeDerivedTitles,
-    includeLastMessage: options?.includeLastMessage,
-  });
+  // FORK 2026-12-08 (lane H hotfix): one read of subagents/runs.json for the row, not one per lookup.
+  return withSubagentRunsReadScope(() =>
+    buildGatewaySessionRow({
+      cfg,
+      storePath,
+      store: rawStore,
+      key: canonicalKey,
+      entry: structuredClone(freshestMatch.entry),
+      now: options?.now,
+      includeDerivedTitles: options?.includeDerivedTitles,
+      includeLastMessage: options?.includeLastMessage,
+    }),
+  );
 }
 
-export function listSessionsFromStore(params: {
+type ListSessionsFromStoreParams = {
   cfg: OpenClawConfig;
   storePath: string;
   store: Record<string, SessionEntry>;
   modelCatalog?: ModelCatalogEntry[];
   opts: import("./protocol/index.js").SessionsListParams;
-}): SessionsListResult {
+};
+
+/**
+ * FORK 2026-12-08 (offload v2, lane H hotfix; bug-log `sessions-list-rereads-subagent-runs`) — the
+ * whole listing is one read scope of the subagent registry: `subagents/runs.json` is read and parsed
+ * once per call, not several times per session row (subagent-registry-state.ts).
+ */
+export function listSessionsFromStore(params: ListSessionsFromStoreParams): SessionsListResult {
+  return withSubagentRunsReadScope(() => listSessionsFromStoreInScope(params));
+}
+
+function listSessionsFromStoreInScope(params: ListSessionsFromStoreParams): SessionsListResult {
   const { cfg, storePath, store, opts } = params;
   const now = Date.now();
 

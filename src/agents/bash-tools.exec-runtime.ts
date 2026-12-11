@@ -129,6 +129,13 @@ export const DEFAULT_APPROVAL_TIMEOUT_MS = DEFAULT_EXEC_APPROVAL_TIMEOUT_MS;
 export const DEFAULT_APPROVAL_REQUEST_TIMEOUT_MS = DEFAULT_APPROVAL_TIMEOUT_MS + 10_000;
 const DEFAULT_APPROVAL_RUNNING_NOTICE_MS = 10_000;
 const APPROVAL_SLUG_LENGTH = 8;
+// FORK 2026-12-08: every command the exec tool starts runs at nice +10. Those commands are plain
+// children of the gateway and share its cgroup, so at nice 0 a heavy one (an ffmpeg re-encode)
+// takes CPU from the gateway's event loop and every chat stalls. At +10 a contended core splits
+// about 10/11 to the gateway (weights 1024 vs 110), the split the Claude worker weights chose
+// (WORKER_BACKGROUND_CPU_WEIGHT); on an idle machine the command still runs at full speed.
+// What would change it: exec moved out of the gateway's cgroup (a scope or slice per command).
+export const EXEC_CHILD_NICENESS = 10;
 
 export type ExecProcessFailureKind =
   | "shell-command-not-found"
@@ -766,6 +773,7 @@ export async function runExecProcess(opts: {
       scopeKey: opts.scopeKey,
       cwd: opts.workdir,
       env: spawnSpec.env,
+      niceness: EXEC_CHILD_NICENESS,
       timeoutMs,
       captureOutput: false,
       onStdout: onSupervisorStdout,
@@ -802,6 +810,7 @@ export async function runExecProcess(opts: {
           argv: spawnSpec.childFallbackArgv,
           cwd: opts.workdir,
           env: spawnSpec.env,
+          niceness: EXEC_CHILD_NICENESS,
           stdinMode: "pipe-open",
           timeoutMs,
           captureOutput: false,

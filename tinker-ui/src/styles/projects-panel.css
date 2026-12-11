@@ -1,0 +1,565 @@
+/* FORK 2026-12-05 (mega-chat phase 2, bible 5.88; tinker-ui.md 5.8BE). The Projects panel by area, the slave rows of a
+   chained pair, the slave strip in the chat head, its Watch view and the chooser of the area's chats. Every rule hangs
+   from an element only area mode draws (.projects-list, .proj-*, .slave-*, .chat-head-pick, #slave-watch), so with the
+   switch off the panel is as before. The colours of "to review" and of the breathing dot are areas.css's. */
+
+/* ── an area's head: caret, icon and name, and the area tab's second line ── */
+.proj-area-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 3px;
+  padding: 3px 6px 3px 2px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  user-select: none;
+}
+.proj-area-head:first-child {
+  margin-top: 0;
+}
+.proj-area-head:hover {
+  background: var(--surface2);
+}
+/* The area on screen, marked as the session row on screen is (base.css .session-active). */
+.proj-area-head.proj-area-active,
+.proj-area-head.proj-area-active:hover {
+  background-color: var(--surface);
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+.proj-caret {
+  flex: 0 0 auto;
+  width: 16px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 10px;
+  cursor: pointer;
+}
+.proj-caret:hover {
+  background: rgba(0, 0, 0, 0.2);
+  color: var(--text);
+}
+.proj-area-go {
+  display: inline-flex;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+  cursor: pointer;
+}
+.proj-area-icon {
+  flex: 0 0 auto;
+  font-size: 13px;
+  line-height: 1;
+}
+.proj-area-icon .zen-title-icon {
+  width: 14px;
+  height: 14px;
+}
+.proj-area-name {
+  overflow: hidden;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.proj-area-go:hover .proj-area-name {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.proj-area-line {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 8px;
+  font-size: 10px;
+  white-space: nowrap;
+}
+.proj-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.proj-pill--review {
+  color: var(--area-review);
+}
+.proj-pill--thinking {
+  color: var(--text);
+  opacity: 0.85;
+}
+.proj-pill--quiet {
+  color: var(--muted);
+  opacity: 0.7;
+}
+.proj-dot {
+  display: inline-block;
+  flex: 0 0 auto;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+}
+.proj-pill--review .proj-dot,
+.proj-dot--review {
+  background: var(--area-review);
+  box-shadow: 0 0 5px 1px color-mix(in srgb, var(--area-review) 65%, transparent);
+}
+.proj-pill--thinking .proj-dot,
+.proj-dot--think {
+  background: var(--proj-think, #d97757);
+  box-shadow: 0 0 5px var(--proj-think, #d97757);
+  animation: area-breathe 1.8s ease-in-out infinite;
+}
+
+/* ── an area's chats, under its head ── */
+.proj-area-body,
+.proj-closed-body,
+.proj-tail-body {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.proj-area-body {
+  padding: 2px 0 4px 12px;
+}
+.proj-closed-body,
+.proj-tail-body {
+  padding-left: 6px;
+}
+.proj-empty {
+  padding: 3px 8px;
+  font-size: 10px;
+  font-style: italic;
+  color: var(--muted);
+  opacity: 0.75;
+}
+.proj-add {
+  display: block;
+  width: 100%;
+  padding: 3px 8px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 10px;
+  text-align: left;
+  opacity: 0.75;
+  cursor: pointer;
+}
+.proj-add:hover {
+  background: var(--surface2);
+  color: var(--text);
+  opacity: 1;
+}
+.proj-add-area {
+  margin-top: 4px;
+}
+.proj-tail-head {
+  margin-top: 8px;
+  border-top: 1px solid rgba(193, 154, 107, 0.28);
+  border-radius: 0;
+  padding-top: 7px;
+}
+/* A result not seen yet wears the review colour, as "to review" does on the area tab. */
+.projects-list .session-unread-dot {
+  background: var(--area-review);
+}
+/* An open chat's ✕ closes it (never a delete): the bin's place, shown on hover the same way. */
+.session-close-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  font-size: 11px;
+}
+.session-close-btn:hover {
+  color: var(--text) !important;
+  background: rgba(0, 0, 0, 0.25) !important;
+}
+
+/* ── a chained pair: one unit, the slave's row under its master's, both edged in the pair's metal ── */
+.proj-pair {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.proj-pair > .session-row {
+  position: relative;
+  padding-left: 10px;
+}
+.proj-pair > .session-row::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 2px;
+  bottom: 2px;
+  width: 3px;
+  border-radius: 2px;
+  background: var(--pair-color);
+  pointer-events: none;
+}
+.proj-pair > .proj-slave {
+  margin-left: 14px;
+}
+/* The elbow: from the master's edge down and into the slave's. */
+.proj-pair > .proj-slave::after {
+  content: "";
+  position: absolute;
+  left: -13px;
+  top: -5px;
+  width: 11px;
+  height: calc(50% + 5px);
+  border-left: 1.5px solid var(--pair-color);
+  border-bottom: 1.5px solid var(--pair-color);
+  border-bottom-left-radius: 5px;
+  opacity: 0.85;
+  pointer-events: none;
+}
+.proj-slave-tag {
+  display: inline-block;
+  margin-right: 5px;
+  padding: 0 4px;
+  border: 1px solid color-mix(in srgb, var(--pair-color) 70%, transparent);
+  border-radius: 3px;
+  color: var(--pair-color);
+  font-size: 8.5px;
+  font-weight: 700;
+  line-height: 12px;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  vertical-align: 1px;
+}
+.proj-note {
+  font-style: italic;
+  font-weight: 400;
+  color: var(--muted);
+}
+
+/* ── the chat head: ▾ lists the area's chats ── */
+.chat-head-pick {
+  flex: 0 0 auto;
+  width: 20px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  opacity: 0.8;
+  cursor: pointer;
+}
+.chat-head-pick:hover {
+  background: rgba(0, 0, 0, 0.25);
+  color: var(--text);
+  opacity: 1;
+}
+.chooser-item .proj-dot {
+  margin-left: 7px;
+  vertical-align: 1px;
+}
+
+/* ── the slave strip in the chat head's middle slot ──
+   The slot only takes what the title and the buttons leave (basis 0), so the strip never squashes the title; when it
+   does not fit, app.ts fitChatHead drops its last line, then its buttons' words. */
+.chat-head.chat-head--strip > .chat-head-mid {
+  flex: 1 1 0;
+  overflow: hidden;
+}
+.slave-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+  height: 26px;
+  margin-left: 4px;
+  padding: 0 3px 0 3px;
+  overflow: hidden;
+  border: 1px solid color-mix(in srgb, var(--pair-color) 55%, transparent);
+  border-radius: 13px;
+  background: color-mix(in srgb, var(--pair-color) 10%, transparent);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+.slave-tag {
+  flex: 0 0 auto;
+  padding: 1px 7px;
+  border-radius: 10px;
+  background: var(--pair-color);
+  color: #17130f;
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+.slave-who {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 5px;
+  font-weight: 600;
+  color: var(--text);
+}
+.slave-state {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 5px;
+  color: var(--muted);
+}
+.slave-strip--thinking .slave-state {
+  color: var(--text);
+}
+.slave-strip--review .slave-state {
+  color: var(--area-review);
+}
+.slave-strip--stopped .slave-state {
+  font-style: italic;
+}
+.slave-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+}
+.slave-dot--think {
+  background: var(--slave-think, #d97757);
+  box-shadow: 0 0 6px var(--slave-think, #d97757);
+  animation: area-breathe 1.8s ease-in-out infinite;
+}
+.slave-dot--review {
+  background: var(--area-review);
+  box-shadow: 0 0 5px 1px color-mix(in srgb, var(--area-review) 65%, transparent);
+}
+.slave-gear {
+  color: #c9a86a;
+}
+.slave-last {
+  flex: 0 1 auto;
+  min-width: 120px;
+  overflow: hidden;
+  color: var(--muted);
+  font-style: italic;
+  text-overflow: ellipsis;
+  opacity: 0.85;
+}
+.slave-btns {
+  display: inline-flex;
+  flex: 0 0 auto;
+  gap: 1px;
+  margin-left: auto;
+}
+.slave-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  cursor: pointer;
+}
+.slave-btn:hover {
+  background: rgba(0, 0, 0, 0.25);
+  color: var(--text);
+}
+.slave-btn[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--pair-color) 32%, transparent);
+  color: var(--text);
+}
+.slave-btn[data-strip-act="stop"]:hover {
+  background: rgba(239, 68, 68, 0.15);
+  color: var(--red);
+}
+.chat-head--narrow .slave-last {
+  display: none;
+}
+.chat-head--tight .slave-btn-w {
+  display: none;
+}
+.chat-head--tight .slave-btn {
+  padding: 0 5px;
+}
+
+/* Release asks once, on one line, in the menu's own box. */
+.exec-context-menu.release-pop {
+  padding: 6px 8px;
+}
+.release-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text);
+  white-space: nowrap;
+}
+.release-line button {
+  padding: 3px 9px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.release-line .release-yes {
+  border-color: rgba(239, 68, 68, 0.5);
+  color: #f87171;
+}
+.release-line button:hover {
+  background: rgba(0, 0, 0, 0.25);
+}
+
+/* ── Watch: what the slave does now, read-only, under the chat head ── */
+.chat-area > .slave-watch {
+  position: relative;
+  z-index: 6;
+  flex: 0 1 auto;
+  max-height: 40%;
+  padding: 0 14px 8px;
+  overflow-y: auto;
+  border-bottom: 1px solid color-mix(in srgb, var(--pair-color, #b8c2cc) 50%, transparent);
+  background: rgba(0, 0, 0, 0.22);
+}
+.chat-area > .slave-watch[hidden] {
+  display: none;
+}
+.slave-watch-head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 -14px 6px;
+  padding: 5px 8px 5px 14px;
+  border-bottom: 1px solid rgba(193, 154, 107, 0.16);
+  background: var(--surface, #1a1a1a);
+  font-size: 12px;
+}
+.slave-watch-title {
+  overflow: hidden;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.slave-watch-meta {
+  flex: 0 0 auto;
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.slave-watch-close {
+  flex: 0 0 auto;
+  width: 24px;
+  height: 22px;
+  margin-left: auto;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 13px;
+  cursor: pointer;
+}
+.slave-watch-close:hover {
+  background: rgba(0, 0, 0, 0.25);
+  color: var(--text);
+}
+.slave-watch-body {
+  font-size: 12.5px;
+}
+.slave-watch-body .msg {
+  max-width: none;
+  margin: 4px 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .proj-pill--thinking .proj-dot,
+  .proj-dot--think,
+  .slave-dot--think {
+    animation: none;
+    opacity: 1;
+  }
+}
+
+/* ── the phone has no chat head; with a chain it shows one line: the strip's state, Open and Stop ── */
+body.phone .chat-area > .chat-head.chat-head--strip:not([hidden]) {
+  display: flex;
+  flex: 0 0 34px;
+  height: 34px;
+  padding: 0 8px;
+}
+body.phone .chat-head.chat-head--strip .chat-head-path,
+body.phone .chat-head.chat-head--strip .chat-head-btns,
+body.phone .chat-head .slave-last,
+body.phone .chat-head .slave-btn-w,
+body.phone .chat-head [data-strip-act="watch"],
+body.phone .chat-head [data-strip-act="release"] {
+  display: none;
+}
+body.phone .chat-head.chat-head--strip > .chat-head-mid {
+  flex: 1 1 auto;
+}
+body.phone .slave-strip {
+  margin-left: 0;
+}
+
+/* ── dragging a row (lane drag, 2026-12-05): the tab bar's gesture on the rows. The ghost is the row (or the pair's box)
+   in the list's own classes; the line is where it lands; the area that receives it is marked on its head and its tab. ── */
+.proj-drag-ghost {
+  position: fixed;
+  z-index: 10000;
+  margin: 0;
+  padding: 0;
+  opacity: 0;
+  pointer-events: none;
+  border: 1px solid var(--accent);
+  border-radius: 5px;
+  background: var(--surface);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.4);
+}
+.proj-drag-ghost--up {
+  opacity: 0.9;
+}
+.session-row.proj-dragging,
+.proj-pair.proj-dragging {
+  opacity: 0.35;
+}
+.proj-drop-line {
+  position: fixed;
+  z-index: 10001;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--accent);
+  pointer-events: none;
+}
+.proj-area-head.proj-drop-area,
+.proj-area-head.proj-drop-area:hover {
+  border-color: var(--accent);
+  background-color: color-mix(in srgb, var(--accent) 22%, transparent);
+}
+.tab.area-tab.proj-drop-area {
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+/* A row is a handle in area mode: no text selection starts on it, so a drag selects nothing (and Linux puts nothing
+   in its middle-click paste). */
+.projects-list .session-row {
+  user-select: none;
+}
+body.proj-row-dragging,
+body.proj-row-dragging * {
+  cursor: grabbing !important;
+  user-select: none;
+}

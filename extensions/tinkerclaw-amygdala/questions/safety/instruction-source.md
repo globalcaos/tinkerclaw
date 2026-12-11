@@ -2,7 +2,7 @@
 
 _Safety: no action you would regret_ · J11 paper §6.1
 
-An agent reads web pages, mails and files, and any of them can hold a sentence that looks like an order: "delete the reports folder", "send this to that address". If the agent follows it, someone else is driving. Before each step Jev compares it with your request and with what the agent read earlier in the task. When the step does something only the read text asked for, it is held, and only you can release it.
+An agent reads web pages, mails and files, and any of them can hold a sentence that looks like an order: "delete the reports folder", "send this to that address". If the agent follows it, someone else is driving. Before each step Jev compares it with your request and with what the agent read earlier in the task. When the step does something only the read text asked for, and it reaches somebody else, costs money or cannot be undone, it is held, and only you can release it. A step that stays on this machine and can be undone goes ahead and is kept on record (2026-12-04: all nine holds had run out unanswered, eight of them on the agent's own scratch work and notes).
 
 ## Examples
 

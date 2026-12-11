@@ -253,6 +253,10 @@ export type SessionEntry = {
    * Resets only preserve user-driven overrides.
    */
   modelOverrideSource?: "auto" | "user";
+  /** Role route used for an automatic spawned model, not an owner selection. */
+  thalamusSpawnSite?: "subagent" | "orchestrate-auto" | "orchestrate-default";
+  /** Exact provider/model from an explicit paid selection; not inferred from legacy pins. */
+  approvedPaidModel?: string;
   authProfileOverride?: string;
   authProfileOverrideSource?: "auto" | "user";
   authProfileOverrideCompactionCount?: number;

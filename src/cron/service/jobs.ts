@@ -711,6 +711,10 @@ function mergeCronPayload(existing: CronPayload, patch: CronPayloadPatch): CronP
     next.message = patch.message;
   }
   if ("model" in patch) {
+    delete next.approvedPaidModel;
+    if (patch.approvedPaidModel) {
+      next.approvedPaidModel = patch.approvedPaidModel;
+    }
     if (patch.model === null) {
       delete next.model;
     } else if (typeof patch.model === "string") {
@@ -756,6 +760,7 @@ function buildPayloadFromPatch(patch: CronPayloadPatch): CronPayload {
     kind: "agentTurn",
     message: patch.message,
     model: typeof patch.model === "string" ? patch.model : undefined,
+    ...(patch.approvedPaidModel ? { approvedPaidModel: patch.approvedPaidModel } : {}),
     fallbacks: patch.fallbacks,
     toolsAllow: Array.isArray(patch.toolsAllow) ? patch.toolsAllow : undefined,
     thinking: patch.thinking,

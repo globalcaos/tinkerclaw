@@ -134,6 +134,17 @@ function logged(level: "info" | "warn"): string[] {
   return vi.mocked(diagnosticLogger[level]).mock.calls.map(([message]) => message);
 }
 
+/** Held until the sample stops, like a cache that keeps what it parsed. */
+const retainedForHeapSampleTest: number[][] = [];
+
+/** Named so the profile can be searched for it: 64 KiB arrays kept alive past the stop. */
+function allocateRetainedForHeapSampleTest(megabytes: number): number {
+  for (let i = 0; i < megabytes * 16; i += 1) {
+    retainedForHeapSampleTest.push(new Array<number>(8192).fill(i));
+  }
+  return retainedForHeapSampleTest.length;
+}
+
 /** Named so the profile can be searched for it: 64 KiB arrays that are garbage at once. */
 function allocateTransientForHeapSampleTest(megabytes: number): number {
   let total = 0;
@@ -237,10 +248,10 @@ describe("heap sample on critical memory pressure", () => {
     // Start and stop only: never HeapProfiler.takeHeapSnapshot, which stalls for seconds.
     expect(fake.methods()).toEqual(["HeapProfiler.startSampling", "HeapProfiler.stopSampling"]);
     expect(fake.disconnects()).toBe(1);
-    // V8's default interval (no samplingInterval), with freed objects kept in the profile.
+    // V8's default interval (no samplingInterval); freed objects leave the profile (retained only).
     expect(fake.params("HeapProfiler.startSampling")).toEqual({
-      includeObjectsCollectedByMajorGC: true,
-      includeObjectsCollectedByMinorGC: true,
+      includeObjectsCollectedByMajorGC: false,
+      includeObjectsCollectedByMinorGC: false,
     });
 
     expect(heapRows()).toHaveLength(1);
@@ -260,7 +271,7 @@ describe("heap sample on critical memory pressure", () => {
 
     const lines = logged("info").filter((line) => line.startsWith("heap sample critical:"));
     expect(lines).toHaveLength(1);
-    expect(lines[0]).toContain("window=30000ms");
+    expect(lines[0]).toContain(`window=${HEAP_SAMPLE_WINDOW_MS}ms`);
     expect(lines[0]).toContain("1) 64.0MB parse (native) via store-AbC123.js:41");
     expect(lines[0]).not.toContain("\n");
   });
@@ -288,18 +299,24 @@ describe("heap sample on critical memory pressure", () => {
     }
   });
 
-  it("names a transient allocation through the real node:inspector session", async () => {
+  it("names a RETAINED allocation through the real node:inspector session, not the garbage", async () => {
     criticalSample(1_000);
+    expect(allocateRetainedForHeapSampleTest(32)).toBe(32 * 16);
+    // CONTROL: as much garbage, allocated in the same window, is collected and leaves the profile.
     expect(allocateTransientForHeapSampleTest(32)).toBe(32 * 16 * 8192);
     await vi.advanceTimersByTimeAsync(HEAP_SAMPLE_WINDOW_MS);
+    retainedForHeapSampleTest.length = 0;
 
     expect(logged("warn")).toEqual([]);
     expect(heapRows()).toHaveLength(1);
     const { record } = heapRows()[0];
-    // Garbage before the stop's forced GC, still counted: the flags a transient burst needs.
+    // Still alive at the stop's forced GC: what an accumulating heap looks like.
     expect(record.n1).toBeGreaterThanOrEqual(16 * MB);
     const { top } = record.fields as { top: DiagnosticHeapSampleSite[] };
-    expect(top.map((entry) => entry.fn)).toContain("allocateTransientForHeapSampleTest");
+    const retained = top.find((entry) => entry.fn === "allocateRetainedForHeapSampleTest");
+    expect(retained?.bytes ?? 0).toBeGreaterThanOrEqual(16 * MB);
+    const transient = top.find((entry) => entry.fn === "allocateTransientForHeapSampleTest");
+    expect(transient?.bytes ?? 0).toBeLessThan(4 * MB);
     for (const { site } of top) {
       expect(site).not.toContain(process.cwd());
     }

@@ -23,7 +23,11 @@ vi.mock("./session-utils.js", async (importOriginal) => {
 
 import { createTranscriptUpdateBroadcastHandler } from "./server-session-events.js";
 import { __resetTranscriptReadCacheForTest } from "./session-utils.fs.js";
-import { getTranscriptIndex, TranscriptIndex } from "./transcript-index.js";
+import {
+  __transcriptIndexRegistryKeysForTest,
+  getTranscriptIndex,
+  TranscriptIndex,
+} from "./transcript-index.js";
 
 const INTERNAL_CONTEXT_BLOCK = [
   "<<<BEGIN_OPENCLAW_INTERNAL_CONTEXT>>>",
@@ -80,12 +84,19 @@ function useFixture(sessionId: string, file: string) {
   });
 }
 
-function buildHandler() {
+/**
+ * `byKey`: a connection subscribed to this session's messages (`sessions.messages.subscribe`), the
+ * only subscriber the seq is computed for (FORK 2026-12-09). Without it, only an all-sessions
+ * subscriber (`sessions.subscribe`, every Tinker tab) is listening.
+ */
+function buildHandler(opts: { byKey?: boolean } = { byKey: true }) {
   const broadcastToConnIds = vi.fn();
   const handler = createTranscriptUpdateBroadcastHandler({
     broadcastToConnIds,
     sessionEventSubscribers: { getAll: () => new Set(["conn-1"]) },
-    sessionMessageSubscribers: { get: () => new Set<string>() },
+    sessionMessageSubscribers: {
+      get: () => (opts.byKey ? new Set<string>(["conn-2"]) : new Set<string>()),
+    },
   });
   return { handler, broadcastToConnIds };
 }
@@ -235,5 +246,65 @@ describe("createTranscriptUpdateBroadcastHandler", () => {
     const payload = findBroadcast(broadcastToConnIds, "session.message");
     expect(payload?.epoch).toBeNull();
     expect(payload?.messageSeq).toBe(2);
+  });
+
+  // FORK 2026-12-09 (gateway RAM, lane CHURN): with only all-sessions subscribers listening (every
+  // Tinker tab), an append never reads the transcript: no session-store lookup for the file, no
+  // index built, no file opened. That is what makes the per-append cost independent of length.
+  it("an append heard only by all-sessions subscribers reads nothing of the transcript, whatever its length", () => {
+    const sessionId = "no-read";
+    const file = writeFixture(sessionId, [header(sessionId), ...buildChain(5000)]);
+    useFixture(sessionId, file);
+    fs.appendFileSync(file, jsonl([msg("m5001", "m5000", "assistant", "appended")]), "utf-8");
+    const openSpy = vi.spyOn(fs, "openSync");
+    const readFileSpy = vi.spyOn(fs, "readFileSync");
+
+    const { handler, broadcastToConnIds } = buildHandler({ byKey: false });
+    handler({
+      sessionFile: file,
+      sessionKey: "agent:main:no-read",
+      message: { role: "assistant", content: "appended" },
+      messageId: "m5001",
+    });
+
+    expect(loadSessionEntryMock).not.toHaveBeenCalled();
+    expect(openSpy.mock.calls.some((call) => call[0] === file)).toBe(false);
+    expect(readFileSpy.mock.calls.some((call) => call[0] === file)).toBe(false);
+    expect(__transcriptIndexRegistryKeysForTest()).not.toContain(file);
+
+    const messagePayload = findBroadcast(broadcastToConnIds, "session.message");
+    expect(messagePayload).toBeDefined();
+    expect(messagePayload?.messageId).toBe("m5001");
+    expect(messagePayload && "messageSeq" in messagePayload).toBe(false);
+    expect(messagePayload && "epoch" in messagePayload).toBe(false);
+    // The row keeps its identity (what the Tinker page dedupes by) and carries no seq.
+    const meta = (messagePayload?.message as { __openclaw?: Record<string, unknown> } | undefined)
+      ?.__openclaw;
+    expect(meta?.id).toBe("m5001");
+    expect(meta && "seq" in meta).toBe(false);
+
+    const changedPayload = findBroadcast(broadcastToConnIds, "sessions.changed");
+    expect(changedPayload?.phase).toBe("message");
+    expect(changedPayload && "messageSeq" in changedPayload).toBe(false);
+    expect(changedPayload && "epoch" in changedPayload).toBe(false);
+  });
+
+  it("a by-key subscriber still gets the chat.history seq while an all-sessions subscriber listens too", () => {
+    const sessionId = "mixed";
+    const file = writeFixture(sessionId, [header(sessionId), ...buildChain(3)]);
+    useFixture(sessionId, file);
+    fs.appendFileSync(file, jsonl([msg("m4", "m3", "assistant", "four")]), "utf-8");
+
+    const { handler, broadcastToConnIds } = buildHandler({ byKey: true });
+    handler({
+      sessionFile: file,
+      sessionKey: "agent:main:mixed",
+      message: { role: "assistant", content: "four" },
+      messageId: "m4",
+    });
+
+    const call = broadcastToConnIds.mock.calls.find((c) => c[0] === "session.message");
+    expect([...(call?.[2] as Set<string>)].toSorted()).toEqual(["conn-1", "conn-2"]);
+    expect((call?.[1] as Record<string, unknown>).messageSeq).toBe(4);
   });
 });

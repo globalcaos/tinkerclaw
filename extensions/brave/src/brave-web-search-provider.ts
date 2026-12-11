@@ -58,6 +58,7 @@ const BraveSearchSchema = {
         "Locale code for UI elements in language-region format (e.g., 'en-US', 'de-DE', 'fr-FR', 'tr-TR'). Must include region subtag.",
     },
   },
+  required: ["query"],
 } satisfies Record<string, unknown>;
 
 function isRecord(value: unknown): value is Record<string, unknown> {

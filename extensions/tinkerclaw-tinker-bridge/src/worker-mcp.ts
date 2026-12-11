@@ -25,6 +25,13 @@
  * Fail safe: the route answers a probe (initialize, then a tools/list through the real upstream)
  * before any worker is told to use it. If the probe fails, or the mode is "stdio", the worker starts
  * the old way, with no `--mcp-config`, and the log says why.
+ *
+ * FORK 2026-12-08 (bug-log `worker-mcp-never-armed`): the gateway serves plugin routes only from
+ * the plugin registry it loaded at startup, and runs gateway_start only for the plugins in it. The
+ * bridge's manifest declared only `activation.onProviders`, so it was loaded later, on the first
+ * claude-code turn, into another registry: the route answered 404 and gateway_start mostly never
+ * reached it. Every worker from 2026-11-29 to 2026-12-08 started the stdio helper. The manifest now
+ * says `activation.onStartup: true` (pinned by gateway-startup.test.ts).
  */
 import { createHmac, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -124,18 +131,71 @@ type Probe = { ok: true } | { ok: false; reason: string };
 let endpoint: WorkerEndpoint | null = null;
 let endpointOff = "the gateway has not configured the worker endpoint yet";
 let probe: { at: number; result: Promise<Probe>; settled: Probe | null } | null = null;
+/** True once configureWorkerEndpoint ran: gateway_start's answer is never overwritten from config. */
+let configured = false;
 
-/**
- * Set from the plugin's register() and again at gateway_start with the port the gateway really
- * listens on. A gateway with no shared secret (auth "none") gets no key: the old way stays.
- */
-export function configureWorkerEndpoint(params: {
+export type WorkerEndpointParams = {
   port: number;
   authMode: string;
   token?: string;
   password?: string;
   fetchImpl?: typeof fetch;
-}): void {
+};
+
+/**
+ * FORK 2026-12-08 (bug-log `worker-mcp-never-armed`): where the endpoint comes from before
+ * gateway_start. gateway_start runs only after every channel and sidecar has started ("[gateway]
+ * ready"), 3 to 78 s after the HTTP server listens on the reference host, and workers spawned in
+ * that window (the boot's own resumes among them) would all start the stdio helper. index.ts sets a
+ * resolver that reads the port and the shared secret the way the gateway does; the first spawn with
+ * no endpoint uses it once, and the probe still decides. gateway_start's port wins when it comes.
+ */
+let endpointResolver: (() => Promise<WorkerEndpointParams>) | null = null;
+let resolverRun: Promise<void> | null = null;
+
+export function setWorkerEndpointResolver(
+  resolver: (() => Promise<WorkerEndpointParams>) | null,
+): void {
+  endpointResolver = resolver;
+  resolverRun = null;
+}
+
+/** Arm the endpoint from the resolver, once, unless gateway_start has already configured it. */
+async function armFromResolver(): Promise<void> {
+  if (configured || !endpointResolver) {
+    return;
+  }
+  if (!resolverRun) {
+    const resolver = endpointResolver;
+    resolverRun = (async () => {
+      let params: WorkerEndpointParams;
+      try {
+        params = await resolver();
+      } catch (err) {
+        endpointOff = `the gateway config gave no worker endpoint: ${err instanceof Error ? err.message : String(err)}`;
+        return;
+      }
+      if (configured) {
+        return;
+      }
+      configureWorkerEndpoint(params);
+      if (endpoint) {
+        log.info(
+          `[jarvis-mcp] worker endpoint armed from the gateway config on 127.0.0.1:${params.port} before gateway_start`,
+        );
+      }
+    })();
+  }
+  await resolverRun;
+}
+
+/**
+ * Set at gateway_start with the port the gateway really listens on, or earlier from the gateway
+ * config (setWorkerEndpointResolver). A gateway with no shared secret (auth "none") gets no key:
+ * the old way stays.
+ */
+export function configureWorkerEndpoint(params: WorkerEndpointParams): void {
+  configured = true;
   const secret = params.authMode === "password" ? params.password : params.token;
   if (!Number.isInteger(params.port) || params.port <= 0) {
     endpoint = null;
@@ -160,6 +220,9 @@ export function resetWorkerEndpointForTest(): void {
   endpoint = null;
   endpointOff = "the gateway has not configured the worker endpoint yet";
   probe = null;
+  configured = false;
+  endpointResolver = null;
+  resolverRun = null;
 }
 
 export function workerEndpoint(): WorkerEndpoint | null {
@@ -622,6 +685,7 @@ export async function workerMcpForSpawn(
       reason: `${WORKER_MCP_MODE_ENV} or the plugin config chose the stdio helper`,
     };
   }
+  await armFromResolver();
   const ep = endpoint;
   if (!ep) {
     return { ok: false, reason: endpointOff };

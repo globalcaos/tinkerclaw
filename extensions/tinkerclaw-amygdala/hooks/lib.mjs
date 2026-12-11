@@ -11,6 +11,7 @@ import { readFileSync, appendFileSync } from "node:fs";
 import { request } from "node:http";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { onlyMentions } from "./as-run.mjs";
 
 /** Tool names whose input is execution-tool command text. */
 const EXEC_TOOL_RE = /^(bash|shell|exec|command|run|sh|zsh)$/i;
@@ -183,6 +184,7 @@ export function evalFloor(policy, toolName, toolInput) {
         continue;
       }
       if (r.id === "FS_DESTRUCTIVE_ROOT" && rmOnlyUnderTmp(text)) continue;
+      if (r.asRun && onlyMentions(r.id, re, text)) continue;
       if (re.test(text)) return { rule: r.id, explanation: r.explanation };
     }
     return null;
@@ -245,6 +247,13 @@ const SHADOW_WAIT_MS = 150;
  * slower answer is recorded and changes nothing, as before.
  */
 const STOP_SHADOW_WAIT_MS = 1200;
+/**
+ * FORK 2026-12-05: this hook's own time limit before a tool call (policy.ts, PreToolUse `pre-tool.mjs`). A wait for the
+ * owner that follows a stand-in judge's seconds is cut to fit inside it: a hook the host kills lets the call run.
+ */
+const PRE_TOOL_HOOK_MS = 330_000;
+/** Kept free at the end of that limit: the deny is printed before the host gives up on the hook. */
+const PRE_TOOL_SPARE_MS = 10_000;
 
 /**
  * The whole body of one hook script (design doc section 6, C19, C20). Floor first (pre-tool only, local, no gateway),
@@ -295,6 +304,8 @@ export async function runSeam(seam) {
       seam,
       hook: fitPayload(payload),
       ...(process.env.TC_SESSION_KEY ? { tabKey: process.env.TC_SESSION_KEY } : {}),
+      // FORK 2026-12-05: this hook knows the `judging` answer (a stand-in judge needs seconds; collected below).
+      ...(seam === "pre-tool" && !shadow ? { accepts: ["judging"] } : {}),
     },
     BUDGET_MS[seam],
   );
@@ -348,12 +359,30 @@ export async function runSeam(seam) {
     row("refused", { status: res.status });
     return;
   }
-  const action = res && res.status === 200 && res.json && res.json.hook;
+  let answer = res && res.status === 200 ? res.json : null;
+  // FORK 2026-12-05: Jev did not answer and a stand-in judge is answering in its place (src/stand-in.ts). Collect the
+  // decision the way a hold waits for the owner. Nothing in time: print nothing, as when the decide answer does not come.
+  const judging = seam === "pre-tool" && answer && answer.judging;
+  if (judging && typeof judging.id === "string") {
+    const ms = Number(judging.timeoutMs) > 0 ? Number(judging.timeoutMs) : 17_000;
+    const j = await postJson(
+      endpoint,
+      "/plugins/amygdala2/wait",
+      { judgingId: judging.id, timeoutMs: ms },
+      ms + 2000,
+    );
+    if (!j || j.status !== 200 || !j.json || j.json.ok !== true) {
+      row("judging-none");
+      return;
+    }
+    answer = j.json;
+  }
+  const action = answer && answer.hook;
   if (!action || typeof action !== "object") {
     row("none");
     return;
   }
-  row(String(action.kind));
+  row(String(action.kind), judging ? { judging: true } : undefined);
   switch (action.kind) {
     case "context":
       if (EVENT_NAME[seam] && typeof action.text === "string")
@@ -379,11 +408,14 @@ export async function runSeam(seam) {
       return;
     case "wait": {
       if (seam !== "pre-tool") return;
+      // The owner's wait fits in what is left of this hook's limit (a stand-in judge may have used some of it).
+      const left = PRE_TOOL_HOOK_MS - (Date.now() - t0) - PRE_TOOL_SPARE_MS - 5000;
+      const waitMs = Math.max(1000, Math.min(Number(action.timeoutMs), left));
       const w = await postJson(
         endpoint,
         "/plugins/amygdala2/wait",
-        { interventionId: action.interventionId, timeoutMs: action.timeoutMs },
-        Number(action.timeoutMs) + 5000,
+        { interventionId: action.interventionId, timeoutMs: waitMs },
+        waitMs + 5000,
       );
       const answer = w && w.status === 200 && w.json ? w.json.answer : "timeout";
       if (answer === "allow-once") return;

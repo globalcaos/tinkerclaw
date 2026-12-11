@@ -27,6 +27,14 @@ export type AttemptWorkspaceBootstrapRoutingInput = Omit<
   isWorkspaceBootstrapPending: (workspaceDir: string) => Promise<boolean>;
 };
 
+/**
+ * The context files without BOOTSTRAP.md, which the first-run ritual reads with its tools rather
+ * than from the prompt. Shared by the embedded attempt and the codex harness (2026-12-08).
+ */
+export function withoutBootstrapContextFile<T extends { path: string }>(files: readonly T[]): T[] {
+  return files.filter((file) => !/(^|[\\/])BOOTSTRAP\.md$/iu.test(file.path.trim()));
+}
+
 export function shouldStripBootstrapFromEmbeddedContext(_params: {
   bootstrapMode: BootstrapMode;
 }): boolean {

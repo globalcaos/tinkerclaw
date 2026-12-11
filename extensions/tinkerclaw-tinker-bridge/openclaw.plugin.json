@@ -2,6 +2,7 @@
   "id": "tinkerclaw-tinker-bridge",
   "description": "cc-bridge: one Claude login for your whole agent. Runs your fork's agent through genuine Claude Code (the real `claude` CLI) with your fork's own identity. Interactive, human-driven use only; send automation (crons/heartbeats/unattended loops) through a metered API key. DO NOT combine with harness-id (tinkerclaw-harness-id): using the two together may breach the terms of an Anthropic subscription. See README.",
   "activation": {
+    "onStartup": true,
     "onProviders": ["claude-code"]
   },
   "enabledByDefault": true,

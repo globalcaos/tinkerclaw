@@ -1,3 +1,4 @@
+import { paidModelRefusal } from "../../agents/paid-model-admission.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import type { CronJob } from "../types.js";
 import {
@@ -177,5 +178,11 @@ export async function resolveCronModelSelection(
     }
   }
 
-  return { ok: true, provider, model };
+  const refusal = paidModelRefusal(
+    { provider, model },
+    params.payload.kind === "agentTurn" && modelOverride
+      ? params.payload.approvedPaidModel
+      : undefined,
+  );
+  return refusal ? { ok: false, error: refusal } : { ok: true, provider, model };
 }

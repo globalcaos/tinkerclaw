@@ -274,13 +274,64 @@ describe("claude-cli transcript cache", () => {
     expect(readClaudeCliSessionMessages({ cliSessionId: sid, homeDir })).toEqual(coldRead(sid));
   });
 
-  it("the periodic re-verify forces a full read even when size and mtime look unchanged", () => {
+  // FORK 2026-12-09 (gateway RAM, transcript lane): the re-verify compares a digest of both ends of
+  // the committed bytes; it re-reads the file whole only when that digest moved.
+  it("the periodic re-verify of an untouched file is a probe, not a full read", () => {
     const sid = "88888888-8888-4888-8888-888888888888";
     const p = writeTranscript(sid, [userLine("u1", "hi"), assistantLine("a1", "hello")]);
-    readClaudeCliSessionMessages({ cliSessionId: sid, homeDir });
+    const cold = readClaudeCliSessionMessages({ cliSessionId: sid, homeDir });
     expect(cache.expireVerification(p)).toBe(true);
+    expect(readClaudeCliSessionMessages({ cliSessionId: sid, homeDir })).toEqual(cold);
+    expect(cache.stats()).toMatchObject({ fullReads: 1, resets: 0, verifies: 1, hits: 1 });
+    // Re-armed: the next read is a plain hit with no second probe.
     readClaudeCliSessionMessages({ cliSessionId: sid, homeDir });
+    expect(cache.stats()).toMatchObject({ fullReads: 1, verifies: 1, hits: 2 });
+  });
+
+  it("the re-verify re-reads whole when the committed bytes changed under the same size and mtime", () => {
+    const sid = "88888888-8888-4888-8888-888888888889";
+    const p = writeTranscript(sid, [userLine("u1", "secret-AAAA"), assistantLine("a1", "hello")]);
+    readClaudeCliSessionMessages({ cliSessionId: sid, homeDir });
+    const st = fs.statSync(p);
+    // Same length, same mtime: only the digest can tell.
+    writeTranscript(sid, [userLine("u1", "secret-BBBB"), assistantLine("a1", "hello")]);
+    fs.utimesSync(p, st.atime, st.mtime);
+    expect(cache.expireVerification(p)).toBe(true);
+    expect(textsOf(readClaudeCliSessionMessages({ cliSessionId: sid, homeDir }))).toEqual([
+      "user:secret-BBBB",
+      "assistant:text",
+    ]);
+    expect(cache.stats()).toMatchObject({ fullReads: 2, resets: 1, verifies: 0 });
+  });
+
+  it("a same-size write with a new mtime is checked by the probe and re-read when it moved", () => {
+    const sid = "88888888-8888-4888-8888-88888888888a";
+    const p = writeTranscript(sid, [userLine("u1", "key-1111"), assistantLine("a1", "hello")]);
+    readClaudeCliSessionMessages({ cliSessionId: sid, homeDir });
+    writeTranscript(sid, [userLine("u1", "key-2222"), assistantLine("a1", "hello")]);
+    touchLater(p);
+    expect(textsOf(readClaudeCliSessionMessages({ cliSessionId: sid, homeDir }))).toEqual([
+      "user:key-2222",
+      "assistant:text",
+    ]);
     expect(cache.stats()).toMatchObject({ fullReads: 2, resets: 1 });
+  });
+
+  it("evicts a transcript nobody served for the idle window", () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const a = "55555555-0000-4000-8000-00000000000a";
+      const b = "55555555-0000-4000-8000-00000000000b";
+      writeTranscript(a, [userLine("u1", "a")]);
+      writeTranscript(b, [userLine("u1", "b")]);
+      readClaudeCliSessionMessages({ cliSessionId: a, homeDir });
+      vi.setSystemTime(Date.now() + 11 * 60_000);
+      readClaudeCliSessionMessages({ cliSessionId: b, homeDir });
+      expect(cache.size()).toBe(1);
+      expect(cache.stats()).toMatchObject({ idleEvictions: 1 });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("evicts the least recently used re-read transcript beyond the cap", () => {

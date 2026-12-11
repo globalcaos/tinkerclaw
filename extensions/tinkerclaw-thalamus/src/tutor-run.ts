@@ -3,7 +3,7 @@
 // throwaway transcript. It runs as `temp:thalamus-tutor:*`, a session the router, the tutor itself and restart recovery
 // skip, and beside the shared `sessions` lane, so a chat turn never waits behind a review.
 
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { acquireSideRun } from "openclaw/plugin-sdk/fork-side-runs";
@@ -48,8 +48,16 @@ export function firstText(result: unknown): string | null {
   return null;
 }
 
-export function embeddedTutorRun(api: EmbeddedTutorApi, timeoutMs: number): TutorRun {
-  return async (prompt, rung, signal) => {
+/**
+ * `tmpRoot`: where each run's throwaway transcript folder goes. 2026-12-11: it was `os.tmpdir()`, the Pi's RAM-backed
+ * /tmp, which filled and failed reviews with ENOSPC; the runtime now passes a folder under the plugin's data dir.
+ */
+export function embeddedTutorRun(
+  api: EmbeddedTutorApi,
+  timeoutMs: number,
+  tmpRoot: string = tmpdir(),
+): TutorRun {
+  return async (prompt, rung, signal, started) => {
     const slash = rung.indexOf("/");
     if (slash <= 0) {
       throw new Error(`bad rung ${rung}`);
@@ -62,7 +70,9 @@ export function embeddedTutorRun(api: EmbeddedTutorApi, timeoutMs: number): Tuto
     if (!lease) {
       throw signal.reason instanceof Error ? signal.reason : new Error("side run withdrawn");
     }
-    const dir = mkdtempSync(join(tmpdir(), "thalamus-tutor-"));
+    started?.();
+    mkdirSync(tmpRoot, { recursive: true });
+    const dir = mkdtempSync(join(tmpRoot, "thalamus-tutor-"));
     const runId = `thalamus-tutor-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     try {
       const result = await api.runEmbeddedPiAgent({

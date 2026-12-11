@@ -264,3 +264,33 @@ describeIntegration("EmbeddingPipeline (integration — requires ONNX models)", 
     await freshPipeline.dispose();
   });
 });
+
+// FORK 2026-12-09: the ONNX sessions' native bytes are a row of the gateway's cache accounting.
+describe("registerOnnxNativeBytes", () => {
+  it("adds a native row with the model files' sizes and removes it again", async () => {
+    const { mkdtempSync, writeFileSync, rmSync } = await import("node:fs");
+    const { registerOnnxNativeBytes } = await import("../src/embedding");
+    const dir = mkdtempSync(path.join(os.tmpdir(), "onnx-row-"));
+    const key = Symbol.for("openclaw.cacheAccounting");
+    const g = globalThis as Record<symbol, unknown>;
+    const saved = g[key];
+    const reporters = new Map<string, () => Record<string, unknown>>();
+    g[key] = { reporters };
+    try {
+      writeFileSync(path.join(dir, "enc.onnx"), Buffer.alloc(1000));
+      writeFileSync(path.join(dir, "proj.onnx"), Buffer.alloc(100));
+      writeFileSync(path.join(dir, "proj.onnx.data"), Buffer.alloc(10));
+      const remove = registerOnnxNativeBytes([
+        path.join(dir, "enc.onnx"),
+        path.join(dir, "proj.onnx"),
+      ]);
+      const row = reporters.get("learned-intuition.onnx-sessions")?.();
+      expect(row).toMatchObject({ entries: 2, bytes: 1110, bytesBasis: "file", space: "native" });
+      remove();
+      expect(reporters.has("learned-intuition.onnx-sessions")).toBe(false);
+    } finally {
+      g[key] = saved;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

@@ -13,7 +13,7 @@ import {
 import { withPluginRuntimeGatewayRequestScope } from "../plugins/runtime/gateway-request-scope.js";
 import { formatControlPlaneActor, resolveControlPlaneActor } from "./control-plane-audit.js";
 import { consumeControlPlaneWriteBudget } from "./control-plane-rate-limit.js";
-import { ADMIN_SCOPE, authorizeOperatorScopesForMethod } from "./method-scopes.js";
+import { ADMIN_SCOPE, WRITE_SCOPE, authorizeOperatorScopesForMethod } from "./method-scopes.js";
 import { ErrorCodes, errorShape } from "./protocol/index.js";
 import { isRoleAuthorizedForMethod, parseGatewayRole } from "./role-policy.js";
 import { getRpcAdmission } from "./rpc-admission.js";
@@ -28,6 +28,7 @@ import { agentsHandlers } from "./server-methods/agents.js";
 import { askSessionHandlers } from "./server-methods/ask-session.js";
 import { briefingHandlers } from "./server-methods/briefing.js";
 import { channelsHandlers } from "./server-methods/channels.js";
+import { chatQueueHandlers } from "./server-methods/chat-queue.js";
 import { chatHandlers } from "./server-methods/chat.js";
 import { commandsHandlers } from "./server-methods/commands.js";
 import { configOpenExternalHandlers } from "./server-methods/config-open-external.js";
@@ -65,7 +66,11 @@ import { pluginProbesHandlers } from "./server-methods/plugin-probes.js";
 import { pushHandlers } from "./server-methods/push.js";
 import { sendHandlers } from "./server-methods/send.js";
 import { sessionAttachmentsHandlers } from "./server-methods/session-attachments.js";
-import { sessionsHandlers } from "./server-methods/sessions.js";
+import {
+  isModelOnlyPatch,
+  isThinkingOnlyPatch,
+  sessionsHandlers,
+} from "./server-methods/sessions.js";
 import { skillsHandlers } from "./server-methods/skills.js";
 import { sloBurnRateHandlers } from "./server-methods/slo-burn-rate.js";
 import { systemHandlers } from "./server-methods/system.js";
@@ -83,7 +88,11 @@ import { webHandlers } from "./server-methods/web.js";
 import { wizardHandlers } from "./server-methods/wizard.js";
 
 const CONTROL_PLANE_WRITE_METHODS = new Set(["config.apply", "config.patch", "update.run"]);
-function authorizeGatewayMethod(method: string, client: GatewayRequestOptions["client"]) {
+export function authorizeGatewayMethod(
+  method: string,
+  client: GatewayRequestOptions["client"],
+  params?: unknown,
+) {
   if (!client?.connect) {
     return null;
   }
@@ -103,6 +112,21 @@ function authorizeGatewayMethod(method: string, client: GatewayRequestOptions["c
     return null;
   }
   if (scopes.includes(ADMIN_SCOPE)) {
+    return null;
+  }
+  // FORK 2026-12-11 — the model picker of a read+write operator (a hive-door team member, Goku).
+  // sessions.patch is admin-only, so a team member's model and effort picks were refused and never
+  // stuck. A patch that ONLY sets the model or ONLY sets the effort adds no authority: the same
+  // connection already stores both through chat.send's `model` and a typed `/think`. The handler
+  // keeps `paidModelOk` admin-only. Every other patch field stays admin-only.
+  if (
+    method === "sessions.patch" &&
+    scopes.includes(WRITE_SCOPE) &&
+    params !== null &&
+    typeof params === "object" &&
+    (isModelOnlyPatch(params as Record<string, unknown>) ||
+      isThinkingOnlyPatch(params as Record<string, unknown>))
+  ) {
     return null;
   }
   const scopeAuth = authorizeOperatorScopesForMethod(method, scopes);
@@ -156,6 +180,8 @@ export const coreGatewayHandlers: GatewayRequestHandlers = {
   // FORK 2026-10-21: askSession.slice — the byte range a woken session appended to its own
   // transcript, for the Tinker UI's purple ask-session card. Read-only, ~/.claude/projects only.
   ...askSessionHandlers,
+  // FORK 2026-12-11: the chat queue (chat-queue.ts): prompts held until a mega-chat is idle.
+  ...chatQueueHandlers,
   // FORK 2026-05-11: J15 RSC probes — debug.session.config, debug.session.state,
   // debug.tail.lastN, cron.lastRun, cron.listJobs, wa.lastOutbound, wa.recentOutbound.
   // See bible/probes.md.
@@ -225,7 +251,7 @@ export async function handleGatewayRequest(
   // from a list) keeps "never called" honest: the denominator is whatever actually exists.
   registerKnownRpcMethods(Object.keys(coreGatewayHandlers));
   if (opts.extraHandlers) registerKnownRpcMethods(Object.keys(opts.extraHandlers));
-  const authError = authorizeGatewayMethod(req.method, client);
+  const authError = authorizeGatewayMethod(req.method, client, req.params);
   if (authError) {
     noteRpcRefusal(req.method, "auth");
     respond(false, undefined, authError);

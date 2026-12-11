@@ -79,6 +79,29 @@ parentPort.on("message", async (m) => {
 parentPort.postMessage({ ready: true });
 `;
 
+/**
+ * FORK 2026-12-09: the worker's V8 old generation cap, a safety ceiling. The worker's JS holds the
+ * session map and one run's tensors (128 x 384 float32, about 200 KB); the model weights and ORT's
+ * buffers are native memory, which no V8 limit bounds. Effective only once the process-wide
+ * --max-old-space-size stops overriding worker limits (enforceWorkerHeapLimits in core
+ * src/infra/worker-registry.ts; measured 2026-12-09: with the flag a 64 MB cap became 8,240 MB).
+ */
+export const ORT_WORKER_MAX_OLD_GENERATION_MB = 64;
+
+/** Name in the gateway's memory breakdown (core src/infra/worker-registry.ts, via globalThis). */
+const ORT_WORKER_NAME = "learned-intuition-onnx";
+
+function registerWithGatewayWorkerRegistry(worker: Worker): void {
+  const registry = (
+    globalThis as Record<symbol, { register?: (name: string, worker: Worker) => void } | undefined>
+  )[Symbol.for("openclaw.workerRegistry")];
+  try {
+    registry?.register?.(ORT_WORKER_NAME, worker);
+  } catch {
+    // Accounting only; the worker runs the same without it.
+  }
+}
+
 type Pending = { resolve: (v: unknown) => void; reject: (e: Error) => void };
 
 /** Raised when the worker itself is gone (as opposed to a model or input error inside it). */
@@ -92,8 +115,13 @@ class OrtWorkerClient {
   readonly ready: Promise<void>;
 
   constructor(ortPath: string) {
-    this.worker = new Worker(WORKER_SOURCE, { eval: true, workerData: { ortPath } });
+    this.worker = new Worker(WORKER_SOURCE, {
+      eval: true,
+      workerData: { ortPath },
+      resourceLimits: { maxOldGenerationSizeMb: ORT_WORKER_MAX_OLD_GENERATION_MB },
+    });
     this.worker.unref();
+    registerWithGatewayWorkerRegistry(this.worker);
     this.ready = new Promise<void>((resolve, reject) => {
       const onFirst = (m: { ready?: boolean }) => {
         if (m?.ready) {

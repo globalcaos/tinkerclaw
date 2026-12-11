@@ -21,6 +21,15 @@ export function applyModelOverrideToSessionEntry(params: {
   let updated = false;
   let selectionUpdated = false;
 
+  if (
+    entry.approvedPaidModel &&
+    (selection.isDefault ||
+      entry.providerOverride !== selection.provider ||
+      entry.modelOverride !== selection.model)
+  ) {
+    delete entry.approvedPaidModel;
+    updated = true;
+  }
   if (selection.isDefault) {
     if (entry.providerOverride) {
       delete entry.providerOverride;

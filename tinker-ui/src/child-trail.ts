@@ -13,6 +13,7 @@
 // Pure functions plus one fetcher factory; no DOM.
 
 import type { TrailEntry, TrailWire, JobTrail } from "./job-trail.js";
+import { stripTaskLine } from "./wake-task.js";
 
 /** The first read of a child: its whole history (the gateway's own cap). */
 export const CHILD_HISTORY_FIRST_LIMIT = 1000;
@@ -78,11 +79,13 @@ export function childTrailEntries(rows: readonly unknown[]): TrailEntry[] {
     const ts = finite(row.timestamp) ? row.timestamp : null;
     const model = str(row.model);
     if (role === "user") {
-      const text = blocksOf(row)
-        .filter((b) => b.type === "text")
-        .map((b) => str(b.text) ?? "")
-        .join("\n")
-        .trim();
+      // FORK 2026-12-06 (report acts, round 2): a ticket's wake may carry a `⟦TASK⟧` line; it never shows raw.
+      const text = stripTaskLine(
+        blocksOf(row)
+          .filter((b) => b.type === "text")
+          .map((b) => str(b.text) ?? "")
+          .join("\n"),
+      ).trim();
       if (text) {
         out.push({ t: "prompt", text, ts });
       }

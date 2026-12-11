@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
   effectiveCost,
+  isPayPerTokenModel,
+  supplyOf,
+  UNFUNDED_BY_DEFAULT_SUPPLIES,
   fanOutSupply,
   SHADOW_LAMBDA,
   supplyKind,
@@ -303,5 +306,23 @@ describe("supplyStates — the join from the snapshot's vocabulary to the billin
     expect([...supplyStates({ "some-new-fetcher": [win("Weekly", 50)] }, NOW).keys()]).toEqual([]);
     expect(supplyStates(undefined, NOW).size).toBe(0);
     expect(supplyStates({}, NOW).size).toBe(0);
+  });
+});
+
+describe("pay-per-token supplies (2026-12-08)", () => {
+  it("DeepInfra is its own metered supply, unfunded unless enabled, like OpenRouter", () => {
+    expect(supplyOf("deepinfra")).toBe("deepinfra");
+    expect(supplyKind("deepinfra")).toBe("metered");
+    expect(UNFUNDED_BY_DEFAULT_SUPPLIES.has("deepinfra")).toBe(true);
+    expect(UNFUNDED_BY_DEFAULT_SUPPLIES.has("openrouter")).toBe(true);
+  });
+  it("names DeepInfra, OpenRouter, Moonshot and any Kimi as pay-per-token, the flat seats not", () => {
+    expect(isPayPerTokenModel("deepinfra", "moonshotai/Kimi-K3")).toBe(true);
+    expect(isPayPerTokenModel("openrouter", "x/y")).toBe(true);
+    expect(isPayPerTokenModel("moonshot", "k")).toBe(true);
+    expect(isPayPerTokenModel("synthetic", "hf:moonshotai/Kimi-K2.5")).toBe(true);
+    expect(isPayPerTokenModel("claude-code", "claude-opus-5-5")).toBe(false);
+    expect(isPayPerTokenModel("xai", "grok-4.6")).toBe(false);
+    expect(isPayPerTokenModel("openai-codex", "gpt-5.5")).toBe(false);
   });
 });

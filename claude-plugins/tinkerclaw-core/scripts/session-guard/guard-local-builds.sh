@@ -16,6 +16,12 @@
 # Matching: local_builds.py beside this file. Exit 0 = allow, exit 2 = block (Claude Code's contract).
 MARKER="${MINION_GUARD_MARKER:-$HOME/.config/minion-hub/route-builds-to-minions}"
 [ -f "$MARKER" ] || exit 0
+# Offload v2 (2026-12-08): where guard-heavy-on-pi.sh is armed (its classifier present, not switched off), it covers
+# these builds from the one rules file. One refusal per command, not two.
+if [ "${TC_HEAVY_GUARD:-}" != off ] && [ ! -e "${TC_HEAVY_GUARD_OFF_FILE:-$HOME/.openclaw/heavy-guard.off}" ] \
+   && [ -x "${TC_HEAVY_CHECK:-$HOME/.openclaw/workspace/scripts/pi-gov/heavy-check}" ]; then
+  exit 0
+fi
 [ "${MINION_LOCAL_OK:-}" = 1 ] && exit 0
 INPUT=$(cat)
 # Prefilter: every heavy pattern needs one of these words; without one skip the python3 start.

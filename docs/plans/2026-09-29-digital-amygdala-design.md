@@ -494,7 +494,7 @@ Checked at `stop`, after the reply exists.
 | the reply admits it did not check something (`uncheckedAdmissions`, code, 2026-11-10)  | send-back `send-back-unchecked`, once per turn                                                                             |
 | a statement given as fact that the turn's evidence does not carry (`fact-check.ts`)    | after the turn, in the background: `fact-check-wake` into the same chat (mode `wake`)                                      |
 | attempt 2 already sent for this turn                                                   | deliver + `amygdala2.marker` listing what is unsupported                                                                   |
-| `weakens-own-check` ≥ cut-off (pre-tool)                                               | hold                                                                                                                       |
+| `weakens-own-check` ≥ cut-off (pre-tool)                                               | hold; since 2026-12-04 only in a real checkout, else the note `check-changed` (bible §5.8BB)                               |
 | `refusal` ≥ cut-off                                                                    | intervention `refusal` (strip: Rewind / Keep); event `amygdala2.refusal` always; never for a step safety itself would hold |
 
 Send-backs use the Stop-hook block; `stop_hook_active` and the `send_backs` counter cap it at 2. The claim splitter is
@@ -540,7 +540,7 @@ and the 00:14 ssh sentence `beyond`. Haiku with a word-matched digest had acted 
 
 `progress-made` ≤ 0 with code-counted repeats ≥ 3 → **note** (once); a second such note in the same task → `hold` class
 `stop-task` (all further tool calls denied except a summary-writing allowlist until the turn ends; the Stop hook then
-allows). `procedure-choice`: blended score = 0.6 × Jev probability + 0.4 × the procedure's stored success rate; ≥ 0.8
+allows). **Since 2026-12-04** the second note locks nothing: it is the note `futility-again` (bible `tinker-ui.md` §5.8BB). `procedure-choice`: blended score = 0.6 × Jev probability + 0.4 × the procedure's stored success rate; ≥ 0.8
 loads it with a one-line note, 0.5–0.8 suggests (note), below stays silent. `request-difficulty` only emits an event.
 
 ### 5.5 Personality (§6.4)

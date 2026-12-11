@@ -61,3 +61,61 @@ node trail-look.mjs --url http://127.0.0.1:18996 --key agent:main:tinker:<id> --
   `--chrome /usr/bin/chromium`, the system browser.
 - An element screenshot of a node taller than the chat pane comes out black outside the visible part: scroll the part
   you need into view and take a page screenshot instead.
+
+## One real tap in a scratch chat (2026-12-06)
+
+Built for the choice buttons (a ` ```choices ` fence an agent writes, drawn as buttons whose tap sends the option's
+text): the last proof is one real tap, answered by a real agent. `--scratch <sessionKey>` opens one door for it. The
+proxy then forwards `chat.send` for exactly that key and refuses every other `chat.send` with an error frame and a
+`harness: REFUSED` line. It also turns the live events on, because the reply streams back as events, and asks the
+gateway for `operator.write` on its own socket. Nothing else changes: `sessions.patch`, `chat.abort` and the rest
+are still answered locally, even for the scratch key. One line per forwarded write: method, key, the first 80
+characters of the text. The token is never printed.
+
+Safety rule: the key must match `^agent:main:tinker:scratch-[a-z0-9]{6,}$` or the proxy does not start, so a typo
+cannot open the door onto a real chat. Pick a fresh key per run. The driver does not delete the chat: close it from
+the gateway side afterwards.
+
+On the gateway's machine (the build under test has the choice buttons):
+
+```
+node real-proxy.mjs --port 18996 --dist <dist> --scratch agent:main:tinker:scratch-<id>
+```
+
+The proxy reaches the gateway at `ws://127.0.0.1:${TINKER_GATEWAY_PORT:-18789}` with `OPENCLAW_GATEWAY_TOKEN`, else
+`gateway.auth.token` from `~/.openclaw/openclaw.json`; a `${NAME}` value there is read from the environment, then from
+`~/.openclaw/.env`. When that config value is a SecretRef object rather than text, export `OPENCLAW_GATEWAY_TOKEN` first.
+
+From another machine, through a tunnel opened on the gateway's machine (`ssh -N -R 18996:127.0.0.1:18996 <other>`):
+
+```
+node choices-tap-live.mjs --url http://127.0.0.1:18996 --key agent:main:tinker:scratch-<id> --out <dir> [--chrome /usr/bin/google-chrome] [--wait 240]
+```
+
+It seeds one tab for the key in a 412x915 touch page, sends the prompt with the page's Send button, waits for the
+buttons, types a draft, taps Green, checks the sent bubble, the answered block and the kept draft, waits for the
+agent's answer, reloads and checks the block is still answered. One `PASS|FAIL` line per step, `live-1…4.png` (and
+`live-fail.png`), a JSON summary line, exit 1 on a FAIL. Fractal reflection is off in its browser, since that turn
+goes to a side session the door refuses.
+
+No gateway at hand: `node scratch-selftest.mjs` checks the door against `fake-gateway.mjs` (a stand-in that answers a
+prompt holding a choices fence with that fence, streamed, and anything else with "ok") under a throwaway HOME. The
+same stand-in can sit behind the proxy for a driver run: `fake-gateway.mjs --port <p>`, then the proxy with
+`HOME=<throwaway> TINKER_GATEWAY_PORT=<p>`.
+
+## A real Dismiss on the panel (2026-12-06, contract C8)
+
+`pending-dismiss-live.mjs` takes the same command line as `pending-tap-live.mjs` and needs the same proxy
+(`--scratch <key> --desk <dir>`). With `--desk`, the proxy also serves `POST /api/pending/dismiss` through the store's
+code, and logs `harness: desk POST <path> <status>` for each answer or dismiss POST. Nothing new reaches the gateway.
+
+The driver files two decisions for the ticket. It dismisses the first on the phone and checks four things: the card
+leaves both pages, the store says `dismissed`, the foot line `dismissed: 1` survives a reload, and the ticket's chat
+gets no row. Then it runs the REAL ticket tool in-process with a stand-in gateway: `need add` is refused without a
+reason and accepted with `--again`. It dismisses the second decision on the desktop and checks that the real sweep
+names it once. Last, it taps Put back on the phone. It sends no `chat.send`, so no agent is woken. It covers no guard
+card, because a held step cannot be made safely on the live gateway.
+
+```
+node pending-dismiss-live.mjs --url http://127.0.0.1:18996 --key agent:main:tinker:scratch-<id> --desk <dir> --out <dir> [--connect ws://…]
+```

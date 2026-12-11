@@ -84,3 +84,25 @@ describe("selfModification", () => {
     expect(parseConfig({ selfModification: "yes" }).selfModification).toBe("locked");
   });
 });
+
+// FORK 2026-12-05: the stand-in judge (stand-in.ts).
+describe("standIn", () => {
+  it("defaults to on with Sonnet, 12 s and 30 calls an hour, and takes only Claude models", () => {
+    expect(parseConfig({}).standIn).toEqual({
+      mode: "on",
+      model: "claude-code/claude-sonnet-5-5",
+      timeoutMs: 12_000,
+      hourlyCap: 30,
+    });
+    const c = parseConfig({
+      standIn: { mode: "off", model: "xai/grok-4.6", timeoutMs: 8000, hourlyCap: 5 },
+    });
+    expect(c.standIn).toEqual({
+      mode: "off",
+      model: "claude-code/claude-sonnet-5-5",
+      timeoutMs: 8000,
+      hourlyCap: 5,
+    });
+    expect(parseConfig({ standIn: { mode: "maybe" } }).standIn.mode).toBe("on");
+  });
+});

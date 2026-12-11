@@ -1,0 +1,139 @@
+/* FORK 2026-12-07 (mega-chat only; src/answer-peek.ts). The whole answer of a ticket shown OVER the mega-chat, never
+   switching chat: a dim layer and a centred sheet in the Tinker cream and wood. The body scrolls; the head and the
+   foot stay. Themed looks take the look's own variables. */
+
+.peek-back {
+  position: fixed;
+  inset: 0;
+  z-index: 1500;
+  background: rgba(0, 0, 0, 0.55);
+}
+.peek {
+  --peek-paper: #efe5cf;
+  --peek-ink: #2a2118;
+  --peek-ink-soft: #5d5140;
+  --peek-line: rgba(42, 33, 24, 0.22);
+  --peek-wood: #5e4a3b;
+  --peek-on-wood: #e8dcc8;
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  z-index: 1501;
+  display: flex;
+  flex-direction: column;
+  width: min(860px, calc(100vw - 24px));
+  max-height: 86vh;
+  transform: translate(-50%, -50%);
+  overflow: hidden;
+  border: 1px solid rgba(0, 0, 0, 0.45);
+  border-radius: 8px;
+  background: var(--peek-paper);
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.6);
+  color: var(--peek-ink);
+}
+.peek-head {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 8px 8px 8px 14px;
+  background: var(--peek-wood);
+  color: var(--peek-on-wood);
+  font-size: 14px;
+  font-weight: 700;
+}
+.peek-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.peek-x {
+  flex: 0 0 auto;
+  min-width: 32px;
+  min-height: 32px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.peek-x:hover,
+.peek-x:focus-visible {
+  background: rgba(255, 255, 255, 0.16);
+}
+.peek-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 12px 16px;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  font-size: 14px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.peek-body pre {
+  max-width: 100%;
+  overflow-x: auto;
+}
+.peek-foot {
+  display: flex;
+  flex: 0 0 auto;
+  justify-content: flex-end;
+  padding: 6px 12px 8px;
+  border-top: 1px solid var(--peek-line);
+}
+/* Quiet: he never needs it, so it is a text button, not a filled one. */
+.peek-open {
+  border: 0;
+  background: transparent;
+  color: var(--peek-ink-soft);
+  font: inherit;
+  font-size: 12px;
+  text-decoration: underline;
+  cursor: pointer;
+}
+.peek-open:hover,
+.peek-open:focus-visible {
+  color: var(--peek-ink);
+}
+
+/* a themed look: the look's own surfaces and inks */
+body.look-themed .peek {
+  --peek-paper: var(--surface);
+  --peek-ink: var(--text);
+  --peek-ink-soft: var(--muted);
+  --peek-line: var(--border);
+  --peek-wood: var(--surface2);
+  --peek-on-wood: var(--text);
+}
+
+/* phone: full width, 92vh, flush to the bottom */
+@media (max-width: 600px) {
+  .peek {
+    top: auto;
+    bottom: 0;
+    left: 0;
+    width: 100%;
+    max-height: 92vh;
+    transform: none;
+    border-radius: 10px 10px 0 0;
+  }
+}
+body.phone .peek {
+  top: auto;
+  bottom: 0;
+  left: 0;
+  width: 100%;
+  max-height: calc(var(--phone-vh, 100dvh) * 0.92);
+  transform: none;
+  border-radius: 10px 10px 0 0;
+}
+body.phone .peek-x {
+  min-width: 40px;
+  min-height: 40px;
+}

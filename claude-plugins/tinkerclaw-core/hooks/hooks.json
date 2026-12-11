@@ -188,6 +188,11 @@
           {
             "type": "command",
             "command": "bash \"${CLAUDE_PLUGIN_ROOT}/scripts/session-guard/guard-local-builds.sh\""
+          },
+          {
+            "type": "command",
+            "command": "bash \"${CLAUDE_PLUGIN_ROOT}/scripts/session-guard/guard-heavy-on-pi.sh\"",
+            "timeout": 10
           }
         ]
       }

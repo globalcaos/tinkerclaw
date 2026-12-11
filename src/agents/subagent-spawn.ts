@@ -10,8 +10,12 @@ import { listRegisteredPluginAgentPromptGuidance } from "../plugins/command-regi
 import type { SubagentLifecycleHookRunner } from "../plugins/hooks.js";
 import { isValidAgentId, normalizeAgentId, parseAgentSessionKey } from "../routing/session-key.js";
 import { normalizeOptionalString } from "../shared/string-coerce.js";
+import { isPayPerTokenModel } from "../shared/thalamus-supply.js";
 import type { DeliveryContext } from "../utils/delivery-context.types.js";
 import type { BootstrapContextMode } from "./bootstrap-files.js";
+import { parseModelRef } from "./model-selection-normalize.js";
+import { resolveDefaultModelForAgent } from "./model-selection.js";
+import { paidModelKey, paidModelRefusal } from "./paid-model-admission.js";
 import {
   mapToolContextToSpawnedRunMetadata,
   normalizeSpawnedRunMetadata,
@@ -148,6 +152,10 @@ export type SpawnSubagentParams = {
 };
 
 export type SpawnSubagentContext = {
+  /** Set only by the authenticated operator RPC, never by model-facing tools. */
+  paidModelOk?: boolean;
+  /** Internal orchestration picks are automated, not owner pins. */
+  routedModel?: "orchestrate-auto" | "orchestrate-default";
   agentSessionKey?: string;
   agentChannel?: string;
   agentAccountId?: string;
@@ -263,6 +271,16 @@ function buildDirectChildSessionPatch(patch: Record<string, unknown>): Partial<S
         entry.providerOverride = provider;
       }
     }
+  }
+  if (
+    patch.thalamusSpawnSite === "subagent" ||
+    patch.thalamusSpawnSite === "orchestrate-auto" ||
+    patch.thalamusSpawnSite === "orchestrate-default"
+  ) {
+    entry.thalamusSpawnSite = patch.thalamusSpawnSite;
+  }
+  if (typeof patch.approvedPaidModel === "string") {
+    entry.approvedPaidModel = patch.approvedPaidModel;
   }
   return entry;
 }
@@ -833,6 +851,8 @@ export async function spawnSubagentDirect(
     modelOverride,
     thinkingOverrideRaw,
     task,
+    role: callerDepth === 0 ? "worker" : "slave",
+    routedModel: ctx.routedModel,
     ...(label ? { label } : {}),
   });
   if (plan.status === "error") {
@@ -842,6 +862,22 @@ export async function spawnSubagentDirect(
     };
   }
   const { resolvedModel, thinkingOverride } = plan;
+  const providerDefault = resolveDefaultModelForAgent({ cfg, agentId: targetAgentId }).provider;
+  const ref = parseModelRef(resolvedModel, providerDefault);
+  const approvedPaidModel =
+    ref &&
+    ctx.paidModelOk &&
+    !ctx.routedModel &&
+    modelOverride?.trim() &&
+    modelOverride.trim() !== "auto" &&
+    isPayPerTokenModel(ref.provider, ref.model)
+      ? paidModelKey(ref.provider, ref.model)
+      : undefined;
+  const refusal = ref ? paidModelRefusal(ref, approvedPaidModel) : undefined;
+  if (refusal) {
+    return { status: "forbidden", error: refusal };
+  }
+
   const patchChildSession = async (patch: Record<string, unknown>): Promise<string | undefined> => {
     try {
       const target = resolveGatewaySessionStoreTarget({
@@ -871,6 +907,7 @@ export async function spawnSubagentDirect(
     subagentRole: childCapabilities.role === "main" ? null : childCapabilities.role,
     subagentControlScope: childCapabilities.controlScope,
     ...plan.initialSessionPatch,
+    ...(approvedPaidModel ? { model: approvedPaidModel, approvedPaidModel } : {}),
   };
 
   const initialPatchError = await patchChildSession(initialChildSessionPatch);

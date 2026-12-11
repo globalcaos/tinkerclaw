@@ -288,6 +288,68 @@ describe("a state POST that changes the chain list is traced", () => {
   });
 });
 
+// FORK 2026-12-05: the area book (tinker-ui/src/areas.ts) is one choice holding a stamped document. A page posts its
+// whole snapshot, so without a rule a page that had not re-read the file would put an older book back, and a page with
+// no book would delete it.
+describe("the newer area book stays in the file", () => {
+  const book = (at, name) =>
+    JSON.stringify({
+      v: 1,
+      at,
+      on: true,
+      areas: [{ id: "work", name, icon: "🏭" }],
+      tabs: {},
+      chats: {},
+    });
+  const post = (choices) =>
+    send(
+      "POST",
+      "/api/ui-state",
+      { "content-type": "application/json", origin: own() },
+      JSON.stringify({ collapsed: {}, flags: {}, choices }),
+    );
+  const filed = () =>
+    JSON.parse(
+      fs.readFileSync(path.join(tmp, "home", ".openclaw", "data", "tinker-ui-state.json"), "utf-8"),
+    ).choices["areas:book"];
+
+  it("an older book, no book and a broken one leave the newer book in place; a newer one replaces it", async () => {
+    assert.equal(await post({ "areas:book": book(200, "Work") }), 200);
+    assert.equal(await post({ "areas:book": book(100, "Old") }), 200);
+    assert.equal(JSON.parse(filed()).areas[0].name, "Work");
+    assert.equal(await post({}), 200);
+    assert.equal(JSON.parse(filed()).at, 200);
+    assert.equal(await post({ "areas:book": "{broken" }), 200);
+    assert.equal(JSON.parse(filed()).at, 200);
+    assert.equal(await post({ "areas:book": book(300, "Plant") }), 200);
+    assert.equal(JSON.parse(filed()).areas[0].name, "Plant");
+    // A tie is the page's: a page that only pruned its book posts it with the same stamp.
+    assert.equal(await post({ "areas:book": book(300, "Pruned") }), 200);
+    assert.equal(JSON.parse(filed()).areas[0].name, "Pruned");
+  });
+
+  it("a newer book from an older build that does not know a field keeps that field", async () => {
+    const withRoots = JSON.stringify({
+      ...JSON.parse(book(400, "Work")),
+      roots: { work: "agent:main:tinker:r1" },
+    });
+    assert.equal(await post({ "areas:book": withRoots }), 200);
+    // The old build writes no `roots` key at all, with a newer stamp: its change stays, the roots stay too.
+    assert.equal(await post({ "areas:book": book(500, "Moved") }), 200);
+    const got = JSON.parse(filed());
+    assert.equal(got.areas[0].name, "Moved");
+    assert.deepEqual(got.roots, { work: "agent:main:tinker:r1" });
+    // A current build that empties the roots writes the key: that is a real change and lands.
+    assert.equal(
+      await post({
+        "areas:book": JSON.stringify({ ...JSON.parse(book(600, "Moved")), roots: {} }),
+      }),
+      200,
+    );
+    assert.deepEqual(JSON.parse(filed()).roots, {});
+  });
+});
+
 // FORK 2026-12-01: an agent's chain request (slave-chat.py create|release) waits in
 // ~/.openclaw/data/chain-requests.json until the owner's page draws it and clears it.
 describe("chain requests for the page", () => {
@@ -326,6 +388,17 @@ describe("chain requests for the page", () => {
             at: now,
           },
           { id: "b", op: "release", masterKey: "agent:main:tinker:m", at: now },
+          // FORK 2026-12-05 (lane root): a chat filed as a ticket of an area's mega-chat.
+          {
+            id: "t",
+            op: "ticket",
+            masterKey: "agent:main:tinker:root",
+            slaveKey: "agent:main:tinker:job",
+            title: "Map import",
+            at: now,
+          },
+          { id: "tbad", op: "ticket", masterKey: "agent:main:tinker:root", at: now },
+          { id: "other", op: "split", masterKey: "m", slaveKey: "s", at: now },
           { id: "old", op: "link", masterKey: "m", slaveKey: "s", at: "2020-01-01T00:00:00Z" },
           { id: "bad", op: "link", masterKey: "m", at: now },
         ],
@@ -333,12 +406,12 @@ describe("chain requests for the page", () => {
     );
     assert.deepEqual(
       (await getList()).map((r) => r.id),
-      ["a", "b"],
+      ["a", "b", "t"],
     );
     assert.equal(await send("DELETE", "/api/chain/requests?id=a"), 200);
     assert.deepEqual(
       (await getList()).map((r) => r.id),
-      ["b"],
+      ["b", "t"],
     );
   });
 

@@ -102,3 +102,7 @@ Key methods:
 3. **Inline expansion** — clicking expands detail IN PLACE, never opens a useless sidebar with the same text
 4. **Real-time** — WebSocket-driven, no polling
 5. **Zero upstream overlap** — nothing in this directory exists in `ui/`
+
+## Changelog
+
+- 2026-12-10: Phone mega-chats expose the area timeline in the header without replacing desktop charts. Temporary phone-only diagnostics report button eligibility, hit testing, and click → guard → mount, without desk content.

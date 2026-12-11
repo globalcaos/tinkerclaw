@@ -132,6 +132,8 @@ type CronAgentTurnPayloadFields = {
   message: string;
   /** Optional model override (provider/model or alias). */
   model?: string;
+  /** Stored exact provider/model approved at cron creation or edit. */
+  approvedPaidModel?: string;
   /** Optional per-job fallback models; overrides agent/global fallbacks when defined. */
   fallbacks?: string[];
   thinking?: string;

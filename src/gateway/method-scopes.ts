@@ -88,6 +88,10 @@ const METHOD_SCOPE_GROUPS: Record<OperatorScope, readonly string[]> = {
     "tts.personas",
     "commands.list",
     "models.list",
+    // FORK 2026-12-11: the model picker's list (tinkerclaw-budget-panel, opt-in). Model names and
+    // provider labels only, no keys. A plugin cannot lower a `config.` method below admin, so it is
+    // classified here, or a read+write operator (a hive-door team member, Goku) gets an empty list.
+    "config.models",
     "models.authStatus",
     "tools.catalog",
     "tools.effective",
@@ -119,6 +123,8 @@ const METHOD_SCOPE_GROUPS: Record<OperatorScope, readonly string[]> = {
     "files.resolveBareName",
     // FORK 2026-10-21: the ask-session card's transcript slice — a file read under ~/.claude/projects.
     "askSession.slice",
+    // FORK 2026-12-11: the prompts waiting in a chat's queue (chat-queue.ts), a read of one small file.
+    "chatQueue.list",
     // FORK 2026-05-11: J15 RSC probes (see bible/probes.md). All READ_SCOPE:
     // returns inspection-only state, never credentials or write capability.
     "debug.session.config",
@@ -217,6 +223,7 @@ const METHOD_SCOPE_GROUPS: Record<OperatorScope, readonly string[]> = {
     "node.invoke",
     "chat.send",
     "chat.abort",
+    "fork.subagents.stopChat", // FORK 2026-12-08: a ticket's Stop kills its children (same tier as chat.abort)
     "sessions.create",
     "sessions.send",
     "sessions.steer",
@@ -269,6 +276,10 @@ const METHOD_SCOPE_GROUPS: Record<OperatorScope, readonly string[]> = {
     // FORK 2026-10-25: the page's Fractal decisions as `[fractal-client]` journal lines. WRITE for the same reason as
     // logs.ingest: a READ classification would give every read-only token a write path into the gateway's log.
     "fractal.clientLog",
+    // FORK 2026-12-11: the chat queue's writes; a queued prompt is later sent as the owner's typed prompt.
+    "chatQueue.add",
+    "chatQueue.update",
+    "chatQueue.remove",
   ],
   [ADMIN_SCOPE]: [
     "channels.start",

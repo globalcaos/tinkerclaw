@@ -2,12 +2,14 @@
    chooses it: every rule hangs from a body.look-* class or from an element look.ts adds. Colors come only from the page's
    variables: a theme changes those, and look-colors.ts rewrites the literal ones of the other stylesheets. */
 
-/* A small card under a button of the top bar (topbar-card.ts); the fortune button uses it too. */
+/* A small card beside a button of the left column (topbar-card.ts): the fortune and the settings. */
 .topbar-card {
   position: fixed;
   z-index: 99999;
   box-sizing: border-box;
   max-width: min(300px, calc(100vw - 16px));
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
   padding: 14px 18px;
   border: 1px solid var(--border);
   border-radius: 12px;
@@ -17,9 +19,15 @@
   line-height: 1.5;
 }
 
+/* While a card is open, its button's tooltip would sit half under it (the card opens beside the button since
+   2026-12-05): no tooltip until it closes. */
+body:has(> .topbar-card) #global-hint {
+  visibility: hidden;
+}
+
 /* ── the menu ── */
 #settings-menu {
-  width: 230px;
+  width: 270px;
   padding: 8px;
   font-size: 13px;
 }
@@ -64,6 +72,98 @@
   border: 0;
   border-top: 1px solid var(--border);
 }
+/* The voice and the fractal reflection (settings-switches.ts): a pill with a knob and the word, not a check mark. */
+#settings-menu button.settings-switch[aria-checked] {
+  background: none;
+}
+#settings-menu button.settings-switch:hover {
+  background: var(--surface2);
+}
+#settings-menu button.settings-switch[aria-checked]::after {
+  content: none;
+}
+.settings-switch-icon {
+  flex: none;
+  width: 20px;
+  text-align: center;
+}
+.settings-switch-state {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  padding: 2px 9px 2px 3px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  color: var(--muted);
+  font-size: 11px;
+}
+.settings-switch-state b {
+  position: relative;
+  width: 24px;
+  height: 13px;
+  border-radius: 7px;
+  background: var(--border);
+}
+.settings-switch-state b::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--text);
+}
+#settings-menu [aria-checked="true"] .settings-switch-state {
+  color: var(--text);
+}
+#settings-menu [aria-checked="true"] .settings-switch-state b {
+  background: var(--accent);
+}
+#settings-menu [aria-checked="true"] .settings-switch-state b::after {
+  left: auto;
+  right: 2px;
+}
+#settings-menu .settings-switch-error .settings-switch-state {
+  border-color: var(--red);
+}
+/* "More pages": the upstream pages that left the left column, two to a row. */
+#settings-menu h6 {
+  margin: 4px 8px 4px;
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+.settings-pages {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 2px;
+}
+#settings-menu .settings-pages button {
+  gap: 8px;
+  min-width: 0;
+  padding: 5px 8px;
+  overflow: hidden;
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#settings-menu .settings-pages button[aria-current="page"] {
+  background: var(--surface2);
+}
+.settings-pages svg {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
 
 /* ── a color theme ── */
 body.look-themed
@@ -96,8 +196,19 @@ body.look-themed .chat-input textarea:focus {
 body.look-themed .chat-input button:not(.rec-btn) {
   color: var(--look-on-accent);
 }
-body.look-themed .chat-input button.queue {
-  background: var(--accent2);
+/* FORK 2026-12-11: the outlined Queue button and the waiting list take the theme's own colours. */
+body.look-themed .chat-input #queue-btn,
+body.look-themed .chatq-strip,
+body.look-themed .chatq-strip button:not(.chatq-save),
+body.look-themed .chatq-edit {
+  color: var(--text);
+}
+body.look-themed .chatq-strip,
+body.look-themed .chatq-edit {
+  background: var(--surface);
+}
+body.look-themed .chatq-n {
+  color: var(--accent);
 }
 /* The messages of other agents and of the system keep their own colors. */
 body.look-themed .msg.user:not(.msg-agent, .msg-system-auto) {
@@ -147,32 +258,12 @@ body.look-themed [style*="--glow-color"] {
 body.look-themed :is(.tab-icon-glyph, .thinking-indicator, .msg-phase-group) {
   filter: grayscale(1);
 }
-/* Line icons in the theme's colors in place of the emoji. A button that has none here keeps its emoji. */
-body.look-themed .toolbox > .topbar-icon-btn {
-  border-color: transparent;
-  background: none;
-  box-shadow: none;
-}
-body.look-themed .toolbox > .topbar-icon-btn.tb-active {
-  background: var(--border);
-}
-body.look-themed
-  .toolbox
-  > :is(#tb-settings, #tb-fortune, #tb-exec, #tb-fractal, #tb-voice, #tb-timeline, #tb-models) {
+/* The 🥠 of the left column: a line icon in the theme's colors in place of the emoji. The top bar's own emoji buttons
+   (🔊, 🌿, ⚙) left it on 2026-12-05, and their icons with them; the ⚙ is a line icon like the column's others. */
+body.look-themed #nav-fortune {
   font-size: 0;
-  opacity: 1;
 }
-body.look-themed
-  .toolbox
-  > :is(
-    #tb-settings,
-    #tb-fortune,
-    #tb-exec,
-    #tb-fractal,
-    #tb-voice,
-    #tb-timeline,
-    #tb-models
-  )::before {
+body.look-themed #nav-fortune::before {
   content: "";
   display: block;
   width: 18px;
@@ -181,35 +272,23 @@ body.look-themed
   -webkit-mask: var(--look-icon) center / contain no-repeat;
   mask: var(--look-icon) center / contain no-repeat;
 }
-body.look-themed .toolbox > .topbar-icon-btn:hover::before {
-  background: var(--text);
-}
-body.look-themed .toolbox > .topbar-icon-btn.tb-active::before {
+body.look-themed #nav-fortune:is(:hover, [aria-expanded="true"])::before {
   background: var(--accent);
 }
-body.look-themed .toolbox > .topbar-icon-btn.tb-error::before {
-  background: var(--red);
+/* The panel handles (panels/panel-handle.ts) take the panels' frame color, like the panels themselves. */
+body.look-themed .rim-handle {
+  border-color: var(--border);
+  background: var(--surface2);
+  color: var(--muted);
+  box-shadow: none;
 }
-#tb-settings {
-  --look-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z'/%3E%3Ccircle cx='12' cy='12' r='3'/%3E%3C/svg%3E");
+body.look-themed .rim-handle:hover,
+body.look-themed .rim-handle:focus-visible {
+  color: var(--text);
+  background: var(--border);
 }
-#tb-fortune {
+#nav-fortune {
   --look-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 14a9 9 0 0 1 18 0c0 3-3 4-5 2l-4-4-4 4c-2 2-5 1-5-2zM12 12V8'/%3E%3C/svg%3E");
-}
-#tb-exec {
-  --look-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='3' y='3' width='7' height='9' rx='1'/%3E%3Crect x='14' y='3' width='7' height='5' rx='1'/%3E%3Crect x='14' y='12' width='7' height='9' rx='1'/%3E%3Crect x='3' y='16' width='7' height='5' rx='1'/%3E%3C/svg%3E");
-}
-#tb-fractal {
-  --look-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 12a9 9 0 0 1 15.5-6.200L21 8M21 3v5h-5M21 12a9 9 0 0 1-15.5 6.200L3 16M3 21v-5h5'/%3E%3C/svg%3E");
-}
-#tb-voice {
-  --look-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M11 5 6 9H3v6h3l5 4zM15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13'/%3E%3C/svg%3E");
-}
-#tb-timeline {
-  --look-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='3' y='3' width='18' height='18' rx='2'/%3E%3Cpath d='M3 15h18'/%3E%3C/svg%3E");
-}
-#tb-models {
-  --look-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='3' y='3' width='18' height='18' rx='2'/%3E%3Cpath d='M15 3v18'/%3E%3C/svg%3E");
 }
 
 /* ── big text ── */
@@ -267,8 +346,10 @@ body.look-simple:not(.phone) .msg.assistant p {
 body.look-simple:not(.phone) .msg.assistant li {
   margin: 0.25em 0;
 }
-/* The instruments of a turn. A guard that is paused, off or refused stays in view: only the one that is on is hidden. */
-body.look-simple :is(.msg-phase-group, .msg-elapsed, .thinking-label, .jev-chip--on) {
+/* The instruments of a turn. A guard that is paused, off or refused stays in view: only the one that is on is hidden
+   (Jev's ring in the corner, 2026-12-05, unless another judge stands in for it). */
+body.look-simple
+  :is(.msg-phase-group, .msg-elapsed, .thinking-label, .jev-ring--on:not(.jev-ring--fallback)) {
   display: none;
 }
 body.look-simple .turn-rail-logo {
@@ -357,17 +438,20 @@ body.look-simple.look-nav-open:not(.phone) .sidebar {
   padding-right: 6px;
   padding-left: 6px;
 }
-body.look-simple.look-nav-open:not(.phone) .sidebar > .nav-btn {
+body.look-simple.look-nav-open:not(.phone) .sidebar > .nav-btn,
+body.look-simple.look-nav-open:not(.phone) .sidebar > .nav-foot > .nav-btn {
   flex: none;
   justify-content: flex-start;
   gap: 12px;
   width: 100%;
   padding: 0 9px;
 }
-body.look-simple.look-nav-open:not(.phone) .sidebar > .nav-btn svg {
+body.look-simple.look-nav-open:not(.phone) .sidebar > .nav-btn svg,
+body.look-simple.look-nav-open:not(.phone) .sidebar > .nav-foot > .nav-btn svg {
   flex: none;
 }
-body.look-simple.look-nav-open:not(.phone) .sidebar > .nav-btn::after {
+body.look-simple.look-nav-open:not(.phone) .sidebar > .nav-btn::after,
+body.look-simple.look-nav-open:not(.phone) .sidebar > .nav-foot > .nav-btn::after {
   content: attr(data-hint);
   overflow: hidden;
   color: var(--text);

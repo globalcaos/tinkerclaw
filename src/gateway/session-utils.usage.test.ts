@@ -16,9 +16,12 @@ import { mergeImportedChatHistoryMessages } from "./cli-session-history.merge.js
 import {
   __resetTranscriptReadCacheForTest,
   __setHistoryUsageRegistryForTest,
+  readSessionMessageCount,
+  readSessionMessages,
   readSessionMessagesWithCursor,
   readTranscriptFileMessages,
 } from "./session-utils.fs.js";
+import { demoteTranscriptIndex, getTranscriptIndex } from "./transcript-index.js";
 
 type Entry = Record<string, unknown>;
 type Row = {
@@ -426,6 +429,65 @@ describe("chat.history usage marks: subagents and late skills", () => {
     } finally {
       __setHistoryUsageRegistryForTest(restore);
     }
+  });
+});
+
+// FORK 2026-12-09 (gateway RAM, transcript lane): the per-call memo is keyed by entry id in the
+// file's TranscriptIndex.projectionMemo, so the index dropping its rows (a demotion under the byte
+// budget, an idle release) no longer re-runs the attribution of every old call.
+describe("chat.history usage memo survives the index re-reading its rows", () => {
+  it("the same memo entries serve the re-projection after a demotion", () => {
+    const reg = createUsageRegistry({
+      skillRoots: [path.join(root, "claude", "skills")],
+      recipeRoots: [path.join(root, "recipes")],
+      pluginToolOwner: (tool) =>
+        tool === "memory_search" ? { pluginId: "tinkerclaw-memory" } : undefined,
+    });
+    __setHistoryUsageRegistryForTest(reg);
+    const sessionId = "memo-by-id";
+    const file = writeFile(
+      sessionId,
+      treeJsonl(sessionId, [
+        user("run the skill"),
+        bridgeStart("toolu_m", "Bash", { command: `sh ${skillScript}` }),
+        bridgeResult("toolu_m"),
+        assistant([{ type: "toolCall", id: "call_r", name: "read", arguments: { path: skillMd } }]),
+        say("done"),
+      ]),
+    );
+    const usage = () =>
+      promptRows(readSessionMessagesWithCursor(sessionId, storePath(), file).messages as Row[])[0]
+        .__openclaw?.usage;
+    const first = usage();
+    expect(first?.length).toBeGreaterThan(0);
+    const ix = getTranscriptIndex(file);
+    const memoBefore = new Map(ix.projectionMemo);
+    expect([...memoBefore.keys()].filter((k) => k.startsWith("usage\0"))).toHaveLength(2);
+    expect(demoteTranscriptIndex(file)).toBe(true);
+    __setHistoryUsageRegistryForTest(reg, { keepMemo: true }); // drops the read cache only
+    expect(usage()).toEqual(first);
+    expect(ix.rematerializations).toBe(1); // the rows were read back ...
+    for (const [key, value] of memoBefore) {
+      expect(ix.projectionMemo.get(key)).toBe(value); // ... and no call was attributed again
+    }
+  });
+});
+
+describe("readSessionMessageCount (sessions.send messageSeq)", () => {
+  it("equals readSessionMessages(...).length on a cache hit and after an append", () => {
+    const sessionId = "count-only";
+    const file = writeFile(sessionId, treeJsonl(sessionId, [user("one"), say("1")]));
+    const count = () => readSessionMessageCount(sessionId, storePath(), file);
+    const full = () => readSessionMessages(sessionId, storePath(), file).length;
+    expect(count()).toBe(full());
+    expect(count()).toBe(2);
+    fs.appendFileSync(
+      file,
+      `${JSON.stringify({ type: "message", id: `${sessionId}-e3`, parentId: `${sessionId}-e2`, timestamp: iso(3), message: { role: "user", content: "two", timestamp: BASE_MS } })}\n`,
+    );
+    expect(count()).toBe(3);
+    expect(count()).toBe(full());
+    expect(readSessionMessageCount("missing", storePath(), path.join(root, "none.jsonl"))).toBe(0);
   });
 });
 

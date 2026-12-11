@@ -57,6 +57,7 @@ import {
   JARVIS_MCP_PATH,
   probeWorkerEndpoint,
   resolveWorkerMcpMode,
+  setWorkerEndpointResolver,
   WORKER_RPC_PATH,
 } from "./src/worker-mcp.js";
 import { getPool } from "./src/worker-pool.js";
@@ -193,22 +194,34 @@ export default definePluginEntry({
         match: "exact",
         handler: handleWorkerRpcRequest,
       });
-      // gateway_start runs only in the gateway, with the port it listens on. The auth helper is
-      // loaded here, not at register(): its module graph includes the protocol validators, which
-      // the gateway has loaded already and a CLI command that loads plugins should not pay for.
+      // The auth helper is loaded on first use, not at register(): its module graph includes the
+      // protocol validators, which the gateway has loaded already and a CLI command that loads
+      // plugins should not pay for.
+      const endpointParams = async (port?: number) => {
+        const [{ resolveGatewayAuth }, { resolveGatewayPort }] = await Promise.all([
+          import("openclaw/plugin-sdk/gateway-runtime"),
+          import("openclaw/plugin-sdk/core"),
+        ]);
+        const auth = resolveGatewayAuth({
+          authConfig: api.config.gateway?.auth,
+          env: process.env,
+        });
+        return {
+          port: port ?? resolveGatewayPort(api.config, process.env),
+          authMode: auth.mode,
+          token: auth.token,
+          password: auth.password,
+        };
+      };
+      // FORK 2026-12-08 (bug-log `worker-mcp-never-armed`): a worker spawned after the server
+      // listens but before gateway_start (which waits for every channel and sidecar) arms the
+      // endpoint from the same config the gateway reads; the probe still decides.
+      setWorkerEndpointResolver(() => endpointParams());
+      // gateway_start runs only in the gateway, with the port it listens on, and only for a plugin in
+      // the gateway's startup registry (openclaw.plugin.json `activation.onStartup`).
       api.on("gateway_start", async (event) => {
         try {
-          const { resolveGatewayAuth } = await import("openclaw/plugin-sdk/gateway-runtime");
-          const auth = resolveGatewayAuth({
-            authConfig: api.config.gateway?.auth,
-            env: process.env,
-          });
-          configureWorkerEndpoint({
-            port: event.port,
-            authMode: auth.mode,
-            token: auth.token,
-            password: auth.password,
-          });
+          configureWorkerEndpoint(await endpointParams(event.port));
           void probeWorkerEndpoint();
         } catch (err) {
           api.logger.warn(

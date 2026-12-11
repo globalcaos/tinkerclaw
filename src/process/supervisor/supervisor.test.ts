@@ -139,6 +139,25 @@ describe("process supervisor", () => {
     expect(adapter.disposeMock).toHaveBeenCalledTimes(1);
   });
 
+  it("passes niceness through to the child adapter (FORK 2026-12-08)", async () => {
+    const adapter = createStubChildAdapter();
+    createChildAdapterMock.mockResolvedValue(adapter);
+
+    const supervisor = createProcessSupervisor();
+    const run = await spawnChild(supervisor, {
+      sessionId: "s-nice",
+      argv: createWriteStdoutArgv("ok"),
+      niceness: 10,
+      timeoutMs: 1_000,
+      stdinMode: "pipe-closed",
+    });
+    adapter.settle(0);
+    await run.wait();
+
+    expect(createChildAdapterMock).toHaveBeenCalledTimes(1);
+    expect(createChildAdapterMock.mock.calls[0]?.[0]).toMatchObject({ niceness: 10 });
+  });
+
   it("enforces no-output timeout for silent processes", async () => {
     vi.useFakeTimers();
     const adapter = createStubChildAdapter({

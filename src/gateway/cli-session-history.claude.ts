@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -11,10 +12,16 @@ import {
 import type { SessionEntry } from "../config/sessions.js";
 import { classifyErrorText, type TurnOutcome, type TurnOutcomeKind } from "../fork/turn-outcome.js";
 import { registerCache } from "../infra/cache-accounting.js";
+import { createSubsystemLogger } from "../logging/subsystem.js";
 import { normalizeOptionalString } from "../shared/string-coerce.js";
 import { isLongUsageWindow } from "../shared/usage-window.js";
 import { attachOpenClawTranscriptMeta } from "./session-utils.fs.js";
 import { releaseTranscriptRows } from "./transcript-index-release.js";
+import {
+  deriveHeapShareBytes,
+  heapSizeLimitBytes,
+  transcriptIndexRegistryLimits,
+} from "./transcript-index.js";
 
 export const CLAUDE_CLI_PROVIDER = "claude-cli";
 const CLAUDE_PROJECTS_RELATIVE_DIR = path.join(".claude", "projects");
@@ -579,8 +586,15 @@ type CachedClaudeCliTranscript = {
    */
   protected?: boolean;
   admittedAt?: number;
+  /**
+   * FORK 2026-12-09: digest of the first and the last CLAUDE_CLI_PROBE_BYTES of [0, offset), taken
+   * when those bytes were parsed. The 15-minute re-verify compares it instead of re-reading the file.
+   */
+  probe: string;
 };
 const CLAUDE_CLI_PROTECT_AFTER_MS = 1000;
+/** Bytes digested at each end of the committed range (claudeCliProbe). */
+const CLAUDE_CLI_PROBE_BYTES = 4096;
 
 export const CLAUDE_CLI_TRANSCRIPT_CACHE_MAX_FILES = 24;
 /**
@@ -592,17 +606,36 @@ export const CLAUDE_CLI_TRANSCRIPT_CACHE_MAX_FILES = 24;
  * bytes by OPENCLAW_CLAUDE_CLI_CACHE_MAX_BYTES. 128 MiB: at 256 MiB the same bench retained 180 MB
  * more heap for the same hit count (transcript-index.ts, the note on its byte cap).
  */
+//
+// FORK 2026-12-09 (gateway RAM, transcript lane): the byte cap is a share of V8's heap limit
+// (CLAUDE_CLI_CACHE_HEAP_SHARE), 128 MiB at most; a transcript nobody served for the registry's
+// idleDemoteMs (transcript-index.ts) is evicted, so the parsed copies follow the chats being read,
+// not the chats read since the start. The 15-minute re-verify no longer re-reads the file: it
+// compares (inode, size, mtime) and a digest of both ends of the committed bytes (claudeCliProbe),
+// and only a mismatch re-reads it whole. A same-size write with a new mtime is checked the same way.
 export const CLAUDE_CLI_TRANSCRIPT_CACHE_MAX_BYTES = 128 * 1024 * 1024;
+export const CLAUDE_CLI_CACHE_HEAP_SHARE = 0.015;
 export const CLAUDE_CLI_CACHE_MAX_BYTES_ENV = "OPENCLAW_CLAUDE_CLI_CACHE_MAX_BYTES";
 const CLAUDE_CLI_TRANSCRIPT_REVERIFY_MS = 15 * 60_000;
+const claudeCliLog = createSubsystemLogger("gateway/claude-cli-transcripts");
 
-/** The byte cap from the environment; an unset, non-numeric or non-positive value → the default. */
-export function resolveClaudeCliCacheMaxBytes(env: NodeJS.ProcessEnv = process.env): number {
+/**
+ * The byte cap: the environment's, in bytes, when set to a positive number; else
+ * CLAUDE_CLI_CACHE_HEAP_SHARE of the heap limit, at most CLAUDE_CLI_TRANSCRIPT_CACHE_MAX_BYTES.
+ */
+export function resolveClaudeCliCacheMaxBytes(
+  env: NodeJS.ProcessEnv = process.env,
+  heapLimit: number = heapSizeLimitBytes(),
+): number {
   const raw = env[CLAUDE_CLI_CACHE_MAX_BYTES_ENV]?.trim();
   const parsed = raw ? Number(raw) : Number.NaN;
   return Number.isFinite(parsed) && parsed > 0
     ? Math.floor(parsed)
-    : CLAUDE_CLI_TRANSCRIPT_CACHE_MAX_BYTES;
+    : deriveHeapShareBytes(
+        CLAUDE_CLI_CACHE_HEAP_SHARE,
+        CLAUDE_CLI_TRANSCRIPT_CACHE_MAX_BYTES,
+        heapLimit,
+      );
 }
 let claudeCliCacheMaxBytes = resolveClaudeCliCacheMaxBytes();
 
@@ -618,6 +651,10 @@ const claudeCliTranscriptCacheStats = {
   fullReads: 0,
   resets: 0,
   evictions: 0,
+  /** FORK 2026-12-09: re-verifies answered by the probe, with no full read. */
+  verifies: 0,
+  /** FORK 2026-12-09: evictions of a transcript nobody served for idleDemoteMs. */
+  idleEvictions: 0,
 };
 let claudeCliTranscriptGeneration = 0;
 
@@ -638,6 +675,82 @@ function readFileByteRange(filePath: string, start: number, end: number): Buffer
   } finally {
     fs.closeSync(fd);
   }
+}
+
+/** Digest of the first and last CLAUDE_CLI_PROBE_BYTES of `committed` (the bytes [0, offset)). */
+function claudeCliProbeOf(head: Buffer, tail: Buffer, offset: number): string {
+  return createHash("sha1").update(String(offset)).update(head).update(tail).digest("hex");
+}
+
+function claudeCliProbeFromBytes(committed: Buffer): string {
+  const n = committed.length;
+  return claudeCliProbeOf(
+    committed.subarray(0, Math.min(CLAUDE_CLI_PROBE_BYTES, n)),
+    committed.subarray(Math.max(0, n - CLAUDE_CLI_PROBE_BYTES), n),
+    n,
+  );
+}
+
+/** The same digest read from the file: two small reads, never the whole file. Null if unreadable. */
+function claudeCliProbeFromFile(filePath: string, offset: number): string | null {
+  try {
+    return claudeCliProbeOf(
+      readFileByteRange(filePath, 0, Math.min(CLAUDE_CLI_PROBE_BYTES, offset)),
+      readFileByteRange(filePath, Math.max(0, offset - CLAUDE_CLI_PROBE_BYTES), offset),
+      offset,
+    );
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * FORK 2026-12-09: the cheap re-verify. True when the bytes this entry committed still look as they
+ * did ((inode, size, mtime) checked by the caller, plus both ends of [0, offset)); then the entry
+ * counts as verified again. False means the caller re-reads the file whole, as before.
+ */
+function reverifyClaudeCliTranscript(
+  cached: CachedClaudeCliTranscript,
+  filePath: string,
+  stat: fs.Stats,
+): boolean {
+  if (stat.size < cached.offset || stat.mtimeMs < cached.mtimeMs) {
+    return false;
+  }
+  const ok = claudeCliProbeFromFile(filePath, cached.offset) === cached.probe;
+  if (ok) {
+    claudeCliTranscriptCacheStats.verifies += 1;
+  }
+  return ok;
+}
+
+/**
+ * FORK 2026-12-09: whether the next read must re-read the whole file although the inode is the
+ * same: the 15-minute re-verify, or a write that kept the size and moved the mtime (an in-place
+ * rewrite, or an append that ended exactly where the last one did). Either way the probe decides:
+ * a match re-arms the 15-minute clock and the read goes on as a hit or a tail read.
+ */
+function claudeCliNeedsFullReread(
+  cached: CachedClaudeCliTranscript,
+  filePath: string,
+  stat: fs.Stats,
+  now: number,
+): boolean {
+  if (cached.ino !== stat.ino) {
+    return false; // a new inode is a full read anyway
+  }
+  const due = now - cached.verifiedAt >= CLAUDE_CLI_TRANSCRIPT_REVERIFY_MS;
+  const sameSizeNewMtime = stat.size === cached.size && stat.mtimeMs !== cached.mtimeMs;
+  if (!due && !sameSizeNewMtime) {
+    return false;
+  }
+  if (!reverifyClaudeCliTranscript(cached, filePath, stat)) {
+    return true;
+  }
+  if (due) {
+    cached.verifiedAt = now;
+  }
+  return false;
 }
 
 function byteBeforeIsNewline(filePath: string, position: number): boolean {
@@ -734,6 +847,32 @@ function claudeCliCacheBytes(): number {
  * (transcript-index-release.ts), which would otherwise keep it alive.
  */
 function evictClaudeCliTranscriptCache(keep?: string): void {
+  // FORK 2026-12-09: a transcript nobody served for idleDemoteMs goes first (fork note above
+  // CLAUDE_CLI_TRANSCRIPT_CACHE_MAX_BYTES).
+  const now = Date.now();
+  const { idleDemoteMs } = transcriptIndexRegistryLimits();
+  let idle = 0;
+  let idleBytes = 0;
+  for (const [key, entry] of [...claudeCliTranscriptCache]) {
+    if (key !== keep && now - entry.lastUsedAt >= idleDemoteMs) {
+      claudeCliTranscriptCache.delete(key);
+      claudeCliTranscriptCacheStats.evictions += 1;
+      claudeCliTranscriptCacheStats.idleEvictions += 1;
+      idle += 1;
+      idleBytes += entry.size;
+      if (entry.coalesced) {
+        releaseTranscriptRows(entry.coalesced);
+      }
+    }
+  }
+  if (idle > 0) {
+    const idleMin = Math.round(idleDemoteMs / 60_000);
+    const idleMB = Math.round(idleBytes / (1024 * 1024));
+    claudeCliLog.info(
+      `claude-cli transcript cache: evicted ${idle} transcript(s) idle ${idleMin} min ` +
+        `(~${idleMB} MB of file rows)`,
+    );
+  }
   let bytes = claudeCliCacheBytes();
   while (
     claudeCliTranscriptCache.size > CLAUDE_CLI_TRANSCRIPT_CACHE_MAX_FILES ||
@@ -780,7 +919,10 @@ registerCache("gateway.claude-cli-transcripts", () => {
     hits: claudeCliTranscriptCacheStats.hits + claudeCliTranscriptCacheStats.tailReads,
     misses: claudeCliTranscriptCacheStats.fullReads,
     evictions: claudeCliTranscriptCacheStats.evictions,
-    note: `${rows} parsed messages; ${claudeCliTranscriptCacheStats.resets} re-reads after a rewrite or the 15-minute re-verify`,
+    note:
+      `${rows} parsed messages; ${claudeCliTranscriptCacheStats.resets} re-reads after a rewrite ` +
+      `or a failed re-verify; ${claudeCliTranscriptCacheStats.verifies} re-verifies by probe; ` +
+      `${claudeCliTranscriptCacheStats.idleEvictions} idle evictions`,
   };
 });
 
@@ -826,6 +968,7 @@ function fullReadClaudeCliTranscript(
     lastUsedAt: now,
     verifiedAt: now,
     generation: ++claudeCliTranscriptGeneration,
+    probe: claudeCliProbeFromBytes(complete),
   };
 }
 
@@ -850,6 +993,7 @@ function appendClaudeCliTranscriptTail(
       cached.messages,
     );
     cached.offset += complete.length;
+    cached.probe = claudeCliProbeFromFile(filePath, cached.offset) ?? "";
   }
   cached.partialTail = [];
   if (partial.length > 0) {
@@ -893,7 +1037,7 @@ export function readClaudeCliSessionMessages(params: {
   if (cached) {
     const now = Date.now();
     const sameInode = cached.ino === stat.ino;
-    const dueForReverify = now - cached.verifiedAt >= CLAUDE_CLI_TRANSCRIPT_REVERIFY_MS;
+    const dueForReverify = claudeCliNeedsFullReread(cached, filePath, stat, now);
     if (
       sameInode &&
       !dueForReverify &&
@@ -1014,7 +1158,7 @@ async function prewarmClaudeCliTranscriptFile(
   let mode: "full" | "tail" | "none" = "full";
   if (cached) {
     const sameInode = cached.ino === stat.ino;
-    const dueForReverify = Date.now() - cached.verifiedAt >= CLAUDE_CLI_TRANSCRIPT_REVERIFY_MS;
+    const dueForReverify = claudeCliNeedsFullReread(cached, filePath, stat, Date.now());
     if (
       sameInode &&
       !dueForReverify &&
@@ -1094,6 +1238,7 @@ async function prewarmClaudeCliTranscriptFile(
         lastUsedAt: now,
         verifiedAt: now,
         generation: ++claudeCliTranscriptGeneration,
+        probe: claudeCliProbeFromFile(filePath, offset) ?? "",
       });
       evictClaudeCliTranscriptCache(filePath);
       return;
@@ -1130,6 +1275,7 @@ async function prewarmClaudeCliTranscriptFile(
     cached.toolNameRegistry = toolNameRegistry;
     cached.partialTail = partialTail;
     cached.offset = offset;
+    cached.probe = claudeCliProbeFromFile(filePath, offset) ?? "";
     cached.size = stat.size;
     cached.mtimeMs = stat.mtimeMs;
     cached.coalesced = null;
@@ -1293,8 +1439,17 @@ export const __claudeCliTranscriptCacheTesting = {
     claudeCliTranscriptCacheStats.tailReads = 0;
     claudeCliTranscriptCacheStats.fullReads = 0;
     claudeCliTranscriptCacheStats.resets = 0;
+    claudeCliTranscriptCacheStats.verifies = 0;
+    claudeCliTranscriptCacheStats.idleEvictions = 0;
   },
-  stats(): { hits: number; tailReads: number; fullReads: number; resets: number } {
+  stats(): {
+    hits: number;
+    tailReads: number;
+    fullReads: number;
+    resets: number;
+    verifies: number;
+    idleEvictions: number;
+  } {
     return { ...claudeCliTranscriptCacheStats };
   },
   size(): number {

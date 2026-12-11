@@ -28,6 +28,7 @@ import {
 } from "../fork/usage-attribution.js";
 import { registerCache } from "../infra/cache-accounting.js";
 import { jsonUtf8Bytes } from "../infra/json-utf8-bytes.js";
+import { createSubsystemLogger } from "../logging/subsystem.js";
 import { hasInterSessionUserProvenance } from "../sessions/input-provenance.js";
 import { extractAssistantVisibleText } from "../shared/chat-message-content.js";
 import { normalizeLowercaseStringOrEmpty } from "../shared/string-coerce.js";
@@ -269,6 +270,8 @@ type CachedTranscriptRead = {
   /** FORK 2026-11-29: Date.now() when it entered the cache, and whether it was read again since. */
   admittedAt: number;
   protected: boolean;
+  /** FORK 2026-12-09: Date.now() of the last read (hit or miss); the idle clock. */
+  lastReadAt: number;
 };
 
 /**
@@ -326,6 +329,7 @@ setTranscriptIndexHeldAbove((filePath) => transcriptReadCache.has(filePath));
  */
 function enforceTranscriptReadCacheLimits(keep: string): void {
   const { maxEntries, maxBytes } = transcriptIndexRegistryLimits();
+  dropIdleTranscriptReads(keep, Date.now());
   let bytes = 0;
   for (const cached of transcriptReadCache.values()) {
     bytes += cached.size;
@@ -351,12 +355,51 @@ function enforceTranscriptReadCacheLimits(keep: string): void {
   }
 }
 
+/**
+ * FORK 2026-12-09 (gateway RAM, transcript lane): an entry nobody read for the registry's
+ * idleDemoteMs goes, and its index drops its rows with it (the index keeps its structure and its
+ * id memo, so the next read of that chat re-reads rows, never rebuilds). What stays parsed is the
+ * set of chats read in the last minutes, not every chat read since the start. At most one sweep
+ * per IDLE_READ_SWEEP_MS.
+ */
+const IDLE_READ_SWEEP_MS = 15_000;
+const transcriptReadLog = createSubsystemLogger("gateway/transcript-read-cache");
+let lastIdleReadSweepMs = 0;
+let idleReadDropsTotal = 0;
+function dropIdleTranscriptReads(keep: string, nowMs: number): void {
+  if (nowMs - lastIdleReadSweepMs < IDLE_READ_SWEEP_MS) {
+    return;
+  }
+  lastIdleReadSweepMs = nowMs;
+  const { idleDemoteMs } = transcriptIndexRegistryLimits();
+  let dropped = 0;
+  let freed = 0;
+  for (const [key, cached] of [...transcriptReadCache]) {
+    if (key !== keep && nowMs - cached.lastReadAt >= idleDemoteMs) {
+      freed += cached.size;
+      dropTranscriptRead(key, true);
+      dropped++;
+    }
+  }
+  if (dropped > 0) {
+    idleReadDropsTotal += dropped;
+    const idleMin = Math.round(idleDemoteMs / 60_000);
+    transcriptReadLog.info(
+      `transcript read cache: dropped ${dropped} chat(s) idle ${idleMin} min ` +
+        `(~${Math.round(freed / (1024 * 1024))} MB of file rows)`,
+    );
+  }
+}
+
 /** Test-only reset: the result cache AND the TranscriptIndex registry beneath it. */
 export function __resetTranscriptReadCacheForTest(): void {
+  lastIdleReadSweepMs = 0;
+  idleReadDropsTotal = 0;
   transcriptReadCache.clear();
   transcriptReadCacheStats.hits = 0;
   transcriptReadCacheStats.misses = 0;
   transcriptReadCacheStats.evictions = 0;
+  __resetServedRowMemoForTest();
   __resetTranscriptIndexRegistryForTest();
   setTranscriptIndexHeldAbove((filePath) => transcriptReadCache.has(filePath));
 }
@@ -376,7 +419,9 @@ registerCache("gateway.transcript-read-cache", () => {
     limitBytes: maxBytes,
     limitEntries: maxEntries,
     ...transcriptReadCacheStats,
-    note: `${rows} served rows; they share their objects with the index's parsed rows`,
+    note:
+      `${rows} served rows; they share their objects with the index's parsed rows; ` +
+      `${idleReadDropsTotal} dropped idle`,
   };
 });
 
@@ -429,9 +474,14 @@ export function readSessionMessagesWithCursor(
     transcriptReadCache.delete(filePath);
     transcriptReadCache.set(filePath, cached);
     transcriptReadCacheStats.hits++;
-    if (!cached.protected && Date.now() - cached.admittedAt >= TRANSCRIPT_CACHE_PROTECT_AFTER_MS) {
+    cached.lastReadAt = Date.now();
+    if (
+      !cached.protected &&
+      cached.lastReadAt - cached.admittedAt >= TRANSCRIPT_CACHE_PROTECT_AFTER_MS
+    ) {
       cached.protected = true;
     }
+    dropIdleTranscriptReads(filePath, cached.lastReadAt);
     // The cached array is frozen (shared across hits); each caller gets its OWN fresh array so
     // it can never mutate what the next cache hit hands out. Message objects inside are shared —
     // callers must treat them as read-only (see Step 4 in the M20 plan: the chat.history
@@ -456,11 +506,46 @@ export function readSessionMessagesWithCursor(
     protected:
       previous !== undefined &&
       (previous.protected || now - previous.admittedAt >= TRANSCRIPT_CACHE_PROTECT_AFTER_MS),
+    lastReadAt: now,
   });
   // A replaced entry (the file changed) is not released: the read that replaced it is the one
   // chat.history merges and projects next, and each memo replaces its own entry for that session.
   enforceTranscriptReadCacheLimits(filePath);
   return read;
+}
+
+/**
+ * FORK 2026-12-09 (gateway RAM, transcript lane) — `readSessionMessages(...).length`, for a caller
+ * that needs only the count (sessions.send's `messageSeq`, on every prompt). A current read-cache
+ * entry answers with no copy and no I/O beyond the stat; otherwise it is the same cached read
+ * chat.history makes (the index parses only the appended bytes), so the next poll of that chat is a
+ * hit. Same number as `readSessionMessages(...).length` in every case: served rows, not file lines.
+ */
+export function readSessionMessageCount(
+  sessionId: string,
+  storePath: string | undefined,
+  sessionFile?: string,
+): number {
+  const filePath = resolveSessionTranscriptReadPath(sessionId, storePath, sessionFile);
+  if (!filePath) {
+    return 0;
+  }
+  const cached = transcriptReadCache.get(filePath);
+  if (cached) {
+    try {
+      const stat = fs.statSync(filePath);
+      if (cached.ino === stat.ino && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) {
+        transcriptReadCache.delete(filePath);
+        transcriptReadCache.set(filePath, cached);
+        transcriptReadCacheStats.hits++;
+        cached.lastReadAt = Date.now();
+        return cached.messages.length;
+      }
+    } catch {
+      // vanished: the full read below answers as readSessionMessages would
+    }
+  }
+  return readSessionMessagesWithCursor(sessionId, storePath, sessionFile).messages.length;
 }
 
 /**
@@ -553,6 +638,8 @@ type TreeTranscriptEntries = {
   branchEntries: readonly SessionEntry[];
   /** Every entry in file order (pi `getEntries()`), for stranded-row detection. */
   allEntries: readonly SessionEntry[];
+  /** FORK 2026-12-09: the file's id-keyed memo (TranscriptIndex.projectionMemo); index reads only. */
+  memo?: Map<string, unknown>;
 };
 
 /**
@@ -658,6 +745,7 @@ function loadTreeTranscriptFromIndex(
     epoch: view.epoch,
     branchEntries: view.entries.map((entry) => entry.raw as SessionEntry),
     allEntries: indexed.map((entry) => entry.raw as SessionEntry),
+    memo: index.projectionMemo,
   };
 }
 
@@ -714,9 +802,9 @@ function isCurrentSessionHeader(header: unknown): boolean {
  *   1. the plan's fast path: read / exec / Bash / shell / Skill, `mcp__*`, and plugin-owned names;
  *   2. an argument gate on read and exec (USAGE_ARGUMENT_HINT). Same transcript: 1,452 of 5,165
  *      calls still reached attributeToolUsage (151 ms), and 0 of its 153 marks were lost;
- *   3. a memo keyed by the call's own object, holding gated-out calls too. The TranscriptIndex hands
- *      back the SAME parsed entries on every refresh, so re-projecting after an append costs one
- *      WeakMap lookup per old call. A read/exec attribution depends only on the file system (a
+ *   3. a memo keyed by the call's entry id (by its own object until 2026-12-09; see
+ *      HistoryUsageMemo), holding gated-out calls too, so re-projecting after an append, or after
+ *      the index re-read its rows, costs one map lookup per old call. A read/exec attribution depends only on the file system (a
  *      SKILL.md next to the path, the recipe roots from OPENCLAW_HOME and the package root), none
  *      of which the 60 s registry rebuild re-reads from config, so a memoised result is that call's
  *      history rather than a cache a config change can stale. It lives as long as the index keeps
@@ -796,15 +884,38 @@ const USAGE_ARGUMENT_HINT = /skills|\.md|recipe-state/;
 const NO_USAGE_MARKS: readonly UsageMark[] = Object.freeze([]);
 
 let historyUsageRegistryForTest: UsageRegistry | undefined;
-/** read/exec attributions, keyed by the object the call was read from (fork note: COST). */
-let historyUsageMemo = new WeakMap<object, readonly UsageMark[]>();
 /**
- * FORK 2026-10-21: an EMPTY memo whose arguments name a `/skills/` path remembers the registry it was
- * computed with, and is recomputed once that registry is rebuilt (at most once a minute). A skill
- * whose SKILL.md is written after the call was first projected (built in the same turn, or read by
- * an embedded run while it streams) otherwise kept "no chip" until the gateway restarted.
+ * read/exec attributions (fork note: COST). FORK 2026-12-09 (gateway RAM, transcript lane): keyed by
+ * the call's ENTRY ID in the file's TranscriptIndex.projectionMemo, no longer by the parsed object.
+ * The object key missed every time the index re-read its rows (a demotion under the byte cap, an
+ * idle release), and each miss re-ran the shell reader over every gated call (sampler top 2 on the
+ * live Pi: splitShellSegments + Buffer.toString). The id memo lives exactly as long as the index:
+ * it survives a demotion and dies with an eviction or a full build (a rewrite).
+ *
+ * `emptyWith` (FORK 2026-10-21): an EMPTY memo whose arguments name a `/skills/` path remembers the
+ * registry it was computed with (by a small number, not the registry object), and is recomputed
+ * once that registry is rebuilt (at most once a minute). A skill whose SKILL.md is written after
+ * the call was first projected (built in the same turn, or read by an embedded run while it
+ * streams) otherwise kept "no chip" until the gateway restarted. `generation` drops every memo at
+ * once (the test seam below).
  */
-let historyEmptyMemoRegistry = new WeakMap<object, UsageRegistry>();
+type HistoryUsageMemo = {
+  marks: readonly UsageMark[];
+  callId: string | undefined;
+  emptyWith?: number;
+  generation: number;
+};
+let historyUsageMemoGeneration = 0;
+const usageRegistryIds = new WeakMap<UsageRegistry, number>();
+let nextUsageRegistryId = 1;
+function usageRegistryId(registry: UsageRegistry): number {
+  let id = usageRegistryIds.get(registry);
+  if (id === undefined) {
+    id = nextUsageRegistryId++;
+    usageRegistryIds.set(registry, id);
+  }
+  return id;
+}
 const SKILL_PATH_HINT = /\/skills\//;
 
 /**
@@ -817,8 +928,7 @@ export function __setHistoryUsageRegistryForTest(
 ): void {
   historyUsageRegistryForTest = registry;
   if (!opts?.keepMemo) {
-    historyUsageMemo = new WeakMap();
-    historyEmptyMemoRegistry = new WeakMap();
+    historyUsageMemoGeneration++;
   }
   transcriptReadCache.clear();
 }
@@ -848,15 +958,21 @@ function argumentsMayCarryUsage(args: unknown): boolean {
 type HistoryUsageCollector = {
   /** A served prompt row, at `index` of the served list, opens the next turn. */
   openTurn(index: number): void;
-  /** One tool call of the open turn, served or not; `source` is the object it was read from. */
-  addCall(name: string, args: unknown, toolCallId: string | undefined, source: object): void;
+  /**
+   * One tool call of the open turn, served or not; `memoKey` names it in the file's memo (entry id,
+   * plus the block index for an assistant message), undefined when the read has no memo.
+   */
+  addCall(name: string, args: unknown, toolCallId: string | undefined, memoKey?: string): void;
   /** FORK 2026-10-21: a subagent transcript folder a tool result of the open turn names. */
   addSubagentDir(dir: string): void;
   /** Stamp the open turn's marks onto its user row. */
   finish(): void;
 };
 
-function createHistoryUsageCollector(messages: unknown[]): HistoryUsageCollector {
+function createHistoryUsageCollector(
+  messages: unknown[],
+  memoStore?: Map<string, unknown>,
+): HistoryUsageCollector {
   let registry: UsageRegistry | undefined;
   let gateArguments: boolean | undefined;
   let userIndex = -1;
@@ -876,7 +992,7 @@ function createHistoryUsageCollector(messages: unknown[]): HistoryUsageCollector
       flush();
       userIndex = index;
     },
-    addCall(rawName, args, toolCallId, source) {
+    addCall(rawName, args, toolCallId, memoKey) {
       const name = rawName.trim();
       if (userIndex < 0 || !name) {
         return; // no served prompt above it to carry the marks
@@ -885,11 +1001,18 @@ function createHistoryUsageCollector(messages: unknown[]): HistoryUsageCollector
         const lower = name.toLowerCase();
         let marks: readonly UsageMark[];
         if (USAGE_ARGUMENT_TOOLS.has(lower)) {
-          let memo = historyUsageMemo.get(source);
-          const emptyWith =
-            memo === NO_USAGE_MARKS ? historyEmptyMemoRegistry.get(source) : undefined;
-          if (emptyWith && emptyWith !== resolveRegistry()) {
-            memo = undefined; // a skill path that was not a skill then: ask again
+          const key = memoStore && memoKey !== undefined ? `usage\0${memoKey}` : undefined;
+          let memo =
+            key !== undefined ? (memoStore?.get(key) as HistoryUsageMemo | undefined) : undefined;
+          // A skill path that was not a skill then is asked again once the registry is rebuilt.
+          const stale =
+            memo !== undefined &&
+            (memo.generation !== historyUsageMemoGeneration ||
+              memo.callId !== toolCallId ||
+              (memo.emptyWith !== undefined &&
+                memo.emptyWith !== usageRegistryId(resolveRegistry())));
+          if (stale) {
+            memo = undefined;
           }
           if (!memo) {
             gateArguments ??= !ambientPathMayCarryUsage();
@@ -897,15 +1020,20 @@ function createHistoryUsageCollector(messages: unknown[]): HistoryUsageCollector
               gateArguments && !argumentsMayCarryUsage(args)
                 ? NO_USAGE_MARKS
                 : attribute(name, args, toolCallId);
-            memo = fresh.length > 0 ? fresh : NO_USAGE_MARKS;
-            historyUsageMemo.set(source, memo);
-            if (memo === NO_USAGE_MARKS && argumentsNameSkillPath(args)) {
-              historyEmptyMemoRegistry.set(source, resolveRegistry());
-            } else {
-              historyEmptyMemoRegistry.delete(source);
+            const kept = fresh.length > 0 ? fresh : NO_USAGE_MARKS;
+            memo = {
+              marks: kept,
+              callId: toolCallId,
+              generation: historyUsageMemoGeneration,
+              ...(kept === NO_USAGE_MARKS && argumentsNameSkillPath(args)
+                ? { emptyWith: usageRegistryId(resolveRegistry()) }
+                : {}),
+            };
+            if (key !== undefined) {
+              memoStore?.set(key, memo);
             }
           }
-          marks = memo;
+          marks = memo.marks;
         } else if (lower === "skill" || name.startsWith("mcp__")) {
           marks = attribute(name, args, toolCallId);
         } else if (resolveRegistry().pluginForTool(name)) {
@@ -956,12 +1084,16 @@ function attachTurnUsage(row: unknown, marks: readonly UsageMark[]): unknown {
 }
 
 /** Every tool call an assistant message carries, whichever block spelling persisted it. */
-function collectAssistantToolCalls(message: unknown, usage: HistoryUsageCollector): void {
+function collectAssistantToolCalls(
+  message: unknown,
+  usage: HistoryUsageCollector,
+  entryId?: unknown,
+): void {
   const content = (message as { content?: unknown } | null)?.content;
   if (!Array.isArray(content)) {
     return;
   }
-  for (const block of content) {
+  for (const [blockIndex, block] of content.entries()) {
     if (!block || typeof block !== "object") {
       continue;
     }
@@ -982,14 +1114,14 @@ function collectAssistantToolCalls(message: unknown, usage: HistoryUsageCollecto
         call.name,
         call.arguments !== undefined ? call.arguments : call.input,
         typeof call.id === "string" ? call.id : undefined,
-        block,
+        typeof entryId === "string" ? `${entryId}#${blockIndex}` : undefined,
       );
     }
   }
 }
 
 function collectBridgeToolCall(
-  entry: { customType?: unknown; data?: unknown },
+  entry: { customType?: unknown; data?: unknown; id?: unknown },
   usage: HistoryUsageCollector,
 ): void {
   if (typeof entry.customType !== "string" || !BRIDGE_TOOL_CUSTOM_TYPES.has(entry.customType)) {
@@ -1020,7 +1152,7 @@ function collectBridgeToolCall(
       record.name,
       record.args,
       typeof record.toolCallId === "string" ? record.toolCallId : undefined,
-      data,
+      typeof entry.id === "string" ? entry.id : undefined,
     );
   }
 }
@@ -1146,7 +1278,41 @@ function parseTranscriptLine(line: string | undefined): unknown {
   }
 }
 
-function projectTreeTranscript({ branchEntries, allEntries }: TreeTranscriptEntries): unknown[] {
+/**
+ * FORK 2026-12-08 (offload v2, lane H; bug-log `chat-history-tail-projects-whole-transcript`) — the
+ * tree projection re-ran on every append (each one misses the read cache) and redid, for every row
+ * of the branch, the runtime-context scan of each text block and a fresh served-row object. The
+ * TranscriptIndex hands back the SAME parsed entries on every refresh (fork note: COST above), so
+ * both are remembered per message object: the stripped message, and the served row while its id and
+ * seq are unchanged. Served rows are already shared read-only between cache hits; they are now also
+ * shared between two reads of a file that only grew. The legacy loader parses new objects each time
+ * and simply misses.
+ */
+type ServedRowMemo = { visible: unknown; row?: unknown; seq?: number; id?: string };
+let servedRowMemo = new WeakMap<object, ServedRowMemo>();
+
+function servedRowMemoFor(message: unknown): ServedRowMemo | undefined {
+  if (!message || typeof message !== "object") {
+    return undefined;
+  }
+  let memo = servedRowMemo.get(message);
+  if (!memo) {
+    memo = { visible: stripRuntimeContextFromMessage(message) };
+    servedRowMemo.set(message, memo);
+  }
+  return memo;
+}
+
+/** Test seam: forget the per-message served rows (the parity test's cold reference). */
+export function __resetServedRowMemoForTest(): void {
+  servedRowMemo = new WeakMap();
+}
+
+function projectTreeTranscript({
+  branchEntries,
+  allEntries,
+  memo,
+}: TreeTranscriptEntries): unknown[] {
   const messages: unknown[] = [];
   // FORK 2026-09-08 (durable prompt key): chat.send's acceptance markers, collected at their
   // position in the walk and never rendered — no seq, nothing pushed. The marker PRECEDES the
@@ -1158,7 +1324,7 @@ function projectTreeTranscript({ branchEntries, allEntries }: TreeTranscriptEntr
   let messageSeq = 0;
   // FORK 2026-09-29 (U7): usage marks per turn, and the prompt errors that ended their run (fork
   // note above PROMPT_ERROR_CUSTOM_TYPE).
-  const usage = createHistoryUsageCollector(messages);
+  const usage = createHistoryUsageCollector(messages, memo);
   let lastAssistantStop: unknown;
   let runEnding: ReadonlySet<number> | undefined;
   for (const [index, entry] of branchEntries.entries()) {
@@ -1205,21 +1371,31 @@ function projectTreeTranscript({ branchEntries, allEntries }: TreeTranscriptEntr
         lastAssistantStop = undefined;
       } else if ((entry.message as { role?: unknown }).role === "assistant") {
         lastAssistantStop = (entry.message as { stopReason?: unknown }).stopReason;
-        collectAssistantToolCalls(entry.message, usage);
+        collectAssistantToolCalls(entry.message, usage, entry.id);
       }
       // Strip BEFORE the seq bump: a message that is nothing but runtime context was never on
       // screen live, so it must not consume a sequence number here either.
-      const visible = stripRuntimeContextFromMessage(entry.message);
+      const memo = servedRowMemoFor(entry.message);
+      const visible = memo ? memo.visible : stripRuntimeContextFromMessage(entry.message);
       if (!visible) {
         continue;
       }
       messageSeq += 1;
-      messages.push(
-        attachOpenClawTranscriptMeta(visible, {
-          ...(typeof entry.id === "string" ? { id: entry.id } : {}),
+      const id = typeof entry.id === "string" ? entry.id : undefined;
+      if (memo && memo.row !== undefined && memo.seq === messageSeq && memo.id === id) {
+        messages.push(memo.row);
+      } else {
+        const row = attachOpenClawTranscriptMeta(visible, {
+          ...(id !== undefined ? { id } : {}),
           seq: messageSeq,
-        }),
-      );
+        });
+        if (memo) {
+          memo.row = row;
+          memo.seq = messageSeq;
+          memo.id = id;
+        }
+        messages.push(row);
+      }
       if (opensRun) {
         usage.openTurn(messages.length - 1);
       }

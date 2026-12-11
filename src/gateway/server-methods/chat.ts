@@ -65,6 +65,12 @@ import { normalizeInputProvenance, type InputProvenance } from "../../sessions/i
 import { resolveSendPolicy } from "../../sessions/send-policy.js";
 import { parseAgentSessionKey } from "../../sessions/session-key-utils.js";
 import { emitSessionTranscriptUpdate } from "../../sessions/transcript-events.js";
+import { openSessionManagerOnce } from "../../sessions/transcript-open-once.js";
+import {
+  appendTranscriptEntriesAtTail,
+  findTranscriptMessageIdByIdempotencyKey,
+  scanTranscriptLinesContaining,
+} from "../../sessions/transcript-tail.js";
 import {
   stripInlineDirectiveTagsForDisplay,
   sanitizeReplyDirectiveId,
@@ -1058,7 +1064,7 @@ async function rewriteChatSendUserTurnMediaPaths(params: {
   if (!("MediaPath" in mediaFields)) {
     return;
   }
-  const sessionManager = SessionManager.open(params.transcriptPath);
+  const sessionManager = openSessionManagerOnce(params.transcriptPath);
   const branch = sessionManager.getBranch();
   const target = [...branch].toReversed().find((entry) => {
     if (entry.type !== "message" || entry.message.role !== "user") {
@@ -1536,18 +1542,9 @@ function ensureTranscriptFile(params: { transcriptPath: string; sessionId: strin
 }
 
 function transcriptHasIdempotencyKey(transcriptPath: string, idempotencyKey: string): boolean {
+  // FORK 2026-12-09 (gateway RAM, megachat root lane): only lines holding the key are parsed.
   try {
-    const lines = fs.readFileSync(transcriptPath, "utf-8").split(/\r?\n/);
-    for (const line of lines) {
-      if (!line.trim()) {
-        continue;
-      }
-      const parsed = JSON.parse(line) as { message?: { idempotencyKey?: unknown } };
-      if (parsed?.message?.idempotencyKey === idempotencyKey) {
-        return true;
-      }
-    }
-    return false;
+    return findTranscriptMessageIdByIdempotencyKey(transcriptPath, idempotencyKey).found;
   } catch {
     return false;
   }
@@ -1594,11 +1591,19 @@ export function findDurablePromptKey(params: {
     if (!transcriptPath || !fs.existsSync(transcriptPath)) {
       return { found: false };
     }
-    const raw = fs.readFileSync(transcriptPath, "utf-8");
-    if (!raw.includes(params.idempotencyKey)) {
-      return { found: false };
-    }
-    return findPromptKeyMarker(raw.split(/\r?\n/), params.idempotencyKey);
+    // FORK 2026-12-09 (gateway RAM, megachat root lane): the same substring gate, over the file's
+    // bytes in fixed steps; only a line holding the key becomes a string. Was one string of the
+    // whole transcript per chat.send.
+    let result: { found: boolean; ts?: number } = { found: false };
+    scanTranscriptLinesContaining(transcriptPath, params.idempotencyKey, (line) => {
+      const marker = findPromptKeyMarker([line], params.idempotencyKey);
+      if (marker.found) {
+        result = marker;
+        return true;
+      }
+      return false;
+    });
+    return result;
   } catch {
     return { found: false };
   }
@@ -1651,18 +1656,24 @@ export function appendPromptKeyMarkerForChatSend(params: {
     if (!transcriptPath || !fs.existsSync(transcriptPath)) {
       return { ok: false, skipped: true, reason: "no-transcript" };
     }
+    const marker = buildPromptKeyMarker({
+      idempotencyKey: params.idempotencyKey,
+      sessionKey: params.sessionKey,
+      ts: params.ts,
+    });
+    // FORK 2026-12-09 (gateway RAM, megachat root lane): leaf and the assistant gate from the end of
+    // the file; pi's whole-file open only when the ends cannot settle them.
+    const atTail = appendTranscriptEntriesAtTail(transcriptPath, [
+      { kind: "custom", customType: PROMPT_KEY_CUSTOM_TYPE, data: marker },
+    ]);
+    if (atTail.ok) {
+      return { ok: true };
+    }
     const sessionManager = SessionManager.open(transcriptPath);
     if (!sessionManagerPersistsAppends(sessionManager)) {
       return { ok: false, skipped: true, reason: "no-assistant-yet" };
     }
-    sessionManager.appendCustomEntry(
-      PROMPT_KEY_CUSTOM_TYPE,
-      buildPromptKeyMarker({
-        idempotencyKey: params.idempotencyKey,
-        sessionKey: params.sessionKey,
-        ts: params.ts,
-      }),
-    );
+    sessionManager.appendCustomEntry(PROMPT_KEY_CUSTOM_TYPE, marker);
     return { ok: true };
   } catch (err) {
     return { ok: false, error: formatErrorMessage(err) };
@@ -2655,7 +2666,9 @@ type ProjectionMemoEntry = {
   maxChars: number | undefined;
   projected: Array<Record<string, unknown>>;
 };
-const PROJECTION_MEMO_MAX = 20;
+// FORK 2026-12-08 (offload v2, lane H): 20 → 64. Entries are per session AND plan kind now (see
+// projectChatHistoryWindow), and a tail entry holds at most its slice (256-512 rows), not the file.
+const PROJECTION_MEMO_MAX = 64;
 const projectionMemo = new Map<string, ProjectionMemoEntry>();
 // FORK 2026-11-29: an entry holding rows a transcript cache let go of can never hit again and would
 // keep that transcript alive (transcript-index-release.ts).
@@ -2697,6 +2710,7 @@ function projectChatDisplayMessagesMemo(
     projectionMemo.set(sessionKey, hit);
     return hit.projected.slice();
   }
+  projectedRowCount += raw.length;
   const projected = projectChatDisplayMessages(raw, { maxChars });
   const clockDependent = projected.some(
     (row) => (row.outcome as { recoverable?: unknown } | undefined)?.recoverable === true,
@@ -2718,6 +2732,84 @@ function projectChatDisplayMessagesMemo(
 /** Test seam: drop the projection memo. */
 export function __resetChatHistoryProjectionMemoForTest(): void {
   projectionMemo.clear();
+}
+
+/**
+ * FORK 2026-12-08 (offload v2, lane H; bug-log `chat-history-tail-projects-whole-transcript`) — a
+ * tail read projected EVERY row of the transcript to serve its last `limit`. On 2026-12-08 97 % of
+ * chat.history calls were tails (hour 20: 7,876 tails, 49 deltas; 301 s of handler time), most of
+ * them `limit: 1` from the wake-on-finish watchers and `limit: 40` from the tickets rail, on GPT
+ * transcripts of 14-18 MB that a running turn appends to every few seconds, so the memo above
+ * missed and each call re-projected ~1,300 rows (envelope cut, outcome, sanitize) for one.
+ *
+ * Every display pass decides a row from that row and the rows AFTER it: the envelope, outcome and
+ * sanitize passes per row; the abort-echo and answered-empty passes look forward only; the
+ * heartbeat pair looks one row back, but shouldHideProjectedHistoryMessage hides each half of a pair
+ * on its own as well. So the projection of a suffix is exactly a tail of the whole projection
+ * (chat.history-tail-slice.test.ts holds the parity, the lane-H bench holds it on real transcripts).
+ * A tail with no imported
+ * rows therefore projects only its last TAIL_PROJECTION_MIN_ROWS raw rows (a power of two at least
+ * 2 x limit + 64, so `limit` 1, 12, 40 and 100 share one slice and one memo entry), and doubles the
+ * slice while the projected rows do not EXCEED `limit`: one row beyond the served ones keeps the
+ * cursor's cut detection (firstSeq, hasMoreBefore) what the whole projection gives. Imported
+ * claude-cli rows keep the whole projection: their LOCAL_TAIL_FLOOR arbitration and the cursor's
+ * cut-import count read the whole window.
+ *
+ * The memo is keyed by session AND plan kind (and the slice size): the page's afterSeq deltas and
+ * the watchers' tails of the same session used to evict each other on every call (10x a warm read).
+ */
+export const TAIL_PROJECTION_MIN_ROWS = 256;
+let tailProjectionMinRows = TAIL_PROJECTION_MIN_ROWS;
+let projectedRowCount = 0;
+
+/** Test seam: the slice's floor (Infinity = always the whole projection, the parity reference). */
+export function __setTailProjectionMinRowsForTest(rows?: number): void {
+  tailProjectionMinRows = rows ?? TAIL_PROJECTION_MIN_ROWS;
+}
+
+/** Test seam and bench: raw rows the display projection has run over since the process started. */
+export function __chatHistoryProjectedRowsForTest(): number {
+  return projectedRowCount;
+}
+
+function isImportedHistoryRow(message: unknown): boolean {
+  const meta = (message as { __openclaw?: unknown } | null)?.__openclaw;
+  return (
+    meta !== null &&
+    typeof meta === "object" &&
+    (meta as { importedFrom?: unknown }).importedFrom != null
+  );
+}
+
+export function projectChatHistoryWindow(params: {
+  sessionKey: string;
+  planKind: "tail" | "after" | "before";
+  /** The merged rows of the window (for a tail: the whole transcript). */
+  raw: unknown[];
+  /** True when `raw` holds no imported claude-cli row. */
+  noImports: boolean;
+  maxChars: number | undefined;
+  limit: number;
+}): Array<Record<string, unknown>> {
+  const { sessionKey, planKind, raw, maxChars, limit } = params;
+  if (planKind !== "tail" || !params.noImports) {
+    return projectChatDisplayMessagesMemo(`${sessionKey}\0${planKind}`, raw, maxChars);
+  }
+  let size = 2 ** Math.ceil(Math.log2(Math.max(tailProjectionMinRows, 2 * limit + 64)));
+  for (;;) {
+    if (size >= raw.length) {
+      return projectChatDisplayMessagesMemo(`${sessionKey}\0tail`, raw, maxChars);
+    }
+    const projected = projectChatDisplayMessagesMemo(
+      `${sessionKey}\0tail:${size}`,
+      raw.slice(raw.length - size),
+      maxChars,
+    );
+    if (projected.length > limit) {
+      return projected;
+    }
+    size *= 2;
+  }
 }
 
 /**
@@ -2969,7 +3061,14 @@ export const chatHandlers: GatewayRequestHandlers = {
     // (LOCAL_TAIL_FLOOR) shape only the tail window. The tail is projectRecentChatDisplayMessages
     // taken apart (it is exactly limit(project(...))) so the cursor can see which rows the limit
     // cut (ruling R23).
-    const projectedAll = projectChatDisplayMessagesMemo(sessionKey, rawMessages, effectiveMaxChars);
+    const projectedAll = projectChatHistoryWindow({
+      sessionKey,
+      planKind: windowPlan.kind,
+      raw: rawMessages,
+      noImports: mergedMessages === windowLocal || !rawMessages.some(isImportedHistoryRow),
+      maxChars: effectiveMaxChars,
+      limit: max,
+    });
     const projected =
       windowPlan.kind === "tail" ? limitChatDisplayMessages(projectedAll, max) : projectedAll;
     const normalized = augmentChatHistoryWithCanvasBlocks(projected);

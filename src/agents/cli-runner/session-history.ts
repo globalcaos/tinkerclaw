@@ -1,11 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
-import { SessionManager } from "@mariozechner/pi-coding-agent";
 import {
   resolveSessionFilePath,
   resolveSessionFilePathOptions,
 } from "../../config/sessions/paths.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
+import { openSessionManagerOnce } from "../../sessions/transcript-open-once.js";
 import { resolveSessionAgentIds } from "../agent-scope.js";
 import {
   limitAgentHookHistoryMessages,
@@ -162,7 +162,8 @@ function loadCliSessionEntries(params: {
     if (!stat.isFile() || stat.size > MAX_CLI_SESSION_HISTORY_FILE_BYTES) {
       return [];
     }
-    return SessionManager.open(realSessionFile).getEntries();
+    // FORK 2026-12-09 (gateway RAM, megachat root lane): one whole-file parse, not pi's two.
+    return openSessionManagerOnce(realSessionFile).getEntries();
   } catch {
     return [];
   }

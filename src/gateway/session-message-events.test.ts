@@ -335,10 +335,13 @@ describe("session.message websocket events", () => {
         message: transcriptMessage,
         messageId: "msg-usage",
       });
+      // FORK 2026-12-09 (gateway RAM, lane CHURN): an all-sessions subscriber gets no seq; finding
+      // it projects the whole transcript per append (server-session-events.ts).
+      expect(messageEvent.payload).not.toHaveProperty("messageSeq");
+      expect(changedEvent.payload).not.toHaveProperty("messageSeq");
       expect(messageEvent.payload).toMatchObject({
         sessionKey: "agent:main:main",
         messageId: "msg-usage",
-        messageSeq: 1,
         totalTokens: 2_400,
         totalTokensFresh: true,
         contextTokens: 123_456,
@@ -350,7 +353,6 @@ describe("session.message websocket events", () => {
         sessionKey: "agent:main:main",
         phase: "message",
         messageId: "msg-usage",
-        messageSeq: 1,
         totalTokens: 2_400,
         totalTokensFresh: true,
         contextTokens: 123_456,
@@ -540,7 +542,7 @@ describe("session.message websocket events", () => {
       expect(subscribeRes.payload?.key).toBe("agent:main:main");
 
       const mainEvent = waitForSessionMessageEvent(ws, "agent:main:main");
-      const [mainAppend] = await Promise.all([
+      const [mainAppend, mainMessage] = await Promise.all([
         appendAssistantMessageToSessionTranscript({
           sessionKey: "agent:main:main",
           text: "main only",
@@ -549,6 +551,10 @@ describe("session.message websocket events", () => {
         mainEvent,
       ]);
       expect(mainAppend.ok).toBe(true);
+      // FORK 2026-12-09: a by-key subscriber is the one the chat.history seq is computed for.
+      expect((mainMessage.payload as { messageSeq?: unknown }).messageSeq).toEqual(
+        expect.any(Number),
+      );
 
       await expectNoMessageWithin({
         watch: () =>
@@ -653,8 +659,9 @@ describe("session.message websocket events", () => {
       expect(messageEvent.payload).toMatchObject({
         sessionKey: "agent:main:newer",
         messageId: "msg-shared",
-        messageSeq: 1,
       });
+      // FORK 2026-12-09: all-sessions subscriber, so no seq (server-session-events.ts).
+      expect(messageEvent.payload).not.toHaveProperty("messageSeq");
     });
   });
 });

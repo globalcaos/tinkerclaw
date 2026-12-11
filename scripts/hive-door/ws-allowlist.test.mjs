@@ -272,6 +272,7 @@ describe("WebSocket allow-list for regular people", () => {
       ["chat.abort", { sessionKey: k }],
       ["sessions.patch", { key: k, cookiePhrase: "t", cookiePhraseUserSet: true }],
       ["sessions.patch", { key: k, model: null }],
+      ["sessions.patch", { key: k, model: "m", paidModelOk: true }],
       ["sessions.reset", { key: k, reason: "new" }],
       ["sessions.compact", { key: k, keepFraction: 0.5 }],
       ["sessions.fork", { key: k, label: "copy" }],

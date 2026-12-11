@@ -8,13 +8,29 @@ import {
   getCallRouter,
   type ThalamusBoardLike,
 } from "openclaw/plugin-sdk/fork-thalamus";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CallRouteCall } from "../../../src/infra/thalamus-call-router.js";
 import { HAIKU, NOW, OPUS, R, supplies } from "../../../src/shared/thalamus-v4.test-support.js";
 import type { AgentEventLike } from "../src/cache-feed.js";
 import { parseConfig } from "../src/config.js";
 import { createRuntime, type RuntimeDeps } from "../src/runtime.js";
 import { ThalamusStore } from "../src/store.js";
+
+// The public strength table is regenerated every night and drops retired models. These tests check the arithmetic on
+// top of it, so the two models they use carry fixed rows here (the Haiku row had left the table by 2026-11-20).
+vi.mock("../../../src/shared/domain-strength.generated.js", async (importOriginal) => {
+  const real =
+    await importOriginal<typeof import("../../../src/shared/domain-strength.generated.js")>();
+  const reason = (p: number) => ({ reason: { p, n: 3, basis: ["fixture"] } });
+  return {
+    ...real,
+    DOMAIN_STRENGTH: {
+      ...real.DOMAIN_STRENGTH,
+      "claude-haiku-4-5": reason(0.4),
+      "claude-opus-5": reason(0.8),
+    },
+  };
+});
 
 // Phase F: the nightly run through the runtime, end to end: outcomes in the ledger, estimates out, and the router using them.
 
@@ -65,9 +81,8 @@ function make(raw: Record<string, unknown> = {}, over: Partial<RuntimeDeps> = {}
 }
 
 const CODE = "Fix the failing unit test in this TypeScript function and refactor the code";
-// The "router uses what was learned" block needs a domain where BOTH Haiku and Opus 5 have an
-// Epoch run. CODE stopped being one on 2026-10-02, when Terminal Bench (Haiku's only code
-// table) moved to SHELL; REASON has runs for both.
+// The "router uses what was learned" block needs a domain where BOTH Haiku and Opus 5 have a
+// strength: `reason`, from the fixed rows above.
 const REASON = "A lateral thinking riddle: reason through this logic puzzle and its paradox";
 const call = (i: number, text = CODE): CallRouteCall => ({
   model: { id: "m" },

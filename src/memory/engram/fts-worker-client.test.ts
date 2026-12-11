@@ -38,6 +38,7 @@ import {
   setFtsWorkerForTest,
   spawnFtsWorker,
 } from "./fts-worker-client.js";
+import { ftsSearch, setInThreadFtsMaxFileBytesForTest } from "./search-index.js";
 
 const MiB = 1024 * 1024;
 const QUERY = "retrieval pack";
@@ -236,6 +237,36 @@ describe("the fts.* rows of the process-wide path", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  // FORK 2026-12-09 (gateway-memory lane ENGRAM): the worker failing for a LARGE store no longer
+  // hands the caller a main-thread scan (which parsed the whole 309 MB experience log and kept it).
+  it("a worker failure for a store too large for the main thread resolves [] and says why", async () => {
+    const lines: string[] = [];
+    const client: FtsWorkerClient = {
+      search: async () => {
+        throw new FtsWorkerError("crash", "stub");
+      },
+      shutdown: async () => {},
+    };
+    setFtsWorkerForTest({ client, log: (message) => lines.push(message) });
+    const store = storeWithOneEvent("too-large");
+    setInThreadFtsMaxFileBytesForTest(1);
+    try {
+      await expect(ftsSearchOffThread(store, QUERY, 5)).resolves.toEqual([]);
+      // The in-thread scan refuses it too, on every path that reaches it.
+      expect(ftsSearch(store, QUERY, 5)).toEqual([]);
+    } finally {
+      setInThreadFtsMaxFileBytesForTest(undefined);
+    }
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatch(
+      /^FTS worker crash failure, returning no hits \(no main-thread search: store file 0 MB >= in-thread bound 0 MB\)/,
+    );
+    expect(rowsNamed("fts.fallback").map((row) => row.record.label)).toEqual(["crash"]);
+    // CONTROL: under the bound the same failure falls back in-thread, which finds the event.
+    await expect(ftsSearchOffThread(store, QUERY, 5)).resolves.toBeUndefined();
+    expect(ftsSearch(store, QUERY, 5)).toHaveLength(1);
   });
 
   it("readFtsWorkerThreadStats never starts a worker, and reads a thread-less double as none", async () => {

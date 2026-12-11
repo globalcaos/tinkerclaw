@@ -81,6 +81,10 @@ your change touched (one call, about a second for two optics on 2026-11-14):
 BIBLE_DIR=<checkout>/TINKER_UI_DESIGN_BIBLE node scripts/test-invariants.mjs <optic>.md [<optic>.md …]
 ```
 
+Never send the suite to the Spark with `minion test`: a minion job has its own home folder, the script looks for
+the bible under `$HOME/src/tinkerclaw`, and the run ends with exit 2 after a 20-minute install, having checked
+nothing (2026-12-06). The named form on the Pi takes under two minutes.
+
 Name `pii-boundary.md` beside your optics every time: its privacy scan reads every optic in about a second, and the named form skips it otherwise. The pre-commit hook also runs that scan on any commit that stages an optic (2026-12-02).
 
 Named files run only their own verify blocks; the meta-verify still reads the whole bible, so a
@@ -106,6 +110,7 @@ yours to fix; name the rest as pre-existing.
 
 ## Failures Overcome
 
+- 2026-12-06: a Zen Mail fix added a bug-log entry and merged it before any invariants run; the recipe was not opened (fourth sighting). The full suite was cut at 110 s on the Pi, then sent to the Spark through `minion test`, where it died with exit 2 after 24 minutes without checking anything. The named run (`node scripts/test-invariants.mjs bug-log.md`) then showed the real fault in under two minutes: the entry's header used a chip the taxonomy table does not define. Two rules: a new bug-log entry takes its chip FROM the table (`## Failure-class taxonomy`), and the named run comes BEFORE the merge. Proposed, not applied (it is a system-prompt line, the owner's to change): in `extensions/tinkerclaw-tinker-bridge/prompts/orchestration-disposition.md` § Bible currency, replace "confirm `pnpm bible:invariants` is green" with "open the recipe and run its named form for the files you touched"; the present wording sends every reader to the full suite.
 - 2026-12-02: a panel change ran the full suite under a 200 s limit (cut, nothing printed), then one hand-run check of its own entry; the recipe was not opened. A full run afterwards was cut at 570 s on the Pi before its last optics and showed the privacy scan red: three commits of the day before had put four refused lines into two optics, and the scan had been red since. Fix: step 4 names `pii-boundary.md` on every named run, and the pre-commit hook runs the scan when an optic is staged.
 - 2026-11-14: the unread-glow fix (three optics, a sparse worktree) could not use the scope folder: removing a folder made inside the repo through a shell variable is held by the delete guard. The turn wrote its own runner for the three optics' verify blocks, then a second one for six checks that read paths outside the sparse set, then the full suite (12 red checks, all already red). `test-invariants.mjs` now takes optic names; Step 4 is one call with a whole-bible meta-verify, and the scope folder is gone.
 - 2026-10-16: two bible entries (bug-log, tinker-ui §5.8AE) were checked without this recipe being opened: the full suite was cut at 280 s again, a second run took 7 min, and 13 red checks had to be sorted by hand into 1 mine and 12 already there. Step 4 now covers several optics and the `HEAD` baseline; next time 2 runs of minutes become 2 scoped runs of seconds.

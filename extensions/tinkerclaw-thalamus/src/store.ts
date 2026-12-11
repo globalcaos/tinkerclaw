@@ -536,6 +536,21 @@ export class ThalamusStore {
       );
   }
 
+  /**
+   * Live grading (2026-12-11, `live-grade.ts`): marks every recorded call of a run as failed. `retry` (empty answer,
+   * unproved claim) only replaces `done`; `corrected` (the owner repeated or corrected the work) replaces `done` and
+   * `retry`. Returns how many rows changed.
+   */
+  gradeRunOutcomes(runId: string, outcome: "retry" | "corrected"): number {
+    const from = outcome === "corrected" ? ["done", "retry"] : ["done"];
+    return this.db
+      .prepare(
+        `UPDATE outcomes SET outcome = ? WHERE outcome IN (${from.map(() => "?").join(",")})
+         AND decision_id IN (SELECT id FROM decisions WHERE run_id = ?)`,
+      )
+      .run(outcome, ...from, runId).changes;
+  }
+
   /** The decisions of one run, by call index (2026-10-25, the routing tutor). */
   decisionsForRun(runId: string): DecisionRow[] {
     return (

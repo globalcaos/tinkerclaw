@@ -2,7 +2,8 @@
  * FORK 2026-09-23 — the engram FTS worker thread (plan task 16).
  *
  * The worker must return EXACTLY what `ftsSearch` returns for the caller's snapshot — the same
- * events (the caller's own objects), in the same order, with Object.is-equal scores — while the
+ * events (equal by value: a store reads them from its file, 2026-12-09), in the same order, with
+ * Object.is-equal scores — while the
  * scan itself runs off the main thread. These tests run the real worker (fts-worker.ts, started
  * through tsx from source) against file-backed stores, and pin the ways its view of the file can
  * differ from the caller's: appends between requests, a second writer, a store-object swap, a
@@ -26,6 +27,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from
 import { createEventStore, estimateTokens } from "./event-store.js";
 import type { EventStore } from "./event-store.js";
 import type { EventKind, MemoryEvent } from "./event-types.js";
+import { FTS_INDEX_STEP_BYTES, ftsIndexPathFor } from "./fts-disk-index.js";
 import {
   createFtsWorkerClient,
   FTS_WORKER_MAX_OLD_GENERATION_MB,
@@ -38,8 +40,25 @@ import {
   setFtsWorkerForTest,
   spawnFtsWorker,
 } from "./fts-worker-client.js";
-import { createFtsWorkerHandler, fingerprintEvents } from "./fts-worker-core.js";
-import { ftsSearch, type SearchFilters, type SearchResult } from "./search-index.js";
+import {
+  createFtsWorkerHandler as createHandlerUntracked,
+  fingerprintEvents,
+  type FtsWorkerHandlerOptions,
+} from "./fts-worker-core.js";
+import {
+  ftsSearch,
+  setInThreadFtsMaxFileBytesForTest,
+  type SearchFilters,
+  type SearchResult,
+} from "./search-index.js";
+
+/** Every in-thread handler a test opens is closed after it (they hold SQLite handles). */
+const handlers: Array<ReturnType<typeof createHandlerUntracked>> = [];
+function createFtsWorkerHandler(options?: FtsWorkerHandlerOptions) {
+  const handle = createHandlerUntracked(options);
+  handlers.push(handle);
+  return handle;
+}
 
 // ─── corpus ──────────────────────────────────────────────────────────────────
 
@@ -154,7 +173,7 @@ function fill(store: EventStore, rng: () => number, count: number): void {
 function expectSameHits(actual: SearchResult[], expected: SearchResult[], label: string): void {
   expect(actual.length, `${label}: hit count`).toBe(expected.length);
   for (let i = 0; i < expected.length; i++) {
-    expect(actual[i].event, `${label}: event #${i}`).toBe(expected[i].event);
+    expect(actual[i].event, `${label}: event #${i}`).toEqual(expected[i].event);
     expect(Object.is(actual[i].score, expected[i].score), `${label}: score #${i}`).toBe(true);
     expect(actual[i].matchType, `${label}: matchType #${i}`).toBe("fts");
   }
@@ -220,6 +239,10 @@ beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "fts-worker-"));
 });
 afterEach(() => {
+  for (const handle of handlers.splice(0)) {
+    handle.close();
+  }
+  setInThreadFtsMaxFileBytesForTest(undefined);
   rmSync(dir, { recursive: true, force: true });
 });
 
@@ -272,7 +295,7 @@ describe("FTS worker thread — exact parity with ftsSearch", () => {
     fill(first, rng, 300);
     await assertParity(client, first, rng, 4);
     const second = createEventStore({ baseDir: dir, sessionKey: "swap" });
-    // expectSameHits compares identity, so this fails if hits came back as `first`'s objects.
+    // A second store object over the same file must get the same hits (by value).
     await assertParity(client, second, rng, 8);
   });
 
@@ -374,7 +397,9 @@ describe("FTS worker corpus cache", () => {
     expect(corpusOf(handle(requestFor(shorter)))).toEqual({ events: 10, loads: 3 });
   });
 
-  it("fails a request whose file has a line that does not parse, and starts over next time", () => {
+  // FORK 2026-12-09: the index keeps every line before the bad one (on disk), so the next request
+  // resumes after the last good line instead of re-reading the file from byte 0.
+  it("fails a request whose file has a line that does not parse, and resumes after the last good line", () => {
     const rng = makeRng(9);
     const handle = createFtsWorkerHandler();
     const store = createEventStore({ baseDir: dir, sessionKey: "garbage" });
@@ -385,9 +410,12 @@ describe("FTS worker corpus cache", () => {
     const refused = handle(request);
     expect(refused.ok).toBe(false);
     expect(!refused.ok && refused.kind).toBe("request");
+    // Still refused while the bad line is there: the error is not swallowed.
+    expect(!handle(request).ok).toBe(true);
 
     writeFileSync(store.filePath, good);
-    expect(corpusOf(handle(requestFor(store)))).toEqual({ events: 20, loads: 2 });
+    expect(corpusOf(handle(requestFor(store)))).toEqual({ events: 20, loads: 1 });
+    expectSameHitsFromHandler(handle, store, "retrieval pack gateway");
   });
 
   // FORK 2026-09-24 — ruling R34: a corpus the file no longer matches (rewritten in place: same
@@ -467,7 +495,9 @@ describe("FTS worker corpus cache", () => {
     });
   });
 
-  it("keeps at most maxFiles files, dropping the least recently searched", () => {
+  // FORK 2026-12-09: what is evicted is an open SQLite handle; the index stays on disk, so the
+  // evicted file is reopened WITHOUT a rebuild (loads stays 1).
+  it("keeps at most maxFiles indexes open, closing the least recently searched", () => {
     const rng = makeRng(10);
     const handle = createFtsWorkerHandler({ maxFiles: 2 });
     const [a, b, c] = ["a", "b", "c"].map((key) => {
@@ -478,11 +508,90 @@ describe("FTS worker corpus cache", () => {
     for (const store of [a, b, a, c]) {
       handle(requestFor(store));
     }
-    // c evicted b (least recent), not a.
-    expect(corpusOf(handle(requestFor(a))).loads).toBe(1);
-    expect(corpusOf(handle(requestFor(b))).loads).toBe(2);
+    // c closed b (least recent), not a.
+    expect(handle.openPaths()).toEqual([a.filePath, c.filePath]);
+    expect(corpusOf(handle(requestFor(b)))).toEqual({ events: 10, loads: 1 });
+    expect(handle.openPaths()).toEqual([c.filePath, b.filePath]);
+  });
+
+  it("a new handler (a restarted worker) reuses the index on disk: no rebuild, only the tail", () => {
+    const rng = makeRng(13);
+    const store = createEventStore({ baseDir: dir, sessionKey: "restart" });
+    fill(store, rng, 40);
+    const first = createFtsWorkerHandler();
+    expect(corpusOf(first(requestFor(store)))).toEqual({ events: 40, loads: 1 });
+    first.close();
+    fill(store, rng, 5);
+    const second = createFtsWorkerHandler();
+    expect(corpusOf(second(requestFor(store)))).toEqual({ events: 45, loads: 0 });
+    expectSameHitsFromHandler(second, store, "retrieval pack gateway session");
+    expect(ftsIndexPathFor(store.filePath)).toContain(".fts-index");
+  });
+
+  it("answers for the indexed prefix while a large first build runs, says so, and pump finishes it", () => {
+    const rng = makeRng(14);
+    const store = createEventStore({ baseDir: dir, sessionKey: "partial-build" });
+    // Long events, so the file spans several index steps.
+    const filler = "retrieval pack gateway session refresh trigram candidate ".repeat(60);
+    let n = 0;
+    while (n < 400 || readFileSync(store.filePath).length < FTS_INDEX_STEP_BYTES * 3) {
+      const event = makeEvent(rng, store.sessionKey);
+      store.appendRaw({ ...event, content: `${event.content} ${filler}` });
+      n++;
+    }
+    const handle = createFtsWorkerHandler({ requestBuildMs: 0 }); // one step per request
+    const query = "retrieval candidate STRASSE";
+    const first = handle({ ...requestFor(store, query), topN: ALL });
+    expect(first.ok).toBe(true);
+    if (!first.ok) {
+      return;
+    }
+    expect(first.coverage?.complete).toBe(false);
+    expect(first.coverage?.searched).toBeGreaterThan(0);
+    expect(first.coverage?.searched).toBeLessThan(n);
+    // The partial answer is ftsSearch over the indexed prefix: positions stay below it.
+    expect(first.hits.every((hit) => hit.pos < (first.coverage?.searched ?? 0))).toBe(true);
+    let pumps = 0;
+    while (handle.pump()) {
+      pumps++;
+    }
+    expect(pumps).toBeGreaterThan(0);
+    const done = handle({ ...requestFor(store, query), topN: ALL });
+    expect(done.ok && done.coverage?.complete).toBe(true);
+    expectSameHitsFromHandler(handle, store, query);
   });
 });
+
+/** The handler's ranked hits, mapped onto the store's own events, against ftsSearch. */
+function expectSameHitsFromHandler(
+  handle: ReturnType<typeof createHandlerUntracked>,
+  store: EventStore,
+  query: string,
+): void {
+  const events = store.readAll();
+  for (const filters of FILTERS) {
+    const response = handle({
+      id: 1,
+      filePath: store.filePath,
+      query,
+      topN: ALL,
+      filters,
+      count: events.length,
+      fingerprint: fingerprintEvents(events),
+    });
+    if (!response.ok) {
+      throw new Error(`unexpected refusal: ${response.kind} ${response.message}`);
+    }
+    expect(response.coverage?.complete).toBe(true);
+    const expected = ftsSearch(store, query, ALL, filters);
+    expect(response.hits.length, `${query} ${JSON.stringify(filters)}`).toBe(expected.length);
+    response.hits.forEach((hit, i) => {
+      expect(events[hit.pos]).toEqual(expected[i].event);
+      expect(hit.id).toBe(expected[i].event.id);
+      expect(Object.is(hit.score, expected[i].score)).toBe(true);
+    });
+  }
+}
 
 // ─── where the worker entry is found ─────────────────────────────────────────
 
@@ -751,7 +860,10 @@ describe("FTS worker — the main event loop stays responsive", () => {
       const idle = () => new Promise((resolve) => setTimeout(resolve, 40));
 
       // CONTROL, and the power check: double the corpus until the in-thread scan (index build
-      // included, as on a fresh store) stalls the loop past the bar.
+      // included, as on a fresh store) stalls the loop past the bar. FORK 2026-12-09: a store this
+      // large is refused in-thread on the live path (search-index.ts), so the control lifts the
+      // bound to show what that refusal prevents.
+      setInThreadFtsMaxFileBytesForTest(Number.MAX_SAFE_INTEGER);
       let store: EventStore | undefined;
       let expected: SearchResult[] = [];
       let inThreadMaxMs = 0;
@@ -779,8 +891,16 @@ describe("FTS worker — the main event loop stays responsive", () => {
 
       const client = createFtsWorkerClient();
       try {
-        // Warm up: spawn, parse the file and build the worker's index outside the measurement.
-        await client.search(store, vocabulary[0], 5);
+        // Warm up: spawn and build the worker's disk index outside the measurement. FORK
+        // 2026-12-09: a first build this large runs in steps between requests, and each answer
+        // says whether it covered the whole snapshot.
+        for (let i = 0; i < 2000; i++) {
+          const warm = await client.searchWithCoverage(store, vocabulary[0], 5);
+          if (warm.coverage?.complete !== false) {
+            break;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
 
         const onWorker = monitorEventLoopDelay({ resolution: 10 });
         onWorker.enable();

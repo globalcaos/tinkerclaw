@@ -7,7 +7,8 @@
  * RPCs:
  *   diag.eventLoop  {reset?}         delay percentiles + utilization since the last reset
  *   diag.cpuProfile {seconds?, top?} in-process CPU profile, summarized; file in /tmp/openclaw-diag
- *   diag.heap       {}               v8 / process memory numbers, no snapshot
+ *   diag.heap       {}               v8 / process memory numbers, no snapshot; every worker's heap
+ *                                    and the last memory breakdown (FORK 2026-12-09)
  *   diag.heapSample {seconds?, intervalBytes?, includeCollected?, top?}
  *                                    sampling heap profile (no snapshot), summarized; file in /tmp/openclaw-diag
  *   diag.stalls     {}               the last stalls the watchdog logged (FORK 2026-11-28)
@@ -233,7 +234,7 @@ export default definePluginEntry({
       "diag.heap",
       async ({ respond }) => {
         try {
-          respond(true, heapReport());
+          respond(true, await heapReport());
         } catch (err) {
           failed(respond, err);
         }

@@ -37,11 +37,17 @@
  */
 
 import { readFileSync, existsSync } from "fs";
+import { createHash } from "node:crypto";
 import { join } from "path";
 import { resolveApiKeyForProfile, ensureAuthProfileStore } from "openclaw/plugin-sdk/agent-runtime";
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/core";
-import { getRateLimitSnapshot } from "openclaw/plugin-sdk/fork-usage-metrics";
-import { setUsageSnapshot } from "openclaw/plugin-sdk/fork-usage-metrics";
+import {
+  getGrokSeatAvailability,
+  getRateLimitSnapshot,
+  setBillingSeatReader,
+  setUsageSnapshot,
+  thalamusBillingForKey,
+} from "openclaw/plugin-sdk/fork-usage-metrics";
 import { resolveStateDir } from "openclaw/plugin-sdk/state-paths";
 import {
   accountLabel,
@@ -52,6 +58,7 @@ import {
   readLiveAccount,
   readReports,
   readVault,
+  claudeSeatWindows,
   rememberReport,
   weekOwner,
 } from "./src/claude-accounts.js";
@@ -98,8 +105,10 @@ const CLAUDE_CLI_PROFILE_ID = "anthropic:claude-cli";
 /** Per-profile cache: profile → { data, ts }. null data = rate-limited / failed.
  *  FORK 2026-11-14: `email` is the Claude account the data belongs to, when the token that
  *  fetched it is the one in Claude Code's login file (`accountOfToken`); absent otherwise. */
-const usageCache: Record<string, { data: Record<string, any> | null; ts: number; email?: string }> =
-  {};
+const usageCache: Record<
+  string,
+  { data: Record<string, any> | null; ts: number; email?: string; verifiedEmail?: string }
+> = {};
 
 /** Last usage report per Claude account (src/claude-accounts.ts `rememberReport`). */
 const claudeReportsFile = (): string =>
@@ -239,7 +248,8 @@ async function fetchProfileUsage(
       // after a seat switch this token is still the previous account's and so is its report
       // (src/claude-accounts.ts `weekOwner`). Do not file it as the live account's: answer
       // unknown and ask again after the short TTL, by when the gateway holds the new login.
-      const owner = accountOfToken(token) ?? byWeek(data);
+      const verifiedEmail = accountOfToken(token);
+      const owner = verifiedEmail ?? byWeek(data);
       if (owner && liveEmail && owner !== liveEmail) {
         log(
           `[budget-panel] ${label}: usage report is ${accountLabel(owner)}'s week but the live account is ${accountLabel(liveEmail)} (the gateway still holds the login from before the switch); not shown as live, asking again in 2 min`,
@@ -247,7 +257,7 @@ async function fetchProfileUsage(
         usageCache[label] = { data: null, ts: Date.now() };
         return null;
       }
-      usageCache[label] = { data, ts: Date.now(), email: owner };
+      usageCache[label] = { data, ts: Date.now(), email: owner, verifiedEmail };
       return data;
     } catch (e) {
       log(`[budget-panel] ${label}: ${e}`);
@@ -490,18 +500,27 @@ function publishUsageSnapshot(
   }
   // Nothing arrived at all — keep the last good snapshot rather than zeroing on a transient
   // failure. This is the pre-2026-08-29 guard, now also satisfied by windows-only data.
-  if (!any && Object.keys(windows).length === 0) return;
+  if (!any && Object.keys(windows).length === 0) {
+    // Still revoke private Grok proof if the poll completed without fresh evidence.
+    if (extras) setUsageSnapshot(undefined);
+    return;
+  }
 
-  setUsageSnapshot({
-    // Deliberately the ANTHROPIC fetch time, not now(). billing-gate.ts treats this as "how old
-    // is the usage data" and BLOCKS every metered model when it is stale; a poll that refreshed
-    // only xAI must never report dead Anthropic auth as fresh. No memo ⇒ 0 ⇒ read as stale ⇒
-    // blocks, which is byte-for-byte what happened when the snapshot was null.
-    lastSuccessfulFetch: lastAnthropic?.at ?? 0,
-    windows,
-    windowsUpdatedAt: Date.now(),
-    providers: lastAnthropic ? { anthropic: lastAnthropic.block } : {},
-  });
+  const quota = extras?.xai;
+  const grok = quota && xaiCache?.data === quota ? xaiCache.evidence : undefined;
+  setUsageSnapshot(
+    {
+      // Deliberately the ANTHROPIC fetch time, not now(). billing-gate.ts treats this as "how old
+      // is the usage data" and BLOCKS every metered model when it is stale; a poll that refreshed
+      // only xAI must never report dead Anthropic auth as fresh. No memo ⇒ 0 ⇒ read as stale ⇒
+      // blocks, which is byte-for-byte what happened when the snapshot was null.
+      lastSuccessfulFetch: lastAnthropic?.at ?? 0,
+      windows,
+      windowsUpdatedAt: Date.now(),
+      providers: lastAnthropic ? { anthropic: lastAnthropic.block } : {},
+    },
+    grok,
+  );
 }
 
 /** ─── OpenAI Costs via Admin API ─── */
@@ -882,7 +901,12 @@ type XaiQuota = {
   fetchedAt: string;
 };
 
-let xaiCache: { data: XaiQuota | null; ts: number } | null = null;
+let xaiCache: {
+  account: string;
+  data: XaiQuota | null;
+  evidence?: NonNullable<Parameters<typeof setUsageSnapshot>[1]>;
+  ts: number;
+} | null = null;
 
 async function fetchXaiQuota(
   apiKey: string | null,
@@ -891,7 +915,8 @@ async function fetchXaiQuota(
   if (!apiKey) {
     return null;
   }
-  if (xaiCache && Date.now() - xaiCache.ts < XAI_CACHE_TTL_MS) {
+  const account = createHash("sha256").update(apiKey).digest("hex");
+  if (xaiCache?.account === account && Date.now() - xaiCache.ts < XAI_CACHE_TTL_MS) {
     return xaiCache.data;
   }
   try {
@@ -904,6 +929,7 @@ async function fetchXaiQuota(
         "x-grok-client-identifier": "grok-pager",
         "x-grok-client-version": "0.2.116",
       },
+      redirect: "error",
       // FORK 2026-09-03: the second of the two unbounded fetches in this file (see the
       // Copilot one above for the full failure story). Same leg, same shared promise, same
       // consequence — an unbounded fetch here takes every usage bar in the UI down with it.
@@ -911,7 +937,7 @@ async function fetchXaiQuota(
     });
     if (!res.ok) {
       log(`[budget-panel] xAI billing: HTTP ${res.status}; skipping`);
-      xaiCache = { data: null, ts: Date.now() };
+      xaiCache = { account, data: null, ts: Date.now() };
       return null;
     }
     const cfg = ((await res.json()) as { config?: Record<string, any> })?.config;
@@ -925,11 +951,14 @@ async function fetchXaiQuota(
         : limitCents > 0
           ? (usedCents / limitCents) * 100
           : null;
-    if (pct == null) {
+    if (pct == null || !Number.isFinite(pct)) {
       log("[budget-panel] xAI billing: no usage percentage in response; skipping");
-      xaiCache = { data: null, ts: Date.now() };
+      xaiCache = { account, data: null, ts: Date.now() };
       return null;
     }
+    const rawCap: unknown = cfg?.onDemandCap?.val;
+    const cap = typeof rawCap === "number" && Number.isFinite(rawCap) ? rawCap : undefined;
+    const fetchedAtMs = Date.now();
     const data: XaiQuota = {
       usage_pct: Math.min(100, Math.max(0, pct)),
       period_type: String(cfg?.currentPeriod?.type ?? "")
@@ -943,15 +972,30 @@ async function fetchXaiQuota(
             usage_pct: Number(p?.usagePercent ?? 0),
           }))
         : [],
-      on_demand_cap_cents: Number(cfg?.onDemandCap?.val ?? 0),
+      on_demand_cap_cents: cap,
       on_demand_used_cents: Number(cfg?.onDemandUsed?.val ?? 0),
-      fetchedAt: new Date().toISOString(),
+      fetchedAt: new Date(fetchedAtMs).toISOString(),
     };
-    xaiCache = { data, ts: Date.now() };
+    xaiCache = {
+      account,
+      data,
+      ts: fetchedAtMs,
+      // UI fallback percentages are not attestation. Only accept the credits ledger.
+      evidence:
+        typeof cfg?.creditUsagePercent === "number"
+          ? {
+              route: "grok-cli",
+              account,
+              fetchedAtMs,
+              windows: [{ usedPercent: pct, resetAtMs: isoToMs(cfg?.currentPeriod?.end) }],
+              overageDisabled: cap === 0,
+            }
+          : undefined,
+    };
     return data;
   } catch (e) {
     log(`[budget-panel] xAI quota fetch failed: ${e}`);
-    xaiCache = { data: null, ts: Date.now() };
+    xaiCache = { account, data: null, ts: Date.now() };
     return null;
   }
 }
@@ -1046,6 +1090,66 @@ export default function register(api: OpenClawPluginApi) {
   // starts fetching immediately and must already know which profiles to poll
   // and where (if anywhere) the operator's Google key lives.
   const config = api.config as Record<string, unknown>;
+  setBillingSeatReader("xai", (endpoint) => {
+    const provider = api.config.models?.providers?.xai;
+    if (!endpoint || endpoint !== provider?.baseUrl || provider.apiKey || process.env.XAI_API_KEY)
+      return;
+    const order = api.config.auth?.order?.xai;
+    if (order?.length !== 1 || order[0] !== "xai:default") return;
+    const store = ensureAuthProfileStore();
+    const credential = store.profiles[order[0]];
+    const token =
+      credential?.type === "oauth"
+        ? credential.access
+        : credential?.type === "token"
+          ? credential.token
+          : credential?.type === "api_key"
+            ? credential.key
+            : undefined;
+    if (
+      !credential ||
+      !token ||
+      (credential.type !== "api_key" &&
+        credential.expires != null &&
+        credential.expires <= Date.now())
+    )
+      return;
+    const account = createHash("sha256").update(token).digest("hex");
+    const evidence = xaiCache?.evidence;
+    if (
+      !evidence ||
+      evidence.account !== account ||
+      getGrokSeatAvailability(token) === "unverified"
+    )
+      return;
+    return { route: { provider: "xai", endpoint, auth: "grok-login", account }, evidence };
+  });
+  setBillingSeatReader("claude-code", (endpoint) => {
+    if (
+      (endpoint && endpoint !== "local://claude-cli") ||
+      api.config.agents?.defaults?.cliBackends?.["claude-code"] ||
+      process.env.CLAUDE_CONFIG_DIR ||
+      process.env.CLAUDE_CODE_OAUTH_TOKEN ||
+      process.env.ANTHROPIC_API_KEY ||
+      process.env.ANTHROPIC_AUTH_TOKEN ||
+      process.env.ANTHROPIC_BASE_URL
+    )
+      return;
+    const cached = usageCache["claude-cli"];
+    const account = readLiveAccount();
+    const data = cached?.data;
+    if (!account || !data || cached?.verifiedEmail !== account) return;
+    return {
+      route: { provider: "claude-code", auth: "cli-login", account },
+      evidence: {
+        route: "claude-cli",
+        account,
+        fetchedAtMs: cached.ts,
+        overageDisabled: data.extra_usage?.is_enabled === false,
+        windows: claudeSeatWindows(data, isoToMs),
+      },
+    };
+  });
   // 0.1.2: read the plugin's own config block (plugins.entries.<id>.config) as the loader hands
   // it over. The old lookup, config.plugins["tinkerclaw-budget-panel"], never matched the real
   // config shape, so budgets, anthropicProfiles and googleServiceAccountFile were all ignored.
@@ -1124,6 +1228,7 @@ export default function register(api: OpenClawPluginApi) {
           // Deliberately NOT fatal, and deliberately does not poison `lastRefresh`: the
           // stranded work may still settle later and publish. Serving the previous snapshot
           // beats serving nothing — a stale bar is readable, a missing bar is not.
+          setUsageSnapshot(undefined);
           log(
             `[budget-panel] usage snapshot refresh exceeded ${SNAPSHOT_REFRESH_TIMEOUT_MS}ms — serving last known snapshot`,
           );
@@ -1399,7 +1504,24 @@ export default function register(api: OpenClawPluginApi) {
         log(`[budget-panel] claude reserve: ${e}`);
       }
 
+      const billingForKey = thalamusBillingForKey(api.config, Date.now());
+      const billingRoutes = Object.fromEntries(
+        [
+          "openai-codex",
+          "codex",
+          "claude-code",
+          "anthropic",
+          "xai",
+          "openai",
+          "google",
+          "deepinfra",
+          "openrouter",
+          "moonshot",
+          "ollama",
+        ].map((provider) => [provider, billingForKey(`${provider}/`)]),
+      );
       const result: Record<string, unknown> = {
+        billingRoutes,
         claude: claudeResult,
         claudeProfiles,
         // `claudeReserve` (the next one) stays for a page built before 2026-12-02.

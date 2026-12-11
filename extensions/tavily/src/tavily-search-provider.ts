@@ -26,6 +26,7 @@ const GenericTavilySearchSchema = {
     },
   },
   additionalProperties: false,
+  required: ["query"],
 } satisfies Record<string, unknown>;
 
 export function createTavilyWebSearchProvider(): WebSearchProviderPlugin {

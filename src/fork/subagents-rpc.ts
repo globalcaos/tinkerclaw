@@ -1,4 +1,5 @@
 import { resolveHeadlessRequesterSessionKey } from "../agents/headless-requester-session-key.js";
+import { killSubagentRunAdmin } from "../agents/subagent-control.js";
 import { subagentRuns } from "../agents/subagent-registry-memory.js";
 import { getSubagentRunsSnapshotForRead } from "../agents/subagent-registry-state.js";
 import type { SubagentRunRecord } from "../agents/subagent-registry.types.js";
@@ -37,6 +38,7 @@ import {
   type SpawnSubagentContext,
   type SpawnSubagentParams,
 } from "../agents/subagent-spawn.js";
+import { ADMIN_SCOPE } from "../gateway/operator-scopes.js";
 import { ErrorCodes, errorShape } from "../gateway/protocol/index.js";
 import type { GatewayRequestHandlers } from "../gateway/server-methods/shared-types.js";
 import { createSubsystemLogger } from "../logging/subsystem.js";
@@ -165,8 +167,40 @@ export function validateSpawnBudget(spawnParams: SpawnSubagentParams): SpawnSuba
   return spawnParams;
 }
 
+/** Must equal `BRIDGE_STOP_BACKGROUND_TASKS_SLOT` in extensions/tinkerclaw-tinker-bridge/src/background-tasks.ts. */
+export const BRIDGE_STOP_BACKGROUND_TASKS_SLOT = "openclaw.bridgeStopBackgroundTasks";
+
+/**
+ * FORK 2026-12-08 (ticket Stop): the child sessions still running for one human chat, the chat each run is
+ * drawn under on the page (its stored `chatSessionKey`, else the root of its requester chain). Keys are
+ * compared trimmed and lower-cased, as the page compares them. Each child once, newest run per child.
+ */
+export function runningChildrenOfChat(
+  runs: Iterable<SubagentRunRecord>,
+  chatKey: string,
+  lookupRun: (childSessionKey: string) => SubagentRunRecord | null,
+): string[] {
+  const want = chatKey.trim().toLowerCase();
+  const out: string[] = [];
+  for (const run of runs) {
+    const child = run.childSessionKey?.trim();
+    if (!want || !child || typeof run.endedAt === "number" || out.includes(child)) {
+      continue;
+    }
+    if (lookupRun(child)?.runId !== run.runId) {
+      continue;
+    }
+    const chat =
+      run.chatSessionKey?.trim() || resolveChatSessionKey(run.requesterSessionKey, lookupRun);
+    if (chat?.trim().toLowerCase() === want) {
+      out.push(child);
+    }
+  }
+  return out;
+}
+
 export const forkSubagentsHandlers: GatewayRequestHandlers = {
-  "fork.subagents.spawn": async ({ params, respond }) => {
+  "fork.subagents.spawn": async ({ params, respond, client }) => {
     const p = params ?? {};
     const task = readStr(p, "task");
     if (!task) {
@@ -213,6 +247,13 @@ export const forkSubagentsHandlers: GatewayRequestHandlers = {
 
     const requesterSessionKey = resolveRpcRequesterSessionKey(p);
     const ctx: SpawnSubagentContext = {
+      ...((p.routedModel === "orchestrate-auto" || p.routedModel === "orchestrate-default") &&
+      client?.connect.scopes?.includes(ADMIN_SCOPE)
+        ? { routedModel: p.routedModel }
+        : {}),
+      ...(p.paidModelOk === true && client?.connect.scopes?.includes(ADMIN_SCOPE)
+        ? { paidModelOk: true }
+        : {}),
       // FORK 2026-08-04. The old comment here said "Parent session defaults to
       // main if not provided ... they all supply the requester". The second half
       // was the assumption that failed: a Claude Code session driving ORCA has no
@@ -313,5 +354,52 @@ export const forkSubagentsHandlers: GatewayRequestHandlers = {
     }
     const { lookupRun } = registryRunsAndLookup();
     respond(true, { chatSessionKey: resolveChatSessionKey(sessionKey, lookupRun) ?? null });
+  },
+
+  // FORK 2026-12-08 (ticket Stop, tinker-ui tickets-rail.ts + openclaw-ticket.mjs stop): kill every child run
+  // still running under one human chat, each with its own descendants. The chat's own turn is chat.abort's;
+  // a caller sends both. Write scope, as chat.abort (method-scopes.ts).
+  "fork.subagents.stopChat": async ({ params, respond, context }) => {
+    const sessionKey = readStr(params ?? {}, "sessionKey");
+    if (!sessionKey) {
+      respond(false, undefined, errorShape(ErrorCodes.INVALID_REQUEST, "sessionKey is required"));
+      return;
+    }
+    const { runs, lookupRun } = registryRunsAndLookup();
+    const children = runningChildrenOfChat(runs, sessionKey, lookupRun);
+    const cfg = context.getRuntimeConfig();
+    let killed = 0;
+    for (const child of children) {
+      try {
+        const r = await killSubagentRunAdmin({ cfg, sessionKey: child });
+        if (r.killed) {
+          killed += 1 + (r.cascadeKilled ?? 0);
+        }
+      } catch (err) {
+        log.error(
+          `fork.subagents.stopChat: ${child}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+    // The chat's own Claude Code background tasks (a background shell outlives its turn): the
+    // tinker bridge publishes their stop on a slot (background-tasks.ts); no bridge = none.
+    let tasks = 0;
+    const stopTasks = (globalThis as Record<symbol, unknown>)[
+      Symbol.for(BRIDGE_STOP_BACKGROUND_TASKS_SLOT)
+    ];
+    if (typeof stopTasks === "function") {
+      try {
+        const r = (await stopTasks(sessionKey)) as { stopped?: number } | undefined;
+        tasks = Number(r?.stopped) || 0;
+      } catch (err) {
+        log.error(
+          `fork.subagents.stopChat: background tasks of ${sessionKey}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+    log.info(
+      `fork.subagents.stopChat ${sessionKey}: ${children.length} running, ${killed} stopped, ${tasks} background task(s) stopped`,
+    );
+    respond(true, { children: children.length, killed, tasks });
   },
 };

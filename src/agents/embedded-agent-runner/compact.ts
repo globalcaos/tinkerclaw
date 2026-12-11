@@ -70,6 +70,7 @@ import {
 import { supportsModelTools } from "../model-tool-support.js";
 import { ensureOpenClawModelsJson } from "../models-config.js";
 import { resolveOwnerDisplaySetting } from "../owner-display.js";
+import { currentPaidModelAdmission, paidModelRefusal } from "../paid-model-admission.js";
 import {
   consumeCompactionSafeguardCancelReason,
   setCompactionSafeguardCancelReason,
@@ -379,6 +380,10 @@ export async function compactEmbeddedPiSessionDirect(
       reason,
     };
   };
+  const refusal = paidModelRefusal({ provider, model: modelId }, currentPaidModelAdmission(runId));
+  if (refusal) {
+    return fail(refusal);
+  }
   const agentDir = params.agentDir ?? resolveOpenClawAgentDir();
   await ensureOpenClawModelsJson(params.config, agentDir);
   const { model, error, authStorage, modelRegistry } = await resolveModelAsync(

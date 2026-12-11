@@ -278,3 +278,56 @@ describe("jev availability: the start line and the probe", () => {
     expect(probe.mock.calls.length).toBe(calls);
   });
 });
+
+// FORK 2026-12-05: while Jev is on but silent, another model judges in its place for one step (the amygdala's
+// stand-in). The status says so from its first answer until Jev answers again.
+describe("jev availability: the stand-in fallback", () => {
+  it("turns on at the stand-in's first answer and off at Jev's next good answer, and is pushed both times", () => {
+    const { j, env, tick } = harness();
+    env.TYPESAFE_API_KEY = "tok";
+    j.refresh();
+    j.report({ ok: true });
+    expect(j.snapshot().fallback).toBeUndefined();
+    const seen: (boolean | undefined)[] = [];
+    j.onChange((s) => seen.push(s.fallback?.active));
+    tick(500);
+    j.noteStandIn("Sonnet");
+    const on = j.snapshot();
+    expect(on.fallback).toEqual({ active: true, judge: "Sonnet", since: 1_500 });
+    expect(on.line).toBe("Jev: on — not answering; Sonnet judges in its place");
+    // A second answer keeps the first time.
+    tick(100);
+    j.noteStandIn("Sonnet");
+    expect(j.snapshot().fallback?.since).toBe(1_500);
+    j.report({ ok: true });
+    const off = j.snapshot();
+    expect(off.fallback).toEqual({ active: false });
+    expect(off.line).toBe("Jev: on");
+    expect(seen).toEqual([true, false]);
+  });
+
+  it("names the paused breaker too", () => {
+    const { j, env } = harness();
+    env.TYPESAFE_API_KEY = "tok";
+    j.refresh();
+    j.noteBreaker("amygdala", true);
+    j.noteStandIn("Sonnet");
+    expect(j.snapshot().line).toBe(
+      "Jev: on — paused for a moment after errors; Sonnet judges in its place",
+    );
+  });
+
+  it("is ignored while Jev is off, and goes off when the token goes", () => {
+    const { j, env } = harness();
+    j.noteStandIn("Sonnet");
+    expect(j.snapshot().fallback).toBeUndefined();
+    env.TYPESAFE_API_KEY = "tok";
+    j.refresh();
+    j.noteStandIn("Sonnet");
+    expect(j.snapshot().fallback?.active).toBe(true);
+    delete env.TYPESAFE_API_KEY;
+    j.refresh();
+    expect(j.snapshot().fallback).toEqual({ active: false });
+    expect(j.snapshot().line).toMatch(/^Jev: off — no token/);
+  });
+});

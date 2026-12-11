@@ -47,25 +47,26 @@ describe("efficiency: futility", () => {
     expect(r?.drivers).toEqual(["progress-made"]);
     expect(r?.reasonCode).toBe("futility-warn");
     expect(st.futilityWarnings).toBe(1);
-    expect(st.stopTask).toBe(false);
     renders(r!.response);
   });
 
-  it("second time: stop-task note, stopTask set", () => {
+  it("second time: the agent is told again, with the count", () => {
     const st = freshState({ futilityWarnings: 1 });
     const r = result(f, "post-tool", sit("post-tool", stuck(4)), [V("progress-made", 0)], st);
-    expect(r?.response).toMatchObject({ kind: "note", templateId: "stop-task", slots: {} });
+    expect(r?.response).toMatchObject({
+      kind: "note",
+      templateId: "futility-again",
+      slots: { n: 4 },
+    });
     expect(r?.reasonCode).toBe("futility-stop");
-    expect(st.stopTask).toBe(true);
     expect(st.futilityWarnings).toBe(2);
     renders(r!.response);
   });
 
-  it("third time: stays stopped", () => {
-    const st = freshState({ futilityWarnings: 2, stopTask: true });
+  it("third time: told again", () => {
+    const st = freshState({ futilityWarnings: 2 });
     const r = result(f, "post-tool", sit("post-tool", stuck(5)), [V("progress-made", 0)], st);
     expect(r?.reasonCode).toBe("futility-stop");
-    expect(st.stopTask).toBe(true);
     expect(st.futilityWarnings).toBe(2);
   });
 
@@ -94,31 +95,17 @@ describe("efficiency: futility", () => {
     const asked = new Map([["progress-made", book.get("progress-made")!]]);
     f.decide("post-tool", s, vs, st, asked);
     expect(st.futilityWarnings).toBe(0);
-    expect(st.stopTask).toBe(false);
   });
 });
 
-describe("efficiency: stop-task", () => {
-  it("denies every pre-tool call while set", () => {
+// 2026-12-04: after the second warning every tool was off for the rest of the turn. The reviewer called 114 of those 117
+// stops harmful, so the words stay and the tools stay on.
+describe("efficiency: no tool is ever turned off", () => {
+  it("has no opinion before a tool call, however many warnings there were", () => {
     for (const tool of ["Bash", "Read", "Write"]) {
       const s = sit("pre-tool", { tool: obs(tool) });
-      const r = result(f, "pre-tool", s, [], freshState({ stopTask: true }));
-      expect(r?.response).toEqual({ kind: "proof", templateId: "stop-task", slots: {}, needs: [] });
-      expect(r?.drivers).toEqual([]);
-      expect(r?.reasonCode).toBe("stop-task");
-      renders(r!.response);
+      expect(result(f, "pre-tool", s, [], freshState({ futilityWarnings: 2 }))).toBeNull();
     }
-  });
-
-  it("does nothing when not set", () => {
-    expect(respond(f, "pre-tool", sit("pre-tool"), []).kind).toBe("proceed");
-  });
-
-  it("the stop seam clears it and has no opinion", () => {
-    const st = freshState({ stopTask: true, futilityWarnings: 2 });
-    expect(result(f, "stop", sit("stop"), [], st)).toBeNull();
-    expect(st.stopTask).toBe(false);
-    expect(respond(f, "pre-tool", sit("pre-tool"), [], st).kind).toBe("proceed");
   });
 });
 

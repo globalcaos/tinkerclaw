@@ -6,6 +6,7 @@ import {
   accountLabel,
   accountOfToken,
   buildReserves,
+  claudeSeatWindows,
   knownLimits,
   liveAccountAt,
   readReports,
@@ -332,5 +333,27 @@ describe("three subscriptions, two on one mail domain (2026-12-02)", () => {
       ["acme", 99],
     ]);
     expect(accountLabel(SECOND, accounts)).toBe("second");
+  });
+});
+
+describe("claudeSeatWindows", () => {
+  const iso = (s: unknown) => (typeof s === "string" ? Date.parse(s) : undefined);
+  const week = { utilization: 33, resets_at: "2026-12-17T16:00:00Z" };
+  it("skips an idle 5-hour window (null) instead of turning it into NaN", () => {
+    expect(claudeSeatWindows({ five_hour: null, seven_day: week }, iso)).toEqual([
+      { usedPercent: 33, resetAtMs: Date.parse("2026-12-17T16:00:00Z") },
+    ]);
+  });
+  it("keeps both windows when both are open", () => {
+    expect(
+      claudeSeatWindows(
+        { five_hour: { utilization: 5, resets_at: "2026-12-11T20:00:00Z" }, seven_day: week },
+        iso,
+      ),
+    ).toHaveLength(2);
+  });
+  it("is empty (seat unverified) when the 7-day window is missing", () => {
+    expect(claudeSeatWindows({ five_hour: null, seven_day: null }, iso)).toEqual([]);
+    expect(claudeSeatWindows(null, iso)).toEqual([]);
   });
 });

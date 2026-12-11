@@ -78,3 +78,34 @@ describe("openclaw jev status: where it reads from", () => {
     expect(r.status.state).toBe("dormant");
   });
 });
+
+describe("openclaw jev status: the stand-in", () => {
+  it("says who judges in Jev's place while it is active, and nothing once it is off", () => {
+    const on = formatJevStatus(
+      {
+        ...base,
+        state: "armed",
+        on: true,
+        keySource: "file",
+        reason: "ok",
+        line: "Jev: on — not answering; Sonnet judges in its place",
+        fallback: { active: true, judge: "Sonnet", since: 1 },
+      },
+      "gateway",
+    ).join("\n");
+    expect(on).toContain("Jev: on — not answering; Sonnet judges in its place");
+    expect(on).toMatch(/stand-in: Sonnet judges in Jev's place since .+, until Jev answers again/);
+    const off = formatJevStatus(
+      {
+        ...base,
+        state: "armed",
+        on: true,
+        reason: "ok",
+        line: "Jev: on",
+        fallback: { active: false },
+      },
+      "gateway",
+    ).join("\n");
+    expect(off).not.toContain("stand-in");
+  });
+});

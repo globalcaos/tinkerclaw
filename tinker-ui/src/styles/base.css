@@ -30,6 +30,9 @@
      Muted steel blue, not neon: it has to sit beside the earthy accents
      without shouting over them, and still clear AA against --bg #1a1510. */
   --blue: #5b8fc9;
+  /* FORK 2026-12-05 — the 📡 RADAR bubble's border and label: a calm teal, told apart at a glance from the
+     ✨ DEEPER yellow, the 🌿 olive and the --blue of injected messages (palette-gap: nearest UI colour). */
+  --teal: #37a4a3;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
   font-size: 13px;
   color-scheme: dark;
@@ -52,15 +55,20 @@ body {
      on .topbar + overflow:hidden on .tab-bar contain the topbar so
      extra tabs never push the right panel narrower. */
   grid-template-columns: 48px 1fr 420px;
-  grid-template-rows: 82px 3fr 1fr;
+  /* FORK 2026-12-05: row 3 is minmax(0, …): the bottom strip now keeps its open height while it slides
+     (see .context-timeline below), and a plain 1fr row would take that height as its minimum and never
+     close. */
+  grid-template-rows: 82px 3fr minmax(0, 1fr);
   overflow: hidden;
+  /* FORK 2026-12-05: 0.5s → 200ms ease-out, the same slide as the exec panel and the rim handles
+     (tinker-ui.md "Panel handles"). */
   transition:
-    grid-template-rows 0.5s cubic-bezier(0.25, 0.1, 0.25, 1),
-    grid-template-columns 0.5s cubic-bezier(0.25, 0.1, 0.25, 1);
+    grid-template-rows 200ms ease-out,
+    grid-template-columns 200ms ease-out;
   position: relative;
 }
 #app.bottom-collapsed {
-  grid-template-rows: 82px 3fr 0fr;
+  grid-template-rows: 82px 3fr minmax(0, 0fr);
 }
 #app.right-collapsed {
   grid-template-columns: 48px 1fr 0px;
@@ -118,6 +126,30 @@ body {
   background: var(--border);
 }
 .nav-btn.nav-active {
+  background: var(--surface2);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+/* FORK 2026-12-05 (mega-chat v2, bible §5.88): the foot of the column holds the fortune and the settings, the two
+   buttons that open a card beside the column (topbar-card.ts). The pages that left the column (#nav-more, hidden) open
+   from the settings card; while one of them is open, the settings button is lit like the page's own button was. */
+.nav-foot {
+  margin-top: auto;
+  padding-top: 6px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+}
+.nav-emoji {
+  font-size: 18px;
+  line-height: 1;
+  color: inherit;
+}
+.nav-card-btn[aria-expanded="true"] {
+  background: var(--surface2);
+  box-shadow: 0 0 8px rgba(193, 154, 107, 0.35);
+}
+.sidebar:has(#nav-more .nav-active) #nav-settings {
   background: var(--surface2);
   box-shadow: inset 3px 0 0 var(--accent);
 }
@@ -1629,6 +1661,21 @@ code.fs-link.fs-link-error {
 .msg.msg-deeper a {
   color: #f0cf6b;
 }
+/* FORK 2026-12-05: ideas from liked videos (📡 RADAR), the DEEPER bubble's shape with a teal border. */
+.msg.msg-radar {
+  border: 1.5px solid var(--teal);
+  background: rgba(55, 164, 163, 0.07);
+}
+.msg.msg-radar .radar-label {
+  color: var(--teal);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  margin-bottom: 4px;
+}
+.msg.msg-radar a {
+  color: #7cc9c4;
+}
 .msg.msg-fractal {
   background: rgba(107, 142, 35, 0.1);
   border: 1px solid rgba(107, 142, 35, 0.25);
@@ -1858,6 +1905,107 @@ blockquote:has(> .bq-copy) {
 .bq-copy:hover {
   color: var(--text, inherit);
   border-color: currentColor;
+}
+/* FORK 2026-12-06 (choice buttons): an agent's ```choices block (choices-block.ts). Inert by default,
+   since md() feeds many surfaces; the chat feed makes it live until the owner's next prompt answers
+   it. The recommended option is filled, the others outlined; the row wraps at any width. */
+.choices {
+  margin: 8px 0 4px;
+}
+/* A block that ends its bubble leaves room for the elapsed chip in the bubble's corner (.msg-elapsed). */
+.msg.assistant .choices:has(+ .msg-elapsed) {
+  margin-bottom: 14px;
+}
+.choices-q {
+  font-size: 12px;
+  color: var(--muted);
+  margin-bottom: 6px;
+}
+.choices-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.choice-btn {
+  min-height: 40px;
+  max-width: 100%;
+  padding: 8px 14px;
+  font: inherit;
+  line-height: 1.3;
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  border: 1px solid var(--accent);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  opacity: 0.7;
+  cursor: default;
+}
+.choice-btn--rec {
+  background: var(--accent);
+  color: var(--bg);
+  font-weight: 600;
+}
+/* Live only in the feed, where the tap acts: a copy elsewhere (the pin dock) keeps the inert look, and
+   so does a hand-written copy in an html-render card, which loses data-choices (html-render-route.ts). */
+#messages .choices--live[data-choices] .choice-btn:enabled {
+  opacity: 1;
+  cursor: pointer;
+}
+#messages .choices--live[data-choices] .choice-btn:enabled:hover {
+  background: var(--surface2);
+}
+#messages .choices--live[data-choices] .choice-btn--rec:enabled:hover {
+  background: var(--accent2);
+  border-color: var(--accent2);
+}
+.choice-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+/* The tap locks the row at once (app.ts); the repaint then draws it answered. */
+.choices--live .choice-btn:disabled,
+.choices--answered .choice-btn {
+  opacity: 0.45;
+  cursor: default;
+  background: transparent;
+  color: var(--text);
+  font-weight: 400;
+}
+.choices .choice-btn.choice-btn--chosen {
+  opacity: 1;
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--bg);
+  font-weight: 600;
+}
+.choice-btn--chosen::before {
+  content: "✓ ";
+}
+/* FORK 2026-12-06 (choice buttons, review round 1): the words a tap sends, when they are not the
+   label, stand under it, smaller and quieter, so he reads what he is about to say. They take the
+   button's own colour on every state; on a dimmed button the button's dimming is enough. */
+.choice-send {
+  display: block;
+  margin-top: 2px;
+  font-size: 0.8em;
+  font-weight: 400;
+  line-height: 1.3;
+  opacity: 0.8;
+}
+.choices--live .choice-btn:disabled .choice-send,
+.choices--answered .choice-btn:not(.choice-btn--chosen) .choice-send {
+  opacity: 1;
+}
+.choices--pending {
+  display: inline-block;
+  padding: 1px 10px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--muted);
+  font-size: 12px;
+  letter-spacing: 2px;
 }
 .msg h1,
 .msg h2,
@@ -2595,12 +2743,96 @@ blockquote:has(> .bq-copy) {
 .chat-input button.abort {
   background: var(--red);
 }
-.chat-input button.queue {
-  background: var(--yellow);
-  color: #1a1a1a;
+/* FORK 2026-12-11: Queue beside Send on a mega-chat (app.ts queueFromComposer): an outlined twin of Send, so the two
+   presses never read as one. Selected by id: the class rule of the old composer state is retired (prompt-queue.md). */
+.chat-input #queue-btn {
+  background: transparent;
+  color: #dce8cc;
+  border: 1px solid var(--accent);
 }
-.chat-input button.queue:hover {
-  background: #b47d04;
+.chat-input #queue-btn:hover {
+  background: rgba(107, 142, 35, 0.25);
+}
+.chat-input #queue-btn[hidden] {
+  display: none;
+}
+/* The prompts waiting in the queue, above the composer (chat-queue-ui.ts chatQueueStripHtml). */
+.chatq-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-height: 30vh;
+  overflow-y: auto;
+  padding: 6px 12px;
+  border-top: 1px solid var(--border);
+  background: rgba(30, 43, 26, 0.92);
+  color: #dce8cc;
+  font-size: 12px;
+}
+.chatq-strip[hidden] {
+  display: none;
+}
+.chatq-head {
+  opacity: 0.75;
+  font-size: 11px;
+}
+.chatq-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 3px 6px;
+  border: 1px dashed rgba(107, 142, 35, 0.55);
+  border-radius: 6px;
+}
+.chatq-n {
+  flex: none;
+  min-width: 16px;
+  font-weight: 700;
+  color: #b7cf8a;
+}
+.chatq-text {
+  flex: 1;
+  min-width: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.chatq-btns {
+  flex: none;
+  display: flex;
+  gap: 4px;
+}
+.chatq-strip button {
+  background: none;
+  border: 1px solid rgba(220, 232, 204, 0.3);
+  border-radius: 5px;
+  color: #dce8cc;
+  cursor: pointer;
+  font-size: 12px;
+  padding: 1px 7px;
+}
+.chatq-strip button:hover {
+  border-color: var(--accent);
+}
+.chatq-strip button.chatq-save {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+.chatq-edit {
+  flex: 1;
+  min-width: 0;
+  background: rgba(30, 43, 26, 0.7);
+  color: #dce8cc;
+  border: 1px solid var(--accent);
+  border-radius: 6px;
+  padding: 4px 8px;
+  font-family: inherit;
+  font-size: 13px;
+  resize: vertical;
 }
 /* FORK 2026-11-03: the record button beside Send, and the chip holding the recording that goes
    with the next message (app.ts renderRecorder). */
@@ -2645,6 +2877,61 @@ blockquote:has(> .bq-copy) {
   width: 16px;
   height: 16px;
   fill: currentColor;
+}
+/* FORK 2026-12-07: the dictation language under the mic, and the picker a press and hold opens (dictation-lang.ts). */
+.chat-input button.rec-btn {
+  position: relative;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+.chat-input button.rec-btn .rec-lang {
+  position: absolute;
+  right: 2px;
+  bottom: 1px;
+  font-size: 8px;
+  line-height: 1;
+  opacity: 0.8;
+  pointer-events: none;
+}
+.dict-lang-menu {
+  position: fixed;
+  z-index: 9100;
+  min-width: 190px;
+  padding: 6px;
+  border-radius: 8px;
+  background: #1e2b1a;
+  border: 1px solid rgba(220, 232, 204, 0.35);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
+  color: #dce8cc;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.dict-lang-menu .dict-lang-head {
+  font-size: 11px;
+  opacity: 0.7;
+  padding: 2px 6px 4px;
+}
+.dict-lang-menu .dict-lang-opt {
+  text-align: left;
+  min-height: 40px;
+  padding: 6px 10px;
+  border: none;
+  border-radius: 6px;
+  background: none;
+  color: inherit;
+  font-size: 14px;
+  cursor: pointer;
+}
+.dict-lang-menu .dict-lang-opt:hover,
+.dict-lang-menu .dict-lang-opt.on {
+  background: rgba(60, 80, 45, 0.9);
+}
+.dict-lang-menu .dict-lang-short {
+  display: inline-block;
+  width: 26px;
+  font-weight: bold;
 }
 .chat-input button.rec-btn:hover {
   background: rgba(60, 80, 45, 0.9);
@@ -2832,14 +3119,136 @@ blockquote:has(> .bq-copy) {
   background-blend-mode: multiply;
   background-color: #6b5545;
   border-left: 1px solid var(--border);
-  transition: opacity 0.2s ease 0.15s;
+}
+/* FORK 2026-12-05: a closed panel SLIDES out instead of fading (tinker-ui.md "Panel handles"). The
+   column shrinks to 0 while the panel keeps its 420px, so the panel rides the column's left edge off
+   the window (#app clips it); it turns hidden once the slide is over, so Tab no longer reaches it. */
+body:not(.phone) .right-panels,
+body:not(.phone) .bottom-right-panel {
+  width: 420px;
+  justify-self: start;
 }
 #app.right-collapsed .right-panels,
 #app.right-collapsed .bottom-right-panel {
-  opacity: 0;
+  visibility: hidden;
   overflow: hidden;
   pointer-events: none;
-  transition: opacity 0.15s ease;
+  transition: visibility 0s linear 200ms;
+}
+
+/* FORK 2026-12-05 (mega-chat v2, bible §5.88) — PANEL HANDLES (tinker-ui.md "Panel handles").
+   Each panel opens and closes from a small wooden tab that sticks out of its rim, the edge facing
+   the chat (panels/panel-handle.ts). A handle is an absolutely positioned child of the #app grid
+   placed on its panel's grid area, so it rides the same 200ms grid transition as the panel and a
+   closed panel leaves its handle at the window's edge. z-index 61: over the exec panel (60), under
+   the logo (70). */
+.rim-handle {
+  position: absolute;
+  z-index: 61;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 1px solid #20170f;
+  background: #6b5545 url("./wood-panel.jpg") repeat;
+  background-blend-mode: multiply;
+  color: #f3dcae;
+  cursor: pointer;
+  box-shadow:
+    0 1px 5px rgba(0, 0, 0, 0.6),
+    inset 0 0 0 1px rgba(193, 154, 107, 0.55);
+  transition:
+    color 0.15s,
+    box-shadow 0.25s,
+    transform 200ms ease-out;
+}
+/* The same warm glow as an active top-bar button. */
+.rim-handle:hover,
+.rim-handle:focus-visible {
+  color: #fff;
+  box-shadow:
+    0 1px 6px rgba(0, 0, 0, 0.7),
+    inset 0 0 0 1px #c19a6b,
+    0 0 8px rgba(193, 154, 107, 0.5);
+}
+.rim-handle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.rim-handle--left,
+.rim-handle--right {
+  top: 50%;
+  width: 14px;
+  height: 44px;
+  margin-top: -22px;
+}
+.rim-handle--left {
+  left: -14px;
+  border-right: 0;
+  border-radius: 8px 0 0 8px;
+}
+.rim-handle--right {
+  left: 0;
+  border-left: 0;
+  border-radius: 0 8px 8px 0;
+}
+.rim-handle--top {
+  top: -14px;
+  left: 50%;
+  width: 44px;
+  height: 14px;
+  margin-left: -22px;
+  border-bottom: 0;
+  border-radius: 8px 8px 0 0;
+}
+/* The chevron points where the panel goes on the next press: away from the chat while it is open,
+   back toward the chat once it is closed. */
+.rim-chevron {
+  width: 8px;
+  height: 12px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  transition: transform 200ms ease-out;
+}
+.rim-handle--left.rim-handle--closed .rim-chevron,
+.rim-handle--right:not(.rim-handle--closed) .rim-chevron {
+  transform: rotate(180deg);
+}
+.rim-handle--top .rim-chevron {
+  transform: rotate(90deg);
+}
+.rim-handle--top.rim-handle--closed .rim-chevron {
+  transform: rotate(-90deg);
+}
+/* Where each one sits: the side panel spans rows 1-2 of column 3, the timeline is the bottom strip
+   (columns 1-2 of row 3), and the exec panel overlays the left of the chat area (row 2). */
+#rim-side {
+  grid-column: 3;
+  grid-row: 1 / 3;
+}
+#rim-timeline {
+  grid-column: 1 / 3;
+  grid-row: 3;
+}
+#rim-exec {
+  grid-column: 2;
+  grid-row: 2;
+}
+/* No slide for someone who asked for less motion: panels and handles jump to their new state. */
+@media (prefers-reduced-motion: reduce) {
+  #app,
+  #app .chat-area,
+  #app .exec-panel,
+  #app .right-panels,
+  #app .bottom-right-panel,
+  #app .context-timeline,
+  .rim-handle,
+  .rim-chevron {
+    transition: none !important;
+  }
 }
 /* Bottom-right panel (context map + response tabs) */
 .bottom-right-panel {
@@ -2961,16 +3370,20 @@ blockquote:has(> .bq-copy) {
   scroll-padding-right: 0;
   color: #e8dcc8;
 }
-.context-timeline,
-.bottom-right-panel {
-  transition: opacity 0.2s ease 0.15s;
+/* FORK 2026-12-05: the bottom strip slides down the same way: it keeps the height of an open row 3
+   (rows are 82px 3fr 1fr, so a quarter of what the top bar leaves) and rides the row's top edge out of
+   the window. */
+body:not(.phone) .context-timeline,
+body:not(.phone) .bottom-right-panel {
+  height: calc((100vh - 82px) / 4);
+  align-self: start;
 }
 #app.bottom-collapsed .context-timeline,
 #app.bottom-collapsed .bottom-right-panel {
-  opacity: 0;
+  visibility: hidden;
   overflow: hidden;
   pointer-events: none;
-  transition: opacity 0.15s ease;
+  transition: visibility 0s linear 200ms;
 }
 .context-timeline::-webkit-scrollbar {
   height: 6px;
@@ -4782,8 +5195,7 @@ blockquote:has(> .bq-copy) {
 .tab.tab-active:hover {
   background-color: var(--bg);
   background-image:
-    linear-gradient(rgba(26, 21, 16, 0.85), rgba(26, 21, 16, 0.85)),
-    url("./earth-chat-bg.jpg");
+    linear-gradient(rgba(26, 21, 16, 0.85), rgba(26, 21, 16, 0.85)), url("./earth-chat-bg.jpg");
   background-attachment: fixed;
   color: var(--text);
 }
@@ -5877,7 +6289,10 @@ blockquote:has(> .bq-copy) {
    ────────────────────────────────────────────────────────────────────── */
 
 .exec-panel {
-  display: none;
+  /* FORK 2026-12-05: always laid out once built; closed it sits slid out behind the left column
+     (transform + clip-path below) and hidden, so opening and closing can slide. */
+  display: flex;
+  flex-direction: column;
   position: absolute;
   left: 48px; /* after sidebar */
   top: 82px; /* below topbar */
@@ -5900,7 +6315,16 @@ blockquote:has(> .bq-copy) {
     system-ui,
     sans-serif;
   box-sizing: border-box;
-  transition: bottom 0.5s cubic-bezier(0.25, 0.1, 0.25, 1);
+  /* Closed: moved one width to the left and clipped at its own left edge, so it slides out from under
+     the left column instead of over it; hidden once the slide is over, so Tab no longer reaches it. */
+  transform: translateX(-100%);
+  clip-path: inset(0 0 0 100%);
+  visibility: hidden;
+  transition:
+    transform 200ms ease-out,
+    clip-path 200ms ease-out,
+    visibility 0s linear 200ms,
+    bottom 200ms ease-out;
 }
 
 #app.bottom-collapsed .exec-panel {
@@ -5908,13 +6332,26 @@ blockquote:has(> .bq-copy) {
 }
 
 #app.exec-mode .exec-panel {
-  display: flex;
-  flex-direction: column;
+  transform: none;
+  clip-path: inset(0);
+  visibility: visible;
+  transition:
+    transform 200ms ease-out,
+    clip-path 200ms ease-out,
+    visibility 0s,
+    bottom 200ms ease-out;
 }
 
+#app .chat-area {
+  transition: padding-left 200ms ease-out;
+}
 #app.exec-mode .chat-area {
   padding-left: 360px;
-  transition: padding-left 0.25s ease;
+}
+/* The exec handle rides the panel's right rim: at the chat's left edge when closed, one panel width
+   further right when open. */
+#app.exec-mode #rim-exec {
+  transform: translateX(360px);
 }
 #app.exec-mode .chat-area::before {
   left: 360px;
@@ -13439,4 +13876,40 @@ td.sd-sorted {
   margin-top: 5px;
   color: #f0a63c;
   font-weight: 700;
+}
+
+#desktop-area-gantt,
+.desktop-area-chart-close {
+  border: 1px solid #aa8055;
+  border-radius: 6px;
+  background: #413023;
+  color: #ffe1ac;
+  padding: 3px 8px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+#desktop-area-gantt:hover,
+#desktop-area-gantt[aria-expanded="true"],
+.desktop-area-chart-close:hover {
+  background: #64472e;
+}
+#desktop-area-chart:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+}
+.desktop-area-chart-close {
+  align-self: flex-end;
+  margin: 6px;
+}
+#desktop-area-chart .ag-chart {
+  flex: 1;
+  min-height: 0;
+}
+/* The chat area makes room for the open exec panel with padding, which an absolutely placed pane
+   ignores: without this the chart starts under that panel and its left part is hidden. */
+body:not(.phone) #app.exec-mode .chat-area > .gantt-view {
+  left: 360px;
+}
+body.phone #desktop-area-gantt {
+  display: none;
 }

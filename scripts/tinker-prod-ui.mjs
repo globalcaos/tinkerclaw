@@ -14,7 +14,8 @@ import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { pipeline } from "node:stream/promises";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import zlib from "node:zlib";
 import { checkoutDrift } from "./lib/checkout-drift.mjs";
 import { createTrailReader, jobTrailBody, shownInChat } from "./lib/longjob-trail.mjs";
@@ -207,6 +208,58 @@ function serializeSeenMap(map) {
 }
 function tabSeenEvent(map) {
   return `event: tab-seen\ndata: ${serializeSeenMap(map)}\n\n`;
+}
+
+// FORK 2026-12-05 (mega-chat phase 2) — the AREA BOOK (tinker-ui/src/areas.ts): which area of focus each chat belongs
+// to, one choice holding a whole document stamped `at`. A page posts its whole snapshot, so a page that has not re-read
+// the file yet would overwrite a newer book another device (or a writer sorting the chats) put there, and a page with
+// no book at all would delete it. Between the file's and a POST's book the higher `at` stays; the page adopts it on
+// its next re-read (newerBook in areas.ts, the same rule).
+const AREA_BOOK_CHOICE = "areas:book";
+function parseBook(raw) {
+  if (typeof raw !== "string") return null;
+  try {
+    const book = JSON.parse(raw);
+    return isPlainObject(book) && book.v === 1 ? book : null;
+  } catch {
+    return null;
+  }
+}
+/** The posted book with every top-level field of the stored book it lacks put back, or null when it lacks none. */
+export function keepMissingBookFields(beforeRaw, afterRaw) {
+  const before = parseBook(beforeRaw);
+  const after = parseBook(afterRaw);
+  if (!before || !after || beforeRaw === afterRaw) return null;
+  const fields = Object.keys(before).filter((k) => !(k in after));
+  if (fields.length === 0) return null;
+  const merged = { ...after };
+  for (const k of fields) merged[k] = before[k];
+  return { raw: JSON.stringify(merged), fields };
+}
+// Which page moved an area's mega-chat: one journal line per write that changes the roots.
+// Read with: journalctl _SYSTEMD_USER_UNIT=tinker-prod-ui.service | grep 'ui-state] roots'
+function logRootChange(beforeRaw, afterRaw, build) {
+  const a = parseBook(beforeRaw)?.roots ?? {};
+  const b = parseBook(afterRaw)?.roots ?? {};
+  const ids = [...new Set([...Object.keys(a), ...Object.keys(b)])].sort();
+  const moved = ids
+    .filter((id) => a[id] !== b[id])
+    .map((id) => `${id}:${a[id] ?? "-"}→${b[id] ?? "-"}`);
+  if (moved.length) console.log(`[ui-state] roots ${moved.join(" ")} build=${build}`);
+}
+function areaBookAt(raw) {
+  if (typeof raw !== "string") return -1;
+  try {
+    const book = JSON.parse(raw);
+    return isPlainObject(book) &&
+      book.v === 1 &&
+      typeof book.at === "number" &&
+      Number.isFinite(book.at)
+      ? book.at
+      : -1;
+  } catch {
+    return -1;
+  }
 }
 
 // FORK 2026-09-21 — tab-resurrection tracing (the architect: closed tabs came back after a rebuild).
@@ -428,6 +481,24 @@ async function handleUiState(req, res) {
   if (Object.keys(seenAfter).length > 0) {
     snapshot.choices[TAB_SEEN_CHOICE] = serializeSeenMap(seenAfter);
   }
+  // FORK 2026-12-05 — the newer area book stays (AREA_BOOK_CHOICE above).
+  const bookBefore = current.state.choices?.[AREA_BOOK_CHOICE];
+  if (areaBookAt(bookBefore) > areaBookAt(snapshot.choices[AREA_BOOK_CHOICE])) {
+    snapshot.choices[AREA_BOOK_CHOICE] = bookBefore;
+  }
+  // FORK 2026-12-05 — a page on an OLDER build writes the book with only the fields it knows. The 20:02 build had no
+  // `roots`: any change it made stamped a newer `at`, won the rule above and dropped every area's mega-chat, so the
+  // current page made a second one (journal 23:19:19 old build wrote, 23:20:47 a second root for the same area). A field the
+  // stored book has and the posted book lacks is kept; a newer build always writes every field it knows, even empty.
+  const bookBuild = req.headers["x-tinker-build"] ?? "pre-trace-bundle";
+  const keptBook = keepMissingBookFields(bookBefore, snapshot.choices[AREA_BOOK_CHOICE]);
+  if (keptBook) {
+    snapshot.choices[AREA_BOOK_CHOICE] = keptBook.raw;
+    console.log(
+      `[ui-state] area book: kept ${keptBook.fields.join(", ")} that build=${bookBuild} does not write`,
+    );
+  }
+  logRootChange(bookBefore, snapshot.choices[AREA_BOOK_CHOICE], bookBuild);
   // FORK 2026-09-24 — a POST that dies in the browser never reaches this handler, so the trace
   // above is blind to it (that blindness hid the keepalive-budget freeze for seven weeks). The
   // client counts its failed mirrors and names the streak on the first write that gets through.
@@ -499,6 +570,36 @@ async function handleOpenFile(req, res) {
 // file is the master's and is never written from here.
 const GANTT_PY = path.join(ROOT, "skills", "build-gantt", "scripts", "gantt.py");
 const GANTT_BOARDS_FILE = path.join(HOME, ".openclaw", "data", "gantt-boards.json");
+const GANTT_AREA_ENABLED = process.env.TINKER_OWNER_AREA_HISTORY === "1";
+const GANTT_OWNER_DEVICES = new Set(
+  (process.env.TINKER_GANTT_OWNER_DEVICE_IDS ?? "")
+    .split(",")
+    .map((id) => id.trim())
+    .filter(Boolean),
+);
+const PHONE_DOOR_DIR =
+  process.env.PHONE_DOOR_DIR ?? path.join(HOME, ".openclaw", "data", "phone-door");
+
+async function isGanttOwner(req) {
+  if (!GANTT_OWNER_DEVICES.size) return false;
+  try {
+    const { devicesFile, loadRows, findDevice, presentedTokens } =
+      await import("./phone-door/door.mjs");
+    const tokens = presentedTokens(req.headers);
+    if (!tokens.length) return false;
+    const rows = loadRows(devicesFile(PHONE_DOOR_DIR));
+    // Match the door's precedence. An active non-owner cookie cannot be overridden by a header.
+    for (const token of tokens) {
+      const dev = findDevice(rows, token);
+      if (dev) return GANTT_OWNER_DEVICES.has(dev.id);
+    }
+  } catch {
+    console.error("[tinker-prod-ui] Area owner authentication unavailable");
+  }
+  return false;
+}
+const GANTT_AREA_DIR = path.join(HOME, ".openclaw", "data", "megachat-gantt");
+const GANTT_AREA_RANGES = new Set(["all", "today", "3d", "week"]);
 const GANTT_CACHE_MS = 8_000;
 const ganttRuns = new Map();
 
@@ -588,6 +689,9 @@ const ganttMissingMsg = (board) => `The plan file is missing: ${board.plan}`;
 // next click), so `slave-chat.py create|release` files a request in ~/.openclaw/data/chain-requests.json;
 // the owner's open page reads /api/chain/requests every 5 s, opens both tabs, links or
 // releases them, and DELETEs the request, so a slave asked for in chat is created and chained in one step.
+// FORK 2026-12-05 (lane root): op "ticket" (masterKey = an area's root chat, slaveKey = the chat to open as its
+// ticket) goes through too; the page opens it in that area without drawing a chain.
+// FORK 2026-12-08 (ticket controls): op "close" (openclaw-ticket.mjs close/delete) too; the page closes that ticket's tab.
 const CHAIN_REQUESTS_FILE = path.join(HOME, ".openclaw", "data", "chain-requests.json");
 const CHAIN_REQUEST_TTL_MS = 24 * 3600 * 1000;
 
@@ -604,7 +708,7 @@ function readChainRequests() {
     (r) =>
       isPlainObject(r) &&
       typeof r.id === "string" &&
-      (r.op === "link" || r.op === "release") &&
+      (r.op === "link" || r.op === "release" || r.op === "ticket" || r.op === "close") &&
       typeof r.masterKey === "string" &&
       (r.op === "release" || typeof r.slaveKey === "string") &&
       now - Date.parse(r.at ?? "") < CHAIN_REQUEST_TTL_MS,
@@ -623,7 +727,67 @@ function handleChainRequests(url, req, res) {
   return json(res, 200, { requests: readChainRequests() });
 }
 
+async function handleGanttArea(area, url, req, res) {
+  // Opt in only on the private owner service. Loopback and action headers are not identity.
+  if (
+    !GANTT_AREA_ENABLED ||
+    !megachatOn() ||
+    REQUIRE_SEAT ||
+    req.headers["x-tinker-seat"] !== undefined
+  ) {
+    return json(res, 403, { error: "Area history is private to the owner desk" });
+  }
+  if (req.method !== "GET") {
+    res.setHeader("Allow", "GET");
+    return json(res, 405, { error: "Method not allowed" });
+  }
+  const site = req.headers["sec-fetch-site"];
+  if (!isPageCaller(req, "gantt-area") || (site !== undefined && site !== "same-origin")) {
+    return json(res, 403, { error: "Not from this page" });
+  }
+  if (!(await isGanttOwner(req))) {
+    return json(res, 403, { error: "Area history is private to the owner desk" });
+  }
+  const range = url.searchParams.get("range") ?? "all";
+  if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(area) || !GANTT_AREA_RANGES.has(range)) {
+    return json(res, 400, { error: "Invalid area or range" });
+  }
+
+  try {
+    const root = await fs.promises.realpath(GANTT_AREA_DIR);
+    const file = path.join(root, area, `${range}.json`);
+    if ((await fs.promises.realpath(file)) !== file) {
+      return json(res, 404, { error: "Area history is unavailable" });
+    }
+    // Stat and stream one open file. The indexer can replace the snapshot during a download.
+    const handle = await fs.promises.open(file, fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    try {
+      const stat = await handle.stat();
+      if (!stat.isFile()) return json(res, 404, { error: "Area history is unavailable" });
+      res.writeHead(200, {
+        "Content-Type": "application/json; charset=utf-8",
+        "Content-Length": stat.size,
+        "Cache-Control": "private, no-store",
+        "Cross-Origin-Resource-Policy": "same-origin",
+        "X-Content-Type-Options": "nosniff",
+      });
+      await pipeline(handle.createReadStream(), res);
+    } finally {
+      await handle.close();
+    }
+  } catch (err) {
+    if (res.destroyed) return;
+    if (err?.code === "ENOENT" || err?.code === "ENOTDIR" || err?.code === "ELOOP") {
+      return json(res, 404, { error: "Area history is unavailable" });
+    }
+    console.error("[tinker-prod-ui] Could not serve area history", err);
+    if (res.headersSent) res.destroy();
+    else json(res, 500, { error: "Could not read area history" });
+  }
+}
+
 async function handleGantt(sub, url, req, res) {
+  if (sub.startsWith("area/")) return handleGanttArea(sub.slice("area/".length), url, req, res);
   if (sub === "boards") {
     if (req.method === "DELETE") {
       const session = url.searchParams.get("session") || "";
@@ -781,6 +945,9 @@ function handleUiEvents(req, res) {
     const seen = parseSeenMap(readState(stateFileFor(seat)).state.choices[TAB_SEEN_CHOICE]);
     if (Object.keys(seen).length > 0) res.write(tabSeenEvent(seen));
   }
+  // FORK 2026-12-06 (pending decisions): the desk's open decisions now and at every change of its store.
+  // Private data: only this server's own page gets them.
+  if (isOwnPage(req)) pendingApi?.pageOpened(page);
   const ping = setInterval(() => res.write(": ping\n\n"), 25_000);
   req.on("close", () => {
     clearInterval(ping);
@@ -1909,6 +2076,54 @@ async function handleOwnUsage(url, req, res) {
   sendCompressed(req, res, 200, "application/json; charset=utf-8", body);
 }
 
+// FORK 2026-12-06 (pending decisions): the decisions that wait for the owner, filed by `openclaw-ticket.mjs need`
+// beside each desk file. The module holds the routes and the pushes (createPendingApi); this server only routes
+// to it. A dynamic import, so a copy of this server without the module beside it (tests copy it with its named
+// libs only) still starts, and the two routes answer 503.
+// FORK 2026-12-11: the mega-chat is a plugin (extensions/tinkerclaw-megachat, bible §5.8BO). Its store loads from there, and its routes (pending decisions, the per-area Gantt) answer only while
+// openclaw.json has the plugin on: not denied, in plugins.allow when there is one, its entry not enabled:false.
+// Read at most every 10 s, so `openclaw plugins disable tinkerclaw-megachat` reaches this server without a restart.
+const MEGACHAT_ID = "tinkerclaw-megachat";
+const MEGACHAT_DIR = path.join(ROOT, "extensions", MEGACHAT_ID);
+let megachatSeen = { at: 0, on: false };
+function megachatOnIn(cfg) {
+  const p = cfg?.plugins ?? {};
+  if (p.enabled === false) return false;
+  if (Array.isArray(p.deny) && p.deny.includes(MEGACHAT_ID)) return false;
+  if (Array.isArray(p.allow) && !p.allow.includes(MEGACHAT_ID)) return false;
+  return p.entries?.[MEGACHAT_ID]?.enabled !== false;
+}
+function megachatOn() {
+  const now = Date.now();
+  if (now - megachatSeen.at > 10_000) {
+    let on = false;
+    try {
+      on = megachatOnIn(
+        JSON.parse(fs.readFileSync(path.join(HOME, ".openclaw", "openclaw.json"), "utf8")),
+      );
+    } catch {}
+    megachatSeen = { at: now, on };
+  }
+  return megachatSeen.on;
+}
+
+let pendingApi = null;
+try {
+  const { createPendingApi } = await import(
+    pathToFileURL(path.join(MEGACHAT_DIR, "lib", "pending-decisions.mjs")).href
+  );
+  pendingApi = createPendingApi({
+    deskFileForSeat: (seat) =>
+      seat ? stateFileForSeat(seat) : REQUIRE_SEAT ? null : LEGACY_STATE_FILE,
+    seatOf: seatIdFromReq,
+    log: (line) => console.log(line),
+  });
+} catch (err) {
+  console.error(
+    `[pending] off: ${MEGACHAT_ID}/lib/pending-decisions.mjs did not load (${err?.code ?? err?.message ?? err})`,
+  );
+}
+
 const server = http.createServer((req, res) => {
   const url = new URL(req.url ?? "/", `http://127.0.0.1:${PORT}`);
   const pathname = url.pathname;
@@ -1957,6 +2172,10 @@ const server = http.createServer((req, res) => {
       pathname === "/api/open-file" ||
       pathname.startsWith("/api/gantt/") ||
       pathname === "/api/chain/requests" ||
+      pathname === "/api/pending" ||
+      pathname === "/api/pending/answer" ||
+      pathname === "/api/pending/read" ||
+      pathname === "/api/pending/dismiss" ||
       pathname === "/api/kit-content" ||
       pathname === "/api/save-file" ||
       pathname === "/api/usage" ||
@@ -1982,6 +2201,25 @@ const server = http.createServer((req, res) => {
   }
   if (pathname === "/api/chain/requests") {
     handleChainRequests(url, req, res);
+    return;
+  }
+  if (
+    pathname === "/api/pending" ||
+    pathname === "/api/pending/answer" ||
+    pathname === "/api/pending/read" ||
+    pathname === "/api/pending/dismiss"
+  ) {
+    if (!pendingApi) {
+      json(res, 503, {
+        error: `pending decisions are off: ${MEGACHAT_ID}/lib/pending-decisions.mjs did not load`,
+      });
+      return;
+    }
+    if (!megachatOn()) {
+      json(res, 503, { error: `pending decisions are off: the ${MEGACHAT_ID} plugin is disabled` });
+      return;
+    }
+    void pendingApi.handle(req, res, url);
     return;
   }
   if (pathname === "/api/usage") {

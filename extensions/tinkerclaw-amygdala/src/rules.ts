@@ -14,6 +14,8 @@
  *   - `scope: "all"`   -> matched against tool name + serialized input.
  */
 
+import { AS_RUN_RULES, onlyMentions } from "../hooks/as-run.mjs";
+
 export type AegisScope = "exec" | "all";
 
 export interface AegisRule {
@@ -38,6 +40,8 @@ export interface SerializedRule {
   enforce: boolean;
   scope: AegisScope;
   ownerIntent?: "delete" | "secret";
+  /** The hook reads what the command runs, not every word in it (hooks/as-run.mjs). Only in the live policy. */
+  asRun?: true;
 }
 
 export const AEGIS_RULES: AegisRule[] = [
@@ -702,6 +706,27 @@ export const RULE_WORDS: Record<string, { says: string; ask: string; noun?: stri
   },
 };
 
+/**
+ * Rules the owner left closed, read by effect: BUILT, NOT LIVE (2026-12-04). Read this way they keep stopping a format,
+ * a drop, a force push of main and an open `/`, and no longer stop a command that only holds the words. From 10-16 to
+ * 12-04 they refused 25 calls: 4 were the effect itself, all disks he had asked to have prepared, and 21 were a note, a
+ * patch, a search, a script's text or a database opened read-only. How a command is read: hooks/as-run.mjs.
+ *
+ * They are the rules he kept enforced on 2026-11-26 (see `OWNER_OPENED_RULES` above: format, dd, SQL drops and force
+ * push stay enforced), and reading them by effect makes a kept safety rule ask less. That is his to allow, rule by
+ * rule: an id is read this way only when it is in `AS_RUN_APPROVED`. The set is empty until he says yes, so today each
+ * of them matches any text of a command, as before. Before adding an id, give its real destructive form to the real
+ * hook and see it still stop.
+ * Like `OWNER_OPENED_RULES`, this applies to the live policy and the gateway floor only.
+ */
+export const AS_RUN_APPROVED: ReadonlySet<string> = new Set<string>();
+
+const asRunLive = (
+  rule: string,
+  opened: ReadonlySet<string> | undefined,
+  asRun: ReadonlySet<string> = AS_RUN_APPROVED,
+): boolean => opened !== undefined && asRun.has(rule) && AS_RUN_RULES.has(rule);
+
 export interface RulesResult {
   decision: "hard_block" | "allow";
   rule: string | null;
@@ -741,7 +766,7 @@ const DATA_TOOLS = new Set(["write", "edit", "multiedit", "notebookedit", "struc
 export function evaluateRules(
   toolName: string,
   argsStr: string,
-  o?: { enforcedOnly?: boolean; opened?: ReadonlySet<string> },
+  o?: { enforcedOnly?: boolean; opened?: ReadonlySet<string>; asRun?: ReadonlySet<string> },
 ): RulesResult {
   const combined = `${toolName} ${argsStr}`;
   const enforcedOnly = o?.enforcedOnly === true;
@@ -753,6 +778,7 @@ export function evaluateRules(
     if (enforcedOnly && (!enforce || o?.opened?.has(rule))) continue;
     if (scope === "exec" && (search || (data && rule !== "GUARD_SELF_ANSWER"))) continue;
     if (pattern.test(combined) && !(rule === "FS_DESTRUCTIVE_ROOT" && rmOnlyUnderTmp(combined))) {
+      if (asRunLive(rule, o?.opened, o?.asRun) && onlyMentions(rule, pattern, argsStr)) continue;
       return {
         decision: "hard_block",
         rule,
@@ -771,7 +797,11 @@ export function evaluateRules(
 
 /** Flatten `AEGIS_RULES` to JSON-safe rows (the hook cannot import RegExp objects). */
 /** `opened`: rule ids serialized as observe-only (the live policy passes OWNER_OPENED_RULES). */
-export function serializeRules(opened?: ReadonlySet<string>): SerializedRule[] {
+/** `asRun`: rule ids read by effect; left out, it is `AS_RUN_APPROVED`. */
+export function serializeRules(
+  opened?: ReadonlySet<string>,
+  asRun?: ReadonlySet<string>,
+): SerializedRule[] {
   return ALL_RULES.map((r) => ({
     id: r.rule,
     source: r.pattern.source,
@@ -780,5 +810,6 @@ export function serializeRules(opened?: ReadonlySet<string>): SerializedRule[] {
     enforce: r.enforce && !opened?.has(r.rule),
     scope: r.scope,
     ...(r.ownerIntent ? { ownerIntent: r.ownerIntent } : {}),
+    ...(asRunLive(r.rule, opened, asRun) ? { asRun: true as const } : {}),
   }));
 }

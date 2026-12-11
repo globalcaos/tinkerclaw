@@ -5,10 +5,12 @@ import { closeTopbarCard } from "./topbar-card.js";
 
 const card = () => document.getElementById("fortune-card");
 
+// The foot of the left column as app.ts builds it; the ⚙ is already there when the fortune comes.
 function mount(lang: string): HTMLElement {
-  document.body.innerHTML = '<div class="toolbox"><span id="tb-exec"></span></div>';
-  mountFortuneButton(document.querySelector(".toolbox")!, lang);
-  return document.getElementById("tb-fortune")!;
+  document.body.innerHTML =
+    '<nav class="sidebar"><div class="nav-foot"><button id="nav-settings"></button></div></nav>';
+  mountFortuneButton(document.querySelector(".nav-foot")!, lang);
+  return document.getElementById("nav-fortune")!;
 }
 
 afterEach(() => {
@@ -46,6 +48,26 @@ describe("the fortune button", () => {
     escape();
     expect(reached).toBe(1);
     document.body.removeEventListener("keydown", seen);
+  });
+
+  it("stands at the foot of the left column, above the ⚙, and opens its card beside the column", () => {
+    const button = mount("en");
+    expect([...document.querySelector(".nav-foot")!.children].map((el) => el.id)).toEqual([
+      "nav-fortune",
+      "nav-settings",
+    ]);
+    const box = (left: number, top: number, width: number, height: number) =>
+      ({ left, top, right: left + width, bottom: top + height, width, height }) as DOMRect;
+    // jsdom's window is 1024 × 768.
+    document.querySelector("nav")!.getBoundingClientRect = () => box(0, 0, 48, 768);
+    button.getBoundingClientRect = () => box(6, 700, 36, 36);
+    expect(button.getAttribute("aria-expanded")).toBe("false");
+    button.click();
+    // jsdom lays nothing out, so the card measures 0 × 0: its left edge is 8 px right of the column, its bottom the button's.
+    expect([card()!.style.left, card()!.style.top]).toEqual(["56px", "736px"]);
+    expect(button.getAttribute("aria-expanded")).toBe("true");
+    document.body.click();
+    expect(button.getAttribute("aria-expanded")).toBe("false");
   });
 
   it("speaks the page's language", () => {

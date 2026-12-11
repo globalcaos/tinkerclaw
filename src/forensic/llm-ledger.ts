@@ -18,7 +18,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import { gunzipSync, gzipSync } from "node:zlib";
+import { gunzipSync, gzip, gzipSync } from "node:zlib";
 import type { StreamFn } from "@mariozechner/pi-agent-core";
 import { STATE_DIR } from "../config/paths.js";
 import { requireNodeSqlite } from "../infra/node-sqlite.js";
@@ -136,6 +136,7 @@ function warnOnce(err: unknown): void {
 
 /** Test hook: forget the cached handle so a new OPENCLAW_LLM_LEDGER_PATH takes effect. */
 export function resetLedgerForTest(): void {
+  for (const item of pendingRows.splice(0)) item.done = true;
   shared?.db.close();
   shared = null;
   warned = false;
@@ -239,11 +240,23 @@ export function resolveDriver(
 
 // ─── Writing ────────────────────────────────────────────────────────────────
 
-function gz(value: unknown): { blob: Uint8Array | null; bytes: number } {
-  if (value === undefined || value === null) return { blob: null, bytes: 0 };
+type EncodedBody = { json: Buffer | null; bytes: number };
+type CompressedBody = { blob: Uint8Array | null; bytes: number };
+
+/** The UTF-8 JSON a body is stored as (before compression). */
+function encodeBody(value: unknown): EncodedBody {
+  if (value === undefined || value === null) return { json: null, bytes: 0 };
   const json = typeof value === "string" ? value : (safeJsonStringify(value) ?? "null");
   const buf = Buffer.from(json, "utf8");
-  return { blob: gzipSync(buf), bytes: buf.length };
+  return { json: buf, bytes: buf.length };
+}
+
+function gzipBodySync(body: EncodedBody): CompressedBody {
+  return { blob: body.json ? gzipSync(body.json) : null, bytes: body.bytes };
+}
+
+function gz(value: unknown): CompressedBody {
+  return gzipBodySync(encodeBody(value));
 }
 
 export function decodeLedgerBlob(blob: Uint8Array | null | undefined): unknown {
@@ -253,9 +266,19 @@ export function decodeLedgerBlob(blob: Uint8Array | null | undefined): unknown {
 
 /** Synchronous insert. Duplicate call_ids are ignored, so a backfill can be re-run safely. */
 export function insertLedgerRow(db: DatabaseSync, row: LedgerRow): void {
+  insertCompressedRow(db, row, gz(row.request), gz(row.response));
+}
+
+/** A row without its bodies: what is kept while the bodies are being compressed. */
+type LedgerRowMeta = Omit<LedgerRow, "request" | "response">;
+
+function insertCompressedRow(
+  db: DatabaseSync,
+  row: LedgerRowMeta,
+  req: CompressedBody,
+  res: CompressedBody,
+): void {
   const driver = row.driver ?? resolveDriver(row, db);
-  const req = gz(row.request);
-  const res = gz(row.response);
   db.prepare(
     `INSERT OR IGNORE INTO calls (call_id, started_at, ended_at, duration_ms, source, run_id, session_key,
        session_id, agent_id, spawned_by, trigger, origin_kind, provider, model, api, driver, driver_source,
@@ -296,6 +319,124 @@ export function insertLedgerRow(db: DatabaseSync, row: LedgerRow): void {
 
 let callSeq = 0;
 
+// FORK 2026-12-08 (offload v2, R3): the deferred write gzipped both bodies with gzipSync on the
+// gateway's main thread: 1.27 s of a 47.7 s profile on the Pi, the largest part of the ledger's
+// 3.9 %. The bodies are still serialised on the main thread (they are live objects), but the
+// compression now runs on the libuv pool through async zlib, one row at a time, and rows are
+// inserted strictly in the order the calls finished. The blobs are byte-identical to gzipSync's.
+// What a hard kill (SIGKILL, OOM) can lose: the rows still in this queue, normally the one being
+// compressed (tens of ms on the Pi). A normal exit drains the queue synchronously ('exit' hook).
+type PendingLedgerRow = {
+  row: Omit<LedgerRowMeta, "driver">;
+  driver: LedgerDriver;
+  req: EncodedBody;
+  res: EncodedBody;
+  done: boolean;
+};
+
+/** Above this many rows waiting, the queue is drained synchronously (bounds memory under a burst). */
+const MAX_PENDING_LEDGER_ROWS = 32;
+const pendingRows: PendingLedgerRow[] = [];
+let compressing = false;
+let exitHookInstalled = false;
+const drainWaiters: Array<() => void> = [];
+
+function gzipAsync(body: EncodedBody): Promise<CompressedBody> {
+  const json = body.json;
+  if (!json) return Promise.resolve({ blob: null, bytes: 0 });
+  return new Promise((resolve, reject) => {
+    gzip(json, (err, blob) => (err ? reject(err) : resolve({ blob, bytes: body.bytes })));
+  });
+}
+
+function writePendingRow(
+  db: DatabaseSync,
+  item: PendingLedgerRow,
+  req: CompressedBody,
+  res: CompressedBody,
+): void {
+  const driver = item.driver.source === "unknown" ? resolveDriver(item.row, db) : item.driver;
+  insertCompressedRow(db, { ...item.row, driver }, req, res);
+}
+
+function notifyDrainedIfIdle(): void {
+  if (pendingRows.length > 0 || compressing) return;
+  for (const waiter of drainWaiters.splice(0)) waiter();
+}
+
+/**
+ * Write every queued row now, in order, compressing on the calling thread. Runs on process 'exit';
+ * a fatal path that is about to exit some other way can call it too.
+ */
+export function flushLedgerWritesSync(): void {
+  while (pendingRows.length > 0) {
+    const item = pendingRows.shift() as PendingLedgerRow;
+    if (item.done) continue;
+    item.done = true;
+    const db = sharedLedger();
+    if (!db) continue;
+    try {
+      writePendingRow(db, item, gzipBodySync(item.req), gzipBodySync(item.res));
+    } catch (err) {
+      warnOnce(err);
+    }
+  }
+  notifyDrainedIfIdle();
+}
+
+function pumpPendingRows(): void {
+  if (compressing || pendingRows.length === 0) return;
+  const item = pendingRows[0];
+  compressing = true;
+  void (async () => {
+    try {
+      const req = await gzipAsync(item.req);
+      const res = await gzipAsync(item.res);
+      // A synchronous drain (exit, overflow) may have written this row meanwhile.
+      if (!item.done) {
+        item.done = true;
+        pendingRows.shift();
+        const db = sharedLedger();
+        if (db) writePendingRow(db, item, req, res);
+      }
+    } catch (err) {
+      if (!item.done) {
+        item.done = true;
+        pendingRows.shift();
+      }
+      warnOnce(err);
+    } finally {
+      compressing = false;
+      pumpPendingRows();
+      notifyDrainedIfIdle();
+    }
+  })();
+}
+
+function enqueuePendingRow(item: PendingLedgerRow): void {
+  if (!exitHookInstalled) {
+    exitHookInstalled = true;
+    process.once("exit", flushLedgerWritesSync);
+  }
+  pendingRows.push(item);
+  if (pendingRows.length > MAX_PENDING_LEDGER_ROWS) {
+    flushLedgerWritesSync();
+    return;
+  }
+  pumpPendingRows();
+}
+
+/** Resolves once every recorded call has been written (tests, orderly shutdown). */
+export function flushLedgerWrites(): Promise<void> {
+  return new Promise((resolve) => {
+    // Rows are queued from a setImmediate; let those run first.
+    setImmediate(() => {
+      drainWaiters.push(resolve);
+      notifyDrainedIfIdle();
+    });
+  });
+}
+
 function recordDeferred(row: Omit<LedgerRow, "callId" | "driver">): void {
   if (!isLedgerEnabled()) return;
   // Resolve the driver NOW: the session's sender may change before the deferred write runs.
@@ -305,8 +446,15 @@ function recordDeferred(row: Omit<LedgerRow, "callId" | "driver">): void {
     const db = sharedLedger();
     if (!db) return;
     try {
-      const resolved = driver.source === "unknown" ? resolveDriver(row, db) : driver;
-      insertLedgerRow(db, { ...row, callId, driver: resolved });
+      // The live request/response objects are serialised here and not kept past this point.
+      const { request, response, ...meta } = row;
+      enqueuePendingRow({
+        row: { ...meta, callId },
+        driver,
+        req: encodeBody(request),
+        res: encodeBody(response),
+        done: false,
+      });
     } catch (err) {
       warnOnce(err);
     }

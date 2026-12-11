@@ -13,6 +13,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("./auth-bridge.js", () => ({
   applyCodexAppServerAuthProfile: mocks.applyCodexAppServerAuthProfile,
+  assertCodexProfileBillingAllowed: vi.fn(),
   bridgeCodexAppServerStartOptions: mocks.bridgeCodexAppServerStartOptions,
 }));
 

@@ -6,13 +6,11 @@
 import {
   appendFileSync,
   closeSync,
-  existsSync,
   mkdirSync,
   openSync,
   readFileSync,
   readSync,
   statSync,
-  type Stats,
 } from "node:fs";
 import { join, dirname } from "node:path";
 import { registerCache } from "../../infra/cache-accounting.js";
@@ -67,11 +65,6 @@ export function estimateTokens(text: string): number {
 export interface EventStoreOptions {
   baseDir: string;
   sessionKey: string;
-  /**
-   * FORK 2026-11-29: a file at least this large is not held parsed (see `EventSnapshot`). Default
-   * `resolveEventCacheMaxBytes()`.
-   */
-  maxCachedBytes?: number;
 }
 
 /**
@@ -103,6 +96,11 @@ export interface EventStore {
   syncFromDisk?(): void;
   /** FORK 2026-11-29: see EventSnapshot. */
   snapshot?(): EventSnapshot;
+  /**
+   * FORK 2026-12-09: what this store holds in RAM, in bytes (an estimate of its line index; 0
+   * before the first read). Cheap: a holder that bounds its stores by bytes calls it per sweep.
+   */
+  heldBytes?(): number;
   readonly filePath: string;
   readonly sessionKey: string;
 }
@@ -111,24 +109,17 @@ function eventFilePath(baseDir: string, sessionKey: string): string {
   return join(baseDir, "events", `${sessionKey}.jsonl`);
 }
 
-/**
- * FORK 2026-11-29 (gateway-memory lane): an event file at least this large is indexed, not held
- * parsed. The shared experience log reached 147 MB and every reader kept all of it parsed for the
- * life of the process, although the gateway's hot path only counts it, fingerprints it and reads
- * the top hits the FTS worker (which keeps its own parsed copy) returns. Overridable in bytes by
- * OPENCLAW_ENGRAM_EVENT_CACHE_MAX_BYTES; per-session stores (a few MB) stay parsed as before.
- */
-export const ENGRAM_EVENT_CACHE_MAX_BYTES = 32 * 1024 * 1024;
-export const ENGRAM_EVENT_CACHE_MAX_BYTES_ENV = "OPENCLAW_ENGRAM_EVENT_CACHE_MAX_BYTES";
-
-export function resolveEventCacheMaxBytes(env: NodeJS.ProcessEnv = process.env): number {
-  const raw = env[ENGRAM_EVENT_CACHE_MAX_BYTES_ENV]?.trim();
-  const parsed = raw ? Number(raw) : Number.NaN;
-  return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : ENGRAM_EVENT_CACHE_MAX_BYTES;
-}
-
-/** Bytes read at once when an indexed store reads its lines. */
+/** Bytes read at once when a store scans or reads its lines. */
 const INDEX_READ_BYTES = 8 * 1024 * 1024;
+
+/**
+ * FORK 2026-12-09: heap bytes one indexed line costs beyond its id's characters: three small
+ * numbers in packed arrays, the id array slot and the id string's header, with array growth
+ * slack. Measured: 6.2 MiB retained for an 87k-line index with 16-char ids, ~74 B a line (see
+ * memory-layout.md, "Gateway RAM: bounded per-session memory"); an estimate for diag.caches and
+ * for holders that bound stores by bytes.
+ */
+export const EVENT_INDEX_BYTES_PER_LINE = 58;
 
 /**
  * One line per event: where its text is in the file and the two fields a snapshot's fingerprint
@@ -140,29 +131,50 @@ interface LineIndex {
   ends: number[];
   ids: unknown[];
   contentLengths: number[];
+  /** Sum of the ids' lengths, for heldBytes. */
+  idChars: number;
 }
 
 function contentLengthOf(event: MemoryEvent): number {
   return typeof event.content === "string" ? event.content.length : -1;
 }
 
+function idCharsOf(id: unknown): number {
+  return typeof id === "string" ? id.length : 0;
+}
+
 // FORK 2026-11-29: every live store, held weakly, for its diag.caches row.
-type StoreHeld = () => { parsedBytes: number; indexedLines: number; lean: boolean };
+type StoreHeld = () => { indexedLines: number; heldBytes: number };
 const storeStats = new WeakMap<EventStore, StoreHeld>();
 const liveStores = new Set<WeakRef<EventStore>>();
+let storesSincePrune = 0;
 
+/** Drop the refs of stores already collected, so the set tracks live stores, not every store made. */
+function pruneLiveStores(): void {
+  for (const ref of liveStores) {
+    if (!ref.deref()) {
+      liveStores.delete(ref);
+    }
+  }
+}
+
+/**
+ * FORK 2026-12-09 (gateway-memory lane BOUNDS): a store never holds its events parsed. It keeps
+ * a line index (offset, length, id and content length per event, ~58 bytes plus the id) and reads
+ * the lines a caller asks for by range. It used to hold every file under 32 MB parsed for the life
+ * of the process: each session the gateway touched since its start kept its whole event log on
+ * the heap (2-3x the file), and the ingestion and search memos keyed on those objects kept it
+ * there. RAM is a cache over the file: the index is the small part, the file is the record.
+ */
 export function createEventStore(options: EventStoreOptions): EventStore {
   const filePath = eventFilePath(options.baseDir, options.sessionKey);
   mkdirSync(dirname(filePath), { recursive: true });
-  const maxCachedBytes = options.maxCachedBytes ?? resolveEventCacheMaxBytes();
 
-  let cache: MemoryEvent[] | null = null;
-  // FORK 2026-11-29: set instead of `cache` when the file is at least maxCachedBytes.
   let index: LineIndex | null = null;
-  // FORK 2026-11-28: how much of the file `cache` holds (bytes up to the end of its last line), the
-  // file's inode, and the bytes just before that offset, so syncFromDisk can append what is new.
-  let cacheBytes = 0;
-  let cacheIno = -1;
+  // FORK 2026-11-28: how much of the file `index` covers (bytes up to the end of its last line),
+  // the file's inode, and the bytes just before that offset, so syncFromDisk can append what is new.
+  let indexedBytes = 0;
+  let indexedIno = -1;
   let guard: Buffer = Buffer.alloc(0);
   const GUARD_BYTES = 64;
 
@@ -186,28 +198,19 @@ export function createEventStore(options: EventStoreOptions): EventStore {
   }
 
   function forget(): void {
-    cache = null;
     index = null;
   }
 
-  function loadCache(): MemoryEvent[] {
-    if (cache) {
-      return cache;
-    }
-    if (!existsSync(filePath)) {
-      cache = [];
-      cacheBytes = 0;
-      cacheIno = -1;
-      guard = Buffer.alloc(0);
-      return cache;
-    }
-    const ino = statSync(filePath).ino;
-    const raw = readFileSync(filePath);
-    cache = parseLines(raw.toString("utf-8"));
-    cacheBytes = raw.length;
-    cacheIno = ino;
-    guard = Buffer.from(raw.subarray(Math.max(0, raw.length - GUARD_BYTES)));
-    return cache;
+  function emptyIndex(): LineIndex {
+    return { starts: [], ends: [], ids: [], contentLengths: [], idChars: 0 };
+  }
+
+  function pushLine(at: LineIndex, event: MemoryEvent, start: number, end: number): void {
+    at.starts.push(start);
+    at.ends.push(end);
+    at.ids.push(event.id);
+    at.contentLengths.push(contentLengthOf(event));
+    at.idChars += idCharsOf(event.id);
   }
 
   /**
@@ -283,36 +286,36 @@ export function createEventStore(options: EventStoreOptions): EventStore {
   }
 
   function loadIndex(size: number, ino: number): LineIndex {
-    const built: LineIndex = { starts: [], ends: [], ids: [], contentLengths: [] };
+    const built = emptyIndex();
     const end = scanLines(0, size, true, (event, start, stop) => {
-      built.starts.push(start);
-      built.ends.push(stop);
-      built.ids.push(event.id);
-      built.contentLengths.push(contentLengthOf(event));
+      pushLine(built, event, start, stop);
     });
     index = built;
-    cacheBytes = end;
-    cacheIno = ino;
+    indexedBytes = end;
+    indexedIno = ino;
     guard = readBytes(Math.max(0, end - GUARD_BYTES), end);
     return built;
   }
 
-  /** Loads the store: parsed when small, indexed when at least maxCachedBytes. */
-  function ensureLoaded(): void {
-    if (cache || index) {
-      return;
+  /** The line index, built from the file on first use (an absent file is an empty store). */
+  function ensureIndex(): LineIndex {
+    if (index) {
+      return index;
     }
-    let st: Stats | undefined;
+    let size: number;
+    let ino: number;
     try {
-      st = statSync(filePath);
+      const st = statSync(filePath);
+      size = st.size;
+      ino = st.ino;
     } catch {
-      st = undefined;
+      index = emptyIndex();
+      indexedBytes = 0;
+      indexedIno = -1;
+      guard = Buffer.alloc(0);
+      return index;
     }
-    if (st && st.size >= maxCachedBytes) {
-      loadIndex(st.size, st.ino);
-      return;
-    }
-    loadCache();
+    return loadIndex(size, ino);
   }
 
   /** The event an indexed line holds, or undefined when the line no longer holds it. */
@@ -360,49 +363,34 @@ export function createEventStore(options: EventStoreOptions): EventStore {
     return out;
   }
 
-  /** All events, parsed (a copy of the cache, or a fresh read of an indexed store). */
+  /** All events, parsed fresh from the file: the caller owns the array and its objects. */
   function allEvents(): MemoryEvent[] {
-    ensureLoaded();
-    if (cache) {
-      return cache;
-    }
-    const read = readIndexed(index!, index!.ids.length);
+    const at = ensureIndex();
+    const read = readIndexed(at, at.ids.length);
     if (read) {
       return read;
     }
     // The file changed under the index without a sync noticing (rewritten in place): read again.
     forget();
-    ensureLoaded();
+    const again = ensureIndex();
     return (
-      cache ??
-      readIndexed(index!, index!.ids.length) ??
-      parseLines(readFileSync(filePath).toString("utf-8"))
+      readIndexed(again, again.ids.length) ?? parseLines(readFileSync(filePath).toString("utf-8"))
     );
   }
 
-  /** After this process appended `line`: account for it, or forget the cache if others wrote too. */
+  /** After this process appended `line`: index it, or forget the index if others wrote too. */
   function noteOwnAppend(line: string, event: MemoryEvent): void {
-    if (!cache && !index) {
+    if (!index) {
       return;
     }
     const bytes = Buffer.from(line, "utf-8");
     try {
       const st = statSync(filePath);
-      if ((cacheIno === -1 || st.ino === cacheIno) && st.size === cacheBytes + bytes.length) {
-        if (cache) {
-          cache.push(event);
-        } else if (index) {
-          index.starts.push(cacheBytes);
-          index.ends.push(cacheBytes + bytes.length - 1);
-          index.ids.push(event.id);
-          index.contentLengths.push(contentLengthOf(event));
-        }
-        cacheBytes = st.size;
-        cacheIno = st.ino;
+      if ((indexedIno === -1 || st.ino === indexedIno) && st.size === indexedBytes + bytes.length) {
+        pushLine(index, event, indexedBytes, indexedBytes + bytes.length - 1);
+        indexedBytes = st.size;
+        indexedIno = st.ino;
         guard = Buffer.concat([guard, bytes]).subarray(-GUARD_BYTES);
-        if (cache && cacheBytes >= maxCachedBytes) {
-          cache = null; // grown past the cap: indexed from the next read
-        }
         return;
       }
     } catch {
@@ -412,7 +400,7 @@ export function createEventStore(options: EventStoreOptions): EventStore {
   }
 
   function syncFromDisk(): void {
-    if (!cache && !index) {
+    if (!index) {
       return;
     }
     let size: number;
@@ -426,80 +414,41 @@ export function createEventStore(options: EventStoreOptions): EventStore {
       return;
     }
     if (
-      (cacheIno !== -1 && ino !== cacheIno) ||
-      size < cacheBytes ||
-      !readBytes(Math.max(0, cacheBytes - guard.length), cacheBytes).equals(guard)
+      (indexedIno !== -1 && ino !== indexedIno) ||
+      size < indexedBytes ||
+      !readBytes(Math.max(0, indexedBytes - guard.length), indexedBytes).equals(guard)
     ) {
       forget();
       return;
     }
-    if (size === cacheBytes) {
+    if (size === indexedBytes) {
       return;
     }
-    if (index) {
-      // FORK 2026-11-29: an indexed store indexes the appended lines, as the cache parses them.
-      const at = index;
-      const added: Array<[MemoryEvent, number, number]> = [];
-      let complete: number;
-      try {
-        complete = scanLines(cacheBytes, size, false, (event, start, end) => {
-          added.push([event, start, end]);
-        });
-      } catch {
-        forget();
-        return;
-      }
-      if (complete === cacheBytes) {
-        return; // a line still being written; it is read once its newline lands
-      }
-      for (const [event, start, end] of added) {
-        at.starts.push(start);
-        at.ends.push(end);
-        at.ids.push(event.id);
-        at.contentLengths.push(contentLengthOf(event));
-      }
-      cacheBytes = complete;
-      cacheIno = ino;
-      guard = readBytes(Math.max(0, complete - GUARD_BYTES), complete);
+    // FORK 2026-11-29: index the appended lines only.
+    const at = index;
+    const added: Array<[MemoryEvent, number, number]> = [];
+    let complete: number;
+    try {
+      complete = scanLines(indexedBytes, size, false, (event, start, end) => {
+        added.push([event, start, end]);
+      });
+    } catch {
+      forget();
       return;
     }
-    const added = readBytes(cacheBytes, size);
-    const lastNewline = added.lastIndexOf(0x0a);
-    if (lastNewline === -1) {
+    if (complete === indexedBytes) {
       return; // a line still being written; it is read once its newline lands
     }
-    const complete = added.subarray(0, lastNewline + 1);
-    try {
-      cache!.push(...parseLines(complete.toString("utf-8")));
-    } catch {
-      cache = null;
-      return;
+    for (const [event, start, end] of added) {
+      pushLine(at, event, start, end);
     }
-    cacheBytes += complete.length;
-    cacheIno = ino;
-    guard = Buffer.concat([guard, complete]).subarray(-GUARD_BYTES);
-    if (cacheBytes >= maxCachedBytes) {
-      cache = null; // grown past the cap: indexed from the next read
-    }
+    indexedBytes = complete;
+    indexedIno = ino;
+    guard = readBytes(Math.max(0, complete - GUARD_BYTES), complete);
   }
 
   function snapshot(): EventSnapshot {
-    ensureLoaded();
-    if (cache) {
-      const events = [...cache];
-      return {
-        length: events.length,
-        fold: (h, step) => {
-          let out = h;
-          for (const event of events) {
-            out = step(out, String(event.id), contentLengthOf(event));
-          }
-          return out;
-        },
-        at: (pos) => events[pos],
-      };
-    }
-    const at = index!;
+    const at = ensureIndex();
     const length = at.ids.length;
     return {
       length,
@@ -521,6 +470,10 @@ export function createEventStore(options: EventStoreOptions): EventStore {
         }
       },
     };
+  }
+
+  function heldBytes(): number {
+    return index ? index.ids.length * EVENT_INDEX_BYTES_PER_LINE + index.idChars : 0;
   }
 
   const store: EventStore = {
@@ -546,8 +499,7 @@ export function createEventStore(options: EventStoreOptions): EventStore {
     },
 
     readAll(): MemoryEvent[] {
-      const events = allEvents();
-      return events === cache ? [...events] : events;
+      return allEvents();
     },
 
     readByKind(kind: EventKind): MemoryEvent[] {
@@ -559,11 +511,7 @@ export function createEventStore(options: EventStoreOptions): EventStore {
     },
 
     readById(id: string): MemoryEvent | undefined {
-      ensureLoaded();
-      if (cache) {
-        return cache.find((e) => e.id === id);
-      }
-      const at = index!;
+      const at = ensureIndex();
       const pos = at.ids.indexOf(id);
       if (pos === -1) {
         return undefined;
@@ -573,28 +521,31 @@ export function createEventStore(options: EventStoreOptions): EventStore {
     },
 
     count(): number {
-      ensureLoaded();
-      return cache ? cache.length : index!.ids.length;
+      return ensureIndex().ids.length;
     },
 
     syncFromDisk,
     snapshot,
+    heldBytes,
   };
   storeStats.set(store, () => ({
-    parsedBytes: cache ? cacheBytes : 0,
     indexedLines: index ? index.ids.length : 0,
-    lean: index !== null,
+    heldBytes: heldBytes(),
   }));
   liveStores.add(new WeakRef(store));
+  if (++storesSincePrune >= 256) {
+    storesSincePrune = 0;
+    pruneLiveStores();
+  }
   return store;
 }
 
 // FORK 2026-11-29: diag.caches row for every live event store (held weakly: a store dropped by
-// its owner leaves the table at the next GC).
+// its owner leaves the table at the next GC). FORK 2026-12-09: no store holds events parsed; the
+// bytes are the line indexes' estimate.
 registerCache("engram.event-stores", () => {
-  let parsedBytes = 0;
-  let parsed = 0;
-  let lean = 0;
+  let bytes = 0;
+  let loaded = 0;
   let lines = 0;
   for (const ref of liveStores) {
     const store = ref.deref();
@@ -604,18 +555,17 @@ registerCache("engram.event-stores", () => {
       continue;
     }
     const held = report();
-    parsedBytes += held.parsedBytes;
-    parsed += held.parsedBytes > 0 ? 1 : 0;
-    lean += held.lean ? 1 : 0;
+    bytes += held.heldBytes;
+    loaded += held.heldBytes > 0 ? 1 : 0;
     lines += held.indexedLines;
   }
   return {
     entries: liveStores.size,
-    bytes: parsedBytes,
-    bytesBasis: "file",
+    bytes,
+    bytesBasis: "estimate",
     limitBytes: null,
     note:
-      `${parsed} held parsed (each under ${Math.round(resolveEventCacheMaxBytes() / (1024 * 1024))} MB), ` +
-      `${lean} indexed (${lines} lines, read on demand)`,
+      `${loaded} indexed (${lines} lines, ~${EVENT_INDEX_BYTES_PER_LINE} B/line + id), ` +
+      "none held parsed; events read from the file by range",
   };
 });

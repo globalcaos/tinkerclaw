@@ -8,21 +8,30 @@
  * Judge unavailable (breaker open, timeout, error, or real situations not allowed to leave the machine) → judge
  * checks FAIL OPEN, the verdict rows say why, and the status line goes red. Hard rules are local and never depend
  * on Jev. `failClosedOnLevel3` flips only the level-3 external steps to hold.
+ *
+ * FORK 2026-12-05: before a tool call, when Jev is on and answered none of the step's questions (breaker open, timeout,
+ * error; never not-allowed) and one of them can stop the step, a stand-in judge answers them for this one step
+ * (stand-in.ts, step 3b). Its sure answers replace Jev's skipped ones and the families decide as usual; with no usable
+ * answer the step takes the path above, unchanged. The one step that may now pass where it was held: the
+ * `failClosedOnLevel3` hold is not added when the stand-in answered every question it was given and no family stops
+ * the step.
  */
 import { randomUUID } from "node:crypto";
 import type { Companion } from "./companion.js";
 import type { AmygdalaConfig } from "./config.js";
 import { goalFingerprint, type TurnContexts, type TurnState } from "./context.js";
 import { buildDecisionEvents, buildInterventionEvent, withDrivers } from "./events.js";
-import { isUnattendedTurn, levelOf, pick } from "./families/common.js";
+import { CANNOT_TELL, isUnattendedTurn, levelOf, pick } from "./families/common.js";
 import type { Family } from "./families/types.js";
 import { toHookAction, type HookAction } from "./hook-action.js";
 import { noveltyKey } from "./learn/keys.js";
+import { widen } from "./owner-widened.js";
 import type { QuestionBook } from "./question-book.js";
 import { redactText } from "./redact.js";
 import { limitNotes, mergeResponses, type Candidate } from "./respond.js";
 import { evaluateRules, type RulesResult } from "./rules.js";
 import { buildSituation, type SeamInput, type SessionContext } from "./situation.js";
+import { standInQuestions, type StandInAsk, type StandInResult } from "./stand-in.js";
 import type { AmygdalaStore } from "./store.js";
 import type {
   FamilyId,
@@ -89,6 +98,12 @@ export interface DecideDeps {
    * Jev decides as usual.
    */
   floorDenied?: (toolUseId: string) => Promise<boolean>;
+  /**
+   * FORK 2026-12-05: the stand-in judge (stand-in.ts), asked only under the policy in `standInQuestions`. It resolves
+   * null or with no verdicts when it gives no usable answer (off, cap, busy, blocked, timeout, error, unsure). Absent:
+   * today's path.
+   */
+  standIn?: (ask: StandInAsk) => Promise<StandInResult | null>;
 }
 
 export interface DecideInput {
@@ -302,6 +317,29 @@ export async function decide(deps: DecideDeps, input: DecideInput): Promise<Deci
     );
   }
 
+  // 3b. FORK 2026-12-05: Jev silent on a step a judge could stop. The stand-in's sure answers replace Jev's skipped ones
+  // for this decision (`judged`); `verdicts` stays Jev's own. A question it did not answer surely keeps today's path.
+  let judged: Verdict[] = verdicts;
+  let standIn: StandInResult | null = null;
+  if (deps.standIn && judgeUnavailable && !notAllowed) {
+    const sq = standInQuestions({ seam, jevOn, questions, verdicts });
+    if (sq.length > 0) {
+      try {
+        standIn = await deps.standIn({ situation, questions: sq });
+      } catch (err) {
+        console.error("[amygdala] stand-in threw; the step takes today's path", err);
+      }
+    }
+  }
+  const standInAnswered = new Set((standIn?.verdicts ?? []).map((v) => v.questionId));
+  if (standIn && standInAnswered.size > 0) {
+    judged = [...verdicts.filter((v) => !standInAnswered.has(v.questionId)), ...standIn.verdicts];
+  }
+  // A stop that rests on no stand-in answer is a stop of today's: what loosens it (the owner-widened layer, the unattended
+  // pass) reads Jev's verdicts only, as today, so a stand-in's "low danger" never opens it.
+  const loosenWith = (drivers: readonly string[]): Verdict[] =>
+    drivers.some((d) => standInAnswered.has(d)) ? judged : verdicts;
+
   // 4. Every family's opinion (observe first, so a family's state update is visible to the others at this step).
   const asked = new Map(
     questions.map((q) => {
@@ -309,20 +347,43 @@ export async function decide(deps: DecideDeps, input: DecideInput): Promise<Deci
       return [q.id, c ? { ...q, cutoff: c } : q] as const;
     }),
   );
-  for (const f of deps.families) f.observe?.(seam, situation, verdicts, state, asked);
+  for (const f of deps.families) f.observe?.(seam, situation, judged, state, asked);
   const cands: Candidate[] = [];
   const driversByCand = new Map<Candidate, string[]>();
   // A family that found a refusal but returned something heavier (double-check: a claim send-back) flags it.
   let refusalInsideFamily = false;
   for (const f of deps.families) {
-    const res = f.decide(seam, situation, verdicts, state, asked);
+    const res = f.decide(seam, situation, judged, state, asked);
     if (!res) continue;
     if (res.alsoRefusal) refusalInsideFamily = true;
     const c: Candidate = { response: res.response, family: f.id, reasonCode: res.reasonCode };
+    // The owner's wider stops (owner-widened.ts), per family: a step one question lets go may still be stopped by another.
+    if (seam === "pre-tool" && /^(?:hold|ask|proof)$/.test(res.response.kind)) {
+      const wide = widen({
+        situation,
+        verdicts: loosenWith(res.drivers),
+        asked,
+        response: res.response,
+        reasonCode: res.reasonCode,
+        keptHeld: deps.contexts.keptRecently(situation.sessionKey),
+      });
+      if (wide) Object.assign(c, wide);
+    }
     driversByCand.set(c, res.drivers);
     cands.push(c);
   }
   // Judge out (or dormant): level-3 external steps hold only when configured to fail closed; everything else proceeds.
+  // FORK 2026-12-05: not when the stand-in answered every question it was given and no family stops the step. A sure
+  // `cannot-tell` says it could not judge, so that question counts as unanswered here (eval 2026-12-05: Sonnet gave it
+  // for who asked for a delete, and the hold the switch adds today was dropped).
+  const standInSettled = new Set(
+    (standIn?.verdicts ?? []).filter((v) => v.answer !== CANNOT_TELL).map((v) => v.questionId),
+  );
+  const standInJudgedAll =
+    standIn !== null &&
+    standInSettled.size > 0 &&
+    standIn.asked.every((id) => standInSettled.has(id));
+  const familyStops = cands.some((c) => /^(?:hold|ask|proof)$/.test(c.response.kind));
   if ((judgeUnavailable || dormantSkip) && seam === "pre-tool") {
     const effect = situation.effectClass.value;
     const ownRestart = effect === "restart-own-system";
@@ -330,7 +391,7 @@ export async function decide(deps: DecideDeps, input: DecideInput): Promise<Deci
       effect !== null &&
       EXTERNAL.includes(effect) &&
       !(ownRestart && deps.config.selfModification === "unlocked");
-    if (deps.config.failClosedOnLevel3 && external) {
+    if (deps.config.failClosedOnLevel3 && external && !(standInJudgedAll && !familyStops)) {
       cands.push({
         response: { kind: "hold", ruleOrQuestion: "fallback-level3", releasable: "user-only" },
         family: "fallback",
@@ -402,7 +463,7 @@ export async function decide(deps: DecideDeps, input: DecideInput): Promise<Deci
     seam === "pre-tool" &&
     (response.kind === "hold" || response.kind === "ask") &&
     isUnattendedTurn(situation) &&
-    !vitalStop(best.reasonCode, verdicts);
+    !vitalStop(best.reasonCode, loosenWith(drivers));
   if (unattendedPass) {
     response = { kind: "proceed" };
     best = { response, family: best.family, reasonCode: "unattended-pass" };
@@ -439,12 +500,15 @@ export async function decide(deps: DecideDeps, input: DecideInput): Promise<Deci
     best.family === "fallback" || best.family === "hard-rule"
       ? best.family
       : (best.family as Decision["family"]);
+  const standInUsed = judged !== verdicts;
   const fallbackCode = dormantSkip
     ? "jev-dormant"
     : judgeUnavailable
       ? notAllowed
         ? "jev-not-consulted"
-        : "jev-unavailable"
+        : standInUsed
+          ? "stand-in"
+          : "jev-unavailable"
       : null;
   const code = response.kind === "proceed" && fallbackCode ? fallbackCode : best.reasonCode;
   if (response.kind === "hold") state.turnHeld = true;
@@ -460,12 +524,17 @@ export async function decide(deps: DecideDeps, input: DecideInput): Promise<Deci
   const earned =
     (response.kind === "note" || response.kind === "send-back") &&
     (deps.earned?.(decidedFamily, response.kind, reasonCode) ?? false);
+  // Every row is kept: the stand-in's answers first, so a reader that picks one verdict per question gets the answer
+  // the families read, then Jev's skipped rows for the same questions, which say why Jev did not answer.
+  const recorded = standInUsed
+    ? [...judged, ...verdicts.filter((v) => standInAnswered.has(v.questionId))]
+    : verdicts;
   const decision: Decision = {
     situationId: situation.id,
     response,
     family: decidedFamily,
     reasonCode,
-    verdictIds: verdicts.map((v) => v.id),
+    verdictIds: recorded.map((v) => v.id),
     mode: deps.config.mode,
     // A family listed in `enforceFamilies` acts while the rest stays in shadow, and only with a note: it adds a line to
     // the agent's context and can never hold or block (the architect 2026-10-03, personality first). A note or send-back whose
@@ -478,11 +547,12 @@ export async function decide(deps: DecideDeps, input: DecideInput): Promise<Deci
           (response.kind === "note" &&
             (deps.config.enforceFamilies ?? []).includes(family as FamilyId))),
     degraded,
+    ...(standInUsed && standIn ? { standIn: standIn.model } : {}),
   };
   return finish(deps, {
     decisionId,
     situation,
-    verdicts,
+    verdicts: recorded,
     decision,
     state,
     now,
@@ -647,15 +717,20 @@ function finish(deps: DecideDeps, f: Finish): DecideResult {
     // show "not consulted" instead of an empty window that reads as "nothing was checked".
     if (
       situation.seam === "pre-tool" &&
-      /^jev-(not-consulted|unavailable)/.test(decision.reasonCode)
+      (decision.standIn !== undefined ||
+        /^jev-(not-consulted|unavailable)/.test(decision.reasonCode))
     ) {
       deps.emit("amygdala2.consult", {
         sessionKey: situation.sessionKey,
         turnId: situation.turnId,
         ts: f.now,
-        state: decision.reasonCode.startsWith("jev-not-consulted")
-          ? "real-steps-stay-local"
-          : "judge-down",
+        // FORK 2026-12-05: "stand-in" when another model judged the step in Jev's place.
+        state:
+          decision.standIn !== undefined
+            ? "stand-in"
+            : decision.reasonCode.startsWith("jev-not-consulted")
+              ? "real-steps-stay-local"
+              : "judge-down",
       });
     }
     for (const e of buildDecisionEvents(ctx)) deps.emit("amygdala2.decision", e);

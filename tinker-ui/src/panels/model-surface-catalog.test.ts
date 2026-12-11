@@ -117,6 +117,15 @@ describe("picker + SMART MODELS cut at Copilot (display only)", () => {
     ]);
   });
 
+  test("keeps the Spark local model below Copilot", () => {
+    const copilot = "copilot/copilot-think-deeper";
+    const local = "spark-ollama/huihui_ai/qwen3.8-abliterated:latest";
+    expect(panelIdsDownToCopilot([copilot, "claude-code/claude-haiku-4-5", local])).toEqual([
+      copilot,
+      local,
+    ]);
+  });
+
   test("a catalog without Copilot is not cut", () => {
     const ids = ["claude-code/claude-opus-5-5", "claude-code/claude-haiku-4-5"];
     expect(panelIdsDownToCopilot(ids)).toEqual(ids);

@@ -111,7 +111,7 @@ h() { # h <expected exit> <label> <command> [env...]
   local exp="$1" label="$2" cmd="$3" rc out; shift 3
   out=$(python3 -I -c 'import json,sys; print(json.dumps({"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": sys.argv[1]}}))' "$cmd" 2>/dev/null \
     | env MINION_GUARD_MARKER="$T/marker" MINION_HUB_URL=http://127.0.0.1:17961 MINION_HUB_TOKEN_FILE="$T/hub.token" \
-          PATH="/usr/bin:/bin" "$@" bash "$G/guard-local-builds.sh" 2>&1)
+          TC_HEAVY_CHECK="$T/no-heavy-check" PATH="/usr/bin:/bin" "$@" bash "$G/guard-local-builds.sh" 2>&1)
   rc=$?
   if [ "$rc" = "$exp" ]; then echo "ok   $rc: $label"
   else echo "FAIL expected exit $exp, got $rc: $label -- $out"; fail=1; fi
@@ -128,6 +128,9 @@ h 0 "minion test passes" "minion test -- node scripts/run-vitest.mjs run extensi
 h 0 "MINION_LOCAL_OK=1 in the environment passes" "pnpm build" MINION_LOCAL_OK=1
 h 0 "MINION_LOCAL_OK=1 in the command passes" "MINION_LOCAL_OK=1 pnpm build"
 h 0 "no marker file: off" "pnpm build" MINION_GUARD_MARKER="$T/no-marker"
+printf '#!/bin/sh\nexit 0\n' > "$T/heavy-check" && chmod +x "$T/heavy-check"
+h 0 "guard-heavy-on-pi armed: this guard yields to it" "pnpm build" TC_HEAVY_CHECK="$T/heavy-check"
+h 2 "guard-heavy-on-pi switched off: this guard refuses again" "pnpm build" TC_HEAVY_CHECK="$T/heavy-check" TC_HEAVY_GUARD=off
 echo '{"hosts": [{"name": "pi", "online": true, "local": true}, {"name": "spark", "online": false, "local": false}]}' > "$T/hosts.json"
 h 0 "hub up, only the local minion online: passes" "pnpm build"
 echo '{"hosts": [{"name": "spark", "online": true, "local": false, "drain": true}]}' > "$T/hosts.json"

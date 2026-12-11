@@ -479,6 +479,18 @@ function analyse(page) {
         }
         return boldFont.get(fn);
       };
+      // Print that is not part of the text (2026-12-04: the book's grey lines for the illustrator, figure and scene
+      // numbers). The book sets it in Latin Modern Sans Quotation, a typeface nothing else here uses, and the voice
+      // leaves it out. Left out here, it also never joins or cuts the sentences around it.
+      const silentFont = new Map();
+      const isSilent = (fn) => {
+        if (!silentFont.has(fn)) {
+          let f = null;
+          try { f = pdfPage.commonObjs.has(fn) ? pdfPage.commonObjs.get(fn) : null; } catch { f = null; }
+          silentFont.set(fn, /LMSansQuot/i.test(f?.name || ""));
+        }
+        return silentFont.get(fn);
+      };
       let text = "";
       const runs = [];
       const lines = [];
@@ -495,6 +507,7 @@ function analyse(page) {
       for (let k = 0; k < tc.items.length; k++) {
         const it = tc.items[k];
         if (typeof it.str !== "string" || thinGap(k)) continue;
+        if (isSilent(it.fontName)) continue;
         const rel = (it.transform[5] - y0) / (y1 - y0);
         if ((rel > BODY_TOP || rel < BODY_BOTTOM) && await running(page, Math.round(it.transform[5]))) continue;
         if (it.str) {
@@ -1307,13 +1320,29 @@ $("readerPrev").addEventListener("click", () => skipTo(-1));
 $("readerNext").addEventListener("click", () => skipTo(1));
 // Space plays and pauses anywhere in the document, like ▶ Read: from the selection, the marked
 // sentence on this page, or the top of the page. Typing in a field or a comment is left alone.
+// The same keys as the chat's reader (2026-12-05): up and down go to the previous and next paragraph,
+// left and right step the speed down and up. Left and right do that ALWAYS, never turning a page (turning
+// pages stays on Page Up and Page Down, which pdf.js already handles); up and down
+// act only while reading or paused in a paragraph, so they still scroll the page the rest of the time.
+const stepSpeed = (dir) => {
+  const sel = $("readerSpeed");
+  const i = Math.min(sel.options.length - 1, Math.max(0, sel.selectedIndex + dir));
+  if (i === sel.selectedIndex) return;
+  sel.selectedIndex = i;
+  sel.dispatchEvent(new Event("change"));
+};
 window.addEventListener("keydown", (e) => {
-  if (e.key !== " " || e.ctrlKey || e.altKey || e.metaKey || e.shiftKey || e.repeat) return;
+  if (e.ctrlKey || e.altKey || e.metaKey || e.shiftKey) return;
   const t = e.target;
   if (t.closest?.("input, textarea, select, button, [contenteditable=''], [contenteditable='true'], .annotationEditorLayer .freeTextEditor")) return;
+  const arrow = { ArrowUp: () => skipTo(-1), ArrowDown: () => skipTo(1), ArrowLeft: () => stepSpeed(-1), ArrowRight: () => stepSpeed(1) }[e.key];
+  if (e.key === " ") {
+    if (e.repeat) return;
+    toggle();
+  } else if (arrow && (st.playing || st.cur || e.key === "ArrowLeft" || e.key === "ArrowRight")) arrow();
+  else return;
   e.preventDefault();
   e.stopPropagation();
-  toggle();
 }, true);
 $("readerResume").addEventListener("click", async () => st.mark && read(await markPos()));
 // Light or dark (2026-11-12): pdf.js follows the device unless told; the pick applies at once and is kept

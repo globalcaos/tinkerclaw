@@ -15,8 +15,14 @@ export function resolveEmbeddedRunSkillEntries(params: {
   const config = resolveSkillRuntimeConfig(params.config);
   return {
     shouldLoadSkillEntries,
+    // FORK 2026-12-08 (ov2 R2): `reuseUnchanged` serves the last load again while the skill tree,
+    // the config object and the skills snapshot version are unchanged (src/agents/skills/workspace.ts).
     skillEntries: shouldLoadSkillEntries
-      ? loadWorkspaceSkillEntries(params.workspaceDir, { config, agentId: params.agentId })
+      ? loadWorkspaceSkillEntries(params.workspaceDir, {
+          config,
+          agentId: params.agentId,
+          reuseUnchanged: true,
+        })
       : [],
   };
 }

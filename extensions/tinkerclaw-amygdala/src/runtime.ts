@@ -52,6 +52,7 @@ import {
   jevOn as sharedJevOn,
   jevToken,
   noteJevBreaker,
+  noteJevStandIn,
   reportJevResult,
   setJevProbe,
   startJevWatch,
@@ -84,6 +85,7 @@ import { evaluateRules, OWNER_OPENED_RULES } from "./rules.js";
 import { SessionTracker, type HookPayload } from "./session-tracker.js";
 import { buildSituation, turnKindOf, type SeamInput } from "./situation.js";
 import { createSpendLast30DaysMemo, dayBounds, spendToday } from "./spend.js";
+import { createStandIn, judgeName, type StandInAsk, type StandInJudge } from "./stand-in.js";
 import {
   buildStatus,
   OWNER_WAIT_WINDOW_MS,
@@ -148,11 +150,43 @@ export interface RuntimeOptions {
   bridgeMapFile?: string | true;
   /** One model call for the WOULD HAVE explainer (the plugin entry passes the embedded runner). Absent = no explainer. */
   explainRun?: RunOnce;
+  /**
+   * FORK 2026-12-05: one model call with no tools for the stand-in judge (stand-in.ts; the plugin entry passes the embedded
+   * runner with `toolsOff`). Absent = no stand-in.
+   */
+  standInRun?: RunOnce;
   /** Wait before reading the transcript for an explanation (the step's narration must be on disk). Default 4 s. */
   explainDelayMs?: number;
   /** How a fact-check wake reaches the chat (tests). Default: chat.send through the gateway's own CLI. */
   deliverChat?: (sessionKey: string, message: string) => void;
 }
+
+/**
+ * FORK 2026-12-05: how a caller of `decide` waits for the stand-in judge (stand-in.ts), which takes seconds where Jev
+ * takes one. "two-step": the hook said it knows the `judging` answer; the call answers at once with a ticket when the
+ * stand-in's model call starts, and the hook collects the decision with `waitJudging`. "inline": the caller awaits the
+ * whole decision (native.ts). Absent: no stand-in, today's path. Only enforce mode, only before a tool call.
+ */
+export interface DecideCallOptions {
+  standIn?: "two-step" | "inline";
+  /** Internal to the two-step path: the stand-in's model call starts. */
+  onCall?: () => void;
+}
+
+/** FORK 2026-12-05: a decision a stand-in is judging; the hook collects it on WAIT_PATH within `timeoutMs`. */
+export interface JudgingTicket {
+  id: string;
+  timeoutMs: number;
+}
+
+export interface DecideAnswer {
+  decisionId: string;
+  hook: HookAction;
+  judging?: JudgingTicket;
+}
+
+/** The stand-in's own clock plus this: the rest of the decision after its answer, and the loopback. */
+const JUDGING_GRACE_MS = 5_000;
 
 export interface FeedQuery {
   sessionKey?: string;
@@ -177,8 +211,11 @@ export interface Runtime {
     hook: HookPayload,
     tabKey?: string,
     run?: RunRecord,
-  ): Promise<{ decisionId: string; hook: HookAction }>;
+    co?: DecideCallOptions,
+  ): Promise<DecideAnswer>;
   waitFor(interventionId: string, timeoutMs: number): Promise<WaitAnswer>;
+  /** FORK 2026-12-05: the decision behind a `judging` ticket, or null when it is unknown or not done within `timeoutMs`. */
+  waitJudging(id: string, timeoutMs: number): Promise<DecideAnswer | null>;
   /**
    * Judge a PAST exchange at the stop seam, stamped with its own time `at` and its own turn id, so its cards land under
    * that reply in the chat. For turns that ran before the amygdala was on, or on a runner whose hooks it did not hear
@@ -368,6 +405,9 @@ export function createRuntime(o: RuntimeOptions): Runtime {
   /** Turns whose Allow buttons were sent to the judges: a stop seam can fire more than once per turn. */
   const allowTurns = new Set<string>();
   let factCheck: FactCheck | null = null;
+  let standInJudge: StandInJudge | null = null;
+  /** FORK 2026-12-05: decisions a stand-in is judging, by ticket, until their hook collects them. */
+  const judging = new Map<string, Promise<DecideAnswer | null>>();
   /** Turns already sent to the effect judge: a stop seam can fire more than once per turn. */
   const effectTurns = new Set<string>();
   let earned: Earned | null = null;
@@ -559,7 +599,35 @@ export function createRuntime(o: RuntimeOptions): Runtime {
     emit("amygdala2.intervention", ev ? { ...ev, state } : { id, state, ts: now() });
   }
 
-  return {
+  /**
+   * FORK 2026-12-05: run a decision; when its stand-in's model call starts, answer with a ticket instead and keep the
+   * decision for the hook to collect. A decision that needs no stand-in answers as before.
+   */
+  async function twoStep(
+    run: (onCall: () => void) => Promise<DecideAnswer>,
+  ): Promise<DecideAnswer> {
+    let calling: () => void = () => undefined;
+    const called = new Promise<"judging">((res) => {
+      calling = () => res("judging");
+    });
+    const work = run(() => calling());
+    const first = await Promise.race([work, called]);
+    if (first !== "judging") return first;
+    const id = randomBytes(12).toString("hex");
+    judging.set(
+      id,
+      work.catch((err: unknown) => {
+        logger.error(`[amygdala] a decision judged by the stand-in failed: ${String(err)}`);
+        return null;
+      }),
+    );
+    const timeoutMs = config.standIn.timeoutMs + JUDGING_GRACE_MS;
+    // Uncollected (the hook gave up or died): forgotten a minute after it could have been collected.
+    setTimeout(() => judging.delete(id), timeoutMs + 60_000).unref?.();
+    return { decisionId: "", hook: { kind: "none" }, judging: { id, timeoutMs } };
+  }
+
+  const self: Runtime = {
     mode: config.mode,
 
     start(): void {
@@ -691,6 +759,26 @@ export function createRuntime(o: RuntimeOptions): Runtime {
               now,
             })
           : null;
+        // FORK 2026-12-05: the stand-in judge. It reads the state the Jev client would send (the same redaction, which
+        // refuses a real situation where Jev's would) and answers only under decide.ts's policy.
+        standInJudge =
+          o.standInRun && config.standIn.mode === "on"
+            ? createStandIn({
+                config: config.standIn,
+                run: o.standInRun,
+                buildState: (s: Situation, qs: Question[]) =>
+                  redactForSend(s, qs, {
+                    allowReal: config.jev.sendRealSituations,
+                    homeDir: homedir(),
+                  }),
+                now,
+                idGen: o.idGen,
+                log: (line) => logger.info(line),
+                onAnswered: (model) => {
+                  if (sharedSource) noteJevStandIn(judgeName(model));
+                },
+              })
+            : null;
         earned = createEarned(store, config.earned, now);
         const earnedNow = earned;
         deps = {
@@ -801,8 +889,15 @@ export function createRuntime(o: RuntimeOptions): Runtime {
 
     token: () => endpointToken,
 
-    async decide(seam, hook, tabKey, run) {
+    async decide(seam, hook, tabKey, run, co = {}) {
       if (!deps) throw new Error("amygdala runtime not started");
+      const judge =
+        seam === "pre-tool" && config.mode === "enforce" && co.standIn ? standInJudge : null;
+      if (judge && co.standIn === "two-step") {
+        return twoStep((onCall) =>
+          self.decide(seam, hook, tabKey, run, { standIn: "inline", onCall }),
+        );
+      }
       const t = now();
       lastSeam[seam] = t;
       const sessionKey = tabKey ?? str(hook.session_id) ?? "unknown";
@@ -902,7 +997,10 @@ export function createRuntime(o: RuntimeOptions): Runtime {
         if (turn.said) context.restatement = turn.said;
         if (turn.ran.length) context.turnSteps = turn.ran;
       }
-      const result: DecideResult = await decide(deps, {
+      const standIn = judge
+        ? (ask: StandInAsk) => judge.judge(ask, co.onCall ? { onCall: co.onCall } : {})
+        : undefined;
+      const result: DecideResult = await decide(standIn ? { ...deps, standIn } : deps, {
         seam,
         payload,
         session: {
@@ -1101,7 +1199,7 @@ export function createRuntime(o: RuntimeOptions): Runtime {
               buildReviewInput({
                 situation: sit,
                 decision: d,
-                verdicts: st.queryVerdicts({ situationId: d.situationId }),
+                verdicts: st.queryVerdicts({ situationId: d.situationId, withStandIn: true }),
                 book,
                 steps: [],
                 saidBefore: null,
@@ -1144,7 +1242,10 @@ export function createRuntime(o: RuntimeOptions): Runtime {
               buildPassReviewInput({
                 passes: passes.map((p) => ({
                   ...p,
-                  verdicts: st.queryVerdicts({ situationId: p.decision.situationId }),
+                  verdicts: st.queryVerdicts({
+                    situationId: p.decision.situationId,
+                    withStandIn: true,
+                  }),
                 })),
                 book,
                 did: transcriptPath
@@ -1232,6 +1333,21 @@ export function createRuntime(o: RuntimeOptions): Runtime {
       );
     },
 
+    async waitJudging(id, timeoutMs) {
+      const p = judging.get(id);
+      if (!p) return null;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const out = await Promise.race([
+        p,
+        new Promise<null>((res) => {
+          timer = setTimeout(() => res(null), timeoutMs);
+        }),
+      ]);
+      clearTimeout(timer);
+      if (out) judging.delete(id);
+      return out;
+    },
+
     async waitFor(interventionId, timeoutMs) {
       const r = await registry.wait(interventionId, timeoutMs);
       // Unanswered, the question stays for the other screens as an expired one; answered, it is gone from them.
@@ -1251,6 +1367,8 @@ export function createRuntime(o: RuntimeOptions): Runtime {
 
     answer(interventionId, answer) {
       if (!store || !ANSWER_RE.test(answer)) return false;
+      const chat = interventionEvents.get(interventionId)?.sessionKey;
+      if (answer === "keep-held" && chat) deps?.contexts.noteKept(chat);
       let ok = registry.answer(interventionId, answer);
       if (!ok) {
         // No live long-poll (e.g. after a gateway restart): an open intervention can still be closed by the user.
@@ -1359,4 +1477,5 @@ export function createRuntime(o: RuntimeOptions): Runtime {
     effects: () => effects,
     allowReviews: () => allowReviews,
   };
+  return self;
 }

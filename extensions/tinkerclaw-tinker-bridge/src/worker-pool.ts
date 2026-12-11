@@ -62,6 +62,8 @@ export interface PoolWorker {
   // ClaudeCodeWorker keeps its spawn params private, so the pool also tracks
   // the spawned level itself (see `spawnedThinkLevel`) and falls back to that.
   readonly thinkLevel?: string;
+  /** FORK 2026-12-05: started with no tools (WorkerSpawnParams.toolsOff). Absent reads as false. */
+  readonly toolsOff?: boolean;
   isAlive(): boolean;
   isBusy(): boolean;
   /**
@@ -227,14 +229,31 @@ export class SessionWorkerPool {
 
   getOrCreate(params: WorkerSpawnParams): ClaudeCodeWorker {
     const now = this.now();
-    this.rekeyAdopted(params);
-    params = this.claimChatWorker(params);
+    // FORK 2026-12-05: a toolless one-shot (toolsOff) never takes over a chat's worker.
+    if (!params.toolsOff) {
+      this.rekeyAdopted(params);
+      params = this.claimChatWorker(params);
+    }
     const seat = this.safeChooseSeat();
     if (seat !== PRIMARY_SEAT) {
       params = { ...params, claudeSeat: seat };
     }
     const login = seat === PRIMARY_SEAT ? this.safeLiveLogin() : undefined;
-    const existing = this.workers.get(params.sessionKey);
+    let existing = this.workers.get(params.sessionKey);
+    // FORK 2026-12-05: a worker with tools never answers a toolless request, nor the other way round. Keys are unique
+    // per one-shot run, so this is a guard and not a path that is expected to run.
+    if (
+      existing &&
+      existing.isAlive() &&
+      (existing.toolsOff ?? false) !== (params.toolsOff ?? false)
+    ) {
+      if (existing.isBusy()) {
+        throw new Error(`worker ${params.sessionKey} is busy with another tool setting`);
+      }
+      this.evict(params.sessionKey, existing);
+      // Nothing of it carries over, not even its conversation (--resume).
+      existing = undefined;
+    }
     if (existing && existing.isAlive()) {
       // FORK 2026-06-11 (the lag fix): a warm worker bakes its think level into
       // MAX_THINKING_TOKENS at spawn time, so a per-session thinkLevel change

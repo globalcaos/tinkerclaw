@@ -626,6 +626,15 @@ export async function startGatewayPostAttachRuntime(
         for (const method of STARTUP_UNAVAILABLE_GATEWAY_METHODS) {
           params.unavailableGatewayMethods.delete(method);
         }
+        // FORK 2026-12-05 (bug-log `restart-frozen-subagent-turn`): the sub-agent announces this boot
+        // restored were held until now; inside the boot all three tries failed and were dropped.
+        void import("../agents/subagent-registry.js")
+          .then(({ releaseRestoredSubagentAnnounces }) =>
+            releaseRestoredSubagentAnnounces("gateway-ready"),
+          )
+          .catch((err) => {
+            params.log.warn(`restored subagent announces failed to release: ${String(err)}`);
+          });
         params.onPluginServices?.(result.pluginServices);
         params.onSidecarsReady?.();
         params.startupTrace?.mark("sidecars.ready");

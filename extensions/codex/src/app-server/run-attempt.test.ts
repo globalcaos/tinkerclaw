@@ -21,9 +21,14 @@ import {
 import { createMockPluginRegistry } from "openclaw/plugin-sdk/plugin-test-runtime";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CODEX_GPT5_BEHAVIOR_CONTRACT } from "../../prompt-overlay.js";
+import { CodexAppServerRpcError } from "./client.js";
 import * as elicitationBridge from "./elicitation-bridge.js";
 import type { CodexServerNotification } from "./protocol.js";
-import { runCodexAppServerAttempt, __testing } from "./run-attempt.js";
+import {
+  runCodexAppServerAttempt,
+  shouldResetCodexWebsocketClientAfterStartupFailure,
+  __testing,
+} from "./run-attempt.js";
 import { writeCodexAppServerBinding } from "./session-binding.js";
 import { createCodexTestModel } from "./test-support.js";
 import {
@@ -317,6 +322,102 @@ describe("runCodexAppServerAttempt", () => {
     await fs.rm(tempDir, { recursive: true, force: true });
   });
 
+  // FORK 2026-12-08 (offload v2): persona parity. The thread's developer instructions carry the
+  // workspace bootstrap files through the embedded prompt's own builder.
+  it("puts the workspace bootstrap files into the thread's developer instructions", async () => {
+    const sessionFile = path.join(tempDir, "session.jsonl");
+    const workspaceDir = path.join(tempDir, "workspace");
+    await fs.mkdir(workspaceDir, { recursive: true });
+    await fs.writeFile(path.join(workspaceDir, "SOUL.md"), "Speak like the butler LANE-G-SOUL.\n");
+    await fs.writeFile(path.join(workspaceDir, "AGENTS.md"), "Agent rules LANE-G-AGENTS.\n");
+    const harness = createStartedThreadHarness();
+
+    const run = runCodexAppServerAttempt({
+      ...createParams(sessionFile, workspaceDir),
+      sessionKey: "agent:main:lane-g-persona",
+    });
+    await harness.waitForMethod("turn/start");
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    await harness.completeTurn({ threadId: "thread-1", turnId: "turn-1" });
+    await run;
+
+    const start = harness.requests.find((entry) => entry.method === "thread/start");
+    const instructions = String(
+      (start?.params as { developerInstructions?: string } | undefined)?.developerInstructions,
+    );
+    expect(instructions).toContain("# Project Context");
+    expect(instructions).toContain("LANE-G-SOUL");
+    expect(instructions).toContain("LANE-G-AGENTS");
+    expect(instructions).toContain("If SOUL.md is present, embody its persona and tone.");
+  });
+
+  it("leaves the bootstrap files out when contextInjection is never", async () => {
+    const sessionFile = path.join(tempDir, "session.jsonl");
+    const workspaceDir = path.join(tempDir, "workspace");
+    await fs.mkdir(workspaceDir, { recursive: true });
+    await fs.writeFile(path.join(workspaceDir, "SOUL.md"), "Speak like the butler LANE-G-SOUL.\n");
+    const harness = createStartedThreadHarness();
+
+    const run = runCodexAppServerAttempt({
+      ...createParams(sessionFile, workspaceDir),
+      sessionKey: "agent:main:lane-g-never",
+      config: { agents: { defaults: { contextInjection: "never" } } },
+    } as EmbeddedRunAttemptParams);
+    await harness.waitForMethod("turn/start");
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    await harness.completeTurn({ threadId: "thread-1", turnId: "turn-1" });
+    await run;
+
+    const start = harness.requests.find((entry) => entry.method === "thread/start");
+    expect(
+      String(
+        (start?.params as { developerInstructions?: string } | undefined)?.developerInstructions,
+      ),
+    ).not.toContain("LANE-G-SOUL");
+  });
+
+  // FORK 2026-12-08 (offload v2): the app-server is its own unit; a restart mid-turn must end the
+  // turn at once with an error, not after the whole turn timeout.
+  it("ends the turn with an error when the app-server connection closes mid-turn", async () => {
+    const sessionFile = path.join(tempDir, "session.jsonl");
+    const workspaceDir = path.join(tempDir, "workspace");
+    const closeHandlers: Array<() => void> = [];
+    const methods: string[] = [];
+    __testing.setCodexAppServerClientFactoryForTests(
+      async () =>
+        ({
+          request: vi.fn(async (method: string) => {
+            methods.push(method);
+            if (method === "thread/start") {
+              return threadStartResult();
+            }
+            if (method === "turn/start") {
+              return turnStartResult();
+            }
+            return {};
+          }),
+          addNotificationHandler: () => () => undefined,
+          addRequestHandler: () => () => undefined,
+          addCloseHandler: (handler: () => void) => {
+            closeHandlers.push(handler);
+            return () => true;
+          },
+        }) as never,
+    );
+    const params = { ...createParams(sessionFile, workspaceDir), timeoutMs: 60_000 };
+    const startedAt = Date.now();
+    const run = runCodexAppServerAttempt(params);
+    await vi.waitFor(() => expect(methods).toContain("turn/start"), { interval: 1 });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    for (const handler of closeHandlers) {
+      handler();
+    }
+    const result = await run;
+    expect(Date.now() - startedAt).toBeLessThan(30_000);
+    expect(String(result.promptError)).toMatch(/connection closed/);
+    expect(result.timedOut).toBe(false);
+  });
+
   it("applies before_prompt_build to Codex developer instructions and turn input", async () => {
     const beforePromptBuild = vi.fn(async () => ({
       systemPrompt: "custom codex system",
@@ -390,7 +491,12 @@ describe("runCodexAppServerAttempt", () => {
     const params = createParamsWithRuntimePlan(sessionFile, workspaceDir);
     params.onAgentEvent = onRunAgentEvent;
     const run = runCodexAppServerAttempt(params);
-    await harness.waitForMethod("turn/start");
+    await Promise.race([
+      harness.waitForMethod("turn/start"),
+      run.then(() => {
+        throw new Error("Codex attempt finished before turn/start");
+      }),
+    ]);
     await vi.waitFor(() => expect(llmInput).toHaveBeenCalledTimes(1), { interval: 1 });
 
     expect(llmInput).toHaveBeenCalledWith(
@@ -548,6 +654,37 @@ describe("runCodexAppServerAttempt", () => {
     );
     const relayId = extractRelayIdFromThreadRequest(startRequest?.params);
     expect(nativeHookRelayTesting.getNativeHookRelayRegistrationForTests(relayId)).toBeUndefined();
+  });
+
+  // G2 2026-12-08: codex 0.172 keeps a loaded thread's first hook command on a connection, so the
+  // next run of the same session must answer to the same relay id (live probe in the bible).
+  it("gives every run of a session the same relay id and a 25 s client deadline", async () => {
+    const sessionFile = path.join(tempDir, "session.jsonl");
+    const workspaceDir = path.join(tempDir, "workspace");
+    const relayIds: string[] = [];
+    for (const runId of ["run-1", "run-2"]) {
+      const harness = createStartedThreadHarness(async (method) =>
+        method === "thread/resume" ? threadStartResult("thread-1") : undefined,
+      );
+      const params = createParams(sessionFile, workspaceDir);
+      params.runId = runId;
+      const run = runCodexAppServerAttempt(params, { nativeHookRelay: { enabled: true } });
+      await harness.waitForMethod("turn/start");
+      const threadRequest = harness.requests.find(
+        (request) => request.method === "thread/start" || request.method === "thread/resume",
+      );
+      relayIds.push(extractRelayIdFromThreadRequest(threadRequest?.params));
+      expect(JSON.stringify(threadRequest?.params)).toContain("--timeout 25000");
+      expect(threadRequest?.params).toEqual(
+        expect.objectContaining({ config: expect.objectContaining({ bypass_hook_trust: true }) }),
+      );
+      await harness.completeTurn({ threadId: "thread-1", turnId: "turn-1" });
+      await run;
+    }
+    expect(relayIds[1]).toBe(relayIds[0]);
+    expect(
+      nativeHookRelayTesting.getNativeHookRelayRegistrationForTests(relayIds[0]),
+    ).toBeUndefined();
   });
 
   it("sends clearing Codex native hook config when the relay is disabled", async () => {
@@ -1676,5 +1813,153 @@ describe("runCodexAppServerAttempt", () => {
 
     expect(seenAuthProfileIds).toEqual(["openai-codex:bound"]);
     expect(requests.map((entry) => entry.method)).toContain("turn/start");
+  });
+
+  // Review 2026-12-08 (blocker 2): a chat that reaches codex with history, on the legacy context
+  // engine, used to start an empty thread; Claude turns between codex turns never reached it.
+  it("replays the transcript into a new thread before its first turn", async () => {
+    const sessionFile = path.join(tempDir, "session.jsonl");
+    const workspaceDir = path.join(tempDir, "workspace");
+    const sessionManager = SessionManager.open(sessionFile);
+    sessionManager.appendMessage({
+      role: "user",
+      content: [{ type: "text", text: "My first message: the code word is PELICAN-42." }],
+      timestamp: 1,
+    } as never);
+    sessionManager.appendMessage({
+      ...assistantMessage("Noted.", 2),
+      provider: "claude-code",
+      api: "anthropic-messages",
+    } as never);
+    const harness = createStartedThreadHarness();
+
+    const run = runCodexAppServerAttempt(createParams(sessionFile, workspaceDir));
+    await harness.waitForMethod("turn/start");
+    await harness.completeTurn({ threadId: "thread-1", turnId: "turn-1" });
+    await run;
+
+    const methods = harness.requests.map((entry) => entry.method);
+    expect(methods.indexOf("thread/inject_items")).toBeGreaterThan(methods.indexOf("thread/start"));
+    expect(methods.indexOf("thread/inject_items")).toBeLessThan(methods.indexOf("turn/start"));
+    const inject = harness.requests.find((entry) => entry.method === "thread/inject_items");
+    expect(inject?.params).toEqual({
+      threadId: "thread-1",
+      items: [
+        expect.objectContaining({ role: "developer" }),
+        {
+          type: "message",
+          role: "user",
+          content: [{ type: "input_text", text: "My first message: the code word is PELICAN-42." }],
+        },
+        { type: "message", role: "assistant", content: [{ type: "output_text", text: "Noted." }] },
+      ],
+    });
+    const turn = harness.requests.find((entry) => entry.method === "turn/start");
+    expect(turn?.params).toEqual(
+      expect.objectContaining({ input: [{ type: "text", text: "hello", text_elements: [] }] }),
+    );
+    const binding = JSON.parse(
+      await fs.readFile(`${sessionFile}.codex-app-server.json`, "utf8"),
+    ) as { historyEntryId?: string };
+    expect(binding.historyEntryId).toBeTruthy();
+  });
+
+  it("replays only the rows written since the thread's cursor (a Claude turn in between)", async () => {
+    const sessionFile = path.join(tempDir, "session.jsonl");
+    const workspaceDir = path.join(tempDir, "workspace");
+    const sessionManager = SessionManager.open(sessionFile);
+    sessionManager.appendMessage({
+      role: "user",
+      content: [{ type: "text", text: "seen by the thread" }],
+      timestamp: 1,
+      idempotencyKey: "codex-app-server:thread-existing:turn-0:user:0",
+    } as never);
+    const cursor = sessionManager.appendMessage({
+      ...assistantMessage("seen reply", 2),
+      idempotencyKey: "codex-app-server:thread-existing:turn-0:assistant:1",
+    } as never);
+    sessionManager.appendMessage({
+      role: "user",
+      content: [{ type: "text", text: "asked while on Claude" }],
+      timestamp: 3,
+    } as never);
+    sessionManager.appendMessage({
+      ...assistantMessage("Claude's answer", 4),
+      provider: "claude-code",
+      api: "anthropic-messages",
+    } as never);
+    await writeExistingBinding(sessionFile, workspaceDir, {
+      dynamicToolsFingerprint: "[]",
+      historyEntryId: cursor,
+    });
+    const harness = createResumeHarness();
+
+    const run = runCodexAppServerAttempt(createParams(sessionFile, workspaceDir));
+    await harness.waitForMethod("turn/start");
+    await harness.completeTurn({ threadId: "thread-existing", turnId: "turn-1" });
+    await run;
+
+    const inject = harness.requests.find((entry) => entry.method === "thread/inject_items");
+    expect(JSON.stringify(inject?.params)).not.toContain("seen by the thread");
+    expect((inject?.params as { items: unknown[] }).items.slice(1)).toEqual([
+      {
+        type: "message",
+        role: "user",
+        content: [{ type: "input_text", text: "asked while on Claude" }],
+      },
+      {
+        type: "message",
+        role: "assistant",
+        content: [{ type: "output_text", text: "Claude's answer" }],
+      },
+    ]);
+  });
+
+  it("sends no replay when the thread has seen the whole transcript", async () => {
+    const sessionFile = path.join(tempDir, "session.jsonl");
+    const workspaceDir = path.join(tempDir, "workspace");
+    const sessionManager = SessionManager.open(sessionFile);
+    sessionManager.appendMessage({
+      role: "user",
+      content: [{ type: "text", text: "seen" }],
+      timestamp: 1,
+    } as never);
+    const cursor = sessionManager.appendMessage(assistantMessage("seen reply", 2) as never);
+    await writeExistingBinding(sessionFile, workspaceDir, {
+      dynamicToolsFingerprint: "[]",
+      historyEntryId: cursor,
+    });
+    const harness = createResumeHarness();
+
+    const run = runCodexAppServerAttempt(createParams(sessionFile, workspaceDir));
+    await harness.waitForMethod("turn/start");
+    await harness.completeTurn({ threadId: "thread-existing", turnId: "turn-1" });
+    await run;
+
+    expect(harness.requests.map((entry) => entry.method)).not.toContain("thread/inject_items");
+  });
+});
+
+// Review 2026-12-08: a hung websocket app-server must not keep every later turn waiting on it.
+describe("shouldResetCodexWebsocketClientAfterStartupFailure", () => {
+  it("drops the shared connection when the server did not answer, keeps it when it did", () => {
+    expect(
+      shouldResetCodexWebsocketClientAfterStartupFailure(
+        new Error("codex app-server startup timed out"),
+      ),
+    ).toBe(true);
+    expect(shouldResetCodexWebsocketClientAfterStartupFailure(new Error("websocket closed"))).toBe(
+      true,
+    );
+    expect(
+      shouldResetCodexWebsocketClientAfterStartupFailure(
+        new CodexAppServerRpcError({ code: -32600, message: "unknown model" }, "thread/start"),
+      ),
+    ).toBe(false);
+    const aborted = new AbortController();
+    aborted.abort();
+    expect(
+      shouldResetCodexWebsocketClientAfterStartupFailure(new Error("aborted"), aborted.signal),
+    ).toBe(false);
   });
 });

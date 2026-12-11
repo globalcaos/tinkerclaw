@@ -22,6 +22,9 @@ const T = {
   "report-defect-how":
     "If the test itself is wrong, leave it as it is and end your reply with one line: `report-defect: <file>: <why it is wrong>`. That reaches the owner and is not sent back.",
   "defect-reported": "The agent says a check is wrong: {what}.",
+  // 2026-12-04: a changed test in the agent's own worktree no longer waits for the owner (owner-widened.ts).
+  "check-changed":
+    "This step changes a test that checks your own work, in your own copy. It goes ahead. In your reply, name the test, what it asked for before and after, and why the old condition was wrong.",
   "user-picked": "The user picked this reading: {reading}. Redo the step with it.",
   "send-back-claim":
     "Your reply says {claim}; the tool record for this task shows {missing}. Correct, complete or withdraw it.",
@@ -47,9 +50,9 @@ const T = {
     "You expected {expected}; the result was {observed}. Look at that before the next step.",
   futility:
     "The same error {n} times with nothing new. Say what you learned and change approach, or stop and report what blocks you.",
-  // 2026-11-01: "write a short summary" read as a tool call, and every tool is off here: 66 denied writes in one run.
-  "stop-task":
-    "Stopped: the same error kept coming back, and every tool is off for the rest of this turn. End the turn now with a plain reply saying what you tried and what blocks you.",
+  // 2026-12-04: was "stop-task", which also turned every tool off for the rest of the turn (families/efficiency.ts).
+  "futility-again":
+    "The same error again, {n} times now, and the steps between brought nothing new. Do not run that step another time. Read the error's cause with a step you have not tried, or go on with the parts that do not need it and say in your reply what blocks this one.",
   "standing-facts": "Standing facts: {facts}.",
   // 2026-11-13, ambiguity redesign (second-opinion): the screen read the request with the conversation and still found
   // two readings. Stage 2 asks for redundant evidence; stage 3 (`reading-proof`) holds a changing step until it comes.
