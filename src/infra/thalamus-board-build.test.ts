@@ -6,6 +6,7 @@ import { modelKey, normalizeModelRef } from "../agents/model-selection.js";
 import { relCostLookup } from "../shared/rel-cost-table.js";
 import { thalamusCandidates } from "../shared/thalamus-candidates.js";
 import { frontierRungsFor } from "../shared/thalamus-frontier.js";
+import { thalamusPlan } from "../shared/thalamus-plan.js";
 import { supplyStates } from "../shared/thalamus-supply.js";
 import {
   buildThalamusBoardParts,
@@ -108,6 +109,7 @@ function viaBuilder(snapshot: UsageSnapshot | undefined, allowed: ReadonlySet<st
       nowMs: NOW,
       allowedModelKeys: allowed,
       windowRows: WINDOW_ROWS,
+      billingForKey: () => ({ kind: "subscription", availability: "available" }),
     }),
   };
 }
@@ -176,7 +178,14 @@ describe("the board builder gives the answer v2's inline block gave", () => {
       "xai/grok-4.7": { intelligenceIndex: 60 },
       [key]: { intelligenceIndex: 51.8333 },
     };
-    const input = { catalog, thalamusCandidates, snapshot: undefined, nowMs: NOW, windowRows: [] };
+    const input = {
+      catalog,
+      thalamusCandidates,
+      snapshot: undefined,
+      nowMs: NOW,
+      windowRows: [],
+      billingForKey: () => ({ kind: "subscription", availability: "available" }) as const,
+    };
     expect(buildThalamusBoardParts(input).rungs.some((r) => r.key === key)).toBe(false);
     expect(
       buildThalamusBoardParts({ ...input, suggestedModelKey: key }).rungs.some(
@@ -191,6 +200,58 @@ describe("the board builder gives the answer v2's inline block gave", () => {
       }).rungs.some((r) => r.key === key),
     ).toBe(false);
   });
+
+  it("does not put unverified, spent, or metered models on any automatic rung", () => {
+    const catalog = buildThalamusCatalog(CONFIGURED);
+    for (const view of [
+      { kind: "unknown", availability: "unverified" },
+      { kind: "subscription", availability: "unverified" },
+      { kind: "subscription", availability: "exhausted" },
+      { kind: "metered", availability: "available" },
+    ] as const) {
+      const parts = buildThalamusBoardParts({
+        catalog,
+        thalamusCandidates,
+        snapshot: undefined,
+        nowMs: NOW,
+        windowRows: [],
+        billingForKey: () => view,
+      });
+      expect(parts.rungs).toEqual([]);
+      expect(parts.secondOpinionRungs).toEqual([]);
+    }
+  });
+
+  it.each(["available", "unverified", "exhausted"] as const)(
+    "prefers the GPT peer only with verified capacity (%s)",
+    (availability) => {
+      const opus = "claude-code/claude-opus-5-5";
+      const sol = "openai-codex/gpt-6.2-sol";
+      const parts = buildThalamusBoardParts({
+        catalog: { [opus]: { intelligenceIndex: 56 }, [sol]: { intelligenceIndex: 56 } },
+        thalamusCandidates,
+        snapshot: undefined,
+        nowMs: NOW,
+        suggestedModelKey: opus,
+        windowRows: [],
+        billingForKey: (key) =>
+          key === sol && availability === "unverified"
+            ? { kind: "unknown", availability }
+            : { kind: "subscription", availability: key === sol ? availability : "available" },
+      });
+      const plan = thalamusPlan({
+        rungs: parts.rungs,
+        supplies: parts.supplies,
+        biasIdx: 3,
+        domain: "general",
+        suggestion: { key: opus, effort: "medium" },
+        peerFirst: "openai",
+        nowMs: NOW,
+      });
+      expect(plan?.primary.key).toBe(availability === "available" ? sol : opus);
+      if (availability !== "available") expect(parts.rungs.some((r) => r.key === sol)).toBe(false);
+    },
+  );
 
   it("skips entries with no usable index or a malformed key", () => {
     expect(Object.keys(buildThalamusCatalog(CONFIGURED)).sort()).toEqual([

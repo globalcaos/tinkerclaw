@@ -157,6 +157,134 @@ describe("the voice belongs to its chat (2026-12-01)", () => {
   });
 });
 
+// 2026-12-06 (need: a ticket chat collects many unheard lines; opening it reads none of them aloud).
+describe("a quiet chat opens in silence (2026-12-06)", () => {
+  const MEGA = "tinker:mega";
+  const TICKET = "tinker:ticket-a";
+  /** A queue where TICKET is quiet; `open` and `focused` are read on every look. */
+  function quietQueue(lines: VoiceLine[], start: { open: string; focused?: boolean }) {
+    const st = { open: start.open, focused: start.focused ?? true };
+    const claims: string[] = [];
+    const shown: (string | null)[] = [];
+    const p = player();
+    stopPolling = startVoicePolling({
+      base: "/tinker",
+      intervalMs: 5,
+      activeSession: () => st.open,
+      focused: () => st.focused,
+      quietOpen: (s) => s === TICKET,
+      markHeard: (ids) => {
+        claims.push(...ids);
+        lines.forEach((l) => (l.heard ||= ids.includes(l.id)));
+        return { already: [] };
+      },
+      fetchImpl: async () => ({ ok: true, json: async () => ({ lines }) }),
+      onLine: (l) => shown.push(l?.text ?? null),
+      play: p.play,
+    });
+    return { st, claims, shown, p };
+  }
+  const line = (at: number, session: string, text: string): VoiceLine => ({
+    id: `${at}.wav`,
+    session,
+    text,
+    heard: false,
+  });
+
+  it("opening a quiet chat marks its waiting lines heard and plays none", async () => {
+    const t = Date.now() - 5000;
+    const lines = [
+      line(t, TICKET, "one"),
+      line(t + 1, TICKET, "two"),
+      line(t + 2, TICKET, "three"),
+    ];
+    const q = quietQueue(lines, { open: MEGA });
+    await wait(30);
+    q.st.open = TICKET;
+    nudgeVoice();
+    await wait(40);
+    expect(q.p.played).toEqual([]);
+    expect(q.shown.filter((s) => s !== null)).toEqual([]);
+    expect(q.claims.sort()).toEqual([`${t}.wav`, `${t + 1}.wav`, `${t + 2}.wav`]);
+  });
+
+  it("a line newer than the opening is read once while the quiet chat stays open", async () => {
+    const t = Date.now() - 5000;
+    const lines = [line(t, TICKET, "old")];
+    const q = quietQueue(lines, { open: MEGA });
+    await wait(30);
+    q.st.open = TICKET;
+    nudgeVoice();
+    await wait(30);
+    const fresh = line(Date.now() + 5, TICKET, "fresh");
+    lines.push(fresh);
+    await wait(40);
+    expect(q.p.played).toEqual([fresh.id]);
+    expect(q.shown).toEqual(["fresh"]);
+    q.p.ends.at(-1)?.();
+    await wait(40);
+    expect(q.p.played).toEqual([fresh.id]);
+  });
+
+  it("a chat that is not quiet still reads its waiting lines, oldest first", async () => {
+    const t = Date.now() - 5000;
+    const lines = [line(t + 1, MEGA, "second"), line(t, MEGA, "first")];
+    const q = quietQueue(lines, { open: TICKET });
+    await wait(30);
+    q.st.open = MEGA;
+    nudgeVoice();
+    await wait(30);
+    expect(q.p.played).toEqual([`${t}.wav`]);
+    q.p.ends.at(-1)?.();
+    await wait(30);
+    expect(q.p.played).toEqual([`${t}.wav`, `${t + 1}.wav`]);
+  });
+
+  it("the page's first look on a quiet chat is silent and marks the waiting line heard", async () => {
+    const t = Date.now() - 5000;
+    const lines = [line(t, TICKET, "waiting")];
+    const q = quietQueue(lines, { open: TICKET });
+    await wait(40);
+    expect(q.p.played).toEqual([]);
+    expect(q.shown).toEqual([]);
+    expect(q.claims).toEqual([`${t}.wav`]);
+  });
+
+  it("a line cut by leaving a quiet chat is not read again on the way back", async () => {
+    const lines: VoiceLine[] = [];
+    const q = quietQueue(lines, { open: TICKET });
+    await wait(20);
+    const live = line(Date.now() + 5, TICKET, "live");
+    lines.push(live);
+    await wait(30);
+    expect(q.p.played).toEqual([live.id]);
+    q.st.open = MEGA;
+    nudgeVoice();
+    await wait(30);
+    q.st.open = TICKET;
+    nudgeVoice();
+    await wait(40);
+    expect(q.p.played).toEqual([live.id]);
+    expect(q.shown).toEqual(["live", null]);
+  });
+
+  it("focus coming back with the same quiet chat on screen reads the line that waited", async () => {
+    const lines: VoiceLine[] = [];
+    const q = quietQueue(lines, { open: TICKET });
+    await wait(20);
+    q.st.focused = false;
+    nudgeVoice();
+    const waited = line(Date.now() + 5, TICKET, "waited");
+    lines.push(waited);
+    await wait(30);
+    expect(q.p.played).toEqual([]);
+    q.st.focused = true;
+    nudgeVoice();
+    await wait(30);
+    expect(q.p.played).toEqual([waited.id]);
+  });
+});
+
 describe("pause in place and speed (2026-12-01)", () => {
   it("a purple line plays at normal speed, a selection at his speed; pause holds, resume goes back 0.7 s", async () => {
     const made: FakeAudio[] = [];

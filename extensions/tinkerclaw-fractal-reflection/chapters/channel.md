@@ -17,6 +17,10 @@ lost the same way.
 - [ ] **On "try again", the FIRST tokens are the answer, not more diagnosis** (2026-08-28, after
       two retries drowned in file reads and never produced a visible reply). The previous turn's
       work is usually on disk: lead with it. Diagnosis comes after the answer, never instead of it.
+- [ ] **A missing page, document or picture he asked to be shown:** paste that artifact in this
+      chat first. A ticket send, a Full answer button, or a panel card is not the show.
+      (2026-12-08: the page was on disk; the butler forwarded the new words and this chat still
+      did not hold it.)
 
 ### Run the three-step ladder before theorising
 

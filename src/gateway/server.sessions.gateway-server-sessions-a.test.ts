@@ -3856,4 +3856,64 @@ describe("gateway server sessions", () => {
 
     ws.close();
   });
+
+  // FORK 2026-12-08 — the ticket card's Effort menu: a thinkingLevel-ONLY patch from webchat sets and
+  // clears the stored level (a typed `/think` already stores it); anything beside it stays blocked.
+  test("webchat clients can set and clear a session thinking level with a thinking-only patch", async () => {
+    const { dir } = await createSessionStoreDir();
+    const sessionId = "sess-thinking-only-patch";
+    await writeSingleLineSession(dir, sessionId, "hello");
+    await writeSessionStore({
+      entries: {
+        main: {
+          sessionId,
+          sessionFile: path.join(dir, `${sessionId}.jsonl`),
+          updatedAt: Date.now(),
+        },
+      },
+    });
+
+    const ws = new WebSocket(`ws://127.0.0.1:${harness.port}`, {
+      headers: { origin: `http://127.0.0.1:${harness.port}` },
+    });
+    trackConnectChallengeNonce(ws);
+    await new Promise<void>((resolve) => ws.once("open", resolve));
+    await connectOk(ws, {
+      client: {
+        id: GATEWAY_CLIENT_IDS.WEBCHAT_UI,
+        version: "1.0.0",
+        platform: "test",
+        mode: GATEWAY_CLIENT_MODES.UI,
+      },
+      scopes: ["operator.admin"],
+    });
+
+    const set = await rpcReq(ws, "sessions.patch", {
+      key: "agent:main:main",
+      thinkingLevel: "high",
+    });
+    expect(set.ok).toBe(true);
+    expect((set.payload?.entry as { thinkingLevel?: string } | undefined)?.thinkingLevel).toBe(
+      "high",
+    );
+
+    const cleared = await rpcReq(ws, "sessions.patch", {
+      key: "agent:main:main",
+      thinkingLevel: null,
+    });
+    expect(cleared.ok).toBe(true);
+    expect(
+      (cleared.payload?.entry as { thinkingLevel?: string } | undefined)?.thinkingLevel,
+    ).toBeUndefined();
+
+    const smuggled = await rpcReq(ws, "sessions.patch", {
+      key: "agent:main:main",
+      thinkingLevel: "low",
+      label: "should-fail",
+    });
+    expect(smuggled.ok).toBe(false);
+    expect(smuggled.error?.message ?? "").toMatch(/webchat clients cannot patch sessions/i);
+
+    ws.close();
+  });
 });

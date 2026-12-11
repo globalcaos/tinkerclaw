@@ -145,15 +145,22 @@ describe("app.ts owner-send wiring", () => {
     );
   });
 
-  it("only sendFromComposer raises the owner-intent flag, and send() consumes it FIRST", () => {
+  it("only the owner's own sends raise the owner-intent flag, and send() consumes it FIRST", () => {
     // Ladder retries, Resend, COMPACT and send("/new") must leave a scrolled-up viewport alone:
-    // the flag has exactly one writer of `true`, and send() reads-and-clears it before any await.
-    expect(appSrc.match(/composerSendArmed = true;/g) ?? []).toHaveLength(1);
-    const wrapper = appSrc.indexOf("function sendFromComposer(text: string) {");
-    expect(wrapper, "sendFromComposer moved or was renamed").toBeGreaterThan(-1);
-    expect(appSrc.slice(wrapper, appSrc.indexOf("\n}\n", wrapper))).toContain(
-      "composerSendArmed = true;",
-    );
+    // the flag has exactly two writers of `true`, the composer's sendFromComposer and (FORK
+    // 2026-12-06) the choice tap's sendOwnerTap, each raising it on the line right before its
+    // send() call; send() reads-and-clears it before any await.
+    expect(appSrc.match(/composerSendArmed = true;/g) ?? []).toHaveLength(2);
+    for (const [sig, call] of [
+      ["function sendFromComposer(text: string) {", "return send(text);"],
+      ["function sendOwnerTap(text: string) {", "return send(text, undefined, undefined, true);"],
+    ]) {
+      const wrapper = appSrc.indexOf(sig);
+      expect(wrapper, `${sig} moved or was renamed`).toBeGreaterThan(-1);
+      expect(appSrc.slice(wrapper, appSrc.indexOf("\n}\n", wrapper))).toContain(
+        `composerSendArmed = true;\n  ${call}`,
+      );
+    }
     const decl = appSrc.indexOf("async function send(");
     expect(decl, "send() moved or was renamed").toBeGreaterThan(-1);
     const bodyStart = appSrc.indexOf("{\n", decl) + 2;

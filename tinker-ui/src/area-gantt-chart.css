@@ -1,0 +1,521 @@
+.ag-chart {
+  --paper: #fcf7ed;
+  --wood: #413326;
+  --rule: #ddcfb9;
+  --labels: clamp(190px, 30%, 420px);
+  --next: 17%;
+  background: var(--paper);
+  color: var(--wood);
+  font:
+    14px/1.45 system-ui,
+    sans-serif;
+  padding: clamp(14px, 2.4vw, 36px);
+  height: 100%;
+  box-sizing: border-box;
+  overflow: auto;
+}
+.ag-chart button,
+.ag-chart select {
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+.ag-head,
+.ag-metrics,
+.ag-tools,
+.ag-key {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.ag-head {
+  flex-wrap: wrap;
+  gap: 2px 20px;
+}
+.ag-head > small {
+  width: 100%;
+  letter-spacing: 0.18em;
+  font-weight: 700;
+  color: #786548;
+}
+.ag-head h2 {
+  margin: 0;
+  font:
+    600 clamp(25px, 3vw, 42px)/1.2 Georgia,
+    serif;
+}
+.ag-metrics {
+  margin-left: auto;
+  gap: 20px;
+}
+.ag-metrics span {
+  display: grid;
+  font-size: 12px;
+}
+.ag-metrics b {
+  font:
+    600 24px Georgia,
+    serif;
+}
+.ag-chart button,
+.ag-tools select {
+  background: #fffcf6;
+  border: 1px solid var(--rule);
+  border-radius: 6px;
+  padding: 4px 9px;
+}
+.ag-chart .selected {
+  outline: 2px solid #695642;
+  outline-offset: -2px;
+}
+.ag-tools {
+  margin: 20px 0 12px;
+}
+.ag-tools small {
+  margin-left: auto;
+}
+.ag-scroll {
+  overflow: auto;
+  max-height: 68vh;
+  border: 1px solid var(--rule);
+  border-radius: 8px;
+}
+.ag-board {
+  position: relative;
+  min-width: 610px;
+}
+.ag-row {
+  display: grid;
+  grid-template-columns: var(--labels) minmax(0, 1fr) var(--next);
+  height: 46px;
+  box-sizing: border-box;
+  border-bottom: 1px solid var(--rule);
+}
+.ag-row:nth-child(even) {
+  background: #f6efdf;
+}
+.ag-chart .ag-label {
+  background: transparent;
+  text-align: left;
+  border: 0;
+  border-radius: 0;
+  padding: 4px 12px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-weight: 600;
+}
+.ag-label small {
+  display: block;
+  color: #716554;
+  font-weight: 400;
+}
+.ag-child .ag-label {
+  padding-left: 26px;
+  font-size: 12px;
+}
+.ag-axis {
+  height: 32px;
+  background: #e7dcc9;
+  color: #665842;
+  font: 600 10px/32px system-ui;
+}
+.ag-axis .ag-label {
+  padding-block: 0;
+}
+.ag-track,
+.ag-future {
+  position: relative;
+  border-left: 1px solid var(--rule);
+  min-width: 0;
+  box-sizing: border-box;
+}
+.ag-axis .ag-track {
+  display: flex;
+  justify-content: space-between;
+  padding: 0 6px;
+}
+.ag-future {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 5px;
+  overflow: auto;
+}
+.ag-overlay {
+  position: absolute;
+  top: 32px;
+  bottom: 0;
+  left: var(--labels);
+  right: var(--next);
+  pointer-events: none;
+}
+.ag-overlay svg {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+.ag-overlay path {
+  stroke: #66543c;
+  stroke-width: 1.6;
+  fill: none;
+  pointer-events: stroke;
+  cursor: help;
+}
+.ag-fold,
+.ag-now {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+}
+.ag-fold {
+  background: repeating-linear-gradient(130deg, transparent 0 4px, #76674d14 4px 6px);
+}
+.ag-now {
+  border-left: 2px solid #473526;
+}
+.ag-chart .ag-pending {
+  min-width: 8px;
+  max-width: 100%;
+  padding: 2px 4px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  border: 1px dashed #7b6a51;
+  font-size: 11px;
+}
+.ag-chart .ag-pending.owner {
+  border-style: solid;
+  background: repeating-linear-gradient(125deg, #fff8eb 0 4px, #e6dccb 4px 6px);
+}
+.ag-tip {
+  position: fixed;
+  z-index: 2147483647;
+  pointer-events: none;
+  max-width: min(360px, 90vw);
+  max-height: 85vh;
+  overflow: hidden;
+  padding: 12px 15px;
+  border: 1px solid #ae9978;
+  border-radius: 9px;
+  background: #fff9ee;
+  color: #392e22;
+  box-shadow: 0 8px 26px #3a291c35;
+  font: 13px/1.45 system-ui;
+}
+.ag-tip div {
+  margin-top: 5px;
+}
+.ag-error {
+  padding: 10px;
+  border: 1px solid currentColor;
+}
+.ag-board-owner {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 2px;
+  padding-right: 5px;
+}
+.ag-board-link {
+  color: inherit;
+  font-size: 11px;
+}
+.ag-tick {
+  position: absolute;
+  white-space: nowrap;
+  font-size: 10px;
+  padding: 0 3px;
+}
+.ag-now-label {
+  position: absolute;
+  background: #473526;
+  color: white;
+  font: 600 10px system-ui;
+  padding: 1px 3px;
+}
+.ag-overlay svg {
+  display: block;
+}
+.ag-future {
+  overflow-y: hidden;
+}
+.ag-scroll {
+  padding-bottom: 2px;
+}
+/* Phone: the same bars on a time axis, with narrow columns so the track keeps most of the width. */
+.phone .ag-chart {
+  --labels: 118px;
+  --next: 62px;
+  padding: 12px 10px 56px;
+}
+.phone .ag-metrics {
+  width: 100%;
+  justify-content: space-between;
+  gap: 4px;
+}
+.phone .ag-board {
+  min-width: 0;
+}
+.phone .ag-scroll {
+  max-height: none;
+}
+.phone .ag-tools,
+.phone .ag-key {
+  flex-wrap: wrap;
+}
+.phone .ag-chart .ag-label {
+  padding: 3px 6px;
+  font-size: 12px;
+}
+.phone .ag-label small {
+  font-size: 10px;
+}
+.phone .ag-child .ag-label {
+  padding-left: 12px;
+}
+.phone .ag-track {
+  touch-action: pan-y;
+}
+.phone .ag-chart .ag-pending {
+  font-size: 10px;
+}
+/* 30+ curves in a 200 px track are a wall of lines: they stay faint until their bar is tapped. */
+.phone .ag-overlay path:not(.hot) {
+  stroke-opacity: 0.1;
+}
+
+.ag-cue-icon {
+  display: inline-grid;
+  width: 11px;
+  height: 11px;
+}
+.ag-cue-icon svg {
+  width: 100%;
+  height: 100%;
+  fill: none;
+  stroke: #fff3dc;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.ag-cue-icon.deploy svg path:first-child {
+  fill: #fff3dc;
+}
+.ag-tip > strong {
+  display: block;
+  font:
+    600 14px/1.35 Georgia,
+    serif;
+}
+.ag-tip-domain {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 7px;
+  padding: 1px 8px 1px 6px;
+  border-radius: 10px;
+  background: #f1e7d6;
+  font-size: 12px;
+}
+.ag-tip-domain:before {
+  content: "";
+  width: 9px;
+  height: 9px;
+  border-radius: 3px;
+  background: var(--ink);
+}
+/* The header button: three staggered bars that slide on mouseover. */
+#desktop-area-gantt {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  transition:
+    transform 0.15s,
+    box-shadow 0.15s;
+}
+#desktop-area-gantt:before {
+  content: "";
+  width: 14px;
+  height: 11px;
+  background:
+    linear-gradient(#ffcf7a, #ffcf7a) 0 0 / 8px 3px,
+    linear-gradient(#9fd7c3, #9fd7c3) 3px 4px / 9px 3px,
+    linear-gradient(#f2a7c7, #f2a7c7) 6px 8px / 8px 3px;
+  background-repeat: no-repeat;
+}
+#desktop-area-gantt:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 3px 8px #2a1d1255;
+}
+#desktop-area-gantt:hover:before {
+  animation: ag-glyph 0.9s ease-in-out infinite alternate;
+}
+@keyframes ag-glyph {
+  to {
+    background-position:
+      5px 0,
+      0 4px,
+      3px 8px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  #desktop-area-gantt:hover:before {
+    animation: none;
+  }
+}
+/* Individual chats no longer carry a Gantt tab (the architect 2026-12-09); the area chart replaces it. */
+[data-gantt-for] {
+  display: none !important;
+}
+
+/* 2026-12-11: the chart shows the tasks done and to do, and each split and merge with its reason,
+   not every picture: one bar per task, one split and one merge curve. */
+.ag-chart {
+  --done: #7f9a6a;
+  --running: #2f9e44;
+  --failed: #b4553d;
+  --split: #3d6fa8;
+  --merge: #3f8a4e;
+}
+.ag-key {
+  flex-wrap: wrap;
+  gap: 6px 18px;
+  margin: 18px 0 4px;
+  font-size: 13px;
+}
+.ag-key span {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+.ag-key i {
+  display: inline-block;
+  width: 22px;
+  height: 10px;
+  border-radius: 3px;
+}
+.ag-key-done i {
+  background: var(--done);
+}
+.ag-key-running i {
+  background: repeating-linear-gradient(110deg, transparent 0 5px, #fff7 5px 8px), var(--running);
+}
+.ag-key-todo i {
+  border: 1.5px dashed #7b6a51;
+  box-sizing: border-box;
+}
+.ag-key-split i,
+.ag-key-merge i {
+  height: 0;
+  border-top: 2px solid var(--split);
+  border-radius: 0;
+}
+.ag-key-merge i {
+  border-color: var(--merge);
+}
+.ag-trunk {
+  background: #efe4cf !important;
+}
+.ag-trunk .ag-label {
+  font-size: 15px;
+}
+.ag-spine {
+  position: absolute;
+  top: 20px;
+  height: 6px;
+  min-width: 4px;
+  border-radius: 3px;
+  background: #4b3828;
+}
+.ag-chart .ag-task {
+  position: absolute;
+  z-index: 1;
+  top: 13px;
+  height: 20px;
+  min-width: 6px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: linear-gradient(#ffffff40, #ffffff00 60%, #0000001a), var(--done);
+  box-shadow: 0 1px 2px #3a291c30;
+  transition:
+    transform 0.12s,
+    box-shadow 0.12s;
+}
+.ag-chart .ag-task:hover,
+.ag-chart .ag-task:focus-visible {
+  transform: translateY(-1px);
+  box-shadow: 0 3px 9px #3a291c55;
+  z-index: 4;
+}
+.ag-chart .ag-task.running {
+  background: repeating-linear-gradient(110deg, transparent 0 6px, #fff6 6px 9px), var(--running);
+  background-size: 25px 100%;
+  animation: ag-run 2s linear infinite;
+}
+.ag-chart .ag-task.failed {
+  background: var(--failed);
+}
+@keyframes ag-run {
+  to {
+    background-position: 25px 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ag-chart .ag-task.running {
+    animation: none;
+  }
+}
+.ag-outcome {
+  position: absolute;
+  left: 100%;
+  top: 50%;
+  margin-left: 4px;
+  width: 17px;
+  height: 17px;
+  padding: 3px;
+  box-sizing: border-box;
+  transform: translateY(-50%);
+  border-radius: 50%;
+  background: #3b2c1f;
+}
+.ag-outcome.merge {
+  background: #5a3a70;
+}
+.ag-outcome.deploy {
+  background: #8a3b1c;
+}
+.ag-outcome.document {
+  background: #2d5160;
+}
+.ag-chart .ag-pending.todo {
+  display: inline-block;
+  border: 1.5px dashed #7b6a51;
+  border-radius: 5px;
+  color: #6a5a45;
+}
+.ag-overlay path {
+  stroke-width: 1.4;
+  stroke-opacity: 0.32;
+}
+.ag-overlay path.hot {
+  stroke-opacity: 1;
+  stroke-width: 2.6;
+}
+.ag-overlay path.split {
+  stroke: var(--split);
+}
+.ag-overlay path.merge {
+  stroke: var(--merge);
+}
+.ag-overlay path:hover {
+  stroke-opacity: 1;
+  stroke-width: 2.5;
+}
+.ag-overlay circle.split {
+  fill: var(--split);
+}
+.ag-overlay circle.merge {
+  fill: var(--merge);
+}

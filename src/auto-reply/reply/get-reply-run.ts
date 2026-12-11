@@ -522,6 +522,12 @@ export async function runPreparedReply(
       text: "I didn't receive any text in your message. Please resend or add a caption.",
     };
   }
+  if (modelState.thalamusNoCapacity) {
+    typing.cleanup();
+    return {
+      text: `No subscription model in the ${modelState.thalamusNoCapacity} pair is available right now. Try again when capacity returns, or select a model explicitly.`,
+    };
+  }
   // When the user sends media without text, provide a minimal body so the agent
   // run proceeds and the image/document is injected by the embedded runner.
   const effectiveBaseBody = hasUserBody
@@ -865,6 +871,7 @@ export async function runPreparedReply(
       // The router already chose this turn's ladder; the run is what carries it to the failover
       // machinery. Undefined on a pinned turn because THALAMUS does not route one at all.
       thalamusChain: modelState.thalamusRoute?.chain,
+      thalamusStrictFallback: modelState.thalamusStrictFallback,
       authProfileId,
       authProfileIdSource,
       thinkLevel: resolvedThinkLevel,

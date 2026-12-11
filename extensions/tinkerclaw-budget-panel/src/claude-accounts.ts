@@ -380,3 +380,22 @@ export function rememberReport(
     // see the doc comment
   }
 }
+
+/**
+ * The windows of a Claude usage report, as seat evidence. A window the report leaves out (`null`: no
+ * 5-hour window is open because nothing ran in it) has no usage and is not a reading to distrust, so it
+ * is skipped; the 7-day window must be there, or the seat stays unverified. (2026-12-11: an idle
+ * `five_hour: null` became NaN and made every Claude model "unverified", so Auto refused every turn.)
+ */
+export function claudeSeatWindows(
+  data: Record<string, any> | null | undefined,
+  isoToMs: (s: unknown) => number | undefined,
+): Array<{ usedPercent: number; resetAtMs: number | undefined }> {
+  if (!data || typeof data.seven_day?.utilization !== "number") return [];
+  return [data.five_hour, data.seven_day]
+    .filter((w) => w && typeof w === "object")
+    .map((w) => ({
+      usedPercent: typeof w.utilization === "number" ? w.utilization : Number.NaN,
+      resetAtMs: isoToMs(w.resets_at),
+    }));
+}

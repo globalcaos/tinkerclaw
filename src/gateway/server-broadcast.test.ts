@@ -406,3 +406,181 @@ describe("gateway broadcaster — slow clients", () => {
     }
   });
 });
+
+// FORK 2026-12-08 (offload v2, lane R6): every frame is serialized once for all its recipients.
+type RawSocket = TestSocket & { raw: string[] };
+
+function makeRawSocket(): RawSocket {
+  const socket: RawSocket = {
+    bufferedAmount: 0,
+    raw: [],
+    send: (payload: string) => {
+      socket.raw.push(payload);
+    },
+    close: vi.fn(),
+  };
+  return socket;
+}
+
+function makeScopedClient(
+  connId: string,
+  socket: TestSocket,
+  scopes: string[] = ["operator.admin"],
+): GatewayWsClient {
+  return {
+    socket: socket as unknown as GatewayWsClient["socket"],
+    connect: { role: "operator", scopes } as GatewayWsClient["connect"],
+    connId,
+    usesSharedGatewayAuth: false,
+  };
+}
+
+const OTHER = "agent:main:tinker:other";
+
+describe("gateway broadcaster — one serialization per frame", () => {
+  it("writes each client the bytes JSON.stringify wrote per client before", () => {
+    const first = makeRawSocket();
+    const second = makeRawSocket();
+    const clients = new Set<GatewayWsClient>([
+      makeScopedClient("c1", first),
+      makeScopedClient("c2", second),
+    ]);
+    const { broadcast, broadcastToConnIds } = createGatewayBroadcaster({ clients });
+    const legacy = (event: string, payload: unknown, seq?: number, stateVersion?: unknown) =>
+      JSON.stringify({ type: "event", event, payload, seq, stateVersion });
+
+    const agentPayload = {
+      runId: "r1",
+      skipped: undefined,
+      fn: () => 1,
+      nested: { list: [1, "x y", null], text: 'é "quoted" \\ back' },
+    };
+    broadcast("agent", agentPayload, { stateVersion: { presence: 3, health: undefined } });
+    broadcast("heartbeat", undefined);
+    broadcast(
+      "presence",
+      { presence: [] },
+      { dropIfSlow: true, stateVersion: { presence: 2, health: 5 } },
+    );
+    broadcastToConnIds("chat", { sessionKey: OTHER, text: "only c1" }, new Set(["c1"]));
+
+    const expectedForBoth = [
+      legacy("agent", agentPayload, 1, { presence: 3, health: undefined }),
+      legacy("heartbeat", undefined, 2),
+      legacy("presence", { presence: [] }, 3, { presence: 2, health: 5 }),
+    ];
+    expect(first.raw).toEqual([
+      ...expectedForBoth,
+      legacy("chat", { sessionKey: OTHER, text: "only c1" }),
+    ]);
+    expect(second.raw).toEqual(expectedForBoth);
+  });
+
+  it("serializes a payload once for all its recipients, and never when nobody receives it", () => {
+    const pages = Array.from({ length: 5 }, () => makeRawSocket());
+    const clients = new Set<GatewayWsClient>(
+      pages.map((socket, i) => makeScopedClient(`c-page-${i}`, socket)),
+    );
+    // A pairing-only client is out of scope for chat events, so nobody receives this one.
+    const pairingOnly = new Set<GatewayWsClient>([
+      makeScopedClient("c-pairing", makeRawSocket(), ["operator.pairing"]),
+    ]);
+    const { broadcast } = createGatewayBroadcaster({ clients });
+    const { broadcast: broadcastToPairing } = createGatewayBroadcaster({ clients: pairingOnly });
+    const stringify = vi.spyOn(JSON, "stringify");
+    try {
+      const payload = { runId: "r1", sessionKey: OTHER, stream: "assistant", data: { text: "x" } };
+      broadcast("agent", payload);
+      const nobody = { runId: "r2", sessionKey: OTHER, state: "delta" };
+      broadcastToPairing("chat", nobody);
+
+      expect(stringify.mock.calls.filter((call) => call[0] === payload)).toHaveLength(1);
+      expect(stringify.mock.calls.filter((call) => call[0] === nobody)).toHaveLength(0);
+    } finally {
+      stringify.mockRestore();
+    }
+    for (const socket of pages) {
+      expect(socket.raw).toHaveLength(1);
+    }
+  });
+});
+
+describe("gateway broadcaster — counts for 10 watchers and 2 pages", () => {
+  type CountingSocket = TestSocket & { frames: number; bytes: number };
+  const makeCountingSocket = (): CountingSocket => {
+    const socket: CountingSocket = {
+      bufferedAmount: 0,
+      frames: 0,
+      bytes: 0,
+      send: (payload: string) => {
+        socket.frames += 1;
+        socket.bytes += Buffer.byteLength(payload);
+      },
+      close: vi.fn(),
+    };
+    return socket;
+  };
+  const SESSIONS = Array.from({ length: 12 }, (_, i) => `agent:main:tinker:s${i}`);
+  const TEXT = "word ".repeat(40);
+  const PRESENCE = Array.from({ length: 40 }, (_, i) => ({
+    host: `script-${i}`,
+    version: "0.1",
+    platform: "cli",
+    mode: "webchat",
+    roles: ["operator"],
+    scopes: ["operator.admin"],
+    instanceId: `conn-${i}`,
+    reason: "disconnect",
+    ts: 1_700_000_000_000 + i,
+    text: `Node: script-${i} · mode webchat`,
+  }));
+
+  it("sends 12 frames per event and serializes each payload once (the code before: once per frame)", () => {
+    const sockets = Array.from({ length: 12 }, () => makeCountingSocket());
+    const clients = new Set<GatewayWsClient>(
+      sockets.map((socket, i) => makeScopedClient(`c-${i}`, socket)),
+    );
+    const { broadcast } = createGatewayBroadcaster({ clients });
+    const measure = (kind: string, emit: (n: number) => object, count: number) => {
+      const before = sockets.map((s) => [s.frames, s.bytes]);
+      const payloads = new WeakSet<object>();
+      const stringify = vi.spyOn(JSON, "stringify");
+      let payloadJson = 0;
+      try {
+        for (let n = 0; n < count; n += 1) {
+          const payload = emit(n);
+          payloads.add(payload);
+          broadcast(kind, payload, { dropIfSlow: true });
+        }
+        payloadJson = stringify.mock.calls.filter(
+          (call) => typeof call[0] === "object" && call[0] !== null && payloads.has(call[0]),
+        ).length;
+      } finally {
+        stringify.mockRestore();
+      }
+      const frames = sockets.reduce((sum, s, i) => sum + s.frames - before[i][0], 0);
+      const bytes = sockets.reduce((sum, s, i) => sum + s.bytes - before[i][1], 0);
+      console.log(
+        `R6COUNT kind=${kind} events=${count} frames=${frames} bytes=${bytes} payloadJsonBefore=${frames} payloadJsonAfter=${payloadJson}`,
+      );
+      return { frames, payloadJson };
+    };
+
+    const agent = measure(
+      "agent",
+      (n) => ({
+        runId: `run-${n % 12}`,
+        seq: n,
+        stream: "assistant",
+        ts: 1_700_000_000_000 + n,
+        sessionKey: SESSIONS[n % 12],
+        data: { text: TEXT, delta: "word " },
+      }),
+      1000,
+    );
+    const presence = measure("presence", () => ({ presence: PRESENCE }), 100);
+
+    expect(agent).toEqual({ frames: 12_000, payloadJson: 1_000 });
+    expect(presence).toEqual({ frames: 1_200, payloadJson: 100 });
+  });
+});

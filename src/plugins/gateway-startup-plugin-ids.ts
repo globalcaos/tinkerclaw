@@ -10,6 +10,7 @@ import {
   resolveMemoryDreamingPluginConfig,
   resolveMemoryDreamingPluginId,
 } from "../memory-host-sdk/dreaming.js";
+import { resolveGptRuntime } from "../shared/gpt-runtime.js";
 import { normalizeOptionalLowercaseString } from "../shared/string-coerce.js";
 import { hasExplicitChannelConfig } from "./channel-presence-policy.js";
 import { collectPluginConfigContractMatches } from "./config-contracts.js";
@@ -381,6 +382,9 @@ export function resolveGatewayStartupPluginIdsFromRegistry(params: {
   const requiredAgentHarnessRuntimes = new Set(
     collectConfiguredAgentHarnessRuntimes(activationSourceConfig, params.env),
   );
+  if (resolveGptRuntime(activationSourceConfig, params.env) === "codex") {
+    requiredAgentHarnessRuntimes.add("codex");
+  }
   const startupDreamingPluginIds = resolveGatewayStartupDreamingPluginIds(params.config);
   const disableLegacyImplicitStartupSidecars = shouldDisableLegacyImplicitStartupSidecars(
     params.env,

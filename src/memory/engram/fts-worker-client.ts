@@ -9,7 +9,10 @@
  *
  * FAILURE CONTRACT. `search` either resolves with exactly what `ftsSearch` would have returned
  * for that snapshot, or rejects with an `FtsWorkerError` whose `kind` says why; the caller then
- * searches in-thread. A spawn failure, a crash, an `error` event or a request older than
+ * searches in-thread, unless the store is too large for that (FORK 2026-12-09: then no hits, and
+ * a log line). One exception to "exactly": while the worker's on-disk index of a large file is
+ * still being built for the first time, the answer covers the indexed prefix of the snapshot and
+ * `searchWithCoverage` says how much (fts-worker-core.ts). A spawn failure, a crash, an `error` event or a request older than
  * FTS_WORKER_TIMEOUT_MS tears the worker down (rejecting everything in flight) and holds off the
  * next spawn for FTS_WORKER_RESPAWN_BACKOFF_MS, so a crash-looping worker is spawned at most once
  * a minute.
@@ -37,14 +40,19 @@ import { emitEvent } from "../../infra/events/emit.js";
 import { createSubsystemLogger } from "../../logging/subsystem.js";
 import type { EventSnapshot, EventStore } from "./event-store.js";
 import type { MemoryEvent } from "./event-types.js";
-import {
-  extendFingerprintParts,
-  FNV_OFFSET_BASIS,
-  type FtsWorkerHit,
-  type FtsWorkerRequest,
-  type FtsWorkerResponse,
+import { extendFingerprintParts, FNV_OFFSET_BASIS } from "./fts-fingerprint.js";
+import type {
+  FtsWorkerCoverage,
+  FtsWorkerHit,
+  FtsWorkerRequest,
+  FtsWorkerResponse,
 } from "./fts-worker-core.js";
-import { ftsQueryHasTerms, type SearchFilters, type SearchResult } from "./search-index.js";
+import {
+  ftsQueryHasTerms,
+  inThreadFtsRefusal,
+  type SearchFilters,
+  type SearchResult,
+} from "./search-index.js";
 
 /**
  * A request not answered within this long rejects, and the worker is torn down. FORK 2026-09-24
@@ -61,6 +69,10 @@ export const FTS_WORKER_RESPAWN_BACKOFF_MS = 60_000;
  * load) on a gateway whose main heap was already exhausted once. Past the cap V8 ends the WORKER
  * (`ERR_WORKER_OUT_OF_MEMORY`), which the client handles like any crash: the request falls back
  * in-thread and the respawn is held off.
+ *
+ * FORK 2026-12-09: measured on the live gateway, this cap does NOTHING there: the process-wide
+ * `--max-old-space-size` from NODE_OPTIONS overrides a Worker's resourceLimits in V8. The worker no
+ * longer holds a parsed corpus (fts-disk-index.ts), so its heap stays small without the cap.
  */
 export const FTS_WORKER_MAX_OLD_GENERATION_MB = 2048;
 
@@ -154,6 +166,17 @@ export interface FtsWorkerClient {
  * still satisfies FtsWorkerClient; readFtsWorkerThreadStats reads such a double as "no worker".
  */
 export interface InspectableFtsWorkerClient extends FtsWorkerClient {
+  /**
+   * FORK 2026-12-09: `search`, plus how much of the snapshot the worker's index covered (absent
+   * when the worker said nothing, i.e. complete). While the first build of a large file runs, the
+   * answer is for the indexed prefix only.
+   */
+  searchWithCoverage(
+    store: EventStore,
+    query: string,
+    topN: number,
+    filters?: SearchFilters,
+  ): Promise<{ results: SearchResult[]; coverage: FtsWorkerCoverage | undefined }>;
   /**
    * The running worker's isolate statistics, or null when no worker runs — a probe never starts
    * one. Never rejects. A probe that times out resolves with `isolate: null` and leaves the
@@ -522,25 +545,36 @@ export function createFtsWorkerClient(
     });
   }
 
+  async function searchWithCoverage(
+    store: EventStore,
+    query: string,
+    topN: number,
+    filters?: SearchFilters,
+  ): Promise<{ results: SearchResult[]; coverage: FtsWorkerCoverage | undefined }> {
+    if (!ftsQueryHasTerms(query)) {
+      return { results: [], coverage: undefined }; // what ftsSearch returns, without reading
+    }
+    // FORK 2026-11-29: a store that offers a snapshot is fingerprinted from its index and
+    // reads only the hits; an indexed store (the experience log) no longer holds its events.
+    const snapshot = store.snapshot?.() ?? arraySnapshot(store.readAll());
+    const response = await post({
+      id: nextRequestId++,
+      filePath: store.filePath,
+      query,
+      topN,
+      filters,
+      count: snapshot.length,
+      fingerprint: snapshot.fold(FNV_OFFSET_BASIS, extendFingerprintParts),
+    });
+    return { results: toResults(snapshot, response.hits), coverage: response.coverage };
+  }
+
   return {
     async search(store, query, topN, filters) {
-      if (!ftsQueryHasTerms(query)) {
-        return []; // what ftsSearch returns, without reading the store
-      }
-      // FORK 2026-11-29: a store that offers a snapshot is fingerprinted from its index and
-      // reads only the hits; an indexed store (the experience log) no longer holds its events.
-      const snapshot = store.snapshot?.() ?? arraySnapshot(store.readAll());
-      const response = await post({
-        id: nextRequestId++,
-        filePath: store.filePath,
-        query,
-        topN,
-        filters,
-        count: snapshot.length,
-        fingerprint: snapshot.fold(FNV_OFFSET_BASIS, extendFingerprintParts),
-      });
-      return toResults(snapshot, response.hits);
+      return (await searchWithCoverage(store, query, topN, filters)).results;
     },
+
+    searchWithCoverage,
 
     shutdown() {
       return worker
@@ -674,7 +708,7 @@ export function flushFtsRequestRollup(): void {
   });
 }
 
-function noteFallback(kind: FtsWorkerFailureKind, err: unknown): void {
+function noteFallback(kind: FtsWorkerFailureKind, err: unknown, refusal: string | null): void {
   // logging.md §4.8: every fallback is a row, unthrottled — the rate limit below is the journal's.
   emitEvent("fts.fallback", { label: kind });
   fallbacks++;
@@ -686,17 +720,50 @@ function noteFallback(kind: FtsWorkerFailureKind, err: unknown): void {
     return;
   }
   lastLoggedAt.set(kind, now);
+  const instead =
+    refusal === null
+      ? "searching on the main thread instead"
+      : `returning no hits (no main-thread search: ${refusal})`;
   fallbackLog(
-    `FTS worker ${kind} failure, searching on the main thread instead ` +
+    `FTS worker ${kind} failure, ${instead} ` +
       `(fallbacks=${fallbacks} ${kind}=${ofKind}; at most one line per kind per minute): ` +
       String(err).slice(0, 300),
   );
 }
 
+/** FORK 2026-12-09: a partial answer (first build still running) is logged once a minute per file. */
+const partialLoggedAt = new Map<string, number>();
+
+function notePartialCoverage(store: EventStore, coverage: FtsWorkerCoverage | undefined): void {
+  if (coverage === undefined || coverage.complete) {
+    return;
+  }
+  const now = Date.now();
+  const last = partialLoggedAt.get(store.filePath);
+  if (last !== undefined && now - last < FTS_FALLBACK_LOG_INTERVAL_MS) {
+    return;
+  }
+  if (partialLoggedAt.size >= 64) {
+    partialLoggedAt.clear();
+  }
+  partialLoggedAt.set(store.filePath, now);
+  log.info(
+    `FTS index for ${store.sessionKey} still building: searched ${coverage.searched} of ` +
+      `${coverage.requested} events (indexed ${Math.round(coverage.indexedBytes / 1048576)} of ` +
+      `${Math.round(coverage.fileBytes / 1048576)} MB); answers cover the indexed part until done`,
+  );
+}
+
 /**
  * `ftsSearch(store, query, topN, filters)` from the process-wide worker, or `undefined` when the
- * caller must search in-thread instead: the kill switch is set, or the worker could not answer.
- * Never rejects.
+ * caller must search in-thread instead: the kill switch is set, or the worker could not answer for
+ * a store small enough to scan on the main thread. Never rejects.
+ *
+ * FORK 2026-12-09 (gateway-memory lane ENGRAM): when the worker fails for a LARGE store (see
+ * `inThreadFtsRefusal`), this resolves to [] and logs why, instead of handing the caller a
+ * main-thread scan that parsed the whole file and kept it (309 MB for the experience log). While
+ * the worker's index of a large file is still being built, the answer covers the indexed part, and
+ * that is logged too.
  */
 export async function ftsSearchOffThread(
   store: EventStore,
@@ -711,7 +778,14 @@ export async function ftsSearchOffThread(
   const client = (sharedClient ??= createFtsWorkerClient());
   const startedAt = performance.now();
   try {
-    const results = await client.search(store, query, topN, filters);
+    let results: SearchResult[];
+    if (isInspectable(client)) {
+      const answer = await client.searchWithCoverage(store, query, topN, filters);
+      notePartialCoverage(store, answer.coverage);
+      results = answer.results;
+    } else {
+      results = await client.search(store, query, topN, filters);
+    }
     const counts = currentRequestWindow();
     counts.requests += 1;
     counts.workerMs += performance.now() - startedAt;
@@ -720,9 +794,10 @@ export async function ftsSearchOffThread(
     const counts = currentRequestWindow();
     counts.requests += 1;
     counts.fallbacks += 1;
+    const refusal = inThreadFtsRefusal(store);
     // Anything that is not an FtsWorkerError came from this thread's half of the request.
-    noteFallback(err instanceof FtsWorkerError ? err.kind : "request", err);
-    return undefined;
+    noteFallback(err instanceof FtsWorkerError ? err.kind : "request", err, refusal);
+    return refusal === null ? undefined : [];
   }
 }
 
@@ -734,7 +809,8 @@ export function shutdownFtsWorker(): Promise<void> {
 }
 
 function isInspectable(client: FtsWorkerClient): client is InspectableFtsWorkerClient {
-  return typeof (client as Partial<InspectableFtsWorkerClient>).threadStats === "function";
+  const c = client as Partial<InspectableFtsWorkerClient>;
+  return typeof c.threadStats === "function" && typeof c.searchWithCoverage === "function";
 }
 
 /**
@@ -765,6 +841,7 @@ export function setFtsWorkerForTest(
   fallbacks = 0;
   fallbacksByKind.clear();
   lastLoggedAt.clear();
+  partialLoggedAt.clear();
   requestWindow = null;
   stopRequestWindowTimer();
 }

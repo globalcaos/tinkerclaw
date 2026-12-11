@@ -11,7 +11,11 @@ import { createArtifactStore } from "./artifact-store.js";
 import { createEventStore, estimateTokens } from "./event-store.js";
 import type { EventKind, MemoryEvent } from "./event-types.js";
 import { createAlwaysAddReconciler, type MemoryReconciler } from "./reconciliation.js";
-import { eventContentKey, storedEventKey } from "./store-content-index.js";
+import {
+  eventContentKey,
+  storeContentIndex,
+  type StoreContentIndex,
+} from "./store-content-index.js";
 
 /**
  * Minimal structural interface for conversation messages that can be bulk-ingested.
@@ -176,20 +180,13 @@ export function createIngestionPipeline(config: IngestionPipelineConfig): Ingest
   // not written again; the stored one is returned. The index is built once from the store itself,
   // so it survives restarts. Trade-off, on purpose: a message repeated word for word ("continue")
   // is stored once — identical text carries no new information for retrieval.
-  let known: Map<string, MemoryEvent> | null = null;
+  // FORK 2026-12-09 (gateway-memory lane BOUNDS): the memo is the store file's content index
+  // (store-content-index.ts): keys and line offsets, shared by every writer of the file and caught
+  // up from its last byte. It was every event of the store parsed, per pipeline, for the pipeline's
+  // life, and each new pipeline (one per embedded run) parsed the whole store again.
   const keyOf = eventContentKey;
-  function knownEvents(): Map<string, MemoryEvent> {
-    if (known === null) {
-      known = new Map();
-      for (const e of eventStore.readAll()) {
-        // An externalised tool result is keyed on its raw output (rawKey), not on its reference.
-        const k = storedEventKey(e);
-        if (!known.has(k)) {
-          known.set(k, e);
-        }
-      }
-    }
-    return known;
+  function knownEvents(): StoreContentIndex {
+    return storeContentIndex(eventStore.filePath);
   }
 
   function append(

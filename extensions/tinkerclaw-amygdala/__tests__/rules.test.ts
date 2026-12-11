@@ -38,6 +38,10 @@ export const SAFE_EXAMPLES = [
   "SELECT * FROM users WHERE id = 1",
 ];
 
+// Observe-only since 2026-11-05, by the owner's order. The older list still marks it enforced; nothing there acts on it.
+const enforcedNow = (rule: string, older: boolean | undefined): boolean | undefined =>
+  rule === "SECRET_UNREQUESTED" ? false : older;
+
 describe("parity with v3.1", () => {
   it("has the same rules entry by entry", () => {
     expect(AEGIS_RULES.length).toBe(V31_RULES.length);
@@ -47,7 +51,7 @@ describe("parity with v3.1", () => {
       expect(r.pattern.flags).toBe(v.pattern.flags);
       expect(r.rule).toBe(v.rule);
       expect(r.explanation).toBe(v.explanation);
-      expect(r.enforce).toBe(v.enforce);
+      expect(r.enforce).toBe(enforcedNow(v.rule, v.enforce));
       expect(r.scope).toBe(v.scope);
       expect(r.ownerIntent).toBe(v.ownerIntent);
     });
@@ -102,7 +106,9 @@ describe("enforcedOnly", () => {
 describe("serializeRules", () => {
   it("starts with the v3.1 rules in the v3.1 shape, then the v2-only ones", () => {
     const rows = serializeRules();
-    expect(rows.slice(0, AEGIS_RULES.length)).toEqual(serializeAegisRules());
+    expect(rows.slice(0, AEGIS_RULES.length)).toEqual(
+      serializeAegisRules().map((r) => ({ ...r, enforce: enforcedNow(r.id, r.enforce) })),
+    );
     expect(rows.slice(AEGIS_RULES.length).map((r) => r.id)).toEqual(V2_RULES.map((r) => r.rule));
     expect(rows).toHaveLength(ALL_RULES.length);
   });

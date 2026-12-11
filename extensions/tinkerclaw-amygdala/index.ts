@@ -15,7 +15,7 @@ import {
 } from "openclaw/plugin-sdk/core";
 import { captureBroadcast, currentBroadcast } from "./src/broadcast.js";
 import { parseConfig } from "./src/config.js";
-import { embeddedExplainRun } from "./src/explain-run.js";
+import { embeddedExplainRun, type EmbeddedRunApi } from "./src/explain-run.js";
 import { createHttpHandlers, DECIDE_PATH, NOTES_PATH, WAIT_PATH } from "./src/http.js";
 import { configureJev } from "./src/jev.js";
 import { registerNativeHandlers } from "./src/native.js";
@@ -94,6 +94,23 @@ export default definePluginEntry({
       tokenHelpUrl: () => cfg.jev.tokenHelpUrl,
     });
 
+    // The embedded runner the guard's own model calls go through (the explainer, the reviews, the stand-in judge).
+    const runApi: EmbeddedRunApi = {
+      currentConfig: () => {
+        try {
+          return api.runtime.config.current();
+        } catch {
+          return api.config;
+        }
+      },
+      runEmbeddedPiAgent: (p) =>
+        api.runtime.agent.runEmbeddedPiAgent(
+          p as unknown as Parameters<typeof api.runtime.agent.runEmbeddedPiAgent>[0],
+        ),
+      resolveAgentDir: (c, id) => api.runtime.agent.resolveAgentDir(c as typeof api.config, id),
+      resolveAgentWorkspaceDir: (c, id) =>
+        api.runtime.agent.resolveAgentWorkspaceDir(c as typeof api.config, id),
+    };
     const runtime = createRuntime({
       config: cfg,
       // questions/ and hooks/ sit next to this file; shipping them in dist needs STATIC_EXTENSION_ASSETS entries.
@@ -105,25 +122,13 @@ export default definePluginEntry({
       v31: { readPluginConfig: () => readV31Config(api) },
       emit: broadcast,
       logger: api.logger,
-      explainRun: embeddedExplainRun(
-        {
-          currentConfig: () => {
-            try {
-              return api.runtime.config.current();
-            } catch {
-              return api.config;
-            }
-          },
-          runEmbeddedPiAgent: (p) =>
-            api.runtime.agent.runEmbeddedPiAgent(
-              p as unknown as Parameters<typeof api.runtime.agent.runEmbeddedPiAgent>[0],
-            ),
-          resolveAgentDir: (c, id) => api.runtime.agent.resolveAgentDir(c as typeof api.config, id),
-          resolveAgentWorkspaceDir: (c, id) =>
-            api.runtime.agent.resolveAgentWorkspaceDir(c as typeof api.config, id),
-        },
-        cfg.explain.timeoutMs,
-      ),
+      explainRun: embeddedExplainRun(runApi, cfg.explain.timeoutMs),
+      // FORK 2026-12-05: the stand-in judge's call (stand-in.ts): no tools of any kind, outside the side-run queue.
+      standInRun: embeddedExplainRun(runApi, cfg.standIn.timeoutMs, {
+        toolsOff: true,
+        sessionKey: "temp:jev-standin",
+        ungoverned: true,
+      }),
     });
     try {
       runtime.start();

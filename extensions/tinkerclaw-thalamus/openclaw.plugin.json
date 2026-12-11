@@ -485,7 +485,7 @@
             "items": {
               "type": "string"
             },
-            "description": "provider/model rungs, tried in order. Default: claude-code/claude-sonnet-5-5, then claude-code/claude-haiku-4-5."
+            "description": "provider/model rungs, tried in order. Default: claude-code/claude-sonnet-5-5, then claude-code/claude-haiku-5-5."
           },
           "timeoutMs": {
             "type": "integer",

@@ -2,6 +2,16 @@
 // FORK: Shared in-memory bridge between budget-panel extension (writer)
 // and billing-gate module (reader). Decouples plugin from core code.
 
+import { createHash } from "node:crypto";
+import {
+  billingRoute,
+  classifyAccountRoute,
+  seatAvailability,
+  type SeatAvailability,
+  type SeatEvidence,
+  type BillingKind,
+} from "../shared/account-billing.js";
+
 /**
  * One quota window, provider-agnostic.
  *
@@ -113,10 +123,121 @@ export interface UsageSnapshot {
 
 let snapshot: UsageSnapshot | null = null;
 
-export function setUsageSnapshot(s: UsageSnapshot | null): void {
-  snapshot = s;
+// Private to the gateway process: never include the credential fingerprint in UI snapshots.
+let grokSeat: SeatEvidence | undefined;
+
+export function setUsageSnapshot(s: UsageSnapshot | null | undefined, grok?: SeatEvidence): void {
+  if (s !== undefined) snapshot = s;
+  grokSeat = s ? grok : undefined;
+}
+
+export function isGrokCliEndpoint(endpoint: string): boolean {
+  return /^https:\/\/cli-chat-proxy\.grok\.com\/v1\/?$/.test(endpoint);
+}
+
+export function getGrokSeatAvailability(apiKey: string | undefined, nowMs = Date.now()) {
+  if (
+    !apiKey ||
+    grokSeat?.route !== "grok-cli" ||
+    grokSeat.account !== createHash("sha256").update(apiKey).digest("hex")
+  ) {
+    return "unverified";
+  }
+  // The headless panel polls every 10 minutes. Allow one minute of scheduling slack.
+  return seatAvailability(grokSeat, nowMs, 11 * 60_000);
 }
 
 export function getUsageSnapshot(): UsageSnapshot | null {
   return snapshot;
+}
+
+// Private credential adapters attest a particular execution route, not a provider quota row.
+type RouteInput = Parameters<typeof classifyAccountRoute>[0];
+type SeatReader = (endpoint?: string) => { route: RouteInput; evidence?: SeatEvidence } | undefined;
+const seatReaders = new Map<string, SeatReader>();
+
+export function setBillingSeatReader(provider: string, reader: SeatReader): void {
+  seatReaders.set(provider, reader);
+}
+
+export type BillingRouteView = {
+  kind: BillingKind;
+  availability: SeatAvailability;
+  headroom?: number;
+};
+
+// Incident override: do not infer a reset from this clock. Only a fresh,
+// account-bound read taken after the earliest recheck can reopen the seat.
+export const CLAUDE_RECHECK_AT_MS = Date.parse("2026-12-10T18:00:00+01:00");
+const CLAUDE_HOLD_FROM_MS = Date.parse("2026-12-10T07:14:00+01:00");
+
+export function claudeSeatIsOnHold(nowMs: number, fetchedAtMs?: number): boolean {
+  return (
+    nowMs >= CLAUDE_HOLD_FROM_MS &&
+    (nowMs < CLAUDE_RECHECK_AT_MS ||
+      (nowMs < CLAUDE_RECHECK_AT_MS + 11 * 60_000 &&
+        (fetchedAtMs === undefined || fetchedAtMs < CLAUDE_RECHECK_AT_MS)))
+  );
+}
+
+// The Claude usage endpoint allows about five reads per token, so the budget panel reads it every
+// 30 minutes (its cache TTL). A reading is that account's truth for that long; an 11-minute limit
+// made the seat unverified for about 19 minutes of every 30.
+export const CLAUDE_SEAT_MAX_AGE_MS = 32 * 60_000;
+
+export function getBillingRouteView(
+  provider: string,
+  endpoint?: string,
+  nowMs = Date.now(),
+  model?: string,
+): BillingRouteView {
+  const known = billingRoute(provider, model);
+  if (known === "metered") return { kind: known, availability: "unverified" };
+  let binding: ReturnType<SeatReader>;
+  try {
+    binding = seatReaders.get(provider)?.(endpoint);
+  } catch {
+    return { kind: "unknown", availability: "unverified" };
+  }
+  if (
+    (provider === "claude-code" || provider === "anthropic") &&
+    claudeSeatIsOnHold(nowMs, binding?.evidence?.fetchedAtMs)
+  ) {
+    return {
+      kind: binding
+        ? classifyAccountRoute({ ...binding.route, model }, binding.evidence)
+        : "unknown",
+      availability: "exhausted",
+    };
+  }
+  if (!binding || binding.route.provider !== provider) {
+    return {
+      kind: classifyAccountRoute({ provider, endpoint, model }),
+      availability: "unverified",
+    };
+  }
+  const kind = classifyAccountRoute({ ...binding.route, model }, binding.evidence);
+  const availability =
+    kind === "subscription"
+      ? seatAvailability(
+          binding.evidence,
+          nowMs,
+          provider === "claude-code" ? CLAUDE_SEAT_MAX_AGE_MS : 11 * 60_000,
+        )
+      : "unverified";
+  return {
+    kind,
+    availability,
+    ...(availability === "available" && binding.evidence
+      ? {
+          headroom: 1 - Math.max(...binding.evidence.windows.map((w) => w.usedPercent)) / 100,
+        }
+      : {}),
+  };
+}
+
+export function isIncludedAutoRoute(view: BillingRouteView): boolean {
+  return (
+    view.kind === "local" || (view.kind === "subscription" && view.availability === "available")
+  );
 }

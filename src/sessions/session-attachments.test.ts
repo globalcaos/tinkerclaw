@@ -3,7 +3,13 @@ import {
   getDiagnosticSessionState,
   resetDiagnosticSessionStateForTest,
 } from "../logging/diagnostic-session-state.js";
-import { listSessionAttachments, type ProcessProbe } from "./session-attachments.js";
+import {
+  createProcessScanner,
+  listSessionAttachments,
+  listSessionAttachmentsAsync,
+  type ProcessProbe,
+  type ProcReader,
+} from "./session-attachments.js";
 
 const SESSION_ID = "315076d6-1111-2222-3333-444455556666";
 const NOW = 1_755_000_000_000;
@@ -188,5 +194,199 @@ describe("listSessionAttachments", () => {
       }),
     });
     expect(attachments).toEqual([]);
+  });
+});
+
+// FORK 2026-12-08 (offload v2, lane H; bug-log `attachments-poll-proc-scan-freeze`): the /proc scan
+// off the event loop. A fake /proc counts every read, so the test proves which reads are skipped.
+type FakeProc = { cmdline: string; startTicks?: number; cgroup?: string };
+
+function fakeProc(table: Map<number, FakeProc>): ProcReader & { reads: string[]; dirs: number } {
+  const reads: string[] = [];
+  const reader = {
+    reads,
+    dirs: 0,
+    readdir: async () => {
+      reader.dirs += 1;
+      return ["self", "stat", ...[...table.keys()].map(String)];
+    },
+    readFile: async (file: string) => {
+      reads.push(file);
+      if (file === "/proc/stat") {
+        return `cpu 1 2 3\nbtime ${(NOW - 3_600_000) / 1000}\n`;
+      }
+      const m = /^\/proc\/(\d+)\/(cmdline|stat|cgroup)$/.exec(file);
+      const proc = m ? table.get(Number(m[1])) : undefined;
+      if (!m || !proc) {
+        throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+      }
+      if (m[2] === "cmdline") {
+        return proc.cmdline.split(" ").join("\0") + (proc.cmdline ? "\0" : "");
+      }
+      if (m[2] === "stat") {
+        const fields = Array.from({ length: 30 }, (_, i) =>
+          i === 19 ? (proc.startTicks ?? 0) : 0,
+        );
+        return `${m[1]} (comm with ) paren) S ${fields.slice(1).join(" ")}`;
+      }
+      return proc.cgroup ?? "0::/user.slice/app.slice/x.service\n";
+    },
+  };
+  return reader;
+}
+
+describe("createProcessScanner", () => {
+  const KEY = "agent:main:tinker:abc";
+
+  function table(): Map<number, FakeProc> {
+    return new Map<number, FakeProc>([
+      [2, { cmdline: "" }],
+      [3, { cmdline: "" }],
+      [4, { cmdline: "" }],
+      [700, { cmdline: "sshd: listener" }],
+      [701, { cmdline: `node watcher.mjs ${KEY}`, startTicks: 100, cgroup: "0::/a/wof.service\n" }],
+    ]);
+  }
+
+  it("reads cmdline for every pid once, then skips the kernel threads it learned", async () => {
+    let clock = NOW;
+    const proc = fakeProc(table());
+    const scanner = createProcessScanner({ reader: proc, now: () => clock, platform: "linux" });
+    const first = await scanner.scan([KEY], { fresh: true });
+    expect(first.map((p) => p.pid)).toEqual([701]);
+    expect(proc.reads.filter((f) => f.endsWith("/cmdline"))).toHaveLength(5);
+    proc.reads.length = 0;
+    clock += 10_000;
+    await scanner.scan([KEY], { fresh: true });
+    // only the two user processes; pids 2-4 are known kernel threads
+    expect(proc.reads.filter((f) => f.endsWith("/cmdline")).toSorted()).toEqual([
+      "/proc/700/cmdline",
+      "/proc/701/cmdline",
+    ]);
+  });
+
+  it("reads stat and cgroup only for the processes that match", async () => {
+    const proc = fakeProc(table());
+    const scanner = createProcessScanner({ reader: proc, now: () => NOW, platform: "linux" });
+    const [probe] = await scanner.scan([KEY], { fresh: true });
+    expect(proc.reads).not.toContain("/proc/700/stat");
+    expect(proc.reads).not.toContain("/proc/700/cgroup");
+    expect(probe).toEqual({
+      pid: 701,
+      cmdline: `node watcher.mjs ${KEY}`,
+      startedAt: NOW - 3_600_000 + 1_000,
+      unit: "wof.service",
+    });
+  });
+
+  it("shares one table between callers for the TTL; a fresh call always reads", async () => {
+    let clock = NOW;
+    const proc = fakeProc(table());
+    const scanner = createProcessScanner({ reader: proc, now: () => clock, platform: "linux" });
+    await Promise.all([scanner.scan([KEY]), scanner.scan([KEY]), scanner.scan(["other"])]);
+    expect(proc.dirs).toBe(1);
+    clock += 1_000;
+    await scanner.scan([KEY]);
+    expect(proc.dirs).toBe(1);
+    await scanner.scan([KEY], { fresh: true });
+    expect(proc.dirs).toBe(2);
+    clock += 2_500;
+    await scanner.scan([KEY]);
+    expect(proc.dirs).toBe(3);
+  });
+
+  it("sees a process born after the shared table once the TTL is over", async () => {
+    let clock = NOW;
+    const t = table();
+    const proc = fakeProc(t);
+    const scanner = createProcessScanner({ reader: proc, now: () => clock, platform: "linux" });
+    expect(await scanner.scan(["late-job"])).toEqual([]);
+    t.set(900, { cmdline: "python3 late-job.py" });
+    clock += 2_001;
+    expect((await scanner.scan(["late-job"])).map((p) => p.pid)).toEqual([900]);
+  });
+
+  it("re-reads a kernel thread's pid once it left the list and came back as a process", async () => {
+    let clock = NOW;
+    const t = table();
+    const proc = fakeProc(t);
+    const scanner = createProcessScanner({ reader: proc, now: () => clock, platform: "linux" });
+    await scanner.scan([KEY], { fresh: true });
+    t.delete(3);
+    clock += 1;
+    await scanner.scan([KEY], { fresh: true });
+    t.set(3, { cmdline: `bash -c run ${KEY}` });
+    clock += 1;
+    const found = await scanner.scan([KEY], { fresh: true });
+    expect(found.map((p) => p.pid)).toEqual([3, 701]);
+  });
+
+  it("re-checks every known kernel thread after the recheck interval", async () => {
+    let clock = NOW;
+    const proc = fakeProc(table());
+    const scanner = createProcessScanner({
+      reader: proc,
+      now: () => clock,
+      platform: "linux",
+      kthreadRecheckMs: 60_000,
+    });
+    await scanner.scan([KEY], { fresh: true });
+    proc.reads.length = 0;
+    clock += 60_000;
+    await scanner.scan([KEY], { fresh: true });
+    expect(proc.reads.filter((f) => f.endsWith("/cmdline"))).toHaveLength(5);
+  });
+
+  it("returns nothing off Linux and reads nothing", async () => {
+    const proc = fakeProc(table());
+    const scanner = createProcessScanner({ reader: proc, platform: "darwin" });
+    expect(await scanner.scan([KEY])).toEqual([]);
+    expect(proc.dirs).toBe(0);
+  });
+});
+
+describe("listSessionAttachmentsAsync", () => {
+  it("serves the rows the synchronous lister serves for the same processes", async () => {
+    const t = new Map<number, FakeProc>([
+      [2, { cmdline: "" }],
+      [
+        60_010,
+        {
+          cmdline: `openclaw agent --session-id ${SESSION_ID}`,
+          startTicks: 500,
+          cgroup: "0::/user.slice/user-1000.slice/session-3.scope\n",
+        },
+      ],
+      [
+        60_011,
+        {
+          cmdline: `python3 serve.py ${SESSION_ID}`,
+          startTicks: 200,
+          cgroup: "0::/a/trip.service",
+        },
+      ],
+      [60_012, { cmdline: `openclaw gateway --port 18789 ${SESSION_ID}` }],
+      [process.pid, { cmdline: `node ${SESSION_ID}` }],
+      [60_013, { cmdline: "unrelated" }],
+    ]);
+    const proc = fakeProc(t);
+    const scanner = createProcessScanner({ reader: proc, now: () => NOW, platform: "linux" });
+    const probes = await scanner.scan([SESSION_ID], { fresh: true });
+    const viaSync = listSessionAttachments({
+      sessionId: SESSION_ID,
+      now: NOW,
+      readProcesses: () => probes,
+    });
+    const viaAsync = await listSessionAttachmentsAsync({
+      sessionId: SESSION_ID,
+      now: NOW,
+      scanner,
+      fresh: true,
+    });
+    expect(viaAsync).toEqual(viaSync);
+    expect(viaAsync.map((a) => [a.pid, a.label])).toEqual([
+      [60_011, "service trip"],
+      [60_010, "cli agent"],
+    ]);
   });
 });

@@ -40,6 +40,9 @@ const SLAVE = arg("watch");
 const MASTER = arg("wake");
 const BRIEF = has("brief");
 const SHORT = arg("message") ?? "turn finished, continue";
+// 2026-12-06 (report open): a ticket's message has several lines, the last one a `⟦FROM⟧ <key>` or `⟦TASK⟧ …`
+// line the page reads whole. A sentence added after it gets its own line, or the key line no longer reads.
+const SHORT_THEN = SHORT.includes("\n") ? `${SHORT}\n` : `${SHORT} `;
 const MAX_CHARS = Number(arg("max-chars") ?? 4000);
 const TIMEOUT_MS = Number(arg("timeout") ?? 3600) * 1000;
 const READY_FILE = arg("ready-file");
@@ -75,11 +78,16 @@ if (!TOKEN) {
 
 const pending = new Map();
 const uuid = () => "wof-" + Math.random().toString(36).slice(2, 12) + "-" + Date.now();
-const ws = new WebSocket(WS_URL, {
-  headers: { Origin: "http://127.0.0.1:18790", Authorization: `Bearer ${TOKEN}` },
-});
+// 2026-09-30: a gateway restart closed the socket at ~09:16 while the J19 build's worker was mid-phase; the
+// watcher exited 1 and its 10:03 finish woke nobody for 4.5 h. Restarts are routine now (gateway-restart,
+// tinker-rebuild), so a closed socket means "reconnect and re-check", never "give up".
+let ws = null;
+let pollTimer = null;
+let reconnectDelay = 1000;
 function req(method, params) {
   return new Promise((resolve, reject) => {
+    if (!ws || ws.readyState !== WebSocket.OPEN)
+      return reject(new Error("gateway socket not open"));
     const id = uuid();
     pending.set(id, { resolve, reject });
     ws.send(JSON.stringify({ type: "req", id, method, params }));
@@ -94,21 +102,87 @@ const msgText = (m) => {
   return "";
 };
 
+// 2026-10-09: the Claude five-hour window ran out at ~19:30 (reset 20:30). The worker's turn and both wakes
+// of the master (19:38 restart notice, 19:40 this watcher) were answered with a rate_limit envelope, the
+// watcher reported "slave done", and nothing woke anyone after the reset: the owner nudged at 20:53. A limit
+// reply is not a finished turn, and a wake that lands on a limit is not delivered.
+const LIMIT_RE = /__ERR_ENV__:\{[\s\S]*?"category":"rate_limit"/;
+/** When a limit reply allows the next try (its "resets at 8:30pm", plus a minute), or null if it is no limit. */
+function limitRetryAt(text, now = Date.now()) {
+  if (!text || !LIMIT_RE.test(text)) return null;
+  const m = /resets at (\d{1,2})(?::(\d{2}))?\s*(am|pm)/i.exec(text);
+  if (!m) return now + 15 * 60_000;
+  const d = new Date(now);
+  d.setHours((Number(m[1]) % 12) + (m[3].toLowerCase() === "pm" ? 12 : 0), Number(m[2] ?? 0), 0, 0);
+  const t = d.getTime() <= now ? d.getTime() + 24 * 3600_000 : d.getTime();
+  return t + 60_000;
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, Math.max(0, ms)));
+const MASTER_CHECK_MS = Number(process.env.WOF_MASTER_CHECK_MS ?? 10_000);
+const MAX_LIMIT_RETRIES = 6;
+/** Tests only: wait this long instead of until the reset. */
+const LIMIT_WAIT_MS = process.env.WOF_LIMIT_WAIT_MS ? Number(process.env.WOF_LIMIT_WAIT_MS) : null;
+const waitUntil = (at) => sleep(LIMIT_WAIT_MS ?? at - Date.now());
+
 let done = false;
+let watchingMaster = false; // after the wake: keep the socket alive while the master's answer is checked
 async function wake(body, why) {
   if (done) return;
   done = true;
   const label = LABEL || "Agent";
-  try {
-    await req("sessions.send", {
-      key: MASTER,
-      message: `⟦AGENT:${label}⟧ ` + body,
-      idempotencyKey: `wake-${SLAVE}-${ARMED_AT}`,
-    });
-    console.error(`woke ${MASTER} (${why})`);
-  } catch (err) {
-    console.error("wake failed:", err?.message ?? err);
+  await deliver(`⟦AGENT:${label}⟧ ` + body, why, 0);
+}
+async function deliver(message, why, tries) {
+  watchingMaster = true;
+  const sentAt = Date.now();
+  for (let i = 0; i < 6; i++) {
+    try {
+      const body = {
+        key: MASTER,
+        message,
+        idempotencyKey: `wake-${SLAVE}-${ARMED_AT}${tries ? `-r${tries}` : ""}`,
+      };
+      try {
+        // 2026-10-15: the slave speaks to its master; the gateway checks the chain (bible §5.8AG).
+        await req("sessions.send", { ...body, fromSessionKey: SLAVE });
+      } catch (err) {
+        // A gateway older than the contract rejects the unknown field: send without it.
+        if (!/additional propert|unexpected property/i.test(String(err?.message ?? err))) throw err;
+        await req("sessions.send", body);
+      }
+      console.error(`woke ${MASTER} (${why})`);
+      break;
+    } catch (err) {
+      console.error("wake failed:", err?.message ?? err);
+      await sleep(10_000);
+    }
   }
+  // Read the master's answer: a usage-limit envelope means the wake was not received.
+  for (let i = 0; i < 15; i++) {
+    await sleep(MASTER_CHECK_MS);
+    let tail = null;
+    try {
+      tail = ((await req("chat.history", { sessionKey: MASTER, limit: 1 }))?.messages ?? []).at(-1);
+    } catch {
+      continue;
+    }
+    if (!tail || (tail.timestamp ?? 0) <= sentAt || tail.role !== "assistant") continue;
+    const at = limitRetryAt(msgText(tail));
+    if (at && tries < MAX_LIMIT_RETRIES) {
+      console.error(
+        `the master answered with a usage limit — waking it again at ${new Date(at).toTimeString().slice(0, 5)}`,
+      );
+      await waitUntil(at);
+      const note = "\n(sent again: the first wake was refused by the Claude usage limit)";
+      return deliver(
+        message.endsWith(note) ? message : message + note,
+        `retry ${tries + 1} after a limit`,
+        tries + 1,
+      );
+    }
+    break;
+  }
+  watchingMaster = false;
   try {
     ws.close();
   } catch {}
@@ -125,17 +199,61 @@ async function wake(body, why) {
 const isTerminal = (ev) =>
   ev?.state === "final" || ev?.state === "error" || ev?.state === "aborted";
 let sawRunning = false;
+let emptyGraceUsed = false;
+let graceUntil = 0;
+const EMPTY_GRACE_MS = 45_000;
+// 2026-12-06: a prompt queued behind the running turn starts about one second after that turn ends. The 10 s
+// poll fell into that second: the master was woken for the first of three queued turns, the watch ended, and
+// the last turn (a brief sent while the chat was busy) finished with no watcher. So a finish is confirmed
+// once more after a short settle; a chat that runs again by then still has work queued. WOF_SETTLE_MS=0 is
+// the old behaviour.
+const SETTLE_MS = Number(process.env.WOF_SETTLE_MS ?? 8000);
+let settleTimer = null; // a finish was seen and waits for its confirmation
+let settleDue = false; // the settle time has passed: the next check may wake
+const stillWorking = (what) => {
+  if (!settleTimer && !settleDue) return;
+  clearTimeout(settleTimer);
+  settleTimer = null;
+  settleDue = false;
+  console.error(`${what} — still watching`);
+};
 let lastReply = "";
 let lastState = "";
+// 2026-12-08: ask for ONE row. `sessions.list {}` built every row of the store (190 rows, 214 KB, 250-450 ms on
+// the gateway's single thread) to read one; 14 watchers polling it made it the gateway's biggest load (bug
+// `wake-watchers-list-every-session`). `search` with the full key filters before the rows are built (<50 ms) and
+// returns the same row. Search is a substring match, so the exact-key find below stays.
+async function slaveRow() {
+  const list = await req("sessions.list", { search: SLAVE });
+  return (list?.sessions ?? []).find((x) => x?.key === SLAVE) ?? null;
+}
 async function slaveStatus() {
   try {
-    const list = await req("sessions.list", {});
-    const s = (list?.sessions ?? []).find((x) => x?.key === SLAVE);
-    return s?.status ?? null;
+    return (await slaveRow())?.status ?? null;
   } catch {
     return null;
   }
 }
+// 2026-09-29 (J11 round 14): the gateway reported an openai-codex slave `done` (run.live false,
+// 47 s) while its transcript kept growing with tool calls for minutes, and the watcher woke the
+// master on an empty finish. The transcript is the ground truth: a last entry that is a tool
+// result, or an assistant turn that stopped to call tools, means the slave is still working.
+async function lastTranscriptEntry() {
+  try {
+    const h = await req("chat.history", { sessionKey: SLAVE, limit: 1 });
+    return (h?.messages ?? []).at(-1) ?? null;
+  } catch {
+    return null;
+  }
+}
+const textOnly = (m) =>
+  Array.isArray(m?.content)
+    ? m.content
+        .filter((b) => b?.type === "text")
+        .map((b) => b.text ?? "")
+        .join("")
+    : msgText(m);
+let busyLogged = false;
 let checking = false;
 async function checkDone(why) {
   if (done || checking) return;
@@ -144,9 +262,77 @@ async function checkDone(why) {
     const st = await slaveStatus();
     if (st === "running") {
       sawRunning = true;
+      stillWorking("running again after a finish (a queued turn started)");
       return;
     }
+    const tail = await lastTranscriptEntry();
+    if (tail && (tail.timestamp ?? 0) > ARMED_AT) {
+      // A reply written since we armed proves the slave ran, even if every event of its run fell
+      // inside a gateway outage and we never saw it running.
+      if (tail.role === "assistant" || tail.role === "toolResult") sawRunning = true;
+      if (tail.role === "toolResult" || tail.stopReason === "toolUse") {
+        sawRunning = true;
+        stillWorking("mid-tool-loop again after a finish");
+        if (!busyLogged)
+          console.error(`status ${st} but the transcript is mid-tool-loop — still watching`);
+        busyLogged = true;
+        return;
+      }
+      if (tail.role === "assistant") {
+        const t = textOnly(tail).trim();
+        if (t) lastReply = t;
+      }
+    }
     if (!sawRunning || st == null) return;
+    if (Date.now() < graceUntil) return; // inside the empty-finish grace: the 10 s poll must not wake
+    if (SETTLE_MS > 0 && !settleDue) {
+      if (!settleTimer) {
+        console.error(
+          `finish seen (${why}) — confirming in ${SETTLE_MS / 1000}s that no queued turn starts`,
+        );
+        settleTimer = setTimeout(() => {
+          settleTimer = null;
+          settleDue = true;
+          checkDone(`${why}, settled`);
+        }, SETTLE_MS);
+      }
+      return;
+    }
+    // 2026-09-25 (seen twice, rounds 3 and 9 of the KPI loop): a run can end with an EMPTY
+    // final ~15 s after the send, the gateway then re-delivers the same prompt and the real
+    // run starts. Waking on that empty finish hands the master nothing. So an empty finish
+    // gets ONE grace re-check; if the slave is running again by then, keep watching.
+    if (!lastReply && !BRIEF && !emptyGraceUsed) {
+      emptyGraceUsed = true;
+      graceUntil = Date.now() + EMPTY_GRACE_MS - 1000;
+      console.error(
+        `empty finish (${why}) — re-checking in ${EMPTY_GRACE_MS / 1000}s before waking`,
+      );
+      setTimeout(() => checkDone("empty-finish grace"), EMPTY_GRACE_MS);
+      return;
+    }
+    // The worker's run ended on a usage limit: the master shares the account, so a wake now would hit the
+    // same wall. Wake it once the window resets, and say why.
+    const limitAt = limitRetryAt(lastReply);
+    if (limitAt) {
+      done = true;
+      watchingMaster = true; // keep reconnecting through the wait
+      console.error(
+        `the watched turn ended on a usage limit — waking the master at ${new Date(limitAt).toTimeString().slice(0, 5)}`,
+      );
+      await waitUntil(limitAt);
+      const label = LABEL || "Agent";
+      return deliver(
+        `⟦AGENT:${label}⟧ ${SHORT_THEN}— but the watched turn was cut by the Claude usage limit, which has now reset. Read its transcript and send the turn again.`,
+        `slave hit a limit (${why})`,
+        0,
+      );
+    }
+    if (!lastReply && !BRIEF)
+      return wake(
+        `${SHORT_THEN}— but the run ended with NO reply (a usage limit, a lost send or a restart). Read the watched session's transcript before reviewing.`,
+        `slave ${st} with no reply (${why})`,
+      );
     if (BRIEF || !lastReply) return wake(SHORT, `slave ${st} (${why})`);
     wake(
       `${SHORT}\n\n--- reply from the watched session ---\n${lastReply.slice(0, MAX_CHARS)}${
@@ -161,8 +347,16 @@ async function checkDone(why) {
 function onChat(ev) {
   if (done || !ev || typeof ev.runId !== "string") return;
   if (ev.runId.startsWith("inject-user-")) return; // the echo of the prompt we injected
+  // Another chat's event: every watcher gets them all, so it is dropped before anything is logged (2026-12-08:
+  // the restart line below was written for other chats' events, a dozen lines a minute per watcher).
   const key = ev.sessionKey ?? ev.key;
   if (key && key !== SLAVE) return;
+  // A gateway restart resumes the worker under runId "restart:<stamp>:<key>"; its empty final is not the turn end.
+  // 2026-10-09 19:38 that final woke the master and ended the watch; the real end at 20:53 woke nobody.
+  if (ev.runId.startsWith("restart:")) {
+    console.error(`ignoring restart resume final runId=${ev.runId}`);
+    return;
+  }
   sawRunning = true; // any non-echo event from the slave means its run has started
   if (!isTerminal(ev)) return;
   const text = msgText(ev.message).trim();
@@ -172,73 +366,96 @@ function onChat(ev) {
   setTimeout(() => checkDone(`after ${lastState}`), 3000);
 }
 
-ws.on("message", async (buf) => {
-  let f;
-  try {
-    f = JSON.parse(buf.toString());
-  } catch {
-    return;
-  }
-  if (f.type === "event" && f.event === "chat") return onChat(f.payload);
-  if (f.type === "event" && f.event === "connect.challenge") {
-    req("connect", {
-      minProtocol: 3,
-      maxProtocol: 3,
-      client: {
-        id: "webchat-ui",
-        displayName: "wake-on-finish",
-        version: "0.1",
-        platform: "cli",
-        mode: "webchat",
-      },
-      role: "operator",
-      scopes: ["operator.admin"],
-      caps: [],
-      auth: { token: TOKEN },
-    })
-      .then(async () => {
-        if (!LABEL) {
-          try {
-            const list = await req("sessions.list", {});
-            const s = (list?.sessions ?? []).find((x) => x?.key === SLAVE);
-            const n = s?.cookiePhrase ?? s?.title ?? "";
-            LABEL = typeof n === "string" && n.trim() ? n.trim().slice(0, 60) : "Agent";
-          } catch {
-            LABEL = "Agent";
-          }
-        }
-        if (READY_FILE) {
-          try {
-            fs.writeFileSync(READY_FILE, String(Date.now()));
-          } catch {}
-        }
-        console.error(`armed: watching ${SLAVE} -> waking ${MASTER} as "${LABEL}"`);
-        // Safety net: a missed event must not stall the loop, so poll the run state too.
-        setInterval(() => checkDone("poll"), 10000);
+function connect() {
+  const sock = new WebSocket(WS_URL, {
+    headers: { Origin: "http://127.0.0.1:18790", Authorization: `Bearer ${TOKEN}` },
+  });
+  ws = sock;
+  sock.on("message", async (buf) => {
+    let f;
+    try {
+      f = JSON.parse(buf.toString());
+    } catch {
+      return;
+    }
+    if (f.type === "event" && f.event === "chat") return onChat(f.payload);
+    if (f.type === "event" && f.event === "connect.challenge") {
+      req("connect", {
+        minProtocol: 3,
+        maxProtocol: 3,
+        client: {
+          id: "webchat-ui",
+          displayName: "wake-on-finish",
+          version: "0.1",
+          platform: "cli",
+          mode: "webchat",
+        },
+        role: "operator",
+        scopes: ["operator.admin"],
+        caps: [],
+        auth: { token: TOKEN },
       })
-      .catch((e) => {
-        console.error("connect failed:", e?.message ?? e);
-        process.exit(1);
-      });
-    return;
-  }
-  if (f.type === "res" && pending.has(f.id)) {
-    const { resolve, reject } = pending.get(f.id);
-    pending.delete(f.id);
-    if (f.ok === false || f.error) reject(new Error(JSON.stringify(f.error ?? f)));
-    else resolve(f.result ?? f.payload ?? {});
-  }
-});
-ws.on("error", (e) => {
-  console.error("ws error:", e?.message ?? e);
-  process.exit(1);
-});
-ws.on("close", () => {
-  if (!done) {
-    console.error("ws closed before the watched turn ended");
-    process.exit(1);
-  }
-});
+        .then(async () => {
+          if (!LABEL) {
+            try {
+              const s = await slaveRow();
+              const n = s?.cookiePhrase ?? s?.title ?? "";
+              LABEL = typeof n === "string" && n.trim() ? n.trim().slice(0, 60) : "Agent";
+            } catch {
+              LABEL = "Agent";
+            }
+          }
+          reconnectDelay = 1000;
+          if (pollTimer) {
+            // A reconnect: the slave may have finished while the gateway was down.
+            console.error("reconnected — re-checking the watched session");
+            checkDone("reconnect");
+            return;
+          }
+          if (READY_FILE) {
+            try {
+              fs.writeFileSync(READY_FILE, String(Date.now()));
+            } catch {}
+          }
+          console.error(`armed: watching ${SLAVE} -> waking ${MASTER} as "${LABEL}"`);
+          // Safety net: a missed event must not stall the loop, so poll the run state too. 20 s since 2026-12-08
+          // (was 10 s): a turn's end often shows only in the run state, so this poll still finds most finishes,
+          // and every watcher's poll is also a chat.history read while its chat is idle.
+          pollTimer = setInterval(
+            () => checkDone("poll"),
+            Number(process.env.WOF_POLL_MS ?? 20000),
+          );
+        })
+        .catch((e) => {
+          console.error("connect failed:", e?.message ?? e);
+          try {
+            sock.close(); // "close" reconnects with backoff; the overall --timeout still bounds it
+          } catch {}
+        });
+      return;
+    }
+    if (f.type === "res" && pending.has(f.id)) {
+      const { resolve, reject } = pending.get(f.id);
+      pending.delete(f.id);
+      if (f.ok === false || f.error) reject(new Error(JSON.stringify(f.error ?? f)));
+      else resolve(f.result ?? f.payload ?? {});
+    }
+  });
+  sock.on("error", (e) => {
+    console.error("ws error:", e?.message ?? e); // "close" follows and reconnects
+  });
+  sock.on("close", () => {
+    for (const { reject } of pending.values()) reject(new Error("gateway socket closed"));
+    pending.clear();
+    if (done && !watchingMaster) return;
+    console.error(
+      `ws closed before the watched turn ended — reconnecting in ${reconnectDelay / 1000}s`,
+    );
+    setTimeout(connect, reconnectDelay);
+    reconnectDelay = Math.min(reconnectDelay * 2, 30_000);
+  });
+}
+connect();
 // A watcher that dies silently is worse than one that never armed: on expiry the master is
 // woken anyway, told it timed out, so the loop surfaces instead of stalling.
 setTimeout(() => {

@@ -233,7 +233,12 @@ export const REGULAR_WS_METHODS = new Map([
   // `sendPolicy` would hand this person the host's shell or rewire the chat.
   [
     "sessions.patch",
-    rule(["key"], ["label", "model", "thinkingLevel", "cookiePhrase", "cookiePhraseUserSet"]),
+    rule(
+      ["key"],
+      // `paidModelOk`: the page sends it with every model pick; the gateway honours it only
+      // for an admin connection (sessions.ts), so here it is inert.
+      ["label", "model", "thinkingLevel", "cookiePhrase", "cookiePhraseUserSet", "paidModelOk"],
+    ),
   ],
   ["sessions.reset", rule(["key"], ["reason"])],
   ["sessions.compact", rule(["key"], ["maxLines", "keepFraction"])],

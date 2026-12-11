@@ -1,0 +1,465 @@
+/* FORK 2026-12-05 (lane root, tinker-ui.md 5.8BI). The two views of the chat column with the area tabs on.
+   MEGA VIEW (.chat-area.mv): the chat on screen is its area's root chat, its mega-chat. The desk as before: the dark
+   chat at full width, a calm head line (the area, a "mega-chat" label, the chooser).
+   TICKET VIEW (.chat-area.tv): any other chat. The column borrows the rail's paper: a cream band across its top (the
+   head and the bar), the card's state colour down its left edge, the thread inset on the wood like a sheet laid on
+   the desk, and the composer in the same paper rim. The messages keep their own colours.
+   Every rule hangs from .mv or .tv, which app.ts sets only with the area switch on (paintChatView). */
+
+.chat-area.tv {
+  --tv-paper: #efe5cf;
+  --tv-ink: #2a2118;
+  --tv-ink-soft: #5d5140;
+  --tv-line: rgba(42, 33, 24, 0.2);
+  --tv-chip: rgba(42, 33, 24, 0.08);
+  --tv-st: #6b8e23;
+  --tv-sheet: var(--bg);
+  --chat-head-h: 46px;
+  /* The desk: the rail's wood. */
+  background: url("./wood-panel.jpg") repeat;
+  background-blend-mode: multiply;
+  background-color: #6b5545;
+}
+.chat-area.tv[data-tv-st="hold"] {
+  --tv-st: #c8457f;
+}
+.chat-area.tv[data-tv-st="need"] {
+  --tv-st: var(--area-review, #3fb950);
+}
+.chat-area.tv[data-tv-st="work"] {
+  --tv-st: #4f8fb0;
+}
+.chat-area.tv[data-tv-st="done"] {
+  --tv-st: #6b8e23;
+}
+/* The earth texture belongs to the sheet now, not to the desk around it. */
+.chat-area.tv::before {
+  display: none;
+}
+/* The card's state colour runs down the whole column's left edge. */
+.chat-area.tv::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 5px;
+  background: var(--tv-st);
+  z-index: 8;
+  pointer-events: none;
+}
+
+/* ── the paper band: head and bar ── */
+.chat-area.tv > .chat-head,
+.chat-area.tv > .th-host {
+  background: var(--tv-paper);
+  color: var(--tv-ink);
+}
+.chat-area.tv > .chat-head {
+  padding-left: 16px;
+  border-bottom-color: var(--tv-line);
+}
+.chat-area.tv > .th-host {
+  --th-plan-bg: rgba(42, 33, 24, 0.07);
+  --th-plan-ink: var(--tv-ink);
+  --th-step-ink: var(--tv-ink-soft);
+  --th-sw-bg: var(--tv-chip);
+  --th-sw-off: #b6a88f;
+  --th-todo: #a3967e;
+  box-shadow: 0 6px 12px -6px rgba(0, 0, 0, 0.55);
+  z-index: 2;
+}
+.chat-area.tv .th-bar {
+  padding-left: 16px;
+  border-bottom-color: var(--tv-line);
+  color: var(--tv-ink-soft);
+}
+.chat-area.tv .th-sw,
+.chat-area.tv .th-btn {
+  border-color: var(--tv-line);
+  background: var(--tv-chip);
+  color: var(--tv-ink);
+}
+.chat-area.tv .th-btn:hover:not([aria-disabled="true"]),
+.chat-area.tv .th-sw:hover:not([aria-disabled="true"]) {
+  border-color: var(--tv-ink-soft);
+}
+.chat-area.tv .chat-head > .th-sub {
+  left: 16px;
+  color: var(--tv-ink-soft);
+}
+.chat-area.tv .chat-head-btn,
+.chat-area.tv .chat-head-pick {
+  color: var(--tv-ink-soft);
+}
+.chat-area.tv .chat-head-btn:hover,
+.chat-area.tv .chat-head-pick:hover {
+  background: var(--tv-chip);
+  color: var(--tv-ink);
+}
+/* ‹ <area>: a real button back to the mega-chat. */
+.chat-head-back {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 10px 0 7px;
+  border: 1px solid var(--tv-line, var(--border));
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.4);
+  color: var(--tv-ink, var(--text));
+  font:
+    600 12px/1 system-ui,
+    sans-serif;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.chat-head-back span {
+  font-size: 16px;
+  line-height: 1;
+}
+.chat-head-back:hover,
+.chat-head-back:focus-visible {
+  border-color: var(--tv-ink-soft, var(--accent));
+  background: rgba(255, 255, 255, 0.7);
+}
+/* The ticket's icon and title, large. */
+.chat-head-chat--ticket {
+  gap: 8px;
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+.chat-head-chat--ticket .tab-icon {
+  font-size: 18px;
+}
+.chat-area.tv .chat-head-chat.tab-frozen .tab-title {
+  color: #2d5f86;
+}
+/* The slave strip on the paper: the band's ink instead of the desk's light text (review and Stop keep theirs). */
+.chat-area.tv .slave-who,
+.chat-area.tv .slave-strip--thinking .slave-state,
+.chat-area.tv .slave-btn:hover,
+.chat-area.tv .slave-btn[aria-pressed="true"] {
+  color: var(--tv-ink);
+}
+.chat-area.tv .slave-state,
+.chat-area.tv .slave-last,
+.chat-area.tv .slave-btn {
+  color: var(--tv-ink-soft);
+}
+.chat-area.tv .slave-strip--review .slave-state {
+  color: var(--area-review, #3fb950);
+}
+.chat-area.tv .slave-btn[data-strip-act="stop"]:hover {
+  color: var(--red);
+}
+
+/* ── the sheet: the thread and its strips, inset on the wood with a paper edge's shadow ── */
+.chat-area.tv > .messages,
+.chat-area.tv > .attach-strip,
+.chat-area.tv > .rec-chip,
+.chat-area.tv > #slave-watch {
+  margin-right: 14px;
+  margin-left: 19px;
+  background:
+    linear-gradient(
+      color-mix(in srgb, var(--tv-sheet) 86%, transparent),
+      color-mix(in srgb, var(--tv-sheet) 86%, transparent)
+    ),
+    url("./earth-chat-bg.jpg") repeat fixed;
+  box-shadow:
+    -1px 0 0 rgba(0, 0, 0, 0.35),
+    1px 0 0 rgba(0, 0, 0, 0.35),
+    0 8px 22px rgba(0, 0, 0, 0.55);
+}
+.chat-area.tv > .messages {
+  margin-top: 12px;
+  border-radius: 6px 6px 0 0;
+}
+/* The composer wears the paper's rim and closes the sheet. */
+.chat-area.tv > .chat-input {
+  margin: 0 14px 12px 19px;
+  border: 3px solid var(--tv-paper);
+  border-radius: 0 0 8px 8px;
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.55);
+}
+
+/* ── the mega view: the head's one calm line ── */
+.chat-head-area--mega {
+  gap: 7px;
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 600;
+}
+.chat-head-area--mega .chat-head-area-icon {
+  font-size: 16px;
+}
+.chat-head-mega {
+  flex: 0 0 auto;
+  padding: 1px 7px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  color: var(--muted);
+  font-size: 10.5px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+/* ── the mark of an area's root in its lists (the chooser, Projects, the phone's list) ── */
+.proj-mega-tag,
+.phone-sheet-mega {
+  flex: 0 0 auto;
+  margin-left: 6px;
+  padding: 0 5px;
+  border: 1px solid currentColor;
+  border-radius: 7px;
+  font-size: 9.5px;
+  letter-spacing: 0.05em;
+  line-height: 14px;
+  text-transform: uppercase;
+  opacity: 0.7;
+}
+.session-row.proj-root {
+  font-weight: 600;
+}
+
+/* ── the open ticket's card: pressed, its edge joined to the chat column ── */
+#app.tk-on.tk-open:not(.tk-over) .tk-w.tk-sel {
+  margin-left: -12px;
+}
+.tk-w.tk-sel {
+  filter: drop-shadow(0 1px 1px rgba(0, 0, 0, 0.5));
+  transform: translateY(1px);
+}
+#app.tk-on.tk-open:not(.tk-over) .tk-w.tk-sel .tk {
+  border-radius: 0 5px 5px 0;
+}
+.tk-w.tk-sel .tk,
+.tk-w.tk-sel:hover .tk {
+  box-shadow:
+    inset 0 0 0 2px var(--tk-sel),
+    inset 0 3px 7px rgba(0, 0, 0, 0.22);
+}
+
+/* ── the card's four controls: on hover and focus, always on the open ticket and an idle one, always on touch ── */
+.tk-body {
+  position: relative;
+}
+.tk-ctl {
+  display: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin-top: 4px;
+}
+.tk-w:hover .tk-ctl,
+.tk-w:focus-within .tk-ctl,
+.tk-w.tk-sel .tk-ctl,
+.tk-st-done .tk-ctl {
+  display: flex;
+}
+@media (hover: none) {
+  .tk-ctl {
+    display: flex;
+  }
+}
+.tk-c {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border: 1px solid rgba(42, 33, 24, 0.22);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--tk-ink-soft);
+  font:
+    600 10.5px/1.5 system-ui,
+    sans-serif;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.tk-c:hover,
+.tk-c:focus-visible {
+  background: var(--tk-chip-bg);
+  color: var(--tk-ink);
+}
+/* Close is the rail's old Sleep button: inside the row it shows whenever the row does (the rail hid Sleep until hover). */
+.tk-ctl .tk-c.tk-sleep {
+  margin-left: 0;
+  padding: 1px 7px;
+  border: 1px solid rgba(42, 33, 24, 0.22);
+  text-decoration: none;
+  visibility: visible;
+}
+.tk-c[aria-disabled="true"] {
+  opacity: 0.45;
+  cursor: default;
+}
+/* FORK 2026-12-08 (ticket controls): Stop is the one red control while a turn runs; Delete turns red once pressed;
+   the Model and Effort menus look like the other pills (a native select, so the phone opens its own picker). */
+.tk-c.tk-stop {
+  border-color: #b3261e;
+  color: #b3261e;
+}
+.tk-c.tk-del--armed {
+  border-color: #b3261e;
+  background: #b3261e;
+  color: #fff;
+}
+/* A plain native menu: no flex layout and no hidden native look, so every browser (desk, phone app) opens its full
+   list. 2026-12-08: drawn as a .tk-c pill (inline-flex, appearance none), the owner saw one option only. */
+/* FORK 2026-12-08: the word before the slave's two menus on a master's card. */
+.tk-pick-who {
+  align-self: center;
+  font-size: 0.72em;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--tk-ink-soft);
+}
+
+.tk-pick {
+  display: inline-block;
+  max-width: 9.5em;
+  padding: 1px 2px;
+  border: 1px solid rgba(42, 33, 24, 0.22);
+  border-radius: 8px;
+  background: #fffaf0;
+  color: var(--tk-ink-soft);
+  font:
+    600 10.5px/1.5 system-ui,
+    sans-serif;
+  cursor: pointer;
+}
+@media (hover: none) {
+  /* a finger needs a bigger target than a pointer */
+  .tk-c.tk-stop,
+  .tk-c.tk-del,
+  .tk-pick {
+    min-height: 26px;
+  }
+}
+.tk-sw i {
+  position: relative;
+  display: block;
+  width: 18px;
+  height: 10px;
+  border-radius: 5px;
+  background: #b6a88f;
+}
+.tk-sw i::after {
+  content: "";
+  position: absolute;
+  top: 1px;
+  left: 1px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #fff;
+  transition: left 0.15s;
+}
+.tk-sw--on i {
+  background: var(--tk-done);
+}
+.tk-sw--on i::after {
+  left: 9px;
+}
+/* The title edited in place. */
+.tk-rename {
+  width: calc(100% - 26px);
+  padding: 0 4px;
+  border: 1px solid var(--tk-sel);
+  border-radius: 3px;
+  background: #fffaf0;
+  color: var(--tk-ink);
+  font:
+    700 12.5px/1.4 system-ui,
+    sans-serif;
+  outline: none;
+}
+.tk-w.tk-renaming .tk-title {
+  overflow: visible;
+}
+
+/* ── a themed look: the look's own surfaces instead of the cream and the wood ── */
+/* The band is the look's surface tinted with its accent, and the desk around the sheet is pushed toward the look's
+   text colour, so the ticket view stays plain at a glance in a light look and a dark one alike. */
+body.look-themed .chat-area.tv {
+  --tv-paper: color-mix(in srgb, var(--accent) 16%, var(--surface));
+  --tv-ink: var(--text);
+  --tv-ink-soft: var(--muted);
+  --tv-line: var(--border);
+  --tv-chip: color-mix(in srgb, var(--text) 8%, transparent);
+  background: color-mix(in srgb, var(--text) 18%, var(--bg));
+}
+body.look-themed .chat-area.tv > .th-host {
+  --th-sw-off: var(--muted);
+}
+body.look-themed .chat-head-back {
+  background: color-mix(in srgb, var(--text) 6%, transparent);
+}
+body.look-themed .chat-area.tv .chat-head-chat.tab-frozen .tab-title {
+  color: var(--accent);
+}
+
+/* ── phone: no head row in the mega view (as before); a ticket's head is one line with the way back (‹ area, then
+   the title). With a chain, that line keeps ‹ area and then the slave strip's state, Open and Stop, as the phone's
+   strip line did before (projects-panel.css); the title gives way. ── */
+body.phone .chat-area.tv > .chat-head:not([hidden]) {
+  display: flex;
+  flex: 0 0 40px;
+  height: 40px;
+  padding: 0 8px 0 14px;
+}
+body.phone .chat-area.tv > .chat-head .chat-head-btns {
+  display: none;
+}
+body.phone .chat-area.tv > .chat-head.chat-head--strip .chat-head-path {
+  display: flex;
+}
+body.phone .chat-area.tv > .chat-head.chat-head--strip .chat-head-chat,
+body.phone .chat-area.tv > .chat-head.chat-head--strip .chat-head-pick {
+  display: none;
+}
+body.phone .chat-area.tv > .messages,
+body.phone .chat-area.tv > .attach-strip,
+body.phone .chat-area.tv > .rec-chip,
+body.phone .chat-area.tv > .chat-input {
+  margin-right: 8px;
+  margin-left: 11px;
+}
+
+/* ── opening a ticket: the sheet comes from the rail's side; leaving, it goes back the same way ── */
+@keyframes tv-sheet-in {
+  from {
+    transform: translateX(36px);
+    opacity: 0.35;
+  }
+}
+.chat-area.tv-in > .chat-head,
+.chat-area.tv-in > .th-host,
+.chat-area.tv-in > .messages,
+.chat-area.tv-in > .chat-input {
+  animation: tv-sheet-in 150ms ease-out;
+}
+.chat-area.tv-out > .chat-head,
+.chat-area.tv-out > .th-host,
+.chat-area.tv-out > .messages,
+.chat-area.tv-out > .chat-input {
+  transform: translateX(36px);
+  opacity: 0.2;
+  transition:
+    transform 150ms ease-in,
+    opacity 150ms ease-in;
+}
+@media (prefers-reduced-motion: reduce) {
+  .chat-area.tv-in > *,
+  .chat-area.tv-out > * {
+    animation: none !important;
+    transition: none !important;
+    transform: none !important;
+    opacity: 1 !important;
+  }
+}

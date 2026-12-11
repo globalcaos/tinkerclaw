@@ -185,19 +185,32 @@ export function processPct(job: LongjobJob): number | null {
   return finite(job.pct) ? Math.max(0, Math.min(100, job.pct)) : null;
 }
 
-/** "no progress for 12m" (the reading froze) or "no update for 4m" (the worker stopped writing). */
-export function longjobStallText(job: LongjobJob, now: number): string {
+/**
+ * "no progress for 12m" (the reading froze) or "no update for 4m" (the worker stopped writing). `duration` words the
+ * time; a job ticket (tickets-rail.ts) passes whole minutes so its card does not change on every poll.
+ */
+export function longjobStallText(
+  job: LongjobJob,
+  now: number,
+  duration: (sec: number) => string = longjobDuration,
+): string {
   if (finite(job.stalledSince)) {
-    return `no progress for ${longjobDuration((now - job.stalledSince) / 1000)}`;
+    return `no progress for ${duration((now - job.stalledSince) / 1000)}`;
   }
   if (finite(job.updatedAt)) {
     const age = now - job.updatedAt;
     const limit = Math.max(30_000, 6 * (finite(job.intervalMs) ? job.intervalMs : 5000));
     if (age > limit) {
-      return `no update for ${longjobDuration(age / 1000)}`;
+      return `no update for ${duration(age / 1000)}`;
     }
   }
   return "";
+}
+
+/** "k/n done": how many agents ended (done or failed) out of `planned`, the words an agents job's rows show. */
+export function agentsDoneWords(agents: readonly LongjobAgent[], planned = agents.length): string {
+  const done = agents.filter((a) => a.status === "done" || a.status === "failed").length;
+  return `${done}/${planned} done`;
 }
 
 /** A model id from a Claude Code transcript is bare (`claude-opus-5-5`); a gateway id names it. */
@@ -272,7 +285,6 @@ function agentRows(job: LongjobJob, now: number, deps: LongjobRowDeps): string[]
     const efforts = new Set(list.map((a) => a.effort ?? ""));
     const effort = efforts.size === 1 ? [...efforts][0] : "";
     const name = (model ? deps.modelLabel(model) : "") || "agent";
-    const done = list.filter((a) => a.status === "done" || a.status === "failed").length;
     rows.push(
       rowHtml(
         {
@@ -280,7 +292,7 @@ function agentRows(job: LongjobJob, now: number, deps: LongjobRowDeps): string[]
           model,
           color: model ? deps.dotColor(model, provider) : LONGJOB_PROCESS_COLOR,
           head: `${model ? deps.modelIcon(model, provider) : "⏳"} ${deps.esc(name)}${effort ? ` ${deps.esc(effort)}` : ""}`,
-          detail: `${label} · ${done}/${list.length} done`,
+          detail: `${label} · ${agentsDoneWords(list)}`,
           stall,
           pct: null,
         },
@@ -291,7 +303,6 @@ function agentRows(job: LongjobJob, now: number, deps: LongjobRowDeps): string[]
   }
   if (rows.length === 0) {
     // Between stages, or before the first agent starts: the job is still on, with no model to name.
-    const done = agents.filter((a) => a.status === "done" || a.status === "failed").length;
     const planned = Math.max(agents.length, finite(job.total) ? job.total : 0);
     rows.push(
       rowHtml(
@@ -300,7 +311,7 @@ function agentRows(job: LongjobJob, now: number, deps: LongjobRowDeps): string[]
           model: "",
           color: LONGJOB_PROCESS_COLOR,
           head: `⏳ ${deps.esc(label)}`,
-          detail: planned > 0 ? `${done}/${planned} done` : "",
+          detail: planned > 0 ? agentsDoneWords(agents, planned) : "",
           stall,
           pct: null,
         },

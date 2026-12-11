@@ -25,6 +25,7 @@ import {
   setJevProbe,
   startJevWatch,
 } from "openclaw/plugin-sdk/fork-jev";
+import { ownerWords as ownerWordsOf } from "openclaw/plugin-sdk/fork-prompt-envelope";
 import {
   createStuckTracker,
   DEFAULT_RUNG_TIME,
@@ -34,6 +35,7 @@ import {
   learnedStrengthFor,
   refusalRecordsFrom,
   rungTimeFrom,
+  resolveGptRuntime,
   registerCallRouter,
   registerLeafModelResolver,
   registerToolResultDigester,
@@ -80,6 +82,7 @@ import { newToken } from "./http.js";
 import { createLeafResolver } from "./leaf-resolver.js";
 import { createLearning, type Learning } from "./learning-run.js";
 import { createLessonSleep, LESSON_WORDS_MAX, type LessonSleep } from "./lesson-sleep.js";
+import { createLiveGrader } from "./live-grade.js";
 import { createSdkModelCaller, type ModelCaller } from "./model-caller.js";
 import { parsePlanRequest } from "./plan-input.js";
 import { createPointerSources, type PointerSources } from "./pointer-sources.js";
@@ -280,6 +283,7 @@ export function createRuntime(deps: RuntimeDeps) {
   let scheduler: Scheduler | undefined;
   let refusals: RefusalWatcher | undefined;
   let tutor: Tutor | undefined;
+  let liveGrader: ReturnType<typeof createLiveGrader> | undefined;
   let learning: Learning | undefined;
   let lessons: LessonSleep | undefined;
   let pointerSources: PointerSources | undefined;
@@ -573,10 +577,50 @@ export function createRuntime(deps: RuntimeDeps) {
         });
       }
       const sources = pointerSources;
+      // Live grading (2026-12-11): a run that ends empty, claims finished work with no tool call, or that the owner's next
+      // prompt repeats or corrects, stops counting as a win (`live-grade.ts`).
+      const grader = createLiveGrader({
+        modelsOf: (runId) => {
+          const out = new Set<string>();
+          for (const dr of store?.decisionsForRun(runId) ?? []) {
+            const o = store?.getOutcome(dr.id);
+            if (typeof o?.actual_model === "string" && o.actual_model) out.add(o.actual_model);
+          }
+          return [...out];
+        },
+        mark: (runId, outcome) => store?.gradeRunOutcomes(runId, outcome) ?? 0,
+        log: (line) => deps.logger.info(line),
+        now,
+        later: (fn) => {
+          const t = setTimeout(() => {
+            try {
+              fn();
+            } catch (err) {
+              deps.logger.warn(`[thalamus] live-grade: ${String(err)}`);
+            }
+          }, 5_000);
+          t.unref?.();
+        },
+      });
+      liveGrader = grader;
+      const gradedCorrections: typeof corrections = {
+        ...corrections,
+        observe: (i) => {
+          const got = corrections.observe(i);
+          if (got) {
+            try {
+              grader.onOwnerPrompt(i.sessionKey, ownerWordsOf(i.text), got.read);
+            } catch (err) {
+              deps.logger.warn(`[thalamus] live-grade: ${String(err)}`);
+            }
+          }
+          return got;
+        },
+      };
       seam = createShortlistSeam({
         reader,
         cards,
-        corrections,
+        corrections: gradedCorrections,
         ...(waker ? { wake: waker } : {}),
         ...(sources
           ? {
@@ -652,6 +696,8 @@ export function createRuntime(deps: RuntimeDeps) {
           run: deps.tutorRun,
           ladder: cfg.tutor.ladder,
           timeoutMs: cfg.tutor.timeoutMs,
+          // The governor's own longest wait for a tutor slot (side-run-governor.ts, "thalamus-tutor": 20 min).
+          queueMs: 20 * 60_000,
           dailyCap: { routing: cfg.tutor.routingDailyCap, enh: cfg.tutor.enhDailyCap },
           sampleRate: cfg.tutor.sampleRate,
           followUpMs: cfg.tutor.followUpMs,
@@ -883,6 +929,9 @@ export function createRuntime(deps: RuntimeDeps) {
             stopModel: d.stopModel,
             record,
             onError,
+            // OFFLOAD v2: codex/<id> only when the codex app-server unit is configured (gpt-runtime.ts).
+            gptRuntime: () =>
+              resolveGptRuntime(deps.gatewayCfg() as Parameters<typeof resolveGptRuntime>[0]),
           }),
         ),
       );
@@ -954,9 +1003,12 @@ export function createRuntime(deps: RuntimeDeps) {
           try {
             feed.handle(evt);
             refusals?.noteEvent(evt as never);
-            if (evt.stream === "call") {
+            if (evt.stream === "assistant") {
+              liveGrader?.onAssistantText(evt.runId, evt.data?.text);
+            } else if (evt.stream === "call") {
               tracker.onCall(evt.runId, evt.data);
             } else if (evt.stream === "tool" && evt.data.phase === "start") {
+              liveGrader?.onToolStart(evt.runId);
               tracker.onToolStart(evt.runId, evt.data);
               runs.toolStart(
                 evt.runId,
@@ -982,6 +1034,15 @@ export function createRuntime(deps: RuntimeDeps) {
               if (ended) {
                 if (!svc.check.acts()) svc.check.observeEnd(evt.runId);
                 if (!svc.finish.acts()) svc.finish.observeEnd(evt.runId);
+              }
+              if (ended) {
+                liveGrader?.onEnd(
+                  evt.runId,
+                  runs.get(evt.runId)?.sessionKey ??
+                    store?.decisionsForRun(evt.runId)[0]?.session ??
+                    undefined,
+                  evt.data.phase === "end" ? "end" : "error",
+                );
               }
               let use: UseRow | undefined;
               if (evt.data.phase === "end") use = tracker.finish(evt.runId, "done");

@@ -487,6 +487,8 @@ export async function loadCostUsageSummary(params?: {
   };
 }
 
+const DISCOVERY_STAT_BATCH = 16;
+
 /**
  * Scan all transcript files to discover sessions not in the session store.
  * Returns basic metadata for each discovered session.
@@ -495,19 +497,37 @@ export async function discoverAllSessions(params?: {
   agentId?: string;
   startMs?: number;
   endMs?: number;
+  /**
+   * Open each transcript in the window to find its first user message (default true). FORK
+   * 2026-12-08: sessions.usage passes false; it never reads the field, and the search opened every
+   * in-window transcript (a whole file when it holds no user message) on every discovery.
+   */
+  readFirstUserMessage?: boolean;
 }): Promise<DiscoveredSession[]> {
   const sessionsDir = resolveSessionTranscriptsDirForAgent(params?.agentId);
   const entries = await fs.promises.readdir(sessionsDir, { withFileTypes: true }).catch(() => []);
+  const readFirstUserMessage = params?.readFirstUserMessage ?? true;
 
   const discovered = new Map<string, DiscoveredSession>();
 
-  for (const entry of entries) {
-    if (!entry.isFile() || !isUsageCountedSessionTranscriptFileName(entry.name)) {
-      continue;
-    }
+  // FORK 2026-12-08: stat in small parallel batches (one await per file made ~7,800 loop turns on
+  // the Pi), then walk the results in directory order so tie-breaking below is unchanged. Batches
+  // stay small so a session-store fsync is not queued behind hundreds of stats.
+  const candidates = entries.filter(
+    (entry) => entry.isFile() && isUsageCountedSessionTranscriptFileName(entry.name),
+  );
+  const statsByIndex: Array<fs.Stats | null> = [];
+  for (let i = 0; i < candidates.length; i += DISCOVERY_STAT_BATCH) {
+    const batch = candidates.slice(i, i + DISCOVERY_STAT_BATCH);
+    const stats = await Promise.all(
+      batch.map((entry) => fs.promises.stat(path.join(sessionsDir, entry.name)).catch(() => null)),
+    );
+    statsByIndex.push(...stats);
+  }
 
+  for (const [index, entry] of candidates.entries()) {
     const filePath = path.join(sessionsDir, entry.name);
-    const stats = await fs.promises.stat(filePath).catch(() => null);
+    const stats = statsByIndex[index];
     if (!stats) {
       continue;
     }
@@ -527,7 +547,7 @@ export async function discoverAllSessions(params?: {
     // Try to read first user message for label extraction
     let firstUserMessage: string | undefined;
     try {
-      for await (const parsed of readJsonlRecords(filePath)) {
+      for await (const parsed of readFirstUserMessage ? readJsonlRecords(filePath) : []) {
         try {
           const message = parsed.message as Record<string, unknown> | undefined;
           if (message?.role === "user") {
@@ -629,7 +649,17 @@ export type LoadSessionCostSummaryParams = {
  * identity and invalidates on the next call. Totals are byte-identical to the uncached path by
  * construction — this memo only removes repeat executions of a pure function.
  */
-const SESSION_COST_SUMMARY_CACHE_MAX = 512;
+/**
+ * FORK 2026-12-08 — 512 was smaller than one window. The tickets rail asks sessions.usage for up
+ * to 2,000 sessions of the seat's week, and the Pi had 876 transcripts in 7 days: an LRU walked in
+ * order over more keys than it holds hits nothing, so every such call re-parsed all of them from
+ * byte 0 (434 MB), and the three panels' different windows evicted each other on top. The cap now
+ * holds the tickets window plus the two 50-session windows with room to grow. Measured on a copy of
+ * the owner's week (802 entries): 3.6 KiB of fold state per entry on the heap, plus its two probe
+ * buffers (up to 4 KiB each) off it; the summaries are the ones the answers already hold. At the
+ * cap that is at most about 15 MB of heap and 32 MB of buffers.
+ */
+const SESSION_COST_SUMMARY_CACHE_MAX = 4096;
 
 /**
  * FORK 2026-11-28 — where a summary's fold stopped, so the next call steps it over the appended

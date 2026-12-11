@@ -41,6 +41,12 @@ describe("the install's setting", () => {
     expect(readLookSetting({ lang: "es" })!.greeting).toBe("¿Qué hacemos hoy?");
   });
 
+  it("opens tabs where they were left, unless the install says to open at the latest row", () => {
+    expect(readLookSetting(undefined)!.openAtLatest).toBe(false);
+    expect(readLookSetting({ openAtLatest: false })!.openAtLatest).toBe(false);
+    expect(readLookSetting({ openAtLatest: true })!.openAtLatest).toBe(true);
+  });
+
   it("takes the greeting and the shortcuts as written, without the blank ones", () => {
     const welcome = { greeting: " Good morning ", shortcuts: ["Garden", " ", "Invoices "] };
     expect(readLookSetting({ welcome })).toMatchObject({

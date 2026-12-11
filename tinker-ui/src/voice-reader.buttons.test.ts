@@ -6,11 +6,13 @@ let release: (() => void) | null = null;
 const stops = { n: 0 };
 const rate = { v: 1 };
 const holds: string[] = [];
+const voiceless = { on: false };
 vi.mock("./voice-in-browser.js", () => ({
   prepareInBrowser: () => undefined,
   speakableText: (t: string) => t.replace(/\s+/g, " ").trim(),
   speakText: (t: string) => {
     spoken.push(t);
+    if (voiceless.on) return Promise.resolve(false);
     return new Promise<void>((r) => (release = r));
   },
   getVoiceRate: () => rate.v,
@@ -43,6 +45,7 @@ describe("select-to-read buttons (2026-12-01)", () => {
   let reader: ReturnType<typeof initVoiceReader>;
   beforeEach(async () => {
     release = null; // a reader left by the case before must not be woken by this one
+    voiceless.on = false;
     spoken.length = 0;
     stops.n = 0;
     queueStops = 0;
@@ -118,6 +121,28 @@ describe("select-to-read buttons (2026-12-01)", () => {
     await tick();
     expect(spoken[spoken.length - 1]).toBe("One alpha.");
     expect(document.querySelectorAll("p")[0].classList.contains("voice-reading-para")).toBe(true);
+  });
+
+  it("a paragraph with no voice stops the reading on it with ▶ shown, instead of running on in silence (2026-12-07)", async () => {
+    voiceless.on = true;
+    $("sel-read").click();
+    await tick();
+    await tick();
+    expect(spoken).toEqual(["beta."]); // the next paragraphs were not run through
+    expect(reader.active()).toBe(true);
+    expect($("tb-voice-ctl").hidden).toBe(false);
+    expect($("vc-play").textContent).toBe("▶");
+    expect(document.querySelectorAll("p")[1].classList.contains("voice-reading-para")).toBe(true);
+    expect(reader.pressState()).toMatchObject({ button: "selection", effect: "reading starts" });
+  });
+
+  it("records the last ⏸/⏹ press and what it reached, for the page snapshot (2026-12-07)", async () => {
+    $("sel-read").click();
+    await tick();
+    $("vc-play").click();
+    expect(reader.pressState()).toMatchObject({ button: "play", effect: "reading held" });
+    $("vc-stop").click();
+    expect(reader.pressState()).toMatchObject({ button: "stop", effect: "reading" });
   });
 
   it("stop silences, clears the highlight and the selection, and hides the controls", async () => {

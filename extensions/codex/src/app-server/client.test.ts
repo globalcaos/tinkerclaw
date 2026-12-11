@@ -50,6 +50,99 @@ describe("CodexAppServerClient", () => {
     expect(outbound.method).toBe("model/list");
   });
 
+  it.each(["turn/start", "thread/compact/start", "review/start"])(
+    "does not dispatch %s on a metered account without approval",
+    async (method) => {
+      const harness = createClientHarness();
+      clients.push(harness.client);
+      const pending = harness.client.request(method, {});
+      expect(JSON.parse(harness.writes[0])).toMatchObject({
+        id: 1,
+        method: "account/read",
+        params: { refreshToken: false },
+      });
+      harness.send({ id: 1, result: { account: { type: "apiKey" } } });
+      await expect(pending).rejects.toThrow(/--paid/);
+      expect(harness.writes).toHaveLength(1);
+      expect(harness.process.killed).toBe(false);
+    },
+  );
+
+  it("rechecks a reused account, admits approved paid dispatch, and fails closed on unknown auth", async () => {
+    const harness = createClientHarness();
+    clients.push(harness.client);
+    for (const [type, paidModelApproved] of [
+      ["chatgpt", false],
+      ["apiKey", true],
+    ] as const) {
+      const offset = harness.writes.length;
+      const pending = harness.client.request("turn/start", {}, { paidModelApproved });
+      const lookup = JSON.parse(harness.writes[offset]);
+      expect(lookup.method).toBe("account/read");
+      harness.send({ id: lookup.id, result: { account: { type } } });
+      const dispatchOffset = type === "chatgpt" ? 2 : 1;
+      if (type === "chatgpt") {
+        await vi.waitFor(() => expect(harness.writes).toHaveLength(offset + 2));
+        const quota = JSON.parse(harness.writes[offset + 1]);
+        expect(quota.method).toBe("account/rateLimits/read");
+        harness.send({
+          id: quota.id,
+          result: {
+            rateLimits: {
+              primary: { usedPercent: 13, resetsAt: Math.floor(Date.now() / 1000) + 3600 },
+              credits: { hasCredits: false, unlimited: false, balance: "0" },
+            },
+          },
+        });
+      }
+      await vi.waitFor(() => expect(harness.writes).toHaveLength(offset + dispatchOffset + 1));
+      const dispatch = JSON.parse(harness.writes[offset + dispatchOffset]);
+      expect(dispatch.method).toBe("turn/start");
+      harness.send({ id: dispatch.id, result: { turn: {} } });
+      await expect(pending).resolves.toEqual({ turn: {} });
+    }
+    const pending = harness.client.request("turn/start", {}, { paidModelApproved: true });
+    harness.send({ id: 6, result: { account: null } });
+    await expect(pending).rejects.toThrow(/unverified/);
+    expect(harness.writes).toHaveLength(6);
+  });
+
+  it.each([
+    {
+      usedPercent: 100,
+      credits: { hasCredits: false, unlimited: false, balance: "0" },
+      reason: /exhausted/,
+    },
+    { usedPercent: 10, credits: null, reason: /included-only/ },
+    {
+      usedPercent: 10,
+      credits: { hasCredits: true, unlimited: false, balance: "1" },
+      reason: /included-only/,
+    },
+  ])(
+    "does not dispatch on exhausted or unverified ChatGPT quota: %#",
+    async ({ usedPercent, credits, reason }) => {
+      const harness = createClientHarness();
+      clients.push(harness.client);
+      const pending = harness.client.request("turn/start", {});
+      const rejected = expect(pending).rejects.toThrow(reason);
+      harness.send({ id: 1, result: { account: { type: "chatgpt" } } });
+      await vi.waitFor(() => expect(harness.writes).toHaveLength(2));
+      harness.send({
+        id: 2,
+        result: {
+          rateLimits: {
+            primary: { usedPercent, resetsAt: Math.floor(Date.now() / 1000) + 3600 },
+            credits,
+          },
+        },
+      });
+      await rejected;
+      expect(harness.writes).toHaveLength(2);
+      expect(harness.process.killed).toBe(false);
+    },
+  );
+
   it("logs a redacted preview for malformed app-server messages", async () => {
     const warn = vi.spyOn(embeddedAgentLog, "warn").mockImplementation(() => undefined);
     const harness = createClientHarness();

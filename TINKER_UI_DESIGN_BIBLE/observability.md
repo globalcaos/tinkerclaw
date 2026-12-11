@@ -479,7 +479,7 @@ instrument; never substitute it for one.
 ## 8. The ratchet
 
 `BLIND_CAP` in `scripts/bible/capability-coverage.mjs` is the measured structural status quo —
-**167 on 2026-12-02** — and the build stops when that measurement rises. The stop is intentionally
+**173 on 2026-12-11** — and the build stops when that measurement rises. The stop is intentionally
 cheap and binary; the diagnosis is neither. It asks whether a capability arrived with nothing
 watching it, or whether the scorer lost context about a signal that already exists.
 
@@ -489,6 +489,12 @@ ids of `bccd23656df` (where 164 was set) and develop, against the same config, n
 a name, so R9 reads them for the first time; they were as unwatched before, because the only per-tool log line
 comes from one plugin's hook. The third is config, not code: `cron:b3bd4481` (amygdala-overseer) last ran on
 2026-11-30 and is now disabled. No forgotten signal; the tools wait for a per-tool signal at the core tool seam.
+
+**2026-12-11: 167 → 173.** Found by the publish cut. Diffing the `--blind` ids of `fca5dc0843e8` (where 167 was
+set) and develop, against the same config, names one code row: `ui.panel.panel-handle`, a new tinker-ui module,
+BLIND by R16 like every UI module. The other five are config, not code: `cron:0ef3b1fe`, `cron:239779e7`,
+`cron:98af4478`, `cron:bedf29bb` and `cron:fd258e98` ran until 2026-12-09 to 12-11 and are now disabled (R10). No
+forgotten signal; the UI modules still wait for the UI liveness signal.
 
 **2026-11-23: 160 → 164.** The gate went red at 166. Diffing the `--blind` ids of `bbdfc1537ba` (where 160
 was set) and develop, against the same config, names seven changes. Two were a misread: `unroutable-models.generated`

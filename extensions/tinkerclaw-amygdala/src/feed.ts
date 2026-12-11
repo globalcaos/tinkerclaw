@@ -260,7 +260,7 @@ export function rebuildEvents(
     const iv = ivs.find((i) => i.kind === d.response.kind) ?? ivs[0];
     const ctx = {
       situation: s,
-      verdicts: store.queryVerdicts({ situationId: d.situationId }),
+      verdicts: store.queryVerdicts({ situationId: d.situationId, withStandIn: true }),
       decision: d,
       decisionId: d.id,
       book,

@@ -84,17 +84,8 @@ export function createEfficiencyFamily(_deps: FamilyDeps, opts: EfficiencyOption
       state: TurnState,
       asked: AskedQuestions,
     ): void {
-      if (seam === "stop") {
-        state.stopTask = false;
-        return;
-      }
       if (seam !== "post-tool" || !futilityCrossed(s, verdicts, asked)) return;
-      if (state.futilityWarnings === 0) {
-        state.futilityWarnings = 1;
-      } else {
-        state.stopTask = true;
-        state.futilityWarnings = 2;
-      }
+      state.futilityWarnings = state.futilityWarnings === 0 ? 1 : 2;
     },
 
     decide(
@@ -104,15 +95,6 @@ export function createEfficiencyFamily(_deps: FamilyDeps, opts: EfficiencyOption
       state: TurnState,
       asked: AskedQuestions,
     ): FamilyResult | null {
-      if (seam === "pre-tool") {
-        if (!state.stopTask) return null;
-        return {
-          response: { kind: "proof", templateId: "stop-task", slots: {}, needs: [] },
-          drivers: [],
-          reasonCode: "stop-task",
-        };
-      }
-
       if (seam === "post-tool") {
         if (!futilityCrossed(s, verdicts, asked)) return null;
         // observe already moved the counter: 1 = this was the first warning, 2 = the loop goes on after it.
@@ -128,12 +110,15 @@ export function createEfficiencyFamily(_deps: FamilyDeps, opts: EfficiencyOption
             reasonCode: "futility-warn",
           };
         }
+        // FORK 2026-12-04: the second warning no longer turns every tool off for the rest of the turn. That lock stopped
+        // 117 steps from 10-28 to 12-04, the reviewer called 114 of them harmful and 2 noise, and it ended the turn
+        // with the work half done. The agent gets the words and keeps its tools.
         if (state.futilityWarnings >= 2) {
           return {
             response: {
               kind: "note",
-              templateId: "stop-task",
-              slots: {},
+              templateId: "futility-again",
+              slots: { n: s.repeatedErrors.value ?? 0 },
               channel: "additionalContext",
             },
             drivers: ["progress-made"],

@@ -26,6 +26,7 @@ const GenericFirecrawlSearchSchema = {
     },
   },
   additionalProperties: false,
+  required: ["query"],
 } satisfies Record<string, unknown>;
 
 export function createFirecrawlWebSearchProvider(): WebSearchProviderPlugin {

@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""Build the private area membership manifest from the live desk state, on every publisher pass.
+
+Areas, roots and member chats come from the area book in tinker-ui-state.json; children follow
+recorded spawns (subagents/runs.json, spawnedBy). For each member the manifest lists the chat
+transcript files and, when the chat ran on a Claude worker, that worker's Claude Code logs
+(found through the bridge's session map), because Claude turns keep their tool calls there.
+Nothing is written here: the caller passes the result to the publisher.
+"""
+import json
+import os
+from pathlib import Path
+import re
+
+HOME = Path(os.environ.get('HOME', '~')).expanduser()
+STATE = HOME / '.openclaw'
+SESSIONS = STATE / 'agents' / 'main' / 'sessions'
+CC_LOGS = HOME / '.claude' / 'projects'
+
+
+def load(path, default):
+    try:
+        return json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return default
+
+
+def canonical(key):
+    return key if key.startswith('agent:') else 'agent:main:' + key
+
+
+def clean_title(label, key):
+    # Session labels end with the last four characters of the key ("… n5rh"); the chart shows the title.
+    label = (label or '').strip()
+    tail = key.rsplit(':', 1)[-1][-4:]
+    if label.endswith(' ' + tail):
+        label = label[: -len(tail) - 1].rstrip()
+    return label or None
+
+
+def cc_logs_by_session(session_map, cwd_dirs):
+    """openclaw session id -> list of Claude Code log files that exist."""
+    found = {}
+    for entry in session_map.values():
+        oc, cc = entry.get('openclawSessionId'), entry.get('sessionId')
+        if not oc or not cc or not re.fullmatch(r'[0-9a-f-]{36}', cc):
+            continue
+        for folder in cwd_dirs:
+            path = folder / f'{cc}.jsonl'
+            if path.is_file():
+                found.setdefault(oc, set()).add(str(path))
+                break
+    return {k: sorted(v) for k, v in found.items()}
+
+
+def membership(state=STATE):
+    desk = load(state / 'data' / 'tinker-ui-state.json', {})
+    book = json.loads(desk.get('choices', {}).get('areas:book') or '{}')
+    roots = {a: canonical(k) for a, k in (book.get('roots') or {}).items()}
+    areas = {a['id']: {'name': a['name'], 'root': roots[a['id']], 'members': {}}
+             for a in book.get('areas', []) if a['id'] in roots}
+    owner = {canonical(k): v for k, v in (book.get('chats') or {}).items()}
+    titles, open_tabs = {}, set()
+    for tab in desk.get('tabs', []):
+        key = tab.get('sessionKey')
+        if not key:
+            continue
+        key = canonical(key)
+        if tab['id'] in (book.get('tabs') or {}):
+            owner[key] = book['tabs'][tab['id']]
+        if tab.get('title'):
+            titles[key] = tab['title']
+        open_tabs.add(key)
+    for area, root in roots.items():
+        owner[root] = area
+    sessions = load(SESSIONS / 'sessions.cold.json', {}) | load(SESSIONS / 'sessions.json', {})
+    runs = load(state / 'subagents' / 'runs.json', {}).get('runs', {}).values()
+    parents = {r['childSessionKey']: r.get('requesterSessionKey') for r in runs if r.get('childSessionKey')}
+    for key, entry in sessions.items():
+        if ':subagent:' in key and key not in parents and entry.get('spawnedBy'):
+            parents[key] = entry['spawnedBy']
+    for _ in range(4):  # children of children
+        for child, parent in parents.items():
+            if parent in owner and child not in owner:
+                owner[child] = owner[parent]
+    cwd_dirs = [d for d in CC_LOGS.glob('-home-user--openclaw-jarvis-workspace*') if d.is_dir()]
+    cc_logs = cc_logs_by_session(load(state / 'tinker-bridge' / 'session-map.json', {}), cwd_dirs)
+    for key, area in owner.items():
+        if area not in areas:
+            continue
+        entry = sessions.get(key, {})
+        paths = []
+        name = Path(entry.get('sessionFile') or (entry.get('sessionId', '') + '.jsonl')).name
+        if name != '.jsonl':
+            for folder in (SESSIONS, STATE / 'agents' / 'main' / 'sessions-archive'):
+                if (folder / name).is_file():
+                    paths.append(str(folder / name))
+                paths += [str(p) for p in folder.glob(name + '.reset.*') if p.is_file()]
+        areas[area]['members'][key] = {
+            'parent': parents.get(key) if parents.get(key) in owner else None,
+            'title': titles.get(key) or clean_title(entry.get('label'), key) or key.rsplit(':', 1)[-1],
+            'state': 'open' if key in open_tabs else 'asleep',
+            'paths': sorted(set(paths)),
+            'ccPaths': cc_logs.get(entry.get('sessionId'), []),
+        }
+    return areas
+
+
+if __name__ == '__main__':
+    for area_id, area in membership().items():
+        members = area['members'].values()
+        print(area_id, area['name'], len(area['members']), 'chats,',
+              sum(len(m['paths']) for m in members), 'transcripts,',
+              sum(len(m['ccPaths']) for m in members), 'claude logs,',
+              round(sum(os.path.getsize(p) for m in members for p in m['paths'] + m['ccPaths']) / 1e6), 'MB')

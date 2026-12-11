@@ -23,6 +23,7 @@ vi.mock("openclaw/plugin-sdk/runtime-env", async () => {
 import {
   BACKGROUND_TASKS_METHOD,
   BRIDGE_BACKGROUND_TASKS_SLOT,
+  BRIDGE_STOP_BACKGROUND_TASKS_SLOT,
   backgroundJobsFor,
   type BackgroundTaskHolder,
   publishBackgroundTasksSeam,
@@ -181,5 +182,55 @@ describe("the list the page polls", () => {
     );
     expect(core).toContain(`BRIDGE_BACKGROUND_TASKS_SLOT = "${BRIDGE_BACKGROUND_TASKS_SLOT}"`);
     expect(core).toContain(`"${BACKGROUND_TASKS_METHOD}"`);
+  });
+
+  // FORK 2026-12-08 (ticket Stop): a background shell outlives its turn; Stop asks the CLI to end it.
+  it("stops each live task with a stop_task control request and counts only the accepted ones", async () => {
+    const { w, wAny, feed } = idleWorker();
+    feed(bgChanged({ id: "b1", description: "sleep" }, { id: "b2", description: "watch" }));
+    const sent: { request_id: string; request: { subtype: string; task_id: string } }[] = [];
+    wAny.proc.stdin.write = (line: string) => {
+      const msg = JSON.parse(line);
+      sent.push(msg);
+      const ok = msg.request.task_id === "b1";
+      queueMicrotask(() =>
+        feed({
+          type: "control_response",
+          response: ok
+            ? { subtype: "success", request_id: msg.request_id }
+            : { subtype: "error", request_id: msg.request_id, error: "no such task" },
+        }),
+      );
+      return true;
+    };
+    expect(await w.stopBackgroundTasks()).toEqual({ asked: 2, stopped: 1 });
+    expect(sent.map((m) => [m.request.subtype, m.request.task_id])).toEqual([
+      ["stop_task", "b1"],
+      ["stop_task", "b2"],
+    ]);
+  });
+
+  it("publishes the stop on the slot fork.subagents.stopChat calls, for that chat only", async () => {
+    const calls: string[] = [];
+    const holder = (key: string) => ({
+      openclawSessionKey: key,
+      isAlive: () => true,
+      stopBackgroundTasks: async () => {
+        calls.push(key);
+        return { asked: 1, stopped: 1 };
+      },
+    });
+    publishBackgroundTasksSeam(() => ({
+      all: () => [holder("agent:main:tinker:abc"), holder("agent:main:tinker:other")],
+    }));
+    const stop = (globalThis as Record<symbol, unknown>)[
+      Symbol.for(BRIDGE_STOP_BACKGROUND_TASKS_SLOT)
+    ] as (key: string) => Promise<unknown>;
+    expect(await stop("agent:main:tinker:abc")).toEqual({ asked: 1, stopped: 1 });
+    expect(calls).toEqual(["agent:main:tinker:abc"]);
+    const core = readFileSync(join(__dirname, "../../../src/fork/subagents-rpc.ts"), "utf8");
+    expect(core).toContain(
+      `BRIDGE_STOP_BACKGROUND_TASKS_SLOT = "${BRIDGE_STOP_BACKGROUND_TASKS_SLOT}"`,
+    );
   });
 });

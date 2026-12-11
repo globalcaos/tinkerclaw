@@ -29,10 +29,10 @@ for ev, entries in h.items():
             n += 1
             if not os.path.isfile(root + m.group(1)):
                 print(m.group(1))
-if n != 10:
-    print("expected 10 session-guard commands, found %d" % n)
+if n != 11:
+    print("expected 11 session-guard commands, found %d" % n)
 ')
-[ -z "$missing" ] && ok "10 session-guard commands, all present" || bad "hooks.json paths" "$missing"
+[ -z "$missing" ] && ok "11 session-guard commands, all present" || bad "hooks.json paths" "$missing"
 
 echo "=== Stop: a turn that ends on the bare sign-off is sent back ==="
 stop() { python3 -I -c 'import json,sys; print(json.dumps({"hook_event_name":"Stop","last_assistant_message":sys.argv[1],"stop_hook_active":sys.argv[2]=="1"}))' "$1" "${2:-0}" | python3 "$G/guard-no-empty-signoff.py"; }

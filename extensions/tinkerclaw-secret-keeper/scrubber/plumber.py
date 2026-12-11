@@ -11,6 +11,8 @@ DERIVED: 2026-11-28, turn 05. Sorting: scan.py (turn 02/04) classes; redaction: 
      stream, and a night that was stopped or killed loses nothing: the next one reports its ledgers.
      Turn 28: a night is "complete" only when both the scrubber's pass and the hunt reached their end. A pass that dies
      no longer abandons the night: the hunt and the report still run, and the report says how it died.
+     2026-12-07, turn 29 ("canaries found 0 of 0" read as a clean night): the night begins with canary.replant(), and
+     the report, the heartbeat and the review prompt say how many canaries were live at the check; 0 is said loudly.
 CHANGE: roots, config roots and repositories are in ~/.config/keeper/scrubber.json (keeperconf.py).
 
 Usage
@@ -20,7 +22,10 @@ Usage
                                                           keeper counts "missed_canary" as a night that ran to its end
 
 Outputs (state_dir = ~/.local/state/keeper by default; nothing here holds a value):
-  reports/plumber-report-YYYY-MM-DD.md    counts by class, store, rule and writer; canary recall; open tickets
+  reports/plumber-report-YYYY-MM-DD.md    counts by class, store, rule and writer; canary recall; open tickets.
+                                          Turn 29: rows "canaries planted tonight" and "canaries live at tonight's
+                                          check"; sections NO LIVE CANARIES (the check examined none) and CANARY
+                                          REPLANT FAILED (the replant was refused, failed or planted part of a set)
   reports/l3-YYYY-MM-DD.json              repository, commit (12 hex), path, rule
   reports/l4-YYYY-MM-DD.json              location, rule (masked: no character of the value)
   tickets/<id>.json                       one per L2 finding: file, line, rule, proposed verb, opened, status
@@ -244,6 +249,8 @@ class Plumber:
         self._adopter = None
         self._det = detect.load_detectors()
         self.counts = {}
+        self.replant = None  # turn 29: what canary.replant() did tonight
+        self.canaries_live = None  # turn 29: canaries tonight's check examined
         self.state_path = os.path.join(cfg["state_dir"], "plumber-state.json")
         self.state = {"last_run": None, "tickets_seen": {}}
         if os.path.exists(self.state_path):
@@ -337,6 +344,9 @@ class Plumber:
             write_text(os.path.join(cfg["state_dir"], "reports", "plumber-report-%s.md" % date),
                        "# Plumber report %s\n\nKill switch is on: nothing was read or changed.\n" % date)
             return 0
+
+        # 0. canaries (turn 29): a new set when none is live or the newest is a night old
+        self.replant = canary.replant(cfg, now)
 
         # 1. L1: the scrubber's path, with the night's time budget instead of 45 s
         res = self.scrubber_pass(full)
@@ -452,6 +462,7 @@ class Plumber:
 
         # 5. canaries
         cres = canary.check(cfg, clock=self.clock)
+        self.canaries_live = cres["live"]
 
         # 6. what the scrubber redacted since the last night (its ledger)
         red_n, red_by_store, red_by_rule, red_by_writer = 0, {}, {}, {}
@@ -478,6 +489,14 @@ class Plumber:
             probe = None
         probe_rows = sorted((probe or {}).get("services", {}).items())
         repeat_sources = {w: n for w, n in ranked(red_by_writer).items() if n >= 2 and w != "-"}
+        rp = self.replant
+        rp_why = " (%s)" % rp["why"] if rp["why"] else ""  # "STATUS (WHY)", or STATUS alone
+        if rp["status"] == "planted":
+            planted_word = rp["reason"]
+        elif rp["status"] == "not_due":
+            planted_word = "not due"
+        else:
+            planted_word = rp["status"] + (": " + rp["why"] if rp["why"] else "")
         md = ["# Plumber report %s" % date, "",
               "Generated %s. Counts only; no value, no digest of a short value. Since: %s." % (utc_iso(now), last or "first run"), ""]
         if died:
@@ -491,8 +510,11 @@ class Plumber:
               "| L3 pushed findings since %s | %d |" % (since, sum(l3_by_rule.values())),
               "| L4 suspects (masked list) | %d |" % l4_n,
               "| L2 values adopted tonight (copies; files untouched) | %d |" % self.counts.get("l2_values_adopted", 0),
-              "| canaries found | %d of %d (%d reported in a count-only store, %d pending, %d missed) |" % (cres["found"], cres["due"], cres.get("counted", 0), cres["pending"], len(cres["missed"])),
+              ("| canaries found | 0 of 0 (no canary was live: nothing was checked) |" if cres["live"] == 0 else
+               "| canaries found | %d of %d (%d reported in a count-only store, %d pending, %d missed) |" % (cres["found"], cres["due"], cres.get("counted", 0), cres["pending"], len(cres["missed"]))),
               "| canaries not reported in time (turn 16) | %d |" % len(cres["overdue"]),
+              "| canaries planted tonight | %d (%s) |" % (rp["planted"], planted_word),
+              "| canaries live at tonight's check | %d |" % cres["live"],
               "| scrubber pass | %s, %s s |" % (res.get("status"), res.get("seconds", 0)),
               "| scan exit | %d |" % scan_rc,
               "| git repositories not readable | %d |" % l3_errors,
@@ -520,6 +542,13 @@ class Plumber:
             md += ["## CANARY MISSED (priority one)", ""] + ["- %s %s" % (m["location"], m["rule"]) for m in cres["missed"]] + [""]
         if cres["overdue"]:
             md += ["## CANARY NOT REPORTED IN TIME (priority one)", ""] + ["- %s %s" % (m["location"], m["rule"]) for m in cres["overdue"]] + [""]
+        if cres["live"] == 0:
+            md += ["## NO LIVE CANARIES (priority one: the canary check proved nothing tonight)", "",
+                   "- No canary was live at the check, so a scrubber that had stopped cleaning would read the same as one that works.",
+                   "- Replant tonight: %s%s." % (rp["status"], rp_why), ""]
+        if rp["status"] in ("refused", "error", "partial"):
+            md += ["## CANARY REPLANT FAILED (priority one)", "",
+                   "- Replant tonight: %s%s; %d of 10 planted." % (rp["status"], rp_why, rp["planted"]), ""]
         write_text(report_path, "\n".join(md) + "\n")
         self.state["last_run"] = utc_iso(now)
         write_text(self.state_path, json.dumps(self.state, indent=1) + "\n")
@@ -531,16 +560,20 @@ class Plumber:
         return 1 if (cres["missed"] or cres["overdue"]) else 0
 
 
-def send_plumber_heartbeat(cfg, status, seconds):
+def send_plumber_heartbeat(cfg, status, seconds, canaries_live=None):
     """Turn 13: tell the keeper the night's run ended (a missed night becomes its `no_plumber` alarm).
-    -> sent | not_counted | no_keeper | refused | error. Never raises: a keeper that is down must not stop the run."""
+    Turn 29: `canaries_live`, the canaries tonight's check examined, goes along only when it is a plain int (an old
+    keeper ignores the field). -> sent | not_counted | no_keeper | refused | error. Never raises: a keeper that is
+    down must not stop the run."""
     kc = scrubberd.keeper_client
     sock = cfg["keeper_socket"] if cfg else kc.SOCKET
     if not os.path.exists(sock):
         return "no_keeper"
+    req = {"op": "plumber_heartbeat", "status": status, "seconds": int(min(max(seconds, 0), 86400))}
+    if isinstance(canaries_live, int) and not isinstance(canaries_live, bool):
+        req["canaries_live"] = canaries_live
     try:
-        out = kc.call({"op": "plumber_heartbeat", "status": status, "seconds": int(min(max(seconds, 0), 86400))},
-                      sock=sock, timeout=5)
+        out = kc.call(req, sock=sock, timeout=5)
     except kc.KeeperError:
         return "refused"
     except (OSError, ValueError):
@@ -559,10 +592,12 @@ def main(argv=None):
     try:
         cfg = keeperconf.load(a.config)
         stopped = os.path.exists(cfg["kill_switch"])
-        rc = Plumber(cfg).run(full=a.full, since=a.since)
+        p = Plumber(cfg)
+        rc = p.run(full=a.full, since=a.since)
         sys.stdout.write("plumber exit=%d report=%s\n" % (rc, safeout.safe_path(os.path.join(cfg["state_dir"], "reports"))))
         status = "stopped" if stopped else {0: "complete", 1: "missed_canary"}.get(rc, "failed")
-        sys.stdout.write("plumber heartbeat status=%s\n" % send_plumber_heartbeat(cfg, status, time.monotonic() - t0))
+        sys.stdout.write("plumber heartbeat status=%s\n" % send_plumber_heartbeat(cfg, status, time.monotonic() - t0,
+                                                                                   p.canaries_live))
         return rc
     except (keeperconf.ConfigError, safeout.Unsafe, sqlite3.Error, OSError, ValueError) as e:
         sys.stderr.write("STOPPED: %s\n" % e.__class__.__name__)

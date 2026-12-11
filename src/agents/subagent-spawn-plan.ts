@@ -1,6 +1,6 @@
 import { formatThinkingLevels } from "../auto-reply/thinking.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
-import { pickOwnedModel } from "../infra/thalamus-call-router.js";
+import { modelChoiceOwned, pickOwnedModel } from "../infra/thalamus-call-router.js";
 import {
   resolveSubagentConfiguredModelSelection,
   resolveSubagentSpawnModelSelection,
@@ -51,28 +51,38 @@ export function resolveSubagentModelAndThinkingPlan(params: {
   thinkingOverrideRaw?: string;
   /** The child's task and label: what Thalamus prices when it owns a spawn that names no model. */
   task?: string;
+  role?: "worker" | "slave";
+  /** Internal orchestration routes are not owner pins. */
+  routedModel?: "orchestrate-auto" | "orchestrate-default";
   label?: string;
 }) {
   // FORK 2026-10-03: while Thalamus is working, it owns all those model choices. A spawn that
   // names no model is priced by Thalamus when it owns the `subagent` site; the configured default stays the fallback.
   // A model named on purpose is never replaced: the spawn's own, or one configured for sub-agents or for the target
   // agent. With no resolver, or one in shadow, this is exactly the old path.
-  const owned =
-    !params.modelOverride?.trim() &&
+  const modelOverride = params.modelOverride?.trim() === "auto" ? undefined : params.modelOverride;
+  const shouldRoute =
+    !modelOverride?.trim() &&
     params.task?.trim() &&
-    !resolveSubagentConfiguredModelSelection({ cfg: params.cfg, agentId: params.targetAgentId })
+    !resolveSubagentConfiguredModelSelection({ cfg: params.cfg, agentId: params.targetAgentId });
+  const owned =
+    shouldRoute && params.task
       ? pickOwnedModel("subagent", {
           prompt: params.task,
+          ...(params.role ? { role: params.role } : {}),
           ...(params.label ? { label: params.label } : {}),
           ...(params.thinkingOverrideRaw ? { thinking: params.thinkingOverrideRaw } : {}),
         })
       : undefined;
+  if (params.role && shouldRoute && !owned && modelChoiceOwned("subagent")) {
+    return { status: "error" as const, error: "No eligible subscription model for this subagent." };
+  }
   const resolvedModel =
     owned?.model ??
     resolveSubagentSpawnModelSelection({
       cfg: params.cfg,
       agentId: params.targetAgentId,
-      modelOverride: params.modelOverride,
+      modelOverride,
     });
 
   let thinkingPlan = resolveSubagentThinkingOverride({
@@ -107,7 +117,10 @@ export function resolveSubagentModelAndThinkingPlan(params: {
       ...(resolvedModel
         ? {
             model: resolvedModel,
-            modelOverrideSource: params.modelOverride?.trim() ? "user" : "auto",
+            ...(params.routedModel || (owned && params.role)
+              ? { thalamusSpawnSite: params.routedModel ?? "subagent" }
+              : {}),
+            modelOverrideSource: modelOverride?.trim() && !params.routedModel ? "user" : "auto",
           }
         : {}),
       ...thinkingPlan.initialSessionPatch,

@@ -1,3 +1,10 @@
+import { resolveDefaultAgentId } from "../../agents/agent-scope.js";
+import { parseModelRef } from "../../agents/model-selection-normalize.js";
+import {
+  resolveDefaultModelForAgent,
+  resolveSubagentSpawnModelSelection,
+} from "../../agents/model-selection.js";
+import { paidModelKey, paidModelRefusal } from "../../agents/paid-model-admission.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import { resolveCronDeliveryPreviews } from "../../cron/delivery-preview.js";
 import { normalizeCronJobCreate, normalizeCronJobPatch } from "../../cron/normalize.js";
@@ -13,6 +20,7 @@ import { validateScheduleTimestamp } from "../../cron/validate-timestamp.js";
 import { formatErrorMessage } from "../../infra/errors.js";
 import { listConfiguredAnnounceChannelIdsForConfig } from "../../plugins/channel-plugin-ids.js";
 import { normalizeMessageChannel } from "../../utils/message-channel.js";
+import { ADMIN_SCOPE } from "../operator-scopes.js";
 import {
   ErrorCodes,
   errorShape,
@@ -113,6 +121,39 @@ function assertValidCronUpdateDelivery(params: {
   });
 }
 
+function authorizeCronModel(
+  cfg: OpenClawConfig,
+  agentId: string | null | undefined,
+  payload: Extract<CronJobPatch["payload"], { kind: "agentTurn" }>,
+  isAdmin: boolean,
+): string | undefined {
+  const request = payload as typeof payload & { paidModelOk?: boolean };
+  const optedIn = request.paidModelOk === true;
+  delete request.paidModelOk;
+  if (!payload.model) {
+    return optedIn ? "--paid requires an explicit model" : undefined;
+  }
+  const target = agentId ?? resolveDefaultAgentId(cfg);
+  const fallback = resolveDefaultModelForAgent({ cfg, agentId: target });
+  const model = resolveSubagentSpawnModelSelection({
+    cfg,
+    agentId: target,
+    modelOverride: payload.model,
+  });
+  const ref = parseModelRef(model, fallback.provider);
+  if (!ref) {
+    return;
+  }
+  const refusal = paidModelRefusal(ref);
+  if (!refusal) {
+    return;
+  }
+  if (!optedIn || !isAdmin) {
+    return refusal;
+  }
+  payload.approvedPaidModel = paidModelKey(ref.provider, ref.model);
+}
+
 export const cronHandlers: GatewayRequestHandlers = {
   wake: ({ params, respond, context }) => {
     if (!validateWakeParams(params)) {
@@ -185,7 +226,7 @@ export const cronHandlers: GatewayRequestHandlers = {
     const status = await context.cron.status();
     respond(true, status, undefined);
   },
-  "cron.add": async ({ params, respond, context }) => {
+  "cron.add": async ({ params, respond, context, client }) => {
     const sessionKey =
       typeof (params as { sessionKey?: unknown } | null)?.sessionKey === "string"
         ? (params as { sessionKey: string }).sessionKey
@@ -220,6 +261,17 @@ export const cronHandlers: GatewayRequestHandlers = {
     }
     const jobCreate = normalized as unknown as CronJobCreate;
     const cfg = context.getRuntimeConfig();
+    if (jobCreate.payload.kind === "agentTurn") {
+      const refusal = authorizeCronModel(
+        cfg,
+        jobCreate.agentId,
+        jobCreate.payload,
+        client?.connect.scopes?.includes(ADMIN_SCOPE) === true,
+      );
+      if (refusal) {
+        return respond(false, undefined, errorShape(ErrorCodes.INVALID_REQUEST, refusal));
+      }
+    }
     const timestampValidation = validateScheduleTimestamp(jobCreate.schedule);
     if (!timestampValidation.ok) {
       respond(
@@ -246,7 +298,7 @@ export const cronHandlers: GatewayRequestHandlers = {
     context.logGateway.info("cron: job created", { jobId: job.id, schedule: jobCreate.schedule });
     respond(true, job, undefined);
   },
-  "cron.update": async ({ params, respond, context }) => {
+  "cron.update": async ({ params, respond, context, client }) => {
     let normalizedPatch: ReturnType<typeof normalizeCronJobPatch>;
     try {
       normalizedPatch = normalizeCronJobPatch((params as { patch?: unknown } | null)?.patch);
@@ -292,6 +344,17 @@ export const cronHandlers: GatewayRequestHandlers = {
     }
     const patch = p.patch as unknown as CronJobPatch;
     const cfg = context.getRuntimeConfig();
+    if (patch.payload?.kind === "agentTurn") {
+      const refusal = authorizeCronModel(
+        cfg,
+        patch.agentId ?? context.cron.getJob(jobId)?.agentId,
+        patch.payload,
+        client?.connect.scopes?.includes(ADMIN_SCOPE) === true,
+      );
+      if (refusal) {
+        return respond(false, undefined, errorShape(ErrorCodes.INVALID_REQUEST, refusal));
+      }
+    }
     if (patch.schedule) {
       const timestampValidation = validateScheduleTimestamp(patch.schedule);
       if (!timestampValidation.ok) {

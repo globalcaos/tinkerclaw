@@ -25,7 +25,9 @@ import {
 // the router cannot disagree. The retired routing card keeps its own 3; its golden file pins it byte for byte.
 import { THALAMUS_DEFAULT_BIAS_IDX as BIAS_DEFAULT_IDX } from "../../src/shared/thalamus-frontier.js";
 import { renderExchangeRewound } from "./amygdala-cards.js";
-import { createAmygdalaUi, replyNamesAllow, rowTime } from "./amygdala-ui.js";
+import { allowWords, createAmygdalaUi, replyNamesAllow, rowTime } from "./amygdala-ui.js";
+// FORK 2026-12-07 (mega-chat only): the ticket's whole answer shown over the mega-chat, never switching chat.
+import { lastAnswerOf, type PeekView, peekHtml } from "./answer-peek.js";
 import { createAskSessionUi } from "./ask-session-card.js";
 // FORK 2026-08-18. The ATTACHED ACTIVITY strip's pure rules — live age, row
 // order, button verb, and success-vs-refused classification — live in their own unit-tested module
@@ -49,6 +51,8 @@ import {
   type BackgroundRun,
 } from "./background-runs.js";
 import { enhanceChatImages } from "./chat-image-zoom";
+// FORK 2026-12-11 (owner 12:14): the Queue button of a mega-chat and the prompts it holds until the chat is idle.
+import { chatQueueStripHtml, itemsFromAnswer, type ChatQueueItem } from "./chat-queue-ui.js";
 import {
   namedModel,
   PENDING_RAIL,
@@ -71,7 +75,13 @@ import {
   unitKeyOf,
   type ChatRenderOptions,
 } from "./chat-render.js";
-import { buildChatUnits, type ChatUnit } from "./chat-units.js";
+import {
+  buildChatUnits,
+  reportExchanges,
+  type ChatUnit,
+  type ReportDeps,
+  type ReportFound,
+} from "./chat-units.js";
 // FORK 2026-10-02 — each tab's viewport memory (follow latch + the row it was reading), saved on
 // leave, restored on enter and after a reload. See chat-viewport.ts.
 import {
@@ -97,6 +107,7 @@ import {
   type ViewportAnchor,
   type ViewportMemory,
 } from "./chat-viewport.js";
+import { drawChoicesBlocks, isCommandLikeChoice } from "./choices-block.js";
 import {
   missingClientRows,
   readClientRows,
@@ -113,6 +124,7 @@ import {
   type ComposerFile,
 } from "./composer-files.js";
 import { cardCarryLength } from "./cut-card.js";
+import { DICTATION_LANGS, dictationLangNow, wireDictationLangHold } from "./dictation-lang.js";
 // FORK 2026-08-24: the single predicate that decides whether an assistant bubble is an
 // error report and whether that error is one the system can ride out. Both render paths and
 // the retry lifecycle read it, so bubble colour and countdown cannot disagree — and a marker
@@ -251,7 +263,7 @@ import {
   emptyWindow,
   type HistoryWindow,
 } from "./history-window.js";
-import { htmlCardCensus, htmlRenderNeedsFrame } from "./html-render-route.js";
+import { HTML_CARD_PURIFY, htmlCardCensus, htmlRenderNeedsFrame } from "./html-render-route.js";
 // FORK 2026-08-24 — the post-restart wake-up is injected as a USER turn; this tells it apart from
 // something the human actually typed so it can be rendered as an automated notice. See
 // system-notice.ts.
@@ -263,6 +275,20 @@ import {
   type InjectedKind,
 } from "./injected-prompt.js";
 import { createJevChip } from "./jev-chip.js";
+// FORK 2026-12-05 (tinker-ui.md §5.8BH): the memory of ended jobs behind the job tickets.
+import {
+  emptyJobMemory,
+  type EndedVerdict,
+  JOB_MEMORY_KEY,
+  type JobMemory,
+  noteJobCensus,
+  parseJobMemory,
+  pendingVerdicts,
+  removeEndedJobs,
+  serializeJobMemory,
+  setJobVerdict,
+  verdictOfState,
+} from "./job-tickets.js";
 import {
   allowLeave,
   installLeaveGuard,
@@ -285,15 +311,12 @@ import {
 } from "./live-continuation.js";
 import {
   browserSpeechRecognition,
+  formatComposerDictation,
   prepareComposerDictation,
   startLocalDictation,
 } from "./local-dictation.js";
-import {
-  localHelperAvailable,
-  openWithLocalApp,
-  playWithLocalHelper,
-  prefetchWav,
-} from "./local-helper.js";
+import { localHelperAvailable, openWithLocalApp, prefetchWav } from "./local-helper.js";
+import { processPct } from "./longjob-rows.js";
 import { closingAnswer, readLookSetting } from "./look-settings.js";
 import { startLook } from "./look.js";
 import { FS_PATH_CODE_RE, openExternalLinksInNewTab } from "./md-links.js";
@@ -358,6 +381,7 @@ import {
   readOutbox,
   reconcileWithHistory,
   removeFromOutbox,
+  type OutboxDiscussReply,
   type OutboxEntry,
   type OutboxStore,
   markAcked,
@@ -485,9 +509,78 @@ import {
   type CronTaxonomy,
 } from "./panels/cron-taxonomy.js";
 import { fetchHiveMe, initHiveUsersPanel, renderHiveUsersTab } from "./panels/hive-admin.ts";
-import { groupByOwner, type HiveMe } from "./panels/hive-owner-groups.ts";
+import { groupByOwner, type HiveMe, ownerBucket } from "./panels/hive-owner-groups.ts";
+import type { PanelHandle } from "./panels/panel-handle.js";
 import { fetchTokenReport, tokenUsageGroup } from "./panels/token-users.ts";
+// FORK 2026-12-06 (pending decisions; tinker-ui.md §5.8BK): the panel at the top of the mega-chat, its pure half.
+import {
+  dismissBody,
+  dismissOutcome,
+  entryId,
+  guardItemOf,
+  linksAnsweredBy,
+  optionKey,
+  parseDiscussLinks,
+  pendingDiscussDraft,
+  UNDO_MS,
+  undoLabel,
+  undoOutcome,
+  undoRequest,
+  type DiscussLink,
+  type UndoAction,
+  hiddenGuardIds,
+  panelEntries,
+  panelHtml,
+  panelShape,
+  parseDismissals,
+  parseDismissalsJson,
+  parsePending,
+  parsePendingJson,
+  PENDING_FOLDS_CHOICE,
+  sentWords,
+  shortKey,
+  tapSettled,
+  waitsOf,
+  type GuardItem,
+  type PanelEntry,
+  type PendingAreas,
+  type PendingDismissals,
+  type PendingItem,
+  type TicketLook,
+} from "./pending-panel.js";
 import { syncPinDock, wirePinDock } from "./pin-dock.js";
+// FORK 2026-12-05 (mega-chat phase 2, bible §5.88): the Projects panel by area, the slave rows and the slave strip.
+import {
+  areaHeadHtml,
+  areaStartsFolded,
+  chooserClosedHtml,
+  chooserHtml,
+  closedHeadHtml,
+  groupProjects,
+  isProjectFoldKey,
+  lastReplyLine,
+  NO_CHATS_HTML,
+  newAreaRowHtml,
+  newChatRowHtml,
+  pairRowParts,
+  parseProjectFolds,
+  presentTurn,
+  PROJECT_FOLD,
+  PROJECT_FOLDS_CHOICE,
+  type ProjectUnit,
+  type RowBox,
+  rowDropBefore,
+  serializeProjectFolds,
+  SLAVE_LINE_MAX,
+  type SlaveStripView,
+  slaveState,
+  slaveStripHtml,
+  type StopMark,
+  tabDropPlace,
+  tailFoldHtml,
+  unitHtml,
+} from "./projects-panel.js";
+import { cutTitle, slaveStateWords } from "./projects-panel.js";
 import {
   markProjectTab,
   type Project,
@@ -497,6 +590,24 @@ import {
 import { startProjects } from "./projects.js";
 import { providerSafeguardOutcome, renderProviderSafeguard } from "./provider-safeguard.js";
 import { applyRedactedRows, makeRedactionGate } from "./redaction-refresh.js";
+// FORK 2026-12-06 (report acts; tinker-ui.md §5.8BM): Read and Discuss under the butler's reports in the mega-chat.
+import {
+  agentRowBody,
+  dismissFields,
+  stripTaskLine,
+  markInfosFor,
+  parseMarkInfos,
+  parseReadMarks,
+  READ_SEEN_ROWS,
+  readKeysFor,
+  reportDiscuss,
+  rowsCoverStamp,
+  seenByReads,
+  type AreaTicket,
+  type ExchangeMark,
+  type MarkInfos,
+  type ReadMarks,
+} from "./report-acts.js";
 import {
   exchangeKey,
   hideRewound,
@@ -509,7 +620,59 @@ import {
   rowTimeMs,
   type ExchangeDeps,
 } from "./rewound-exchanges.js";
-import { mountSettingsButton } from "./settings-button.js";
+import { JOB_CENSUS_STALE_MS, jobIsFresh } from "./run-state.js";
+import { morePages, mountSettingsButton, refreshSettingsSwitches } from "./settings-button.js";
+import {
+  FRACTAL_SETTINGS_SWITCH,
+  fractalOn,
+  startVoiceSwitch,
+  type VoiceSwitch,
+  voiceSettingsSwitch,
+  areaTabsSettingsSwitch,
+} from "./settings-switches.js";
+import { gatewayLamp, mountStatusLights, type StatusLights } from "./status-lights.js";
+// FORK 2026-12-05 (mega-chat phase 2, tinker-ui.md §5.8BG): the opened ticket's head (subtitle, bar, plan block).
+import {
+  parsePlanFolds,
+  planBlockHtml,
+  planBlockView,
+  planFoldedByDefault,
+  planIsOpen,
+  serializePlanFolds,
+  ticketBarHtml,
+  ticketBarState,
+  type TicketChainRole,
+  ticketCompactView,
+  ticketSubHtml,
+  TICKET_PLAN_FOLDS_CHOICE,
+  withPlanFold,
+} from "./ticket-head.js";
+// FORK 2026-12-05 (mega-chat phase 2, tinker-ui.md §5.8BF): the tickets rail between the chat and the right panel.
+import {
+  ASLEEP_NAME_MAX,
+  type AsleepChat,
+  asleepCut,
+  holdText,
+  type PlanMark,
+  railBadge,
+  railGroups,
+  railHeadHtml,
+  railListHtml,
+  railPlacement,
+  TICKET_HISTORY_LIMIT,
+  type TicketChain,
+  type TicketChat,
+  type TicketJob,
+  type TicketJobKind,
+  type TicketText,
+  ticketControlsOf,
+  ticketText,
+  jobMinutes,
+  type TicketPins,
+  type TicketUsage,
+  ticketUsageOf,
+  type UsageRow,
+} from "./tickets-rail.js";
 import { createAnswerLines } from "./voice-answers.js";
 import {
   nudgeVoice,
@@ -520,6 +683,7 @@ import {
   speakOnPhone,
   speakWithBrowserVoice,
   holdVoiceQueue,
+  lastVoicePath,
   startVoicePolling,
   stopVoiceQueue,
   useBrowserVoice,
@@ -566,6 +730,7 @@ import {
   eegShadeStep,
   setEegModelShades,
 } from "./panels/eeg-trace.js";
+import { mountPanelHandle } from "./panels/panel-handle.js";
 import {
   mountPrefrontalTree,
   type PanelPlan,
@@ -965,6 +1130,9 @@ openExternalLinksInNewTab(mdParser);
 // as a lock and a row of dots, and no link reads past it (md-secret-chip.ts). As plain text inside
 // a long address it read as one more random value, and a redacted page looked unredacted.
 drawSecretHandlesAsChips(mdParser);
+// FORK 2026-12-06 (choice buttons): a ```choices fence an agent writes is drawn as answer buttons,
+// inert here (md() feeds many surfaces); only the chat feed makes them live (chat-units.ts).
+drawChoicesBlocks(mdParser);
 
 // FORK 2026-04-20: Prefrontal debug channel. Turn on by visiting the page with
 // ?pfdebug=1 or by running `__pf.debug=true` in devtools. When on, every
@@ -3176,7 +3344,7 @@ function feedCallTimelineChatEvent(p: any): void {
 // Everything here is keyed by the parent run id, so a second tab or a replayed final draws the
 // gateway's dedupe echo instead of a second reflection.
 function wantsFractalTurn(userText: string): boolean {
-  if (!injectToggles.fractal) {
+  if (!fractalOn()) {
     return false;
   }
   const t = userText.trim();
@@ -4167,6 +4335,8 @@ function viewedCacheButtonState(act: CacheAct, now: number): CacheButtonState {
  * every site that changes one of its inputs without a panel repaint.
  */
 function paintCacheButtons(): void {
+  // FORK 2026-12-05 (tinker-ui.md §5.8BG): the opened ticket's Compact follows the same state.
+  paintTicketCompact();
   const panel = document.getElementById("cache-panel");
   if (!panel) {
     return;
@@ -4325,10 +4495,18 @@ document.addEventListener("click", (ev) => {
     return;
   }
   const act = btn.dataset.cacheAct;
-  const sk = sessionKey;
   if (act !== "evict" && act !== "compact") {
     return;
   }
+  pressCacheAct(act);
+});
+
+/**
+ * One press of EVICT or COMPACT for the viewed session. FORK 2026-12-05 (tinker-ui.md §5.8BG): the context panel's
+ * buttons and the opened ticket's Compact both press here, so the page has one compaction path.
+ */
+function pressCacheAct(act: CacheAct): void {
+  const sk = sessionKey;
   // FORK 2026-09-24 (context-window-panel.md §6.2 B4, P8) — the press asks the SAME buttonState
   // the painter asks, recomputed now: the painted state can be stale by the time of the click (a
   // pin moved the lane, a turn started), and a press on a button that should be off says why and
@@ -4475,7 +4653,7 @@ document.addEventListener("click", (ev) => {
       cacheActInFlight.delete(sk);
       paintCacheButtons();
     });
-});
+}
 
 // FORK (2026-04-21): reload the timeline for the current session, but respect
 // the filter toggle. Previously every tab switch called loadSession() directly,
@@ -4543,7 +4721,61 @@ import {
 // cannot drift. See src/shared/reseller-route-policy.ts for why it is a vendor-namespace
 // predicate rather than a list of banned model names.
 import { isRedundantResellerRoute } from "../../src/shared/reseller-route-policy.js";
-import { createChildTrailFetcher } from "./child-trail.js";
+// FORK 2026-12-05 (mega-chat phase 2, bible §5.88): area tabs over the open chats, and the chat head.
+import {
+  areaDropBefore,
+  areaHint,
+  areaMenuHtml,
+  areaTabHtml,
+  type ChatView,
+  chatHeadButtonsHtml,
+  type HeadParts,
+  chatHeadParts,
+  composerPlaceholder,
+  megaHeadPathHtml,
+  moveToAreaMenuHtml,
+  slavePickMenuHtml,
+  ticketHeadPathHtml,
+} from "./area-tabs.js";
+import {
+  addArea,
+  type Area,
+  AREA_BOOK_CHOICE,
+  type AreaBook,
+  areaById,
+  areaGroups,
+  areaOfSession,
+  areaOfTab,
+  areaRootKey,
+  areaStatus,
+  assignChat,
+  canonSessionKey,
+  emptyAreaBook,
+  MAIN_AREA_ID,
+  moveArea,
+  newerBook,
+  ownerReviewIds,
+  parseAreaBook,
+  placeArea,
+  pruneTabs,
+  removeArea,
+  renameArea,
+  rootAreaOf,
+  rootFirst,
+  serializeAreaBook,
+  setAreaRoot,
+  splitAreaLabel,
+  switchAreas,
+  tabsInArea,
+} from "./areas.js";
+import {
+  type ChildRowStore,
+  childStoreRows,
+  childTrailEntries,
+  createChildTrailFetcher,
+  mergeChildRows,
+  newChildRowStore,
+} from "./child-trail.js";
 // FORK 2026-10-05 (the architect: a Gantt tab between a chain's master and slave) — pure rules in gantt-tab.ts.
 import {
   GANTT_VIEW_CHOICE,
@@ -4553,8 +4785,19 @@ import {
   ganttViewUrl,
   parseGanttBoards,
 } from "./gantt-tab.js";
-import { createJobTrailUi, trailIsLive, type TrailWire } from "./job-trail.js";
 import {
+  createJobTrailUi,
+  type JobTrail,
+  type JobTrailDeps,
+  mergeTrail,
+  newJobTrail,
+  renderAgentWork,
+  trailIsLive,
+  type TrailWire,
+} from "./job-trail.js";
+import {
+  agentsDoneWords,
+  BACKGROUND_JOB_KIND,
   CHILD_JOB_KIND,
   type IndicatorLayer,
   type LongjobJob,
@@ -4562,7 +4805,10 @@ import {
   LONGJOB_PROCESS_COLOR,
   longjobDuration,
   longjobLayers,
+  longjobStallText,
   longjobWakeHeadline,
+  processProgressText,
+  providerOfModel,
   stackIndicatorLayers,
 } from "./longjob-rows.js";
 import { AA_DOSSIER_ONLY_IDS, AA_UNROUTED_MODELS } from "./panels/aa-unrouted-models.js";
@@ -4612,6 +4858,8 @@ import {
   unlinkTab,
   withChainKeys,
 } from "./tab-chains.js";
+// FORK 2026-12-05 — u9-tab-naming: no two open chats share a name or an icon (session-naming.md u9).
+import { distinctWords, nameKey, planUniqueNames, type NamedTab } from "./tab-name-unique.js";
 // FORK 2026-09-15 — u7-tab-naming: the fortune/auto/manual origin rule lives in a pure module
 // (unit-tested under the tinker-ui vitest project); app.ts only wires it to the tab model.
 import {
@@ -6400,7 +6648,9 @@ function scheduleViewportPersist(): void {
 }
 
 /** A tab comes on screen: its own latch ('tab-enter'), and its row to look for when it was reading. */
-function enterViewport(tabId: string, m: ViewportMemory): void {
+function enterViewport(tabId: string, remembered: ViewportMemory): void {
+  // Plugin config `look.openAtLatest`: the remembered row is ignored and the tab follows.
+  const m = lookSetting?.openAtLatest ? FOLLOWING : remembered;
   chatFollow = nextFollowState(
     { follow: chatFollow },
     { type: "tab-enter", remembered: m.follow },
@@ -8263,12 +8513,88 @@ async function refreshGanttBoards(): Promise<void> {
 // A guest seat's desk never draws the owner's chains.
 type ChainRequest = {
   id: string;
-  op: "link" | "release";
+  /** FORK 2026-12-05 (lane root, §5.8BI): "ticket" opens a chat as a ticket of the area whose root is masterKey. */
+  op: "link" | "release" | "ticket" | "close";
   masterKey: string;
   slaveKey?: string;
   /** The slave tab's title, locked as a manual rename (the owner reads "slave" in the tab bar). */
   title?: string;
 };
+
+/**
+ * FORK 2026-12-05 (lane root, §5.8BI): a chat the engine filed as a ticket of an area's mega-chat. It opens as a tab of
+ * that area without leaving the chat on screen, its title locked as a slave's is; no chain is drawn. A request whose
+ * root no area of this page holds, or whose chat the book files in another area, is dropped with one console line
+ * (a request never moves a chat between areas). A ticket already open stays as it is.
+ */
+function applyTicketRequest(r: ChainRequest): void {
+  const book = areaBookNow();
+  const match = (a: string, b: string) => sessionKeyMatches(a, b);
+  const areaId = rootAreaOf(book, r.masterKey, match);
+  const slaveKey = r.slaveKey ?? "";
+  if (!book.on || !areaId || !slaveKey) {
+    console.log(
+      `[chain-requests] ticket dropped: no area of this page has the root ${r.masterKey}`,
+    );
+    return;
+  }
+  const open = tabs.find((t) => !!t.sessionKey && sessionKeyMatches(slaveKey, t.sessionKey));
+  const filed = open ? areaOfTab(book, open) : book.chats[canonSessionKey(slaveKey)];
+  if ((filed && filed !== areaId) || rootAreaOf(book, slaveKey, match)) {
+    console.log(
+      `[chain-requests] ticket dropped: ${slaveKey} belongs to the area ${filed ?? "?"}, not ${areaId}`,
+    );
+    return;
+  }
+  if (open) {
+    return;
+  }
+  const tab = openSessionAsTab(slaveKey);
+  fileChatInArea(tab, areaId);
+  if (r.title) {
+    tab.title = r.title;
+    tab.titleLocked = true;
+    tab.titleKind = "manual";
+    persistTabNameToServer(tab);
+  }
+  saveTabs();
+}
+
+/**
+ * FORK 2026-12-08 (ticket controls): `openclaw-ticket.mjs close <key>` from an area's butler. The ticket's tab closes
+ * as its card's Close does (the chat sleeps, kept). Only a ticket of the root's own area; anything else is dropped
+ * with one console line, as a ticket request is.
+ */
+function applyTicketCloseRequest(r: ChainRequest): void {
+  const book = areaBookNow();
+  const match = (a: string, b: string) => sessionKeyMatches(a, b);
+  const areaId = rootAreaOf(book, r.masterKey, match);
+  const tab = r.slaveKey
+    ? tabs.find((t) => !!t.sessionKey && sessionKeyMatches(r.slaveKey!, t.sessionKey))
+    : undefined;
+  if (!book.on || !areaId || !tab || areaOfTab(book, tab) !== areaId || isRootTab(tab)) {
+    console.log(
+      `[chain-requests] close dropped: ${r.slaveKey ?? "?"} is no open ticket of ${r.masterKey}`,
+    );
+    return;
+  }
+  closeTab(tab.id);
+}
+
+/** With the area tabs on, a chain never takes a root on either end (the home chat may still drive one). */
+function chainRefusesRoot(masterKey: string, slaveKey: string): boolean {
+  const book = areaBookNow();
+  if (!book.on) {
+    return false;
+  }
+  const match = (a: string, b: string) => sessionKeyMatches(a, b);
+  const home = tabs.find((t) => t.id === "tab-main")?.sessionKey;
+  return (
+    rootAreaOf(book, masterKey, match) !== null ||
+    rootAreaOf(book, slaveKey, match) !== null ||
+    (!!home && sessionKeyMatches(slaveKey, home))
+  );
+}
 async function applyChainRequests(): Promise<void> {
   if (sessionStorage.getItem("tinker.seatId")) return;
   let requests: ChainRequest[];
@@ -8281,7 +8607,13 @@ async function applyChainRequests(): Promise<void> {
     return;
   }
   for (const r of requests) {
-    if (r.op === "release") {
+    if (r.op === "ticket") {
+      applyTicketRequest(r);
+    } else if (r.op === "close") {
+      applyTicketCloseRequest(r);
+    } else if (r.op === "link" && r.slaveKey && chainRefusesRoot(r.masterKey, r.slaveKey)) {
+      console.log(`[chain-requests] link refused: a mega-chat is on one end (${r.masterKey})`);
+    } else if (r.op === "release") {
       const master = tabs.find((t) => t.sessionKey && sessionKeyMatches(r.masterKey, t.sessionKey));
       saveTabChains(
         loadTabChains().filter(
@@ -8295,6 +8627,8 @@ async function applyChainRequests(): Promise<void> {
     } else if (r.slaveKey) {
       const master = openSessionAsTab(r.masterKey);
       const slave = openSessionAsTab(r.slaveKey);
+      // FORK 2026-12-05: a slave made for a master works in the master's area.
+      fileChatInArea(slave, areaOfTab(areaBookNow(), master));
       // FORK 2026-12-01: the tab opens before sessions.list knows the new chat, so it would get a random
       // fortune title. The request names it; locked like a manual rename and stored on the server.
       if (r.title) {
@@ -8315,9 +8649,162 @@ async function applyChainRequests(): Promise<void> {
       (err) => console.error("[chain-requests] clear failed", err),
     );
   }
+  // FORK 2026-12-05 — u9: a ticket or slave arrives with the name its request gave; keep it distinct from the rest.
+  if (requests.length) {
+    enforceUniqueTabNames("chain-request");
+  }
 }
 
+import { mountAreaGantt } from "./area-gantt-chart.js";
+let unmountPhoneChart: (() => void) | null = null;
+let phoneChartScroll = 0;
+// Temporary handset trace: only fixed stages, booleans and pane geometry, never desk identifiers.
+function reportPhoneChart(cause: "phone-gantt-visibility" | "phone-gantt-tap", detail: string) {
+  void fetch("/api/page-load", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Tinker-Action": "page-load" },
+    body: JSON.stringify({ cause, bundle: OWN_BUNDLE, detail }),
+  }).catch((err) => console.error(`[${cause}]`, err));
+}
+function openPhoneChart(id: string) {
+  const tab = tabs.find((t) => t.id === activeTabId),
+    book = areaBookNow();
+  const current = !!tab && id === tab.id;
+  const root = !!tab && isRootTab(tab, book);
+  const phone = document.body.classList.contains("phone");
+  const allowed = current && book.on && root && phone;
+  reportPhoneChart(
+    "phone-gantt-tap",
+    `stage=guard allowed=${allowed} current=${current} areas=${book.on} root=${root} phone=${phone}`,
+  );
+  if (!tab || !allowed) return;
+  const area = areaOfTab(book, tab),
+    pane = $("phone-area-chart")!;
+  phoneChartScroll = $("messages")?.scrollTop ?? 0;
+  pane.hidden = false;
+  history.pushState({ ...history.state, phoneAreaChart: area }, "");
+  unmountPhoneChart = mountAreaGantt(pane, area, (session, turn) => {
+    closePhoneChart();
+    openPendingTicket(session);
+    if (!turn) return;
+    const jump = () => {
+      if (!sessionKeyMatches(tabs.find((t) => t.id === activeTabId)?.sessionKey ?? "", session))
+        return false;
+      const idx = messages.findIndex((m) => {
+        const row = m as { id?: string; turnId?: string; timestamp?: number } | null;
+        return row && [row.id, row.turnId, String(row.timestamp)].includes(turn);
+      });
+      const el = idx < 0 ? null : $("messages")?.querySelector(`[data-msg-idx="${idx}"]`);
+      if (!el) return false;
+      noteUserNavigate();
+      el.scrollIntoView({ block: "center" });
+      return true;
+    };
+    if (!jump()) {
+      const observer = new MutationObserver(() => {
+        if (jump()) observer.disconnect();
+      });
+      observer.observe($("messages")!, { childList: true, subtree: true });
+      setTimeout(() => observer.disconnect(), 8000);
+    }
+  });
+  const close = document.createElement("button");
+  close.type = "button";
+  close.className = "area-gantt-close";
+  close.textContent = "×";
+  close.setAttribute("aria-label", "Close chart");
+  close.onclick = () => closePhoneChart();
+  pane.prepend(close);
+  close.focus({ preventScroll: true });
+  requestAnimationFrame(() => {
+    const { width, height } = pane.getBoundingClientRect();
+    reportPhoneChart(
+      "phone-gantt-tap",
+      `stage=mount mounted=${!!unmountPhoneChart} hidden=${pane.hidden} box=${Math.round(width)}x${Math.round(height)}`,
+    );
+  });
+}
+function closePhoneChart() {
+  if (!unmountPhoneChart) return;
+  unmountPhoneChart();
+  unmountPhoneChart = null;
+  const pane = $("phone-area-chart")!;
+  pane.hidden = true;
+  pane.replaceChildren();
+  if (history.state?.phoneAreaChart) history.back();
+  if ($("messages")) setChatScrollTop($("messages")!, phoneChartScroll);
+  $("phone-gantt")?.focus({ preventScroll: true });
+}
+function phoneChartBack() {
+  if (!unmountPhoneChart) return false;
+  if (window.dispatchEvent(new Event("area-gantt-back", { cancelable: true }))) closePhoneChart();
+  else if (!history.state?.phoneAreaChart)
+    history.pushState({ ...history.state, phoneAreaChart: true }, "");
+  return true;
+}
+window.addEventListener("popstate", phoneChartBack);
+// The area timeline is independent of the legacy per-worker Gantt board.
+let desktopAreaChart: { tabId: string; area: string; unmount: () => void } | null = null;
+
+function fitDesktopAreaChart(): void {
+  const pane = $("desktop-area-chart");
+  const head = $("chat-head");
+  if (pane && head && desktopAreaChart) pane.style.top = `${head.offsetTop + head.offsetHeight}px`;
+}
+
+function openDesktopAreaChart(tab: Tab, area: string): void {
+  const pane = $("desktop-area-chart")!;
+  closeGanttView();
+  const close = document.createElement("button");
+  close.type = "button";
+  close.className = "desktop-area-chart-close";
+  close.textContent = "Back to chat";
+  close.onclick = () => closeDesktopAreaChart();
+  pane.append(close);
+  pane.hidden = false;
+  desktopAreaChart = {
+    tabId: tab.id,
+    area,
+    unmount: mountAreaGantt(pane, area, (session) => {
+      closeDesktopAreaChart();
+      openPendingTicket(session);
+    }),
+  };
+  history.pushState({ ...history.state, desktopAreaChart: true }, "");
+  $("desktop-area-gantt")?.setAttribute("aria-expanded", "true");
+  fitDesktopAreaChart();
+  close.focus({ preventScroll: true });
+}
+
+function closeDesktopAreaChart(fromBack = false, focus = true): void {
+  if (!desktopAreaChart) return;
+  desktopAreaChart.unmount();
+  desktopAreaChart = null;
+  const pane = $("desktop-area-chart")!;
+  pane.hidden = true;
+  pane.replaceChildren();
+  const button = $("desktop-area-gantt");
+  button?.setAttribute("aria-expanded", "false");
+  if (focus) button?.focus({ preventScroll: true });
+  if (!fromBack && history.state?.desktopAreaChart) history.back();
+}
+
+window.addEventListener("popstate", () => closeDesktopAreaChart(true));
+window.addEventListener(
+  "keydown",
+  (ev) => {
+    if (ev.key !== "Escape" || !desktopAreaChart || ev.defaultPrevented) return;
+    if (window.dispatchEvent(new Event("area-gantt-back", { cancelable: true }))) {
+      closeDesktopAreaChart();
+    }
+    ev.preventDefault();
+    ev.stopImmediatePropagation();
+  },
+  { capture: true },
+);
+
 function openGanttView(masterTabId: string): void {
+  closeDesktopAreaChart(false, false);
   const tab = tabs.find((t) => t.id === masterTabId);
   if (!tab?.sessionKey) return;
   // Switch first: applyTabSwitch closes any open chart, including this one.
@@ -8456,6 +8943,7 @@ function saveTabs() {
     scheduleUiStateMirror();
   } catch {}
   persistSessionPanelOrder();
+  pruneAreaTabs(); // FORK 2026-12-05: the area book forgets tabs that are gone (their chats keep their area)
 }
 
 // FORK 2026-09-01 (the architect: drag-reorder tabs; sessions panel follows that order).
@@ -10729,6 +11217,13 @@ function inUseTabIcons(exceptTabId: string): Set<string> {
     const e = leadingEmoji(sess.cookiePhrase);
     if (e) used.add(e);
   }
+  // FORK 2026-12-05 — u9: an area's icon belongs to its root chat, open or not.
+  const book = areaBookNow();
+  if (book.on) {
+    for (const a of book.areas) {
+      used.add(a.icon);
+    }
+  }
   return used;
 }
 
@@ -10829,6 +11324,92 @@ function pickUniqueTabIcon(preferred: string | null, summary: string, exceptTabI
   }
   // Everything's taken (extremely unlikely) — fall back to the preferred/sentinel.
   return preferred || AUTO_NAME_ICON;
+}
+
+/** The words of every OTHER open chat, plus the area names (a root wears its area's name, open or not). */
+function inUseTabNames(exceptTabId: string): Set<string> {
+  const used = new Set<string>();
+  for (const t of tabs) {
+    if (t.id === exceptTabId) {
+      continue;
+    }
+    const w = splitTabTitle(t.title).words;
+    if (w) {
+      used.add(nameKey(w));
+    }
+  }
+  const book = areaBookNow();
+  if (book.on) {
+    for (const a of book.areas) {
+      used.add(nameKey(a.name));
+    }
+  }
+  return used;
+}
+
+/**
+ * FORK 2026-12-05 — u9-tab-naming: rename every open chat that repeats another's name or icon (the owner asked that no
+ * two chats share either). Roots keep their area's pair; the leftmost holder keeps the rest; a slave is named after
+ * its master and an old root says so (tab-name-unique.ts). It waits for the desk file, so a root is never mistaken for
+ * a copy during boot; a guest seat never renames the owner's chats. A model-named (auto) chat whose words moved is
+ * asked for a fresh name from its own prompts, which the titler keeps distinct too.
+ */
+function enforceUniqueTabNames(source: string): void {
+  if (sessionStorage.getItem("tinker.seatId") || uiStateHydrateOutcome() !== "ok") {
+    return;
+  }
+  const book = areaBookNow();
+  const chains = loadTabChains();
+  const named: NamedTab[] = tabs.map((t) => {
+    const words = splitTabTitle(t.title).words;
+    const isRoot = t.id === "tab-main" || isRootTab(t, book);
+    const link = chains.find((c) => c.slave === t.id);
+    const master = link ? tabs.find((m) => m.id === link.master) : undefined;
+    const former =
+      !isRoot && book.on ? book.areas.find((a) => nameKey(a.name) === nameKey(words)) : undefined;
+    return {
+      id: t.id,
+      title: t.title,
+      kind: resolveTitleKind(t, AUTO_NAME_ICON),
+      isRoot,
+      masterWords: master ? splitTabTitle(master.title).words : undefined,
+      formerRootOf: former?.name,
+    };
+  });
+  const renames = planUniqueNames(named, {
+    catalog: EMOJI_CATALOG,
+    reservedIcons: book.on ? book.areas.map((a) => a.icon) : [],
+    reservedNames: book.on ? book.areas.map((a) => a.name) : [],
+    iconFor: summaryToEmoji,
+  });
+  for (const r of renames) {
+    const tab = tabs.find((t) => t.id === r.id);
+    if (!tab) {
+      continue;
+    }
+    console.log(`[tabs] unique name (${source}): "${tab.title}" -> "${r.title}"`);
+    const iconMoved = splitTabTitle(tab.title).icon !== splitTabTitle(r.title).icon;
+    tab.title = r.title;
+    tab.titleLocked = true;
+    persistTabNameToServer(tab);
+    if (
+      r.wordsChanged &&
+      tab.titleKind === "auto" &&
+      !named.find((n) => n.id === r.id)?.masterWords
+    ) {
+      void generateTabTitle(tab, { reason: "menu" });
+    }
+    // The catalog walk hands out the first free emoji, which says nothing about the chat: ask the model once for a
+    // fitting one that no other chat uses (refineTabIcon keeps the current icon when it cannot).
+    if (iconMoved) {
+      void refineTabIcon(tab);
+    }
+  }
+  if (renames.length) {
+    saveTabs();
+    renderTabs();
+    updateSessionsPanel();
+  }
 }
 
 // ─── Gateway ───
@@ -11064,16 +11645,19 @@ function gwConnect() {
       activeRuns.clear();
       saveActiveRuns();
     }
-    updateDots();
-    updateBtn();
-    updateChat();
     // FORK 2026-10-06
     // — a restarting gateway listens again within seconds (06:54: 11 s after it stopped), and the
     // fixed 2 s re-dial added up to 2 s on top. Re-dial every 0.5 s for the first minute of an
     // outage, then every 2 s as before: a refused dial costs nothing, and a long outage stays quiet.
+    // FORK 2026-12-05: noted before updateDots, so the lamp shows this outage's start and its try count.
     if (gatewayDownSince === 0) {
       gatewayDownSince = Date.now();
+      gatewayRedials = 0;
     }
+    gatewayRedials += 1;
+    updateDots();
+    updateBtn();
+    updateChat();
     setTimeout(
       gwConnect,
       Date.now() - gatewayDownSince < GW_FAST_REDIAL_WINDOW_MS ? GW_FAST_REDIAL_MS : 2000,
@@ -11083,6 +11667,8 @@ function gwConnect() {
 
 /** FORK 2026-10-06 — when the current outage began (0 while connected), and the fast re-dial. */
 let gatewayDownSince = 0;
+/** FORK 2026-12-05 — dials since the current outage began, for the gateway lamp's hover (status-lights.ts). */
+let gatewayRedials = 0;
 /** FORK 2026-10-06 — this page load has completed a gateway hello before (every later one is a reconnect). */
 let pageHadGateway = false;
 const GW_FAST_REDIAL_MS = 500;
@@ -11445,13 +12031,7 @@ const amyUi = createAmygdalaUi({
   },
   repaintChat: () => updateChat(true),
   repaintPanel: () => renderAmygdalaPanel(),
-  setComposerText: (text) => {
-    const ta = document.getElementById("chat-textarea") as HTMLTextAreaElement | null;
-    if (!ta) return;
-    ta.value = text;
-    ta.dispatchEvent(new Event("input", { bubbles: true }));
-    ta.focus();
-  },
+  setComposerText,
   openPanel: () => document.getElementById("amygdala-panel")?.classList.remove("collapsed"),
   notify: (m) => showToast(m, true),
   // FORK 2026-10-02 (Thalamus full deploy): "Rewind and retry with <model>" draws the model the way the picker does.
@@ -11529,7 +12109,8 @@ const jobTrailUi = createJobTrailUi({
 const childTrailUi = createJobTrailUi({
   fetchTrail: createChildTrailFetcher({
     history: (params) => req<{ messages?: unknown[] } | null>("chat.history", params),
-    childOf: (id) => childCensus.jobs.find((j) => j?.id === id),
+    // FORK 2026-12-05 (tinker-ui.md §5.8BH): a child the census dropped still opens from its Done card.
+    childOf: (id) => childCensus.jobs.find((j) => j?.id === id) ?? rememberedChild(id),
   }),
   repaint: () => updateChat(true),
   storage: typeof localStorage !== "undefined" ? localStorage : null,
@@ -11558,30 +12139,38 @@ function jobTrailUnits(): Array<{ key: string; html: string; at: number | null }
       })),
   );
 }
-/** A click on a job's row: open its trail from the start, or close it. */
-function toggleJobTrail(id: string, kind: string | null): void {
+/**
+ * A click on a job's row: open its trail from the start, or close it. A job ticket's click (tinker-ui.md §5.8BH) only
+ * opens it (`openOnly`), and finds an ended job the census dropped in the job tickets' memory.
+ */
+function toggleJobTrail(id: string, kind: string | null, openOnly = false): void {
   if (kind === CHILD_JOB_KIND) {
-    const child = childCensus.jobs.find((j) => j?.id === id);
+    const child = childCensus.jobs.find((j) => j?.id === id) ?? rememberedChild(id);
     if (!child?.childSessionKey) {
       return;
     }
-    childTrailUi.toggle({
-      id,
-      label: child.label,
-      session: child.session ?? sessionKey,
-      source: child.childSessionKey,
-      startedAt: child.startedAt ?? null,
-    });
+    if (!(openOnly && childTrailUi.isOpen(id))) {
+      childTrailUi.toggle({
+        id,
+        label: child.label,
+        session: child.session ?? sessionKey,
+        source: child.childSessionKey,
+        startedAt: child.startedAt ?? null,
+      });
+    }
     updateChat(true);
     return;
   }
-  const job = longjobCensus.jobs.find((j) => j?.id === id);
-  jobTrailUi.toggle({
-    id,
-    label: job?.label,
-    session: job?.session ?? sessionKey,
-    startedAt: job?.startedAt ?? null,
-  });
+  const job =
+    longjobCensus.jobs.find((j) => j?.id === id) ?? jobTicketMemory.ended.find((j) => j.id === id);
+  if (!(openOnly && jobTrailUi.isOpen(id))) {
+    jobTrailUi.toggle({
+      id,
+      label: job?.label,
+      session: job?.session ?? sessionKey,
+      startedAt: job?.startedAt ?? null,
+    });
+  }
   updateChat(true);
 }
 const jobTrailWindow =
@@ -11684,7 +12273,10 @@ function scheduleAmyTimelineRepaint(): void {
 }
 // FORK 2026-10-06 (Jev ships dormant): a chip beside the composer says whether Jev is off (no token), checking a token, on,
 // or refused. Inert on a gateway without `jev.status`.
-const jevChip = createJevChip({ req, repaint: () => renderAmygdalaPanel() });
+// FORK 2026-12-05 (mega-chat phase 2): the chip became a ring at the window's bottom-left corner, beside the gateway lamp
+// (status-lights.ts); the top bar keeps the guard's own dot alone.
+let statusLights: StatusLights | null = null;
+const jevChip = createJevChip({ req, repaint: () => statusLights?.setJev(jevChip.html()) });
 // THALAMUS v4 panel (phase G): asks `thalamus.panel`; an unknown-method answer leaves the routing card exactly as it was.
 const thalamusV4Ui = createThalamusV4Ui({ req, repaint: () => updateBudgetPanel() });
 // A `toggle` does not bubble, so it is caught in the capture phase to remember which expanders the reader has open.
@@ -11704,7 +12296,7 @@ document.addEventListener(
 );
 function renderAmygdalaPanel(): void {
   const dotHost = document.getElementById("amy-dot-host");
-  if (dotHost) dotHost.innerHTML = amyUi.dotHtml() + jevChip.html();
+  if (dotHost) dotHost.innerHTML = amyUi.dotHtml();
   const body = document.getElementById("amygdala-body");
   if (!body) return;
   const amyBody = amyUi.panelBodyHtml();
@@ -11799,6 +12391,7 @@ function onFrame(f: unknown) {
           // FORK 2026-10-06 — a pushed build reloads only once history answers on THIS connection.
           gatewayConnectedAt = Date.now();
           gatewayDownSince = 0;
+          gatewayRedials = 0;
           thalamusV4Ui.reset();
           // The handshake landed — stop THIS dial's abort timer, and no other. `ws` is provably
           // the dial that answered: `req()` sends on the module-level socket and rejects unless it
@@ -11971,6 +12564,8 @@ function onFrame(f: unknown) {
             sessionKey = activeTab.sessionKey;
           }
           renderTabs();
+          // FORK 2026-12-05 (lane root): the area on screen gets its mega-chat if it has none; the chat on screen stays.
+          ensureRootOnScreen();
           updateDots();
           updateBtn();
           // FORK 2026-08-28 — THE THIRD RELEASE POINT for the deferred history merge, and the one
@@ -12245,6 +12840,14 @@ function scheduleUiSnapshotDump(messagesEl: HTMLElement): void {
             toolboxShown: !(document.getElementById("tb-voice-ctl")?.hidden ?? true),
             // 2026-12-01: the last selection's ▶ decision (shown, or why not, and where it sat).
             lastSelection: voiceReader?.selState() ?? null,
+            // 2026-12-07: the last ⏸/▶/⏹ press and what it reached, and how the last line was voiced.
+            lastPress: voiceReader?.pressState() ?? null,
+            lastPath: lastVoicePath(),
+            enabled: voiceSwitch?.on() ?? true,
+            visible: document.visibilityState === "visible",
+            focused: document.hasFocus(),
+            activated: navigator.userActivation?.hasBeenActive ?? null,
+            native: inPhoneApp(),
           },
           historyPaging: {
             window: tabWindowOf(activeTabId ? tabStates.get(activeTabId) : undefined, sessionKey),
@@ -14086,6 +14689,8 @@ function onEvent(evt: unknown) {
     // FORK 2026-10-01 (bug-log [chat-divergence], cause 4) — the frozen turn this event's run took
     // over, if it names one (noteResumedTurn). An observer only, like the line above: never returns.
     noteResumedTurn(p);
+    // FORK 2026-12-05 (tickets rail): a tool call starting in a chat the rail shows is its card's step. An observer only.
+    noteTicketStep(p);
     // FORK 2026-09-24 — prompt-queue.md step U3, consuming gateway step G3: a follow-up run names
     // the prompt keys it answers on its own `followup` stream (not lifecycle; see FOLLOWUP_STREAM).
     // Read for EVERY session, above every viewed gate, like the chat terminals it keys. It returns
@@ -15123,6 +15728,8 @@ function onEvent(evt: unknown) {
     if (p?.stream === "lifecycle" && p.data?.phase === "prefrontal-plan-state") {
       const d = p.data as { sessionKey?: string; plan?: PanelPlan | null };
       currentPlan = d.plan ?? null;
+      // FORK 2026-12-05 (tickets rail): every open chat's plan, for its card's bar.
+      noteTicketPlan(d.sessionKey, d.plan ?? null);
       pfLog(
         `plan-state sessionKey=${d.sessionKey ?? "-"} status=${currentPlan?.status ?? "null"} steps=${currentPlan?.steps?.length ?? 0}`,
         currentPlan,
@@ -15696,7 +16303,10 @@ function onEvent(evt: unknown) {
                   );
                   if (userMsgs.length > 0) {
                     promptIndex = viewedUserRowOffset() + userMsgs.length - 1;
-                    const pt = (rowFirstText(userMsgs[userMsgs.length - 1]) || "").trim();
+                    // FORK 2026-12-06 (report acts, round 2): a wake's `⟦TASK⟧` line stays off the marker's tooltip.
+                    const pt = stripTaskLine(
+                      rowFirstText(userMsgs[userMsgs.length - 1]) || "",
+                    ).trim();
                     promptText = pt.length > 280 ? `${pt.slice(0, 280)}…` : pt;
                   }
                 }
@@ -15864,10 +16474,22 @@ function openDeepLinkedTabOnce(): void {
     console.error("[tabs] could not clear the ?tab= link", err);
   }
   const existing = tabs.find((t) => t.sessionKey && sessionKeyMatches(key, t.sessionKey));
+  // FORK 2026-12-07 (mega-chat only): a link naming a butler ticket (a notification tap) brings up the area's mega-chat,
+  // at the ticket's panel card when the list already holds one, instead of the ticket's chat.
+  if (existing && isButlerTicketChat(key)) {
+    const areaId = areaOfTab(areaBookNow(), existing);
+    const card = pendingEntriesOf(areaId).find((e) => sessionKeyMatches(entryTicket(e), key));
+    renderTabs();
+    showPanelCard(areaId, card ? entryId(card) : "");
+    return;
+  }
   const tab = existing ?? openSessionAsTab(key);
   renderTabs();
   switchToTab(tab.id);
 }
+
+/** FORK 2026-12-08 (ticket controls): sessions.list's defaults.model (bare id); null until the first answer. */
+let sessionsDefaultModel: string | null = null;
 
 async function loadSessions(opts?: { loadChat?: boolean; forceChat?: boolean }) {
   let railOperatorId = "";
@@ -15894,7 +16516,13 @@ async function loadSessions(opts?: { loadChat?: boolean; forceChat?: boolean }) 
       operatorId: railOperatorId,
     }),
   ).then(
-    (res: { sessions?: unknown[] }) => ({ ok: true as const, sessions: res?.sessions }),
+    (res: { sessions?: unknown[]; defaults?: { model?: unknown } }) => {
+      // FORK 2026-12-08 (ticket controls): the default model, which a ticket's Model menu shows as Auto.
+      if (typeof res?.defaults?.model === "string" && res.defaults.model) {
+        sessionsDefaultModel = res.defaults.model;
+      }
+      return { ok: true as const, sessions: res?.sessions };
+    },
     (error: unknown) => ({ ok: false as const, error }),
   );
   const settled = settleSessionsFetch(sessions, outcome);
@@ -16062,6 +16690,8 @@ async function loadSessions(opts?: { loadChat?: boolean; forceChat?: boolean }) 
       }
     }
   }
+  // FORK 2026-12-05 — u9: the list is fresh and the roots are known: no two open chats keep the same name or icon.
+  enforceUniqueTabNames("sessions");
   saveTabs();
   renderTabs();
   if (opts?.loadChat) {
@@ -17814,7 +18444,7 @@ function backfillEegFromAnatomy(eegSk: string): void {
           // (anatomy events include `userMessage`) so a reloaded/restored EEG line is just as
           // hoverable + clickable as a live one — history in step with the chat.
           const mkEnd = (t: number, rid: string, endedAt: number, um: string): EegTurnEnd => {
-            const pt = (um || "").trim();
+            const pt = stripTaskLine(um || "").trim(); // FORK 2026-12-06 (report acts): no raw ⟦TASK⟧ line
             return {
               turn: t,
               runId: rid,
@@ -18329,14 +18959,18 @@ async function generateTabTitle(tab: Tab, opts: { reason?: TitleReason } = {}) {
     // FORK 2026-06-10 — u3-tab-naming: gather the OTHER tabs' deliberate (locked) names so the model
     // can make THIS one distinct, then ask for a short, specific, prompt-driven title with one
     // relevant leading emoji.
-    const siblingTitles = tabs
-      .filter((t) => t.id !== tab.id && t.id !== "tab-main" && t.titleLocked && t.title)
-      .map((t) => {
-        const e = leadingEmoji(t.title);
-        return (e ? t.title.slice(e.length) : t.title).trim();
-      })
-      .filter((s) => s.length > 0)
-      .slice(0, 8);
+    // FORK 2026-12-05 — u9: EVERY other open chat's name (not only the locked ones, not only eight), and the area names,
+    // so the model never proposes a name already on the bar.
+    const siblingTitles = [
+      ...tabs
+        .filter(
+          (t) => t.id !== tab.id && t.title && resolveTitleKind(t, AUTO_NAME_ICON) !== "fortune",
+        )
+        .map((t) => splitTabTitle(t.title).words),
+      ...(areaBookNow().on ? areaBookNow().areas.map((a) => a.name) : []),
+    ]
+      .filter((s, i, all) => s.length > 0 && all.indexOf(s) === i)
+      .slice(0, 60);
     // FORK 2026-06-24 — P3: build the prompt PURELY from MY (user) messages — my intent is the
     // signal; the assistant's replies are not included. Mark the newest message explicitly and tell
     // the model to weight the LAST messages most (that is what I'm working on right now).
@@ -18367,7 +19001,25 @@ async function generateTabTitle(tab: Tab, opts: { reason?: TitleReason } = {}) {
       // metered API, NOT ollama). spawnTitleViaBridge resolves to the title text
       // (or null on unavailable/timeout/error, in which case we leave the existing
       // tab name untouched).
-      const raw = await spawnTitleViaBridge(prompt, tab.id, tab.sessionKey);
+      let raw = await spawnTitleViaBridge(prompt, tab.id, tab.sessionKey);
+      // FORK 2026-12-05 — u9: an answer that repeats another open chat's name is asked again once, naming the clash.
+      const takenNames = inUseTabNames(tab.id);
+      const firstWords = splitTabTitle(
+        (raw ?? "").split("\n")[0]?.replace(/^["'`]+|["'`]+$/g, "") ?? "",
+      ).words;
+      if (
+        firstWords &&
+        takenNames.has(nameKey(firstWords)) &&
+        !(isRefresh && sameSubject(tab.title, firstWords))
+      ) {
+        console.log("[tabs] title clashes with another chat, asking again:", firstWords);
+        raw =
+          (await spawnTitleViaBridge(
+            `${prompt}\n\n"${firstWords}" is already the name of another open chat. Give a DIFFERENT name that says what is specific to this chat.`,
+            tab.id,
+            tab.sessionKey,
+          )) ?? raw;
+      }
       // Take the FIRST non-empty line (the model may add a stray trailing line even
       // when asked for title-only), then strip any wrapping quotes/backticks.
       // FORK 2026-06-25 (BUG: doubled title) — the title model / cc-bridge occasionally emits the
@@ -18410,8 +19062,10 @@ async function generateTabTitle(tab: Tab, opts: { reason?: TitleReason } = {}) {
         // FORK 2026-06-06 \u2014 u2-tab-naming: KEEP a relevant leading emoji.
         // 1) split off any leading emoji the LLM returned (per the prompt) from the word part.
         const preferred = leadingEmoji(title);
-        const words = collapseDoubled(
-          preferred ? title.slice(preferred.length).trim() : title.trim(),
+        // FORK 2026-12-05 — u9: still a clash after the second ask: a counter word, never the same name twice.
+        const words = distinctWords(
+          collapseDoubled(preferred ? title.slice(preferred.length).trim() : title.trim()),
+          inUseTabNames(tab.id),
         );
         // 2) choose a final icon that is RELEVANT to the summary and NOT already used by another tab
         //    (preferred LLM emoji \u2192 summary-mapped emoji \u2192 AUTO_NAME_ICON sentinel \u2192 next free catalog
@@ -18652,6 +19306,19 @@ function sessionKeyFromStoredTabs(tabId: string): string {
   } catch {
     return "";
   }
+}
+
+/** The composer holds this text, focused, the caret at its end. The input event lets the box's own listener follow:
+ *  its height, the tab's saved draft and the send button. The guard's "the words go into the composer" and the pending
+ *  panel's Discuss (FORK 2026-12-06) both write through here. */
+// FORK 2026-12-06 (report acts): `caret` puts the caret inside the text (a report's Discuss: after the first topic).
+function setComposerText(text: string, caret = text.length): void {
+  const ta = document.getElementById("chat-textarea") as HTMLTextAreaElement | null;
+  if (!ta) return;
+  ta.value = text;
+  ta.dispatchEvent(new Event("input", { bubbles: true }));
+  ta.focus();
+  ta.setSelectionRange(caret, caret);
 }
 
 /** Put text back into the composer after a send that could not be accepted at all. The enter
@@ -18996,6 +19663,7 @@ async function resendOutboxEntry(entry: OutboxEntry): Promise<boolean> {
     // reason at all to destroy the last copy. So park it instead. Only reconcileWithHistory, which
     // reads the actual transcript, may retire an entry.
     markAcked(outboxStore, entry.id, Date.now());
+    notePendingDiscussSent(entry.discussReplies);
     // FORK 2026-09-24 (prompt-queue.md U2) — and the bubble records the same fact: the gateway holds
     // it now, so it is ACCEPTED and no longer browser-only. Before U2 a replayed prompt kept its
     // amber badge until a transcript proof arrived, after the ack had already said otherwise.
@@ -19811,8 +20479,9 @@ function notePromptTerminal(p: unknown): void {
 // `keepDraft` (FORK 2026-09-25, context-window-panel.md §6.1 A6): the text was not typed (the
 // COMPACT button's `/compact`), so the composer's draft is not this send's to clear or restore.
 // FORK 2026-09-29 (u14) — owner intent is asserted at the composer (Enter / send button), the
-// only two call sites that go through `sendFromComposer`. It is a fact of the CALL SITE, not
-// something the callee can reconstruct from its other flags: send("/new") (the NEW button) matches
+// call sites that go through `sendFromComposer`, and (FORK 2026-12-06) at a tap on an agent's
+// choice button, which raises the same flag through `sendOwnerTap`. It is a fact of the CALL
+// SITE, not something the callee can reconstruct from its other flags: send("/new") (the NEW button) matches
 // every "no-retry, no-resend, no-keepDraft" shape and yet is not the owner parking at the leading
 // edge. Carried as a ONE-SHOT flag rather than a 5th positional parameter because send()'s
 // signature ending in `keepDraft = false` is pinned by panels/context-buttons.test.ts. send()
@@ -19828,8 +20497,11 @@ let recorderStartedAt = 0;
 let recorderTick: ReturnType<typeof setInterval> | null = null;
 let recorderDone: Promise<void> | null = null;
 let dictationSession: { started: boolean; stop(): Promise<string> } | null = null;
+let dictationStart: object | null = null;
 let dictationLiveText = "";
 let dictationSnapshot = "";
+let dictationLastValue = "";
+let dictationTabId = "";
 let dictationLang = "en-US";
 let recordingNotice = "";
 // FORK 2026-12-04 — files waiting after a drop or paste (rules in composer-files.ts). Same one-shot
@@ -19844,7 +20516,7 @@ let fileNotice = "";
 let fileNoticeTimer: ReturnType<typeof setTimeout> | null = null;
 // FORK 2026-11-04 — inside the Jarvis phone app the APP turns speech into text (JarvisRecorder.kt):
 // the door is plain http, so the page cannot use getUserMedia. Words come back on "jarvis-native".
-type NativeRecorderApi = { recStart: () => void; recStop: () => void };
+type NativeRecorderApi = { recStart: (lang?: string) => void; recStop: () => void };
 function nativeRecorder(): NativeRecorderApi | null {
   const n = (window as Window & { JarvisNative?: Partial<NativeRecorderApi> }).JarvisNative;
   return n && typeof n.recStart === "function" && typeof n.recStop === "function"
@@ -19852,7 +20524,20 @@ function nativeRecorder(): NativeRecorderApi | null {
     : null;
 }
 let nativeRecording = false;
+let nativeStopRequested = false;
 let nativeDone: (() => void) | null = null;
+
+// Keep recorder lifecycle metadata in this tab for remote handset diagnosis.
+const nativeDictationTraceKey = "tinker.nativeDictationTrace";
+function traceNativeDictation(event: string, hasWords = false, reason?: string) {
+  try {
+    const trace = JSON.parse(sessionStorage.getItem(nativeDictationTraceKey) ?? "[]") as object[];
+    trace.push({ at: Date.now(), event, hasWords, manualStop: nativeStopRequested, reason });
+    sessionStorage.setItem(nativeDictationTraceKey, JSON.stringify(trace.slice(-48)));
+  } catch (error) {
+    console.error("[recorder] could not retain lifecycle trace", error);
+  }
+}
 
 function finishNativeRecording() {
   nativeRecording = false;
@@ -19873,13 +20558,14 @@ window.addEventListener("jarvis-native", (ev) => {
   }
   const state = String(d.state || "");
   const spoken = String(d.text || "").trim();
-  if (state === "started") {
-    dictationSnapshot = ($("chat-textarea") as HTMLTextAreaElement | null)?.value ?? "";
-    dictationLiveText = "";
-    nativeRecording = true;
-    recorderStartedAt = Date.now();
-    recorderTick = setInterval(renderRecorder, 500);
-    renderRecorder();
+  if (state !== "partial") {
+    traceNativeDictation(
+      state,
+      Boolean(spoken),
+      typeof d.reason === "string" ? d.reason : undefined,
+    );
+  }
+  if ((!nativeRecording && state !== "error") || state === "started") {
     return;
   }
   if (state === "partial" || state === "final") {
@@ -19890,6 +20576,9 @@ window.addEventListener("jarvis-native", (ev) => {
   if (state === "ended") {
     if (spoken) {
       commitDictationToComposer(spoken);
+      if (!nativeStopRequested) {
+        showRecordingNotice("Dictation ended. Tap the microphone to continue.");
+      }
     } else if (!dictationLiveText) {
       showRecordingNotice("No words were recognised. Try again.");
     }
@@ -19929,23 +20618,34 @@ function showRecordingNotice(text: string) {
   renderRecorder();
 }
 
+// FORK 2026-12-07: the language he picked with a hold on the record button (dictation-lang.ts), else the browser's.
 function composerDictationLang(): string {
-  const raw = (navigator.language || "en-US").trim();
-  return raw || "en-US";
+  return dictationLangNow();
+}
+
+function snapshotDictationDraft() {
+  dictationSnapshot = ($("chat-textarea") as HTMLTextAreaElement | null)?.value ?? "";
+  dictationLastValue = dictationSnapshot;
+  dictationTabId = activeTabId ?? "";
+  dictationLiveText = "";
 }
 
 function applyDictationToComposer(finals: string, interim = "") {
   const ta = $("chat-textarea") as HTMLTextAreaElement | null;
-  if (!ta) {
+  if (!ta || (activeTabId ?? "") !== dictationTabId || ta.value !== dictationLastValue) {
     return;
   }
-  const prefix = dictationSnapshot.replace(/\s*$/, "");
-  const spoken = [finals, interim].filter(Boolean).join(" ").trim();
-  const next = spoken ? (prefix ? `${prefix}\n${spoken}` : spoken) : prefix;
+  const spoken = formatComposerDictation(
+    [finals, interim].filter(Boolean).join(" ").trim(),
+    dictationLang,
+  );
+  const separator = dictationSnapshot && !dictationSnapshot.endsWith("\n") ? "\n" : "";
+  const next = spoken ? dictationSnapshot + separator + spoken : dictationSnapshot;
   if (ta.value === next) {
     return;
   }
   ta.value = next;
+  dictationLastValue = next;
   ta.dispatchEvent(new Event("input"));
 }
 
@@ -19959,16 +20659,21 @@ function commitDictationToComposer(spoken: string) {
 
 function renderRecorder() {
   const btn = $("rec-btn") as HTMLButtonElement | null;
-  const live = recorder !== null || nativeRecording || dictationSession !== null;
+  const live =
+    recorder !== null || nativeRecording || dictationSession !== null || dictationStart !== null;
   if (btn) {
     btn.classList.toggle("recording", live);
     btn.title = live
       ? "Stop this take. The words stay in the box. Press the mic again to add another take, then Send."
       : "Speak into the box. Stop, speak again, then Send once.";
+    const lang = DICTATION_LANGS.find((l) => l.code === composerDictationLang());
+    if (!live) btn.title += ` Language: ${lang?.label ?? "English"}. Press and hold to change it.`;
     btn.setAttribute("aria-label", btn.title);
-    btn.innerHTML = live
-      ? '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="4" y="4" width="8" height="8" rx="1.5"/></svg>'
-      : '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5.5" y="1.5" width="5" height="9" rx="2.5"/><path d="M3 7.5a5 5 0 0 0 10 0M8 12.5v2.5M5.5 15h5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>';
+    btn.innerHTML =
+      (live
+        ? '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="4" y="4" width="8" height="8" rx="1.5"/></svg>'
+        : '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5.5" y="1.5" width="5" height="9" rx="2.5"/><path d="M3 7.5a5 5 0 0 0 10 0M8 12.5v2.5M5.5 15h5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>') +
+      `<span class="rec-lang" aria-hidden="true">${lang?.short ?? "EN"}</span>`;
   }
   const chip = $("rec-chip");
   if (!chip) {
@@ -20079,20 +20784,21 @@ function addComposerFiles(list: File[]) {
 }
 
 async function startRecording(): Promise<void> {
-  if (recorder || nativeRecording || dictationSession) {
+  if (recorder || nativeRecording || dictationSession || dictationStart) {
     return;
   }
   dictationLang = composerDictationLang();
   const native = nativeRecorder();
   if (native) {
-    dictationSnapshot = ($("chat-textarea") as HTMLTextAreaElement | null)?.value ?? "";
-    dictationLiveText = "";
+    snapshotDictationDraft();
     nativeRecording = true;
+    nativeStopRequested = false;
     recorderStartedAt = Date.now();
     recorderDone = new Promise<void>((resolve) => {
       nativeDone = resolve;
     });
-    native.recStart();
+    traceNativeDictation("tap-start");
+    native.recStart(dictationLang); // an app build that reads it uses this language; older builds ignore it
     recorderTick = setInterval(renderRecorder, 500);
     renderRecorder();
     return;
@@ -20102,12 +20808,14 @@ async function startRecording(): Promise<void> {
     showRecordingNotice(why);
     return;
   }
-  dictationSnapshot = ($("chat-textarea") as HTMLTextAreaElement | null)?.value ?? "";
-  dictationLiveText = "";
+  snapshotDictationDraft();
+  const start = {};
+  dictationStart = start;
   recorderStartedAt = Date.now();
-  recorderTick = setInterval(renderRecorder, 500);
   renderRecorder();
   const speech = await prepareComposerDictation(browserSpeechRecognition(), dictationLang);
+  if (dictationStart !== start) return;
+  dictationStart = null;
   const session = speech
     ? startLocalDictation(speech, undefined, (finals, interim) => {
         dictationLiveText = finals;
@@ -20115,35 +20823,14 @@ async function startRecording(): Promise<void> {
       })
     : null;
   if (!session?.started) {
-    if (recorderTick) {
-      clearInterval(recorderTick);
-      recorderTick = null;
-    }
     showRecordingNotice("This browser cannot turn speech into text.");
     renderRecorder();
     return;
   }
   dictationSession = session;
+  recorderTick = setInterval(renderRecorder, 500);
   recorder = { state: "recording" } as MediaRecorder;
-}
-
-/** Stops a live recording and waits until it is ready to send. */
-async function stopRecording(): Promise<void> {
-  const done = recorderDone;
-  if (nativeRecording) {
-    nativeRecorder()?.recStop();
-    const timedOut = await Promise.race([
-      (done ?? Promise.resolve()).then(() => false),
-      new Promise<boolean>((resolve) => setTimeout(() => resolve(true), 8_000)),
-    ]);
-    if (timedOut) {
-      showRecordingNotice("The app did not hand the words back.");
-      finishNativeRecording();
-    }
-    return;
-  }
-  if (dictationSession) {
-    const spoken = await dictationSession.stop();
+  void session.result.then((spoken) => {
     dictationSession = null;
     recorder = null;
     if (recorderTick) {
@@ -20156,6 +20843,36 @@ async function stopRecording(): Promise<void> {
       showRecordingNotice("No words were recognised. Try again.");
     }
     renderRecorder();
+  });
+  renderRecorder();
+}
+
+/** Stops a live recording and waits until it is ready to send. */
+async function stopRecording(): Promise<void> {
+  if (dictationStart) {
+    dictationStart = null;
+    renderRecorder();
+    return;
+  }
+  const done = recorderDone;
+  if (nativeRecording) {
+    if (!nativeStopRequested) {
+      nativeStopRequested = true;
+      traceNativeDictation("stop-request");
+      nativeRecorder()?.recStop();
+    }
+    const timedOut = await Promise.race([
+      (done ?? Promise.resolve()).then(() => false),
+      new Promise<boolean>((resolve) => setTimeout(() => resolve(true), 8_000)),
+    ]);
+    if (timedOut) {
+      showRecordingNotice("The app did not hand the words back.");
+      finishNativeRecording();
+    }
+    return;
+  }
+  if (dictationSession) {
+    await dictationSession.stop();
     return;
   }
   if (done) {
@@ -20211,9 +20928,76 @@ async function sendWithModelForOneTurn(text: string, model: string): Promise<voi
     }
   }
 }
+// FORK 2026-12-06 (pending decisions): what a typed prompt carries to chat.send besides its words and its id, in ONE
+// place. send() calls it, and so does the pending panel's tap (sendAsTyped), so an option sent into a ticket goes out as
+// if he had typed it in that chat: the effort pin, the model pin (or the one-shot Auto, consumed here), and the Fractal
+// arm for its run. `runId` is the send's idempotencyKey. The words themselves are buildInjectedPrompt's.
+// `sentSessionKey` keeps send()'s name for the chat the turn goes to: the §5.8AD gate finds the effort guard by it.
+function typedTurnFields(
+  sentSessionKey: string,
+  text: string,
+  runId: string,
+  oneTurn?: string,
+): { modelPin: string | undefined; fields: { thinking?: string; model?: string } } {
+  // The retry's model has its own effort scale: the tab's pin was set for another model, so none rides along.
+  const effortPin =
+    isModelPinnedFor(sentSessionKey) && !oneTurn
+      ? effortPinBySession.get(sentSessionKey)
+      : undefined;
+  const modelPin = oneTurn ?? modelPinBySession.get(sentSessionKey);
+  // FORK 2026-09-08 — AUTO RIDES THE SEND. Pressing Auto fires a
+  // fire-and-forget sessions.patch{model:null} (above, in the picker handler) and this send used to
+  // carry nothing. When that patch was slow — 82-147 s on 2026-09-08, the 12 MB sessions.json
+  // behind one lock — the gateway still held the `/model openai-codex/gpt-5.6-sol` pin from the
+  // morning, took it as an explicit choice, skipped the quota veto and THALAMUS, and ran the
+  // exhausted Sol with an empty ladder while this picker read Auto. Now, while an Auto press is
+  // still unconfirmed (`autoAssertedSessions`), the send carries `model: "auto"`: the gateway
+  // clears the stored pin INSIDE this turn and routes as Auto (auto-reply/reply/
+  // model-directive-auto.ts). A confirmed Auto (row with no override) sends nothing, as before,
+  // and a displayed server pin the user never cleared is left alone — the reset follows the PRESS,
+  // never the absence of a client pin.
+  const autoReset =
+    !modelPin && (autoAssertedSessions.has(sentSessionKey) || autoOnNextSend.has(sentSessionKey));
+  if (autoOnNextSend.delete(sentSessionKey)) {
+    saveAutoOnNextSend();
+  }
+  // FORK 2026-10-08 — this prompt's run gets a Fractal turn when it ends (fractal-turn.ts).
+  // FORK 2026-10-09 — the arm keeps what he typed: the gate reads it when the run ends.
+  if (wantsFractalTurn(text)) {
+    armFractalTurn(localStorage, runId, sentSessionKey, Date.now(), text);
+  }
+  return {
+    modelPin,
+    fields: {
+      ...(effortPin ? { thinking: effortPin } : {}),
+      ...(modelPin ? { model: modelPin } : autoReset ? { model: "auto" } : {}),
+    },
+  };
+}
+
+// FORK 2026-12-06 (pending decisions): a prompt into ANOTHER chat (the pending panel's ticket), as send() would put it
+// on the wire had he typed it there: the same words (buildInjectedPrompt) and the same fields (typedTurnFields). No
+// composer, no bubble here, no switch of the chat on screen, and the ticket needs no open tab. Rejects as req() does.
+async function sendAsTyped(key: string, text: string, idempotencyKey: string): Promise<unknown> {
+  const message = await buildInjectedPrompt(text);
+  return req("chat.send", {
+    sessionKey: key,
+    message,
+    idempotencyKey,
+    ...typedTurnFields(key, text, idempotencyKey).fields,
+  });
+}
+
 function sendFromComposer(text: string) {
   composerSendArmed = true;
   return send(text);
+}
+// FORK 2026-12-06 (choice buttons): a tap on an agent's choice button is the owner's answer, sent
+// as if typed. Same owner intent as the composer (the view follows his new bubble), but `keepDraft`:
+// the text was never in the box, so whatever he is typing there stays.
+function sendOwnerTap(text: string) {
+  composerSendArmed = true;
+  return send(text, undefined, undefined, true);
 }
 
 async function send(text: string, reuseClientMsgId?: string, resendOf?: string, keepDraft = false) {
@@ -20458,7 +21242,11 @@ async function send(text: string, reuseClientMsgId?: string, resendOf?: string, 
   }
   if (!sessionKey) {
     // Genuinely nothing to address this to. Put the text back rather than swallow it.
-    restoreComposerText(text);
+    // FORK 2026-12-06 — unless it was never typed (`keepDraft`: a choice tap, COMPACT): the box and
+    // the saved draft hold what he is writing, and this text must not replace it.
+    if (!keepDraft) {
+      restoreComposerText(text);
+    }
     return;
   }
 
@@ -20467,7 +21255,9 @@ async function send(text: string, reuseClientMsgId?: string, resendOf?: string, 
   // sent NeuroCoin's saved outbox entry to Goku and then painted the bubble there too.
   const sendTarget = captureSendTarget(activeTabId, sessionKey);
   if (!sendTarget) {
-    restoreComposerText(text);
+    if (!keepDraft) {
+      restoreComposerText(text);
+    }
     return;
   }
   const sentTabId = sendTarget.tabId;
@@ -20506,12 +21296,15 @@ async function send(text: string, reuseClientMsgId?: string, resendOf?: string, 
   // tool_result rows and re-sent them until they were answered twice.
   // FORK 2026-09-23 (plan task 8) — plus the tab's seq cursor at this moment, so the proof read can
   // ask for the rows after the send instead of the tail (outbox.ts outboxProofRequest).
+  const discussReplies =
+    fromComposer && !keepDraft ? pendingDiscussReplies(sentSessionKey, text) : [];
   const promptProtected = enqueueOutbox(outboxStore, {
     id: clientMsgId,
     sessionKey: sentSessionKey,
     text,
     ts: typedAt,
     ...outboxSendCursor(sentTabId, sentSessionKey),
+    ...(discussReplies.length ? { discussReplies } : {}),
     // FORK 2026-09-24 (U4) — an explicit Resend links the NEW prompt to the LOST one it replaces.
     ...(resendOf ? { retryOf: resendOf } : {}),
   });
@@ -20771,12 +21564,10 @@ async function send(text: string, reuseClientMsgId?: string, resendOf?: string, 
   if (oneTurn) {
     oneTurnModel = null;
   }
-  // The retry's model has its own effort scale: the tab's pin was set for another model, so none rides along.
-  const effortPin =
-    isModelPinnedFor(sentSessionKey) && !oneTurn
-      ? effortPinBySession.get(sentSessionKey)
-      : undefined;
-  const modelPin = oneTurn ?? modelPinBySession.get(sentSessionKey);
+  // FORK 2026-12-06 (pending decisions): the pins, the one-shot Auto and the Fractal arm are typedTurnFields', shared
+  // with the pending panel's tap so both go out the same way.
+  const typed = typedTurnFields(sentSessionKey, text, clientMsgId, oneTurn);
+  const modelPin = typed.modelPin;
   // FORK 2026-07-24 (the architect): seed activeRuns with the PINNED model the moment we
   // send, keyed by the same clientMsgId that becomes the gateway runId. Without
   // this the thinking indicator keeps showing a stale prior main run (e.g. Sol)
@@ -20797,33 +21588,11 @@ async function send(text: string, reuseClientMsgId?: string, resendOf?: string, 
     updateBudgetPanel();
     updateChat();
   }
-  // FORK 2026-09-08 — AUTO RIDES THE SEND. Pressing Auto fires a
-  // fire-and-forget sessions.patch{model:null} (above, in the picker handler) and this send used to
-  // carry nothing. When that patch was slow — 82-147 s on 2026-09-08, the 12 MB sessions.json
-  // behind one lock — the gateway still held the `/model openai-codex/gpt-5.6-sol` pin from the
-  // morning, took it as an explicit choice, skipped the quota veto and THALAMUS, and ran the
-  // exhausted Sol with an empty ladder while this picker read Auto. Now, while an Auto press is
-  // still unconfirmed (`autoAssertedSessions`), the send carries `model: "auto"`: the gateway
-  // clears the stored pin INSIDE this turn and routes as Auto (auto-reply/reply/
-  // model-directive-auto.ts). A confirmed Auto (row with no override) sends nothing, as before,
-  // and a displayed server pin the user never cleared is left alone — the reset follows the PRESS,
-  // never the absence of a client pin.
-  const autoReset =
-    !modelPin && (autoAssertedSessions.has(sentSessionKey) || autoOnNextSend.has(sentSessionKey));
-  if (autoOnNextSend.delete(sentSessionKey)) {
-    saveAutoOnNextSend();
-  }
-  // FORK 2026-10-08 — this prompt's run gets a Fractal turn when it ends (fractal-turn.ts).
-  // FORK 2026-10-09 — the arm keeps what he typed: the gate reads it when the run ends.
-  if (wantsFractalTurn(text)) {
-    armFractalTurn(localStorage, clientMsgId, sentSessionKey, Date.now(), text);
-  }
   await req("chat.send", {
     sessionKey: sentSessionKey,
     message: messageForGateway,
     idempotencyKey: clientMsgId,
-    ...(effortPin ? { thinking: effortPin } : {}),
-    ...(modelPin ? { model: modelPin } : autoReset ? { model: "auto" } : {}),
+    ...typed.fields,
     ...(() => {
       const attachments = [...(files ? files.map(attachmentForSend) : [])];
       return attachments.length ? { attachments } : {};
@@ -20831,6 +21600,10 @@ async function send(text: string, reuseClientMsgId?: string, resendOf?: string, 
   })
     .then((ack: unknown) => {
       sendOk = true;
+      // FORK 2026-12-08 (needs undo): his own composer prompt, taken by the gateway, may answer a Discuss draft's card.
+      if (!isQueued) {
+        notePendingDiscussSent(discussReplies);
+      }
       // The gateway has the files; the chip can go.
       if (files) {
         filesInFlight = false;
@@ -21468,7 +22241,8 @@ function htmlRenderFrame(rawHtml: string): string {
 // is marked here; the hook runs after the cleaner has dropped attributes, so the mark stays.
 DOMPurify.addHook("afterSanitizeAttributes", markLinkForNewTab);
 function htmlRenderInline(rawHtml: string): string {
-  const clean = DOMPurify.sanitize(rawHtml, { ADD_ATTR: ["target"] });
+  // FORK 2026-12-06 (choice buttons): no choice attributes in a card (html-render-route.ts).
+  const clean = DOMPurify.sanitize(rawHtml, HTML_CARD_PURIFY);
   return `<div class="chat-html-inline">${clean}</div>`;
 }
 
@@ -21606,7 +22380,8 @@ function setAgentDocTitle(name: string): void {
 /**
  * The window title (tab-attention.ts composeWindowTitle): a turning spinner while the ACTIVE chat is
  * busy, with ⚙ and the job's label when that busy state is a job; "(n)" in front for the unread chats
- * while the window is in the background (hidden or not focused). Writes only on change.
+ * that wait for the owner (reviewTabIds: a butler ticket's answer is its root's to read) while the
+ * window is in the background (hidden or not focused). Writes only on change.
  */
 function refreshDocTitle(running = tabsRunningNow()): void {
   if (typeof document === "undefined") {
@@ -21625,7 +22400,7 @@ function refreshDocTitle(running = tabsRunningNow()): void {
     base: baseDocTitle,
     busy,
     frame: Date.now() / 1000,
-    unread: unreadTabIds().length,
+    unread: reviewTabIds().length,
     background,
   });
   if (document.title !== next) {
@@ -22207,33 +22982,11 @@ function extractFilePaths(text: string): string[] {
 // FORK 2026-06-10 (amygdala retirement): the `amygdala` toggle is gone — the
 // per-turn amygdala injection was removed, so only the fractal toggle remains.
 // FORK 2026-08-02 (the architect): backed by the unified ui-state store (flag
-// "topbar:fractal", default ON). Type + function names kept so callers are
-// untouched; the dedicated JSON key is gone. The try/catches stay — this loads at
-// module init, where even accessing window.localStorage can throw (SecurityError).
-type InjectToggles = { fractal: boolean };
-function loadInjectToggles(): InjectToggles {
-  try {
-    return { fractal: getFlag("topbar:fractal", true) };
-  } catch {
-    return { fractal: true };
-  }
-}
-function saveInjectToggles(t: InjectToggles): void {
-  try {
-    setFlag("topbar:fractal", t.fractal, true);
-  } catch {
-    /* ignore */
-  }
-}
-let injectToggles = loadInjectToggles();
-function applyInjectToggleChrome(): void {
-  // FORK 2026-06-07: amygdala top button + per-turn section removed; the live
-  // Amygdala panel stays always-visible in the right rail. Only fractal toggles.
-  const fra = document.getElementById("tb-fractal");
-  if (fra) {
-    fra.classList.toggle("tb-active", injectToggles.fractal);
-  }
-}
+// "topbar:fractal", default ON).
+// FORK 2026-12-05 (mega-chat v2, bible §5.88): the 🌿 left the top bar for a switch in the ⚙ card of the left column.
+// The flag kept its name; fractalOn() and setFractalOn() (settings-switches.ts) read and write it.
+// The voice's on/off, started with the page (startVoiceSwitch); null until then, when the voice reads as it always did.
+let voiceSwitch: VoiceSwitch | null = null;
 // FORK 2026-04-18: UI injection is now minimal — the detailed rules for
 // each section live in the system prompt (appended by cc-bridge/worker.ts
 // from amygdala-prompt.md + fractal-prompt.md). The per-turn injection
@@ -22337,7 +23090,7 @@ async function buildInjectedPrompt(userText: string): Promise<string> {
 
   // FORK 2026-06-07: amygdala per-turn section removed (served no purpose — the
   // live panel is the feedback loop). Only the fractal section remains.
-  const wantFra = injectToggles.fractal;
+  const wantFra = fractalOn();
   if (!wantFra) {
     return userText;
   }
@@ -22703,7 +23456,11 @@ function renderUserBubbleWithPromptToggle(
     // FORK 2026-10-09 (charter C4) — the new `⟦FRACTAL-DOCTRINE⟧` seam as well as the old literal.
     const carriesDoctrine =
       carriesFractalDoctrine(userText) || carriesFractalDoctrine(msg._fullPrompt);
-    const body = stripInjectedFractalDoctrine(userText.slice(agentMark[0].length)).trim();
+    // FORK 2026-12-06 (report acts, round 2) — a ticket's wake may carry a `⟦TASK⟧` line: the row reads
+    // `finished: <task>` in place of `turn finished, continue`, and the raw mark never shows (report-acts.ts).
+    const body = agentRowBody(
+      stripInjectedFractalDoctrine(userText.slice(agentMark[0].length)).trim(),
+    );
     const label = (agentMark[1] ?? "").trim() || "Agent";
     // FORK 2026-10-09 — a Fractal prompt the
     // 2026-10-08 page sent into the chat itself is drawn as nothing; its reply still shows. Today's
@@ -22742,6 +23499,9 @@ function renderUserBubbleWithPromptToggle(
       : "";
     return `<div class="msg user msg-agent" data-msg-idx="${idx}"><span class="msg-agent-badge">${escapeHtml(badge)}</span>${md(body)}${doctrineLink}</div>`;
   }
+  // FORK 2026-12-06 (report acts, round 2) — a wake whose mark is not at the head (a delivery stamp kept in front)
+  // falls through to the plain bubbles below: its `⟦TASK⟧` line still never shows raw.
+  userText = stripTaskLine(userText);
   // FORK 2026-08-24 (the post-restart wake-up is marked as coming
   // from an automated system and drawn in blue). The gateway's restart-recovery injects its
   // resume prompt through the `agent` RPC, so the transcript stores it as a USER turn and it used to
@@ -24374,6 +25134,91 @@ const backgroundCensus = new Map<string, { jobs: LongjobJob[]; fetchedAt: number
  */
 let childCensus: { jobs: LongjobJob[]; fetchedAt: number } = { jobs: [], fetchedAt: 0 };
 const CHILD_RUNS_METHOD = "fork.subagents.children";
+// FORK 2026-12-05 (tinker-ui.md §5.8BH) — the JOB TICKETS' memory of ended jobs (job-tickets.ts). The census forgets
+// an ended job (a long job at once, a child after 90 s); the rail keeps its card, so the page remembers it here, in
+// its own storage (not the desk file), for 24 h. Fed by each answered poll while the area switch is on.
+let jobTicketMemory: JobMemory = loadJobTicketMemory();
+/** Long jobs whose state.json verdict was asked for (once each). */
+const jobVerdictReads = new Set<string>();
+/** The last long-job list was an older server's viewed-chat-only answer: it says nothing of the other chats' jobs. */
+let longjobCensusPartial = false;
+
+function loadJobTicketMemory(): JobMemory {
+  try {
+    return parseJobMemory(localStorage.getItem(JOB_MEMORY_KEY), Date.now(), canonSessionKey);
+  } catch {
+    return emptyJobMemory();
+  }
+}
+
+/** The memory as it is now; stored only when its ended jobs or removed ids changed. */
+function storeJobTicketMemory(next: JobMemory): void {
+  const changed = next.ended !== jobTicketMemory.ended || next.removed !== jobTicketMemory.removed;
+  jobTicketMemory = next;
+  if (changed) {
+    try {
+      localStorage.setItem(JOB_MEMORY_KEY, serializeJobMemory(next));
+    } catch {
+      // storage refused: the page keeps the memory until it closes
+    }
+  }
+}
+
+/** One poll into the memory (a list that did not answer is null), then each new pending verdict read once. */
+function noteJobTickets(longjobs: LongjobJob[] | null, children: LongjobJob[] | null): void {
+  if (!areaModeOn()) {
+    return;
+  }
+  storeJobTicketMemory(
+    noteJobCensus(jobTicketMemory, { longjobs, children }, Date.now(), canonSessionKey),
+  );
+  for (const j of pendingVerdicts(jobTicketMemory)) {
+    if (!jobVerdictReads.has(j.id)) {
+      jobVerdictReads.add(j.id);
+      void readJobVerdict(j.id);
+    }
+  }
+}
+
+/** A long job that left the list: its verdict from its final state.json. A failed read: ended, result not read. */
+async function readJobVerdict(id: string): Promise<void> {
+  let verdict: EndedVerdict = "unknown";
+  let endedAt: number | undefined;
+  try {
+    const res = await fetch(`/api/longjob/${encodeURIComponent(id)}/state.json`, {
+      cache: "no-store",
+    });
+    if (res.ok) {
+      const st = (await res.json()) as { status?: unknown; updatedAt?: unknown } | null;
+      verdict = verdictOfState(st?.status);
+      if (typeof st?.updatedAt === "number" && Number.isFinite(st.updatedAt)) {
+        endedAt = st.updatedAt;
+      }
+    }
+  } catch {
+    // unread: the card says "ended; result not read"
+  }
+  storeJobTicketMemory(setJobVerdict(jobTicketMemory, id, verdict, endedAt));
+  scheduleTicketsRail();
+}
+
+/** A child the census dropped but the job tickets remember, in the census row's shape. */
+function rememberedChild(id: string): LongjobJob | undefined {
+  const j = jobTicketMemory.ended.find((x) => x.id === id && x.kind === "child");
+  return j
+    ? {
+        id: j.id,
+        kind: CHILD_JOB_KIND,
+        label: j.label,
+        session: j.session,
+        status: j.verdict === "failed" ? "failed" : "done",
+        ...(j.startedAt !== null ? { startedAt: j.startedAt } : {}),
+        endedAt: j.endedAt,
+        model: j.model,
+        childSessionKey: j.childSessionKey,
+      }
+    : undefined;
+}
 let childPollFailing = false;
 let longjobPollFailing = false;
 let longjobPollCount = 0;
@@ -24437,6 +25282,970 @@ function sessionJobNow(key: string | undefined): SessionJobActivity | null {
     matches: (jobKey, refKey) => sessionKeyMatches(jobKey, refKey),
     now: Date.now(),
   });
+}
+
+// ─── The tickets rail (FORK 2026-12-05, mega-chat phase 2, bible §5.88 decision 1; tinker-ui.md §5.8BF) ───
+// With the area switch on, a column between the chat and the right panel shows the open chats of the area on screen as
+// ticket cards (tickets-rail.ts sorts and draws them; this gathers each chat's facts and binds the clicks). It redraws
+// on the beat of the tab bar and the Projects panel, at most once a frame. Text that needs a history read (the latest
+// reply, the last prompt, the step) is kept per session key: read once while the rail shows the chat (two reads at a
+// time at most), again when the chat's run has ended, and dropped when its tab closes. The step also follows the
+// chat's tool calls as they start, from the agent events the page already hears for every session.
+let ticketsRailEl: HTMLElement | null = null;
+let ticketsRailHandle: PanelHandle | null = null;
+let ticketsRailOpen = true;
+let ticketsRailPlace: ReturnType<typeof railPlacement> = "off";
+let ticketsRailFrame = 0;
+let ticketsRailHead = "";
+let ticketsRailList = "";
+const ticketsRailTexts = new Map<
+  string,
+  { stamp: number; loading: boolean; text: TicketText | null }
+>();
+const ticketsRailPlans = new Map<string, PanelPlan | null>();
+const ticketsRailJobs: Array<() => Promise<void>> = [];
+let ticketsRailReading = 0;
+let ticketsRailMeasure: CanvasRenderingContext2D | null = null;
+/** The job tickets drawn now (§5.8BH), for their clicks: each one's kind and the chat that set it running. */
+let ticketsRailJobIndex = new Map<string, { kind: TicketJobKind; session: string }>();
+/** The ids of the Done cards drawn now: what "clear" removes. */
+let ticketsRailDoneIds: string[] = [];
+
+/** One redraw on the next frame, however many changes asked for it. */
+function scheduleTicketsRail(): void {
+  if (ticketsRailFrame || !ticketsRailEl) {
+    return;
+  }
+  ticketsRailFrame = requestAnimationFrame(() => {
+    ticketsRailFrame = 0;
+    updateTicketsRail();
+    // FORK 2026-12-05 (tinker-ui.md §5.8BG): the opened ticket's head on the same beat (plans, rows, the switch).
+    renderTicketHead();
+    // FORK 2026-12-06 (tinker-ui.md §5.8BK): and the pending panel (the chat on screen, the guard's store, the tabs).
+    renderPendingPanel();
+  });
+}
+
+/** Builds the rail and its handle once (init), and keeps them following the window and the guard's store. */
+function mountTicketsRail(app: HTMLElement): void {
+  const rail = document.createElement("aside");
+  rail.id = "tickets-rail";
+  rail.className = "tk-rail";
+  rail.setAttribute("aria-label", "Tickets of this area");
+  rail.innerHTML = `<div class="tk-head-slot"></div><div class="tk-list"></div>`;
+  app.appendChild(rail);
+  ticketsRailEl = rail;
+  ticketsRailOpen = getFlag("topbar:tickets", true);
+  ticketsRailHandle = mountPanelHandle(app, {
+    id: "rim-tickets",
+    name: uiText("Tickets"),
+    edge: "left",
+    controls: "tickets-rail",
+    isOpen: () => ticketsRailOpen,
+    setOpen: (open) => {
+      ticketsRailOpen = open;
+      setFlag("topbar:tickets", open, true);
+      updateTicketsRail();
+    },
+  });
+  const badge = document.createElement("span");
+  badge.className = "tk-badge";
+  badge.hidden = true;
+  ticketsRailHandle.el.appendChild(badge);
+
+  rail.addEventListener("click", (e) => {
+    const t = e.target as HTMLElement;
+    // FORK 2026-12-05 (lane root, §5.8BI): a field being renamed on a card takes its own clicks.
+    if (t.closest(".tk-rename")) {
+      e.stopPropagation();
+      return;
+    }
+    // FORK 2026-12-08 (ticket controls): the Model and Effort menus take their own clicks (their change is below);
+    // Stop and Delete act on the ticket's session.
+    if (t.closest("[data-tk-model], [data-tk-effort]")) {
+      e.stopPropagation();
+      return;
+    }
+    const stopBtn = t.closest<HTMLElement>("[data-tk-stop]");
+    if (stopBtn?.dataset.tkStop) {
+      e.stopPropagation();
+      void stopTicket(stopBtn.dataset.tkStop);
+      return;
+    }
+    const delBtn = t.closest<HTMLElement>("[data-tk-delete]");
+    if (delBtn?.dataset.tkDelete) {
+      e.stopPropagation();
+      void pressTicketDelete(delBtn.dataset.tkDelete);
+      return;
+    }
+    const sleep = t.closest<HTMLElement>("[data-tk-sleep]");
+    if (sleep?.dataset.tkSleep) {
+      e.stopPropagation();
+      closeTab(sleep.dataset.tkSleep);
+      return;
+    }
+    // The card's Rename, Slave and Gantt (Close is the Sleep above). A switch marked unavailable does nothing.
+    const ctl = t.closest<HTMLElement>("[data-tk-rename], [data-tk-slave], [data-tk-gantt]");
+    if (ctl) {
+      e.stopPropagation();
+      if (ctl.getAttribute("aria-disabled") !== "true") {
+        onTicketCardControl(ctl);
+      }
+      return;
+    }
+    // FORK 2026-12-05 (tinker-ui.md §5.8BH): a job ticket's ×, the Done group's "clear", and the job card itself.
+    const rm = t.closest<HTMLElement>("[data-tk-rm]");
+    if (rm?.dataset.tkRm) {
+      e.stopPropagation();
+      forgetJobTickets([rm.dataset.tkRm]);
+      return;
+    }
+    if (t.closest("[data-tk-clear]")) {
+      forgetJobTickets(ticketsRailDoneIds);
+      return;
+    }
+    const jobCard = t.closest<HTMLElement>("[data-tk-job]");
+    if (jobCard?.dataset.tkJob) {
+      openJobTicket(jobCard.dataset.tkJob);
+      return;
+    }
+    const add = t.closest<HTMLElement>("[data-tk-new]");
+    if (add?.dataset.tkNew) {
+      openNewTab(undefined, { area: add.dataset.tkNew });
+      return;
+    }
+    const wake = t.closest<HTMLElement>("[data-tk-wake]");
+    if (wake?.dataset.tkWake) {
+      fileUnfiledChat(wake.dataset.tkWake, activeAreaId());
+      openPairEnd(wake.dataset.tkWake, undefined);
+      return;
+    }
+    const more = t.closest<HTMLElement>("[data-tk-more]");
+    if (more?.dataset.tkMore) {
+      showAreaInProjects(more.dataset.tkMore);
+      return;
+    }
+    const card = t.closest<HTMLElement>("[data-tk-tab]");
+    // FORK 2026-12-07 (mega-chat only): a green card (a panel card waits for him) goes to that card on the panel, not
+    // into the ticket. On the phone the drawer closes by its own capture handler (phone-mode.ts, [data-tk-tab]).
+    if (card?.dataset.tkCard) {
+      showPanelCard(activeAreaId(), card.dataset.tkCard);
+      return;
+    }
+    if (card?.dataset.tkTab) {
+      switchToTab(card.dataset.tkTab);
+    }
+  });
+  // FORK 2026-12-08 (ticket controls): a ticket's Model or Effort menu changed.
+  rail.addEventListener("change", (e) => {
+    const sel = e.target as HTMLSelectElement;
+    if (sel.dataset?.tkModel || sel.dataset?.tkEffort) {
+      sel.blur();
+    }
+    if (sel.dataset?.tkModel) {
+      void setTicketModel(sel.dataset.tkModel, sel.value);
+    } else if (sel.dataset?.tkEffort) {
+      void setTicketEffort(sel.dataset.tkEffort, sel.value);
+    }
+  });
+  rail.addEventListener("keydown", (e) => {
+    const card = e.target as HTMLElement;
+    if ((e.key === "Enter" || e.key === " ") && card.dataset?.tkCard) {
+      // FORK 2026-12-07 (mega-chat only): the keyboard does what the click does on a green card.
+      e.preventDefault();
+      showPanelCard(activeAreaId(), card.dataset.tkCard);
+    } else if ((e.key === "Enter" || e.key === " ") && card.dataset?.tkTab) {
+      e.preventDefault();
+      switchToTab(card.dataset.tkTab);
+    } else if ((e.key === "Enter" || e.key === " ") && card.dataset?.tkJob) {
+      e.preventDefault();
+      openJobTicket(card.dataset.tkJob);
+    }
+  });
+  // The chat's own menu, the one its Projects row opens (Move to area is in it).
+  rail.addEventListener("contextmenu", (e) => {
+    const card = (e.target as HTMLElement).closest<HTMLElement>("[data-tk-tab]");
+    if (card?.dataset.tkTab) {
+      e.preventDefault();
+      openTabContextMenu(card.dataset.tkTab, e.clientX, e.clientY);
+    }
+  });
+  // FORK 2026-12-05 (lane ticket, tinker-ui.md §5.8BG): a middle click on a card closes its chat, as its Sleep does and
+  // as a middle click on a Projects row does; on an Asleep chip or "+n" it does nothing. The press is taken so the
+  // browser starts no autoscroll, and the release so Linux pastes no selected text into the composer.
+  // A middle click on a job ticket (§5.8BH) does nothing either.
+  const onRailItem = (e: MouseEvent) =>
+    e.button === 1 &&
+    !!(e.target as Element).closest?.(
+      "[data-tk-tab], [data-tk-wake], [data-tk-more], [data-tk-job]",
+    );
+  rail.addEventListener("mousedown", (e) => {
+    if (onRailItem(e)) {
+      e.preventDefault();
+    }
+  });
+  rail.addEventListener("mouseup", (e) => {
+    if (onRailItem(e)) {
+      e.preventDefault();
+    }
+  });
+  rail.addEventListener("auxclick", (e) => {
+    if (e.button !== 1) {
+      return;
+    }
+    const card = (e.target as HTMLElement).closest<HTMLElement>("[data-tk-tab]");
+    const tabId = card?.querySelector<HTMLElement>("[data-tk-sleep]")?.dataset.tkSleep;
+    if (!tabId) {
+      return;
+    }
+    e.preventDefault();
+    closeTab(tabId);
+  });
+  amyUi.store.subscribe(scheduleTicketsRail);
+  // Phone: the rail is drawn while its drawer is open or under the finger, so it follows both.
+  let drawerOpen = ticketsDrawerShown();
+  new MutationObserver(() => {
+    const open = ticketsDrawerShown();
+    if (open !== drawerOpen) {
+      drawerOpen = open;
+      scheduleTicketsRail();
+    }
+  }).observe(document.body, { attributes: true, attributeFilter: ["class"] });
+  // The chat's column changes width with the window and with the side panel: the rail may have to lie over the chat.
+  const topbar = document.querySelector<HTMLElement>(".topbar");
+  if (topbar && typeof ResizeObserver === "function") {
+    new ResizeObserver(scheduleTicketsRail).observe(topbar);
+  }
+  updateTicketsRail();
+}
+
+/** The tab whose card title is being renamed in place; the rail keeps its list until the field closes. */
+let ticketsRailRenaming: string | null = null;
+
+/** Rename, Slave or Gantt pressed on a ticket's card (FORK 2026-12-05, lane root, tinker-ui.md §5.8BI). */
+function onTicketCardControl(btn: HTMLElement): void {
+  const r = btn.getBoundingClientRect();
+  if (btn.dataset.tkRename) {
+    const card = btn.closest<HTMLElement>("[data-tk-tab]");
+    if (card) {
+      startCardRename(btn.dataset.tkRename, card);
+    }
+  } else if (btn.dataset.tkSlave) {
+    // On: release, with the slave strip's one-line confirm. Off: the "Set conversation slave…" picker at the card.
+    const tabId = btn.dataset.tkSlave;
+    if (chainOf(loadTabChains(), tabId)) {
+      confirmReleaseChain(btn, tabId);
+    } else {
+      openSlavePickMenu(tabId, r.left, r.bottom + 4);
+    }
+  } else if (btn.dataset.tkGantt) {
+    // On: the ticket's chart (the screen goes to that ticket). Off: back to its chat.
+    if (ganttViewFor === btn.dataset.tkGantt) {
+      closeGanttView();
+    } else {
+      openGanttView(btn.dataset.tkGantt);
+    }
+  }
+}
+
+/** The card's title becomes a field: Enter saves (locked and stored as the head's rename), Escape leaves it. */
+function startCardRename(tabId: string, card: HTMLElement): void {
+  const tab = tabs.find((t) => t.id === tabId);
+  const title = card.querySelector<HTMLElement>(".tk-title");
+  if (!tab || !title || tab.id === "tab-main" || isRootTab(tab) || ticketsRailRenaming) {
+    return;
+  }
+  const { icon: keptIcon, words: oldWords } = splitTabTitle(tab.title);
+  ticketsRailRenaming = tabId;
+  tabEditsInFlight += 1; // holds the live tab re-sync off, as the head's box does
+  card.classList.add("tk-renaming");
+  const input = document.createElement("input");
+  input.type = "text";
+  input.className = "tk-rename";
+  input.value = oldWords;
+  input.spellcheck = false;
+  input.setAttribute("aria-label", "Ticket name");
+  const icon = title.querySelector(".tk-icon");
+  title.replaceChildren(...(icon ? [icon, document.createTextNode(" ")] : []), input);
+  input.focus();
+  input.select();
+  let done = false;
+  const finish = (save: boolean) => {
+    if (done) {
+      return;
+    }
+    done = true;
+    tabEditsInFlight -= 1;
+    ticketsRailRenaming = null;
+    card.classList.remove("tk-renaming");
+    ticketsRailList = ""; // the card is drawn again from the model
+    if (save) {
+      commitTabRename(tab, input.value, keptIcon, oldWords);
+    }
+    scheduleTicketsRail();
+  };
+  input.addEventListener("keydown", (e) => {
+    // The card's own Enter and Space open it; here they belong to the field.
+    e.stopPropagation();
+    if (e.key === "Enter") {
+      e.preventDefault();
+      finish(true);
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      finish(false);
+    }
+  });
+  input.addEventListener("blur", () => finish(true));
+}
+
+/** Phone: the tickets drawer is open, or coming in under the finger (phone-mode.ts sets both classes). */
+function ticketsDrawerShown(): boolean {
+  const c = document.body.classList;
+  return c.contains("phone-tickets-open") || c.contains("phone-tickets-drag");
+}
+
+/** Where the rail goes now, and the page classes and the open state that follow. */
+function placeTicketsRail(app: HTMLElement, rail: HTMLElement): void {
+  const topbar = document.querySelector<HTMLElement>(".topbar");
+  const place = railPlacement({
+    on: areaModeOn(),
+    phone: document.body.classList.contains("phone"),
+    columnWidth: topbar?.getBoundingClientRect().width ?? app.clientWidth,
+  });
+  const was = ticketsRailPlace;
+  ticketsRailPlace = place;
+  // A chat too narrow to share its column starts with the rail closed; back to a wide one, the kept choice returns.
+  if (place === "over" && was !== "over") {
+    ticketsRailOpen = false;
+  } else if (place === "column" && was !== "column") {
+    ticketsRailOpen = getFlag("topbar:tickets", true);
+  }
+  app.classList.toggle("tk-on", place !== "off");
+  app.classList.toggle("tk-over", place === "over");
+  app.classList.toggle("tk-open", (place === "column" || place === "over") && ticketsRailOpen);
+  // Phone (2026-12-06): a drawer of its own behind the Tickets rim tab (phone-mode.ts, tickets-rail.css), so it stays in #app.
+  if (rail.parentElement !== app) {
+    app.appendChild(rail);
+  }
+  ticketsRailHandle?.sync();
+}
+
+/** The share of the context window a chat uses, from its session row; null without both numbers. */
+function ticketsRailCtx(row: Record<string, unknown> | undefined): number | null {
+  const used = Number(row?.totalTokens);
+  const window = Number(row?.contextTokens);
+  return used > 0 && window > 0 ? used / window : null;
+}
+
+/** The progress of a chat's oldest running job, 0 to 1, when its record has one (the job row's own rule). */
+function ticketsRailJobShare(key: string): number | null {
+  const now = Date.now();
+  let oldest: LongjobJob | null = null;
+  for (const slice of jobCensusSlices()) {
+    if (now - slice.fetchedAt > JOB_CENSUS_STALE_MS) {
+      continue;
+    }
+    for (const job of slice.jobs as readonly LongjobJob[]) {
+      if (!job?.session || !sessionKeyMatches(job.session, key) || !jobIsFresh(job, now)) {
+        continue;
+      }
+      if (!oldest || (job.startedAt ?? 0) < (oldest.startedAt ?? 0)) {
+        oldest = job;
+      }
+    }
+  }
+  const pct = oldest ? processPct(oldest) : null;
+  return pct === null ? null : pct / 100;
+}
+
+function ticketsRailPlanMarks(plan: PanelPlan | null | undefined): PlanMark[] | null {
+  if (!plan || plan.status !== "in_progress" || !plan.steps?.length) {
+    return null;
+  }
+  return plan.steps.map((s) =>
+    s.status === "done"
+      ? "done"
+      : s.status === "in_progress"
+        ? "doing"
+        : s.status === "error"
+          ? "error"
+          : "todo",
+  );
+}
+
+/** The stored chats of this area with no tab open: the Projects panel's Closed fold, newest first. */
+function ticketsRailAsleep(areaId: string): AsleepChat[] {
+  const stored = (Array.isArray(sessions) ? (sessions as Array<{ key?: unknown }>) : [])
+    .filter(
+      (s): s is { key: string } =>
+        typeof s?.key === "string" &&
+        classifySession(s.key).group === "pinned" &&
+        !isHeartbeatKey(s.key) &&
+        !isPendingSessionDelete(s.key) &&
+        !isRootKey(s.key), // FORK 2026-12-05 (lane root): a mega-chat never sleeps
+    )
+    .map((s) => ({ session: s, shortLabel: classifySession(s.key).shortLabel }));
+  return (projectsOf(stored).areas.find((a) => a.areaId === areaId)?.closed ?? [])
+    .flatMap((u) => u.rows)
+    .filter((r) => !r.open)
+    .map((r) => ({
+      key: r.key,
+      title: sessionRowLabel(r.item.session as SessionLabelSource, r.item.shortLabel),
+    }));
+}
+
+/** An asleep chip's width for its words, in the chip's own font (padding and border included). */
+function ticketsRailChipWidth(words: string): number {
+  if (!ticketsRailMeasure) {
+    ticketsRailMeasure = document.createElement("canvas").getContext("2d");
+  }
+  const ctx = ticketsRailMeasure;
+  if (!ctx) {
+    return 18 + words.length * 6;
+  }
+  ctx.font = "10.5px system-ui, sans-serif";
+  return Math.ceil(ctx.measureText(words).width) + 18;
+}
+
+function ticketsRailToolWords(name: string, input: unknown): string {
+  return toolSummary(askToolName(name), input);
+}
+
+/** Runs the queued reads, two at a time; each one ends with a redraw. */
+function pumpTicketsRailReads(): void {
+  while (ticketsRailReading < 2 && ticketsRailJobs.length > 0) {
+    const job = ticketsRailJobs.shift()!;
+    ticketsRailReading += 1;
+    void job().finally(() => {
+      ticketsRailReading -= 1;
+      pumpTicketsRailReads();
+      scheduleTicketsRail();
+    });
+  }
+}
+
+/**
+ * Queues the reads a shown chat lacks: its lines (first time, or once its run has ended) and its plan (once). A job
+ * ticket's child (§5.8BH) gives its own `stamp` (0 while it runs, its end once ended: read again once) and no plan.
+ */
+function queueTicketsRailReads(
+  key: string,
+  busy: boolean,
+  opts: { stamp?: number; plan?: boolean } = {},
+): void {
+  const ck = canonSessionKey(key);
+  const row = sessionRowFor(key);
+  const stamp = opts.stamp ?? (Number(row?.endedAt ?? row?.updatedAt ?? 0) || 0);
+  const cur = ticketsRailTexts.get(ck);
+  if (!cur || (!busy && !cur.loading && cur.stamp !== stamp)) {
+    const entry = { stamp, loading: true, text: cur?.text ?? null };
+    ticketsRailTexts.set(ck, entry);
+    ticketsRailJobs.push(async () => {
+      try {
+        const res = await req<{ messages?: unknown[] } | null>("chat.history", {
+          sessionKey: key,
+          limit: TICKET_HISTORY_LIMIT,
+        });
+        entry.text = ticketText(res?.messages ?? [], ticketsRailToolWords);
+      } catch (err) {
+        console.warn("[tickets-rail] could not read the chat's history", key, err);
+      } finally {
+        entry.loading = false;
+      }
+    });
+  }
+  if (opts.plan !== false && !ticketsRailPlans.has(ck)) {
+    ticketsRailPlans.set(ck, null);
+    ticketsRailJobs.push(async () => {
+      try {
+        const res = await req<{ plan?: PanelPlan | null } | null>("prefrontal.plan.get", {
+          sessionKey: key,
+        });
+        if (res?.plan) {
+          ticketsRailPlans.set(ck, res.plan);
+        }
+      } catch {
+        // no planner on this gateway: no bar
+      }
+    });
+  }
+  pumpTicketsRailReads();
+}
+
+/** A tool call starting in a chat the rail shows: its step line follows (an observer of every agent event). */
+function noteTicketStep(
+  p: { stream?: unknown; sessionKey?: unknown; data?: unknown } | undefined,
+): void {
+  if (!p || p.stream !== "tool" || typeof p.sessionKey !== "string") {
+    return;
+  }
+  const d = (p.data ?? {}) as { phase?: unknown; name?: unknown; args?: unknown };
+  if (d.phase !== "start" || typeof d.name !== "string") {
+    return;
+  }
+  const entry = ticketsRailTexts.get(canonSessionKey(p.sessionKey));
+  if (entry?.text) {
+    entry.text = { ...entry.text, step: ticketsRailToolWords(d.name, d.args ?? {}) };
+    scheduleTicketsRail();
+  }
+}
+
+/** A plan changed in some chat (the `prefrontal-plan-state` event): kept for its card while its tab is open. */
+function noteTicketPlan(sessionKeyOfPlan: string | undefined, plan: PanelPlan | null): void {
+  if (!sessionKeyOfPlan) {
+    return;
+  }
+  if (tabs.some((t) => !!t.sessionKey && sessionKeyMatches(sessionKeyOfPlan, t.sessionKey))) {
+    ticketsRailPlans.set(canonSessionKey(sessionKeyOfPlan), plan);
+    scheduleTicketsRail();
+  }
+}
+
+/** A job's chat when it is a chat of this area: its open tab, or a stored chat the area book files here (§5.8BH). */
+function jobTicketChat(
+  book: AreaBook,
+  areaId: string,
+  session: string,
+): { tab: Tab | null; key: string } | null {
+  const tab = tabs.find((t) => !!t.sessionKey && sessionKeyMatches(session, t.sessionKey));
+  if (tab) {
+    return areaOfTab(book, tab) === areaId ? { tab, key: tab.sessionKey ?? session } : null;
+  }
+  return book.chats[canonSessionKey(session)] === areaId ? { tab: null, key: session } : null;
+}
+
+/** A model as the page names and colours it. */
+function ticketsRailModel(model: string): { name: string; color: string } {
+  return {
+    name: shortModelLabel(model),
+    color: resolveEegGlowColor({ model, provider: providerOfModel(model) }),
+  };
+}
+
+/**
+ * The job tickets of the area on screen (tinker-ui.md §5.8BH): every running job of the census (long jobs, child runs,
+ * background tasks) whose chat is in the area, then every ended one the memory keeps. A child's lines come from its
+ * own session through the rail's reader, read only while the rail is visible; its step then follows its tool calls,
+ * which the page hears for every session (sessions.subscribe), as a chat card's does.
+ */
+function ticketsRailJobsNow(book: AreaBook, areaId: string, visible: boolean): TicketJob[] {
+  const now = Date.now();
+  const out: TicketJob[] = [];
+  const index = new Map<string, { kind: TicketJobKind; session: string }>();
+  const parentOf = (c: { tab: Tab | null; key: string }): string | null => {
+    if (sessionKeyMatches(c.key)) {
+      return null;
+    }
+    return c.tab
+      ? splitTabTitle(c.tab.title).words || c.tab.title
+      : sessionRowLabel((sessionRowFor(c.key) ?? { key: c.key }) as SessionLabelSource, "chat");
+  };
+  const childText = (
+    key: string | undefined,
+    running: boolean,
+    endedAt: number | null,
+  ): TicketText | null => {
+    if (!key) {
+      return null;
+    }
+    if (visible) {
+      queueTicketsRailReads(key, running, { stamp: running ? 0 : (endedAt ?? 0), plan: false });
+    }
+    return ticketsRailTexts.get(canonSessionKey(key))?.text ?? null;
+  };
+  const finiteNum = (x: unknown): x is number => typeof x === "number" && Number.isFinite(x);
+  const running = [
+    ...longjobCensus.jobs,
+    ...childCensus.jobs,
+    ...[...backgroundCensus.values()].flatMap((slice) => slice.jobs),
+  ];
+  for (const j of running) {
+    if (
+      !j ||
+      typeof j.id !== "string" ||
+      typeof j.session !== "string" ||
+      j.status !== "running" ||
+      index.has(j.id)
+    ) {
+      continue;
+    }
+    const chat = jobTicketChat(book, areaId, j.session);
+    if (!chat) {
+      continue;
+    }
+    const kind: TicketJobKind =
+      j.kind === CHILD_JOB_KIND
+        ? "child"
+        : j.kind === BACKGROUND_JOB_KIND
+          ? "background"
+          : j.kind === "agents"
+            ? "agents"
+            : "process";
+    const model = kind === "child" && typeof j.model === "string" ? j.model : "";
+    const agents = kind === "agents" && Array.isArray(j.agents) ? j.agents : [];
+    const planned = Math.max(agents.length, finiteNum(j.total) ? j.total : 0);
+    const agentModels = [
+      ...new Set(agents.map((a) => a.model ?? "").filter((m): m is string => !!m)),
+    ];
+    index.set(j.id, { kind, session: j.session });
+    out.push({
+      id: j.id,
+      kind,
+      status: "running",
+      label: j.label || j.id,
+      iconHtml: kind === "child" ? (model ? modelIcon(model, providerOfModel(model)) : "⏳") : "⚙",
+      color: model ? ticketsRailModel(model).color : LONGJOB_PROCESS_COLOR,
+      startedAt: finiteNum(j.startedAt) ? j.startedAt : null,
+      endedAt: null,
+      stall:
+        kind === "agents" || kind === "process"
+          ? longjobStallText(j, now, (sec) => jobMinutes(sec * 1000))
+          : "",
+      text: kind === "child" ? childText(j.childSessionKey, true, null) : null,
+      progress:
+        kind === "process"
+          ? processProgressText(j)
+          : kind === "agents" && planned > 0
+            ? agentsDoneWords(agents, planned)
+            : "",
+      pct: kind === "process" ? processPct(j) : null,
+      agents:
+        kind === "agents"
+          ? [
+              ...agents.map((a) => a.status === "done" || a.status === "failed"),
+              ...Array.from({ length: planned - agents.length }, () => false),
+            ]
+          : null,
+      models: (kind === "child" ? (model ? [model] : []) : agentModels).map(ticketsRailModel),
+      parent: parentOf(chat),
+      hint: "",
+    });
+  }
+  for (const e of jobTicketMemory.ended) {
+    if (index.has(e.id)) {
+      continue;
+    }
+    const chat = jobTicketChat(book, areaId, e.session);
+    if (!chat) {
+      continue;
+    }
+    const models = e.model.split(",").filter(Boolean);
+    const model = e.kind === "child" ? (models[0] ?? "") : "";
+    index.set(e.id, { kind: e.kind, session: e.session });
+    out.push({
+      id: e.id,
+      kind: e.kind,
+      status: e.verdict === "pending" || e.verdict === "unknown" ? "unknown" : e.verdict,
+      label: e.label,
+      iconHtml:
+        e.kind === "child" ? (model ? modelIcon(model, providerOfModel(model)) : "⏳") : "⚙",
+      color: model ? ticketsRailModel(model).color : LONGJOB_PROCESS_COLOR,
+      startedAt: e.startedAt,
+      endedAt: e.endedAt,
+      stall: "",
+      text: e.kind === "child" ? childText(e.childSessionKey, false, e.endedAt) : null,
+      progress: "",
+      pct: null,
+      agents: null,
+      models: models.map(ticketsRailModel),
+      parent: parentOf(chat),
+      hint:
+        e.verdict === "unknown"
+          ? "ended; result not read"
+          : e.verdict === "pending"
+            ? "ended; reading its result"
+            : "",
+    });
+  }
+  ticketsRailJobIndex = index;
+  return out;
+}
+
+/** × on a job ticket, or "clear" on Done: the cards go and stay gone; the work stays in the chats. */
+function forgetJobTickets(ids: readonly string[]): void {
+  storeJobTicketMemory(removeEndedJobs(jobTicketMemory, ids, Date.now()));
+  scheduleTicketsRail();
+}
+
+/**
+ * A click on a job ticket (§5.8BH): its chat comes on screen as a click on that chat's card puts it (a stored chat
+ * wakes as its Asleep chip wakes it), then the job's work opens there with its row's own code (open only, never
+ * closed by a second click) and is brought into view. A background task has no work to open: only its chat comes.
+ */
+function openJobTicket(id: string): void {
+  const j = ticketsRailJobIndex.get(id);
+  if (!j) {
+    return;
+  }
+  const tab = tabs.find((t) => !!t.sessionKey && sessionKeyMatches(j.session, t.sessionKey));
+  if (tab) {
+    switchToTab(tab.id);
+  } else {
+    const key = String(sessionRowFor(j.session)?.key ?? j.session);
+    fileUnfiledChat(key, activeAreaId());
+    openPairEnd(key, undefined);
+  }
+  if (j.kind === "background") {
+    return;
+  }
+  toggleJobTrail(id, j.kind === "child" ? CHILD_JOB_KIND : j.kind, true);
+  revealJobTrail(id);
+}
+
+/** Scrolls an opened job's work into view once the chat has drawn it (a woken chat draws it after its switch). */
+function revealJobTrail(id: string): void {
+  const until = performance.now() + 3000;
+  const look = () => {
+    const el = document.querySelector<HTMLElement>(
+      `#messages [data-job-trail="${CSS.escape(id)}"]`,
+    );
+    if (el) {
+      // Reading, as a jump to a bubble is: the view stops following the bottom.
+      noteUserNavigate();
+      el.scrollIntoView({ block: "start" });
+      return;
+    }
+    if (performance.now() < until) {
+      requestAnimationFrame(look);
+    }
+  };
+  requestAnimationFrame(look);
+}
+
+/** The rail and its handle's badge, from the area's chats as the page knows them now. */
+function updateTicketsRail(): void {
+  const app = $("app");
+  const rail = ticketsRailEl;
+  if (!app || !rail) {
+    return;
+  }
+  placeTicketsRail(app, rail);
+  // FORK 2026-12-05 (lane root): the ticket's head carries the card's controls whenever the rail leaves the screen.
+  const onScreen = ticketsRailOnScreen();
+  if (onScreen !== chatHeadRailSeen) {
+    chatHeadRailSeen = onScreen;
+    if (areaModeOn()) {
+      renderChatHead();
+      // The bar too: its Slave and Gantt switches and Sleep follow the rail as the head's ✕ and 📊 do.
+      renderTicketHead();
+    }
+  }
+  const badgeEl = ticketsRailHandle?.el.querySelector<HTMLElement>(".tk-badge") ?? null;
+  if (ticketsRailPlace === "off") {
+    if (badgeEl) {
+      badgeEl.hidden = true;
+    }
+    return;
+  }
+  maybeRefreshTicketUsage();
+  // Texts and plans of chats whose tab has closed are dropped.
+  const openKeys = new Set(
+    tabs.flatMap((t) => (t.sessionKey ? [canonSessionKey(t.sessionKey)] : [])),
+  );
+  // ... but not those of the job tickets' children, running or remembered (§5.8BH).
+  for (const j of [...childCensus.jobs, ...jobTicketMemory.ended]) {
+    if (j?.childSessionKey) {
+      openKeys.add(canonSessionKey(j.childSessionKey));
+    }
+  }
+  for (const k of ticketsRailTexts.keys()) {
+    if (!openKeys.has(k)) {
+      ticketsRailTexts.delete(k);
+    }
+  }
+  for (const k of ticketsRailPlans.keys()) {
+    if (!openKeys.has(k)) {
+      ticketsRailPlans.delete(k);
+    }
+  }
+  const visible = ticketsRailPlace === "phone" ? ticketsDrawerShown() : ticketsRailOpen;
+  const book = areaBookNow();
+  const areaId = activeAreaId();
+  const running = tabsRunningNow();
+  const unread = new Set(unreadTabIds());
+  const holds = amyUi.store.openInterventions();
+  const holdsOf = (key: string | null | undefined): string[] =>
+    key ? holds.filter((iv) => sessionKeyMatches(iv.sessionKey, key)).map(holdText) : [];
+  const chains = liveTabChains();
+  const boards = currentGanttBoards();
+  // FORK 2026-12-07 (mega-chat only): in a butler area each card knows the panel cards that name its ticket, so what
+  // waits for him is answered on the panel, never by opening the ticket. Undefined (no butler) keeps today's rules.
+  const butlerArea = areaHasButler(areaId, book);
+  const panelEntries = butlerArea ? pendingEntriesOf(areaId) : [];
+  const cardsOf = (
+    key: string,
+  ): { n: number; guard: boolean; first: string } | null | undefined => {
+    if (!butlerArea) {
+      return undefined;
+    }
+    const mine = key ? panelEntries.filter((e) => sessionKeyMatches(entryTicket(e), key)) : [];
+    return mine.length
+      ? { n: mine.length, guard: mine.some((e) => e.kind === "guard"), first: entryId(mine[0]) }
+      : null;
+  };
+  // FORK 2026-12-05 (lane root, §5.8BI): the area's mega-chat has no card; its tickets do.
+  const chats: TicketChat[] = tabsInArea(book, tabs, areaId)
+    .filter((t) => !isRootTab(t, book))
+    .map((t) => {
+      const key = t.sessionKey ?? "";
+      const act = running.get(t.id);
+      const row = key ? sessionRowFor(key) : undefined;
+      const parts = splitTabTitle(t.title);
+      const modelId = act?.model || (typeof row?.model === "string" ? row.model : "");
+      const provider =
+        act?.provider || (typeof row?.modelProvider === "string" ? row.modelProvider : "");
+      const updated = Number(row?.updatedAt) || 0;
+      const ago = updated ? timeAgo(updated) : "";
+      const chain = chainOf(chains, t.id);
+      let link: TicketChain | null = null;
+      if (chain && chain.master === t.id) {
+        const slaveTab = tabs.find((x) => x.id === chain.slave);
+        const slaveKey = slaveTab?.sessionKey ?? chain.slaveKey ?? "";
+        const slaveRow = slaveKey ? sessionRowFor(slaveKey) : undefined;
+        link = {
+          role: "master",
+          slaveWords: slaveKey ? slaveStateWords(slaveRunState(slaveKey)) : "idle",
+          slaveHolds: holdsOf(slaveKey),
+          color: chainColor(chain),
+          // FORK 2026-12-08: the slave's own Model and Effort menus on this card (owner's request of that day).
+          slaveKey: slaveKey || undefined,
+          slavePins: slaveKey
+            ? ticketPinsOf(slaveRow, typeof slaveRow?.model === "string" ? slaveRow.model : "")
+            : null,
+        };
+      } else if (chain) {
+        const masterTab = tabs.find((x) => x.id === chain.master);
+        const masterKey = masterTab?.sessionKey ?? chain.masterKey ?? "";
+        link = {
+          role: "slave",
+          masterKey,
+          masterTitle: masterTab
+            ? splitTabTitle(masterTab.title).words
+            : sessionRowLabel(
+                (sessionRowFor(masterKey) ?? { key: masterKey }) as SessionLabelSource,
+                "chat",
+              ),
+          color: chainColor(chain),
+        };
+      }
+      const busy = !!act && !act.job;
+      if (visible && key) {
+        queueTicketsRailReads(key, busy);
+      }
+      return {
+        tabId: t.id,
+        key,
+        iconHtml: uiLabel(escapeHtml(parts.icon)),
+        title: parts.words || t.title,
+        current: t.id === activeTabId,
+        closable: t.id !== "tab-main",
+        holds: holdsOf(key),
+        unread: unread.has(t.id),
+        run: busy
+          ? {
+              color: act.pending
+                ? "#D97757"
+                : resolveEegGlowColor({ model: act.model ?? "", provider: act.provider ?? "" }),
+            }
+          : null,
+        job: act?.job
+          ? { label: act.job.label, share: ticketsRailJobShare(key), color: LONGJOB_PROCESS_COLOR }
+          : null,
+        model: modelId
+          ? {
+              name: shortModelLabel(modelId),
+              color: resolveEegGlowColor({ model: modelId, provider }),
+            }
+          : null,
+        age: ago
+          ? { text: ago, hint: ago === "now" ? "Changed just now" : `Changed ${ago} ago` }
+          : null,
+        ctx: ticketsRailCtx(row),
+        plan: ticketsRailPlanMarks(key ? ticketsRailPlans.get(canonSessionKey(key)) : null),
+        cards: cardsOf(key),
+        text: key ? (ticketsRailTexts.get(canonSessionKey(key))?.text ?? null) : null,
+        chain: link,
+        // FORK 2026-12-08 (ticket controls): what the Model and Effort menus show, the tokens chip, Delete's state.
+        pins: key ? ticketPinsOf(row, modelId) : null,
+        usage: key ? (ticketUsage.get(canonSessionKey(key).toLowerCase()) ?? null) : null,
+        armed: !!key && isTicketDeleteArmed(key),
+        // FORK 2026-12-05 (lane root): Close, Rename, and the Slave and Gantt switches live on the card.
+        controls: ticketControlsOf({
+          chain:
+            link?.role === "master"
+              ? { role: "master" }
+              : link?.role === "slave"
+                ? { role: "slave", masterTitle: link.masterTitle }
+                : null,
+          gantt: { available: boards.has(t.id), open: ganttViewFor === t.id },
+        }),
+      };
+    });
+  const groups = railGroups(
+    chats,
+    visible ? ticketsRailAsleep(areaId) : [],
+    (a, b) => sessionKeyMatches(a, b),
+    { jobs: ticketsRailJobsNow(book, areaId, visible), now: Date.now() },
+    // FORK 2026-12-07 (mega-chat only): the badge is the number of panel cards, and failed jobs go to the butler.
+    butlerArea ? { butler: { cards: panelEntries.length } } : undefined,
+  );
+  ticketsRailDoneIds = (groups.done ?? []).map((t) => t.job.id);
+  const badge = railBadge(groups);
+  if (badgeEl) {
+    badgeEl.hidden = !badge || visible;
+    badgeEl.textContent = badge ? String(badge.n) : "";
+    badgeEl.classList.toggle("tk-badge--hold", !!badge?.hold);
+    ticketsRailHandle?.el.setAttribute(
+      "aria-label",
+      badge ? `${uiText("Tickets")} (${badge.n} need you)` : uiText("Tickets"),
+    );
+  }
+  if (!visible) {
+    return;
+  }
+  const headSlot = rail.querySelector<HTMLElement>(".tk-head-slot");
+  const list = rail.querySelector<HTMLElement>(".tk-list");
+  if (!headSlot || !list) {
+    return;
+  }
+  const width = Math.max(120, (list.clientWidth || 340) - 14);
+  const cut = asleepCut(
+    groups.asleep.map((a) => cutTitle(a.title, ASLEEP_NAME_MAX)),
+    width,
+    ticketsRailChipWidth,
+  );
+  const view = {
+    area: { id: areaId, name: areaById(book, areaId).name },
+    groups,
+    asleepShown: cut.shown,
+  };
+  const head = railHeadHtml(view, escapeHtml);
+  if (head !== ticketsRailHead) {
+    ticketsRailHead = head;
+    headSlot.innerHTML = head;
+  }
+  const html = railListHtml(view, escapeHtml);
+  // A card's title being renamed in place keeps its field until Enter or Escape. FORK 2026-12-08: an open Model or
+  // Effort menu keeps its list too (a redraw would close it under his finger); its change lets go of the focus.
+  const picking = !!(document.activeElement as HTMLElement | null)?.closest?.(
+    "#tickets-rail select.tk-pick",
+  );
+  if (html !== ticketsRailList && !ticketsRailRenaming && !picking) {
+    ticketsRailList = html;
+    // A card with the keyboard's focus keeps it across the redraw.
+    const had = (document.activeElement as HTMLElement | null)?.closest<HTMLElement>(
+      "#tickets-rail [data-tk-tab], #tickets-rail [data-tk-job]",
+    );
+    const focused = had?.dataset.tkTab
+      ? `[data-tk-tab="${CSS.escape(had.dataset.tkTab)}"]`
+      : had?.dataset.tkJob
+        ? `[data-tk-job="${CSS.escape(had.dataset.tkJob)}"]`
+        : "";
+    list.innerHTML = html;
+    if (focused) {
+      list.querySelector<HTMLElement>(focused)?.focus();
+    }
+  }
 }
 
 /**
@@ -24550,9 +26359,11 @@ async function fetchLongjobList(session: string): Promise<LongjobJob[] | null> {
  * asked for the viewed chat's list instead, so its rows keep working. null = unknown.
  */
 async function fetchLongjobCensus(): Promise<LongjobJob[] | null> {
+  longjobCensusPartial = false;
   try {
     const res = await fetch("/api/longjob/list?all=1", { cache: "no-store" });
     if (res.status === 400) {
+      longjobCensusPartial = true;
       return sessionKey ? fetchLongjobList(sessionKey) : [];
     }
     if (res.status === 404) {
@@ -24630,6 +26441,10 @@ async function pollLongjobs(force = false): Promise<void> {
         backgroundCensus.delete(k); // its tab closed
       }
     }
+    // FORK 2026-12-05 (tinker-ui.md §5.8BH): the job tickets' memory hears this poll (a viewed-chat-only list ends
+    // nothing), and the rail redraws on the census's beat (its list is replaced only when it differs).
+    noteJobTickets(longjobCensusPartial ? null : jobs, children);
+    scheduleTicketsRail();
     if (hadRows || longjobLayersNow().length > 0 || backgroundLayersNow().length > 0) {
       repaintThinkingIndicator();
     }
@@ -25278,6 +27093,7 @@ function updateChat(skipScroll = false): ChatPositioning | null {
     runRail: chatRunRail,
     openGroupOnForm: openReasoningGroupOnForm,
     foldLive: look?.foldSteps() === true && viewedTurnInFlight(),
+    reports: reportDepsNow(),
   });
   // FORK: Preserve manually-opened fractal <details> across DOM rebuilds.
   // Without this, every streaming update collapses fractals the user expanded.
@@ -25597,13 +27413,21 @@ function updateChat(skipScroll = false): ChatPositioning | null {
 type ChatPositioning = "remembered" | "pinned" | "anchored" | "pixel";
 
 function updateDots() {
-  document
-    .querySelectorAll(".gw-dot")
-    .forEach((d) => (d.className = `status-dot gw-dot ${connected ? "dot-green" : "dot-red"}`));
-  const l = $("gw-label");
-  if (l) {
-    l.textContent = uiText(connected ? "Connected" : "Disconnected");
-  }
+  // FORK 2026-12-05 (mega-chat phase 2): the top bar's dot and "Connected" became the lamp at the window's bottom-left
+  // corner (status-lights.ts); its hover says which state and since when.
+  statusLights?.setGateway(
+    gatewayLamp(
+      {
+        connected,
+        everConnected: pageHadGateway,
+        downSince: gatewayDownSince,
+        tries: gatewayRedials,
+        connectedSince: connected ? gatewayConnectedAt : 0,
+        now: Date.now(),
+      },
+      uiText,
+    ),
+  );
   // FORK 2026-10-06 — the chat's own "Connecting to the gateway" indicator follows the same state.
   renderHistoryIndicators();
 }
@@ -25794,6 +27618,15 @@ function unreadTabIds(): string[] {
   return tabs.filter((t) => tabIsUnread(t)).map((t) => t.id);
 }
 
+/**
+ * FORK 2026-12-06 (§5.8BI): the unread chats that wait for the OWNER, in tab order: unreadTabIds without the butler
+ * tickets (areas.ts isButlerTicket), whose answers the area's root chat reads. The counts read this (area tabs, the
+ * Projects panel's area heads, the window title, the phone header dot); the per-chat marks keep unreadTabIds.
+ */
+function reviewTabIds(): string[] {
+  return ownerReviewIds(areaBookNow(), tabs, unreadTabIds(), keysMatch);
+}
+
 /** Signature of the current thinking set, so updateSessionsPanel can re-render the tab bar only
  *  when it actually changed — renderTabs rewrites innerHTML and scrolls the active tab into view,
  *  which must not happen on every unrelated session-panel refresh. */
@@ -25806,6 +27639,8 @@ let lastTabRunSig = "";
 // lesson the expensive way.
 const TAB_DRAG_THRESHOLD_PX = 4;
 type TabDragState = {
+  /** FORK 2026-12-05 (lane drag): with the area switch on, the same gesture drags an AREA tab; `tabId` is then its area id. */
+  kind: "tab" | "area";
   pointerId: number;
   tabId: string;
   startX: number;
@@ -25830,7 +27665,8 @@ function endTabDrag(commit: boolean): void {
   drag.ghost.remove();
   const indicatorInBar = drag.indicator.parentElement != null;
   const beforeEl = drag.indicator.nextElementSibling as HTMLElement | null;
-  const beforeId = beforeEl?.dataset.tabId ?? null;
+  const beforeId =
+    (drag.kind === "area" ? beforeEl?.dataset.areaId : beforeEl?.dataset.tabId) ?? null;
   drag.indicator.remove();
   try {
     drag.source.releasePointerCapture?.(drag.pointerId);
@@ -25839,8 +27675,27 @@ function endTabDrag(commit: boolean): void {
   }
   // A gesture that passed the threshold is a drag, not a click — even if the
   // tab landed back where it started.
-  if (commit && drag.passedThreshold) tabDragDidReorder = true;
+  if (commit && drag.passedThreshold) {
+    tabDragDidReorder = true;
+    // FORK 2026-12-05 (lane drag): the click that follows this pointerup comes in the same task; when the drop redrew
+    // the bar and no click comes, the mark must not swallow the next real one.
+    setTimeout(() => {
+      tabDragDidReorder = false;
+    }, 0);
+  }
   if (!commit || !drag.passedThreshold || !indicatorInBar) return;
+  // FORK 2026-12-05 (lane drag): an area tab's drop is written into the area book, as the menu's Move left/right is.
+  if (drag.kind === "area") {
+    const book = areaBookNow();
+    const next = placeArea(book, drag.tabId, beforeId, Date.now());
+    if (next === book) {
+      return;
+    }
+    storeAreaBook(next);
+    renderTabs();
+    updateSessionsPanel();
+    return;
+  }
   // FORK 2026-09-25 (the architect): a chained pair moves as one — the dragged tab's partner follows it.
   const next = adjacentChainOrder(
     reorderTabs(tabs, drag.tabId, beforeId),
@@ -25886,6 +27741,12 @@ function renderTabs() {
   if (!container) {
     return;
   }
+  // FORK 2026-12-05 (mega-chat phase 2): with the area switch on, one two-line tab per area (renderAreaTabs).
+  if (areaModeOn()) {
+    renderAreaTabs(container);
+    return;
+  }
+  syncAreaChrome(false);
 
   const running = tabsRunningNow();
   // FORK 2026-10-05 — the Gantt tab follows its master; once the board list has loaded, a chart
@@ -26003,6 +27864,3671 @@ function renderTabs() {
   phoneTabsChanged();
 }
 
+// ─── Area tabs (FORK 2026-12-05, mega-chat phase 2, bible §5.88) ───
+// With the area switch on, the tab bar draws one two-line tab per AREA of focus (area-tabs.ts) and the chat on screen
+// is named in the chat head. Areas are a VIEW: `tabs`, `activeTabId`, switchToTab, saveTabs and the live re-sync are
+// unchanged; the area book (areas.ts, one ui-state choice) says which area each chat belongs to. It is read fresh, like
+// the chains (it is small), so a boot hydrate and a book adopted from the desk file need no path of their own.
+let areaBookRaw: string | null = null;
+let areaBookCache: AreaBook = emptyAreaBook();
+
+function areaBookNow(): AreaBook {
+  let raw: string;
+  try {
+    raw = getChoice(AREA_BOOK_CHOICE, "");
+  } catch {
+    return areaBookCache; // storage refused: the book of this page's own changes
+  }
+  if (raw !== areaBookRaw) {
+    areaBookRaw = raw;
+    areaBookCache = parseAreaBook(raw);
+  }
+  return areaBookCache;
+}
+
+function areaModeOn(): boolean {
+  return areaBookNow().on;
+}
+
+/** Keep a changed book; setChoice mirrors it to the desk file with the rest of the choices. */
+function storeAreaBook(next: AreaBook): void {
+  const raw = serializeAreaBook(next);
+  areaBookRaw = raw;
+  areaBookCache = next;
+  try {
+    setChoice(AREA_BOOK_CHOICE, raw, "");
+  } catch {
+    // storage refused: the page keeps the book until it closes
+  }
+}
+
+/** Chats are filed once a book exists (areas switched on once, or a book came from the file); a fresh install writes none. */
+function areasRecording(book: AreaBook): boolean {
+  return book.on || book.at > 0;
+}
+
+/** The area of the chat on screen. */
+function activeAreaId(): string {
+  const tab = tabs.find((t) => t.id === activeTabId);
+  return tab ? areaOfTab(areaBookNow(), tab) : MAIN_AREA_ID;
+}
+
+/** File a chat in an area, by its tab and by its session. */
+function fileChatInArea(tab: Tab, areaId: string): void {
+  const book = areaBookNow();
+  if (!areasRecording(book)) {
+    return;
+  }
+  storeAreaBook(
+    assignChat(book, { tabId: tab.id, sessionKey: tab.sessionKey }, areaId, Date.now()),
+  );
+}
+
+/** A chat about to close stays in its area: its session keeps the entry its tab had. */
+function fileClosedChat(tab: Tab): void {
+  const book = areaBookNow();
+  if (!areasRecording(book) || !tab.sessionKey) {
+    return;
+  }
+  const area = areaOfTab(book, tab);
+  if (book.chats[canonSessionKey(tab.sessionKey)] === area) {
+    return;
+  }
+  storeAreaBook(assignChat(book, { sessionKey: tab.sessionKey }, area, Date.now()));
+}
+
+/** Drop the entries of tabs that are gone (saveTabs). Never on an empty list: that is a page still booting. */
+function pruneAreaTabs(): void {
+  if (!initialized || tabs.length === 0) {
+    return;
+  }
+  const book = areaBookNow();
+  const next = pruneTabs(
+    book,
+    tabs.map((t) => t.id),
+  );
+  if (next !== book) {
+    storeAreaBook(next);
+  }
+}
+
+// ─── Root chats: each area's mega-chat (FORK 2026-12-05, lane root, tinker-ui.md §5.8BI) ───
+// With the area switch on, every area has a ROOT chat, its mega-chat: the area tab opens it, closing a ticket comes back
+// to it, and the area's other chats are its tickets. Main's root is the home chat by rule; the book names the others
+// (areas.ts roots). A root is made the first time its area needs one, never twice: a book that names a root whose tab
+// is closed opens that chat again. The chat on screen is a root (mega view) or a ticket (ticket view); nothing stores
+// the view. (The `areas:last:*` memory of the last chat shown in an area decides nothing any more and is not written.)
+
+// A declaration, not a const: reviewTabIds (above) calls it from the title refresh, whatever the order.
+function keysMatch(a: string, b: string): boolean {
+  return sessionKeyMatches(a, b);
+}
+
+/** The open tab of an area's root chat (Main: the home chat); undefined while it has none open. */
+function rootTabOf(areaId: string, book: AreaBook = areaBookNow()): Tab | undefined {
+  if (areaId === MAIN_AREA_ID) {
+    return tabs.find((t) => t.id === "tab-main");
+  }
+  const key = areaRootKey(book, areaId);
+  return key ? tabs.find((t) => !!t.sessionKey && sessionKeyMatches(key, t.sessionKey)) : undefined;
+}
+
+/** A session is an area's root chat (the home chat's too). Only with the area switch on; off, nothing is a root. */
+function isRootKey(key: string | null | undefined, book: AreaBook = areaBookNow()): boolean {
+  if (!key || !book.on) {
+    return false;
+  }
+  const home = tabs.find((t) => t.id === "tab-main")?.sessionKey;
+  return (!!home && sessionKeyMatches(key, home)) || rootAreaOf(book, key, keysMatch) !== null;
+}
+
+/**
+ * FORK 2026-12-06 (need: tickets are no longer opened one by one, so their lines pile up unheard): a butler TICKET is a
+ * chat of an area that has a root, other than the root itself, with the area switch on. Main has no root key, so none
+ * of its chats is one. Opening a ticket marks its waiting voice lines heard unread (voiceQueue `quietOpen`).
+ */
+function isButlerTicketChat(key: string, book: AreaBook = areaBookNow()): boolean {
+  if (!book.on || isRootKey(key, book)) {
+    return false;
+  }
+  const tab = tabs.find((t) => !!t.sessionKey && sessionKeyMatches(key, t.sessionKey));
+  const areaId = tab ? areaOfTab(book, tab) : areaOfSession(book, key);
+  return areaRootKey(book, areaId) !== null;
+}
+
+/** The tab is its area's root chat: the home chat, or a chat the book names. Only with the area switch on. */
+function isRootTab(tab: Tab | undefined | null, book: AreaBook = areaBookNow()): boolean {
+  if (!tab || !book.on) {
+    return false;
+  }
+  return tab.id === "tab-main" || (!!tab.sessionKey && isRootKey(tab.sessionKey, book));
+}
+
+/** A root chat wears its area's icon and name, locked like a hand rename and stored on the server. */
+function nameRootTab(tab: Tab, area: Area): boolean {
+  const title = `${area.icon} ${area.name}`;
+  if (tab.title === title && tab.titleLocked && tab.titleKind === "manual") {
+    return false;
+  }
+  tab.title = title;
+  tab.titleLocked = true;
+  tab.titleKind = "manual";
+  persistTabNameToServer(tab);
+  return true;
+}
+
+/**
+ * The area's root chat, open: the home chat for Main; the chat the book names, opened again if its tab is closed; else
+ * a new chat made now, titled with the area's name and filed as its root. Undefined with the switch off or for an area
+ * the book does not list. It never changes the chat on screen.
+ */
+function ensureAreaRoot(areaId: string): Tab | undefined {
+  const book = areaBookNow();
+  if (!book.on || !book.areas.some((a) => a.id === areaId)) {
+    return undefined;
+  }
+  const open = rootTabOf(areaId, book);
+  if (open) {
+    return open;
+  }
+  const area = areaById(book, areaId);
+  const key = areaRootKey(book, areaId);
+  if (key) {
+    const tab = openSessionAsTab(key);
+    fileChatInArea(tab, areaId);
+    nameRootTab(tab, area);
+    saveTabs();
+    console.info(`[areas] opened the mega-chat of ${areaId} again (${key})`);
+    return tab;
+  }
+  const tab = createTab();
+  // The gateway holds nothing under a key made here a moment ago: no history to read until its first prompt.
+  unusedNewTabKeys.add(tab.sessionKey!);
+  nameRootTab(tab, area);
+  const now = Date.now();
+  storeAreaBook(
+    setAreaRoot(
+      assignChat(book, { tabId: tab.id, sessionKey: tab.sessionKey }, areaId, now),
+      areaId,
+      tab.sessionKey!,
+      now,
+    ),
+  );
+  saveTabs();
+  console.info(`[areas] made the mega-chat of ${areaId} (${tab.sessionKey})`);
+  return tab;
+}
+
+/** The page loads (or reconnects, or the switch goes on) with an area on screen that has no root yet: make it. */
+function ensureRootOnScreen(): void {
+  if (!areaModeOn() || tabs.length === 0) {
+    return;
+  }
+  const had = tabs.length;
+  ensureAreaRoot(activeAreaId());
+  if (tabs.length !== had) {
+    renderTabs();
+    updateSessionsPanel();
+  }
+}
+
+/** Renaming an area renames its root chat: an open tab, or the stored session of a closed one. */
+function renameAreaRoot(areaId: string): void {
+  const book = areaBookNow();
+  const area = areaById(book, areaId);
+  const tab = rootTabOf(areaId, book);
+  if (areaId === MAIN_AREA_ID) {
+    return;
+  }
+  if (tab) {
+    if (nameRootTab(tab, area)) {
+      saveTabs();
+      updateSessionsPanel();
+    }
+    return;
+  }
+  const key = areaRootKey(book, areaId);
+  if (key) {
+    req("sessions.patch", {
+      key,
+      cookiePhrase: `${area.icon} ${area.name}`,
+      cookiePhraseUserSet: true,
+    }).catch(() => {});
+  }
+}
+
+const motionReduced = (): boolean =>
+  typeof window.matchMedia === "function" &&
+  window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+/**
+ * Back to an area's mega-chat (the ‹ button, the area's tab, Escape). Leaving a ticket, the sheet slides back toward
+ * the rail first (150 ms; none with reduced motion), then the root comes on screen.
+ */
+let leavingTicket = false;
+function showAreaRoot(areaId: string): void {
+  const root = ensureAreaRoot(areaId);
+  if (!root) {
+    return;
+  }
+  // The area's own tab takes it back from a Gantt chart to the chat.
+  if (ganttViewFor) {
+    closeGanttView();
+  }
+  if (root.id === activeTabId || leavingTicket) {
+    return;
+  }
+  const area = document.querySelector<HTMLElement>(".chat-area");
+  if (area?.classList.contains("tv") && !motionReduced()) {
+    leavingTicket = true;
+    area.classList.add("tv-out");
+    window.setTimeout(() => {
+      leavingTicket = false;
+      area.classList.remove("tv-out");
+      switchToTab(root.id);
+    }, 150);
+    return;
+  }
+  switchToTab(root.id);
+}
+
+/** A click on an area tab (or its head in Projects): the area's mega-chat. */
+function openArea(areaId: string): void {
+  if (!areaModeOn()) {
+    return;
+  }
+  if (ensureAreaRoot(areaId)) {
+    showAreaRoot(areaId);
+    renderTabs();
+    return;
+  }
+  // An area the book does not list: its first chat, else a new one, as before.
+  const first = tabsInArea(areaBookNow(), tabs, areaId)[0];
+  if (first) {
+    switchToTab(first.id);
+  } else {
+    openNewTab(undefined, { area: areaId });
+  }
+}
+
+/** A click on "to review": the area's first chat with a result not seen yet, its mega-chat first. */
+function openAreaReview(areaId: string): void {
+  const book = areaBookNow();
+  const first = rootFirst(tabsInArea(book, tabs, areaId), rootTabOf(areaId, book)?.id ?? null).find(
+    (t) =>
+      t.id !== activeTabId &&
+      // FORK 2026-12-07 (mega-chat only): a butler ticket's unread result is the butler's to report, never his to open.
+      !(t.sessionKey && isButlerTicketChat(t.sessionKey, book)) &&
+      tabIsUnread({ sessionKey: t.sessionKey ?? undefined }),
+  );
+  if (first) {
+    switchToTab(first.id);
+  } else {
+    openArea(areaId);
+  }
+}
+
+/** The newest run among an area's thinking chats gives the tab its colour (the sent prompt first, then the newest row). */
+function areaRunColor(
+  thinking: readonly string[],
+  running: Map<string, TabActivity>,
+): string | null {
+  let best: { color: string; at: number } | null = null;
+  for (const id of thinking) {
+    const run = running.get(id);
+    if (!run) {
+      continue;
+    }
+    const color = run.pending
+      ? "#D97757"
+      : run.job
+        ? LONGJOB_PROCESS_COLOR
+        : resolveEegGlowColor({ model: run.model ?? "", provider: run.provider ?? "" });
+    const key = tabs.find((t) => t.id === id)?.sessionKey;
+    const updated = key ? sessionRowFor(key)?.updatedAt : undefined;
+    const at = run.pending
+      ? Number.MAX_SAFE_INTEGER
+      : typeof updated === "number" && Number.isFinite(updated)
+        ? updated
+        : 0;
+    if (!best || at >= best.at) {
+      best = { color, at };
+    }
+  }
+  return best?.color ?? null;
+}
+
+/** An area's icon: Main wears the Zen Mail drawing while its own chat is the Zen Mail one, as the Main tab did. */
+function areaIconHtml(area: Area): string {
+  if (area.id === MAIN_AREA_ID && isZenTab("tab-main")) {
+    return zenTitleHtml(area.name, escapeHtml);
+  }
+  return uiLabel(escapeHtml(area.icon));
+}
+
+/** Line two drops its words (dot + number stay) on a tab too narrow for them. One layout read per draw. */
+function fitAreaLines(): void {
+  const bar = $("tab-bar-scroll");
+  if (!bar) {
+    return;
+  }
+  for (const tab of bar.querySelectorAll<HTMLElement>(".area-tab")) {
+    tab.classList.remove("area-tight");
+    const line = tab.querySelector<HTMLElement>(".area-l2");
+    if (line && line.scrollWidth > line.clientWidth + 1) {
+      tab.classList.add("area-tight");
+    }
+  }
+}
+
+/** The page chrome that follows the switch: the taller top bar (areas.css) and the chat head. */
+function syncAreaChrome(on: boolean): void {
+  document.body.classList.toggle("areas-on", on);
+  const head = $("chat-head");
+  if (head && !on) {
+    head.hidden = true;
+    // FORK 2026-12-05 (lane root): the switch off leaves neither view's look nor its composer words behind.
+    chatHeadPartsNow = null;
+    paintChatView(undefined, null, null);
+  }
+  // FORK 2026-12-05 (tickets rail): the rail follows every tab bar redraw, in either mode.
+  scheduleTicketsRail();
+}
+
+/** renderTabs with the area switch on: one two-line tab per area, then the chat head. */
+function renderAreaTabs(container: HTMLElement): void {
+  const book = areaBookNow();
+  // The Gantt chart closes with its board, as in renderTabs.
+  if (ganttViewFor && ganttBoardsLoaded && !currentGanttBoards().has(ganttViewFor)) {
+    closeGanttView({ render: false });
+  }
+  const running = tabsRunningNow();
+  // FORK 2026-12-06 (§5.8BI): "to review" counts what waits for the owner, not a butler ticket's answer.
+  const review = new Set(reviewTabIds());
+  const activeArea = activeAreaId();
+  const titleOf = (id: string) => splitTabTitle(tabs.find((t) => t.id === id)?.title ?? "").words;
+  let html = "";
+  for (const area of book.areas) {
+    const status = areaStatus(tabsInArea(book, tabs, area.id), {
+      running,
+      unread: review,
+      activeTabId,
+    });
+    html += areaTabHtml(
+      {
+        area,
+        status,
+        active: area.id === activeArea,
+        runColor: areaRunColor(status.thinking, running),
+        iconHtml: areaIconHtml(area),
+        hint: areaHint(area, status, titleOf),
+      },
+      escapeHtml,
+    );
+  }
+  container.innerHTML = html;
+  syncAreaChrome(true);
+  checkTabOverflow();
+  fitAreaLines();
+  const activeEl = container.querySelector(".tab-active") as HTMLElement | null;
+  if (activeEl) {
+    activeEl.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "nearest" });
+  }
+  renderChatHead();
+  renderTicketHead();
+  phoneTabsChanged();
+}
+
+/** A chat's icon and title as its tab drew them; a Zen Mail chat shows the drawing AND its words here. */
+function chatTitleHtml(tab: Tab, run: TabActivity | undefined): string {
+  const parts = splitTabTitle(tab.title);
+  const words = `<span class="tab-title">${escapeHtml(parts.words)}</span>`;
+  if (isZenTab(tab.id)) {
+    return `<span class="tab-icon">${zenTitleHtml("", escapeHtml)}</span>${words}`;
+  }
+  const behind = run?.job
+    ? `<span class="tab-job-gear" aria-label="background job">⚙</span>`
+    : run?.pending
+      ? `<span class="tab-wait-glass" aria-label="waiting for the model">⏳</span>`
+      : "";
+  return `<span class="tab-icon">${behind}<span class="tab-icon-glyph"${projects?.iconAttribute(tab) ?? ""}>${uiLabel(escapeHtml(parts.icon))}</span></span>${words}`;
+}
+
+/** The chat head: area › chat on the left, the chart, menu and close on the right. The middle slot is left alone. */
+function renderChatHead(): void {
+  const head = $("chat-head");
+  if (!head) {
+    return;
+  }
+  const book = areaBookNow();
+  const tab = tabs.find((t) => t.id === activeTabId);
+  head.hidden = !book.on || !tab;
+  if (head.hidden || !tab) {
+    closeDesktopAreaChart(false, false);
+    chatHeadPartsNow = null;
+    paintChatView(undefined, null, null);
+    return;
+  }
+  const area = areaById(book, areaOfTab(book, tab));
+  // FORK 2026-12-05 (lane root, §5.8BI): the root is the mega view, any other chat a ticket.
+  const parts = chatHeadParts({
+    root: isRootTab(tab, book),
+    home: tab.id === "tab-main",
+    railOnScreen: ticketsRailOnScreen(),
+    hasGantt: currentGanttBoards().has(tab.id),
+  });
+  const desktopAreaGantt = parts.view === "mega" && !isJarvisApp(window);
+  if (
+    desktopAreaChart &&
+    (!desktopAreaGantt || desktopAreaChart.tabId !== tab.id || desktopAreaChart.area !== area.id)
+  ) {
+    closeDesktopAreaChart(false, false);
+  }
+  chatHeadPartsNow = parts;
+  paintChatView(tab, parts.view, area);
+  const classes: string[] = [];
+  if (tab.titleGenerating) {
+    classes.push("tab-renaming");
+  }
+  if (tab.id !== "tab-main" && resolveTitleKind(tab, AUTO_NAME_ICON) === "manual") {
+    classes.push("tab-frozen");
+  }
+  if (!tab.isAttached) {
+    classes.push("tab-unattached");
+  }
+  const path = $("chat-head-path");
+  if (path) {
+    const view = {
+      area,
+      areaIconHtml: areaIconHtml(area),
+      titleHtml: chatTitleHtml(tab, tabsRunningNow().get(tab.id)),
+      titleClasses: classes,
+      hint: isZenTab(tab.id) ? zenTabHint(tab.title) : tab.title,
+    };
+    path.innerHTML =
+      (parts.view === "mega"
+        ? megaHeadPathHtml(view, escapeHtml)
+        : ticketHeadPathHtml(view, escapeHtml)) +
+      (desktopAreaGantt
+        ? `<button type="button" id="desktop-area-gantt" data-head-act="area-gantt" aria-controls="desktop-area-chart" aria-expanded="${!!desktopAreaChart}">Gantt</button>`
+        : "") +
+      // FORK 2026-12-05 (Projects panel lane): ▾ lists the area's chats, so they are at hand with the side panel shut.
+      `<button type="button" class="chat-head-pick" data-head-act="pick" aria-label="Chats of this area" data-hint="Chats of this area">▾</button>`;
+  }
+  const btns = $("chat-head-btns");
+  if (btns) {
+    btns.innerHTML = chatHeadButtonsHtml({
+      gantt: parts.gantt ? { open: ganttViewFor === tab.id } : null,
+      canClose: parts.close && tab.id !== "tab-main",
+    });
+  }
+  fitDesktopAreaChart();
+  renderSlaveStrip(true);
+}
+
+/** What the head carries for the chat on screen, as last drawn (renderChatHead). */
+let chatHeadPartsNow: HeadParts | null = null;
+let chatViewTab = "";
+let chatHeadRailSeen: boolean | null = null;
+
+/** The tickets rail is on screen beside the chat (its own column, or lying over a narrow chat), not shut, not phone. */
+function ticketsRailOnScreen(): boolean {
+  return (ticketsRailPlace === "column" || ticketsRailPlace === "over") && ticketsRailOpen;
+}
+
+/** The state colour a ticket's card wears, for the edge of the opened ticket's column. */
+function ticketStateOf(tab: Tab): "hold" | "need" | "work" | "done" {
+  const key = tab.sessionKey ?? "";
+  if (key && amyUi.store.openInterventions().some((iv) => sessionKeyMatches(iv.sessionKey, key))) {
+    return "hold";
+  }
+  if (tabsRunningNow().has(tab.id)) {
+    return "work";
+  }
+  return unreadTabIds().includes(tab.id) ? "need" : "done";
+}
+
+/**
+ * The chat column follows the view: .mv (mega view) or .tv (ticket view, its card's state colour on --tv-st), and the
+ * composer's words. Opening a ticket slides the sheet in from the rail's side (CSS; none with reduced motion).
+ */
+function paintChatView(tab: Tab | undefined, view: ChatView | null, area: Area | null): void {
+  const col = document.querySelector<HTMLElement>(".chat-area");
+  if (col) {
+    col.classList.toggle("mv", view === "mega");
+    col.classList.toggle("tv", view === "ticket");
+    if (view === "ticket" && tab) {
+      col.dataset.tvSt = ticketStateOf(tab);
+    } else {
+      delete col.dataset.tvSt;
+    }
+    const opened = view === "ticket" && !!tab && tab.id !== chatViewTab;
+    if (opened && !motionReduced()) {
+      col.classList.remove("tv-in");
+      void col.offsetWidth; // restart the slide
+      col.classList.add("tv-in");
+    }
+  }
+  chatViewTab = view === "ticket" && tab ? tab.id : "";
+  paintComposerWords(view, area);
+}
+
+/** The composer's placeholder: the mega-chat asks what he needs in the area; a ticket is talked to directly. */
+const COMPOSER_WORDS_PLAIN = "Message...";
+let agentNameNow = "";
+function paintComposerWords(view: ChatView | null, area: Area | null): void {
+  const box = $("chat-textarea") as HTMLTextAreaElement | null;
+  if (!box) {
+    return;
+  }
+  const want =
+    view && area ? composerPlaceholder(view, agentNameNow, area.name) : COMPOSER_WORDS_PLAIN;
+  if (box.placeholder !== want) {
+    box.placeholder = want;
+  }
+}
+
+// ─── The pending panel: every decision waiting for the owner (FORK 2026-12-06, pending decisions; tinker-ui.md §5.8BK) ───
+// The store's open decisions arrive on the page's event stream (`pending`), with one GET at load and at the page's
+// re-read (focus, visible, every 20 s) as the fallback. The guard's open holds and asks of the area's tickets join them.
+// Drawn only in an area's mega view (its root chat on screen) with the area switch on and something to show. A tap on
+// an option sends its text into the TICKET's chat as his typed prompt (sendAsTyped): nothing enters the mega-chat and
+// its agent is not woken. Discuss writes a sentence into the mega-chat's composer and sends nothing. The pure half,
+// and the one list every count reads (pendingEntriesOf), is pending-panel.ts.
+let pendingAreas: PendingAreas = {};
+let pendingWarned = false;
+/** Entries a tap took off the panel; each goes once the store's list, or the guard's, no longer holds it. */
+const pendingHidden = new Set<string>();
+/** Entries whose send is on its way: a second tap on them does nothing. */
+const pendingInFlight = new Set<string>();
+/** Entry id → the one plain line of a failed act. */
+const pendingErrors = new Map<string, string>();
+/** The last tap's confirmation, shown about 6 s. */
+let pendingSent: { words: string; timer: ReturnType<typeof setTimeout> } | null = null;
+let pendingPanelLast = "";
+/** When a tap last took a card off (performance.now()): the panel ignores clicks for a moment after (tapSettled). */
+let pendingCardLeftAt = Number.NEGATIVE_INFINITY;
+let pendingFoldsRaw: string | null = null;
+let pendingFolds: Record<string, boolean> = {};
+/** FORK 2026-12-06 (need dismiss): the server's dismissed items and hidden guard cards; null from an older server. */
+let pendingGone: PendingDismissals | null = null;
+/**
+ * FORK 2026-12-08 (needs undo): his last Dismiss or accepted answer, which the one Undo control takes back, for
+ * UNDO_MS. A newer act replaces it. Never an Allow.
+ */
+let pendingUndo: { action: UndoAction; timer: ReturnType<typeof setTimeout> } | null = null;
+/** The Discuss drafts tied to store cards (DiscussLink), kept in sessionStorage across a reload of this tab. */
+const DISCUSS_LINKS_KEY = "pending:discuss-links";
+/** FORK 2026-12-07 (mega-chat only): the cards the rail last drew from; a change schedules one rail redraw. */
+let pendingRailSig = "";
+
+/** The seat header the desk's other /api reads send (panels/ui-state.ts). */
+function pendingSeatHeaders(): Record<string, string> {
+  try {
+    const seat = sessionStorage.getItem(SEAT_ID_STORAGE_KEY);
+    return seat ? { "X-Tinker-Seat": seat } : {};
+  } catch {
+    return {};
+  }
+}
+
+/** An older server or the vite dev server has no such route: no items, one console line per page load. */
+function pendingUnavailable(why: string): void {
+  if (!pendingWarned) {
+    pendingWarned = true;
+    console.warn(`[pending] no decision list from this server (${why}); the panel stays empty`);
+  }
+}
+
+/** A list from the stream or the GET. The marks of the store's entries that left the list go with them. The same list
+ *  again (the 20 s re-read, an older server's 404) repaints nothing: the phone's sheet is not rebuilt for it. */
+let pendingAreasSig = "[{},null]";
+function adoptPending(next: PendingAreas): void {
+  // FORK 2026-12-06 (need dismiss): the caller sets pendingGone from the same body first; a change of it repaints too.
+  const sig = JSON.stringify([next, pendingGone]);
+  if (sig === pendingAreasSig) {
+    return;
+  }
+  pendingAreasSig = sig;
+  pendingAreas = next;
+  const live = new Set(Object.values(next).flatMap((list) => list.map((it) => it.id)));
+  for (const id of [...pendingHidden]) {
+    if (!id.startsWith("guard:") && !live.has(id) && !pendingInFlight.has(id)) {
+      pendingHidden.delete(id);
+    }
+  }
+  for (const id of [...pendingErrors.keys()]) {
+    if (!id.startsWith("guard:") && !live.has(id)) {
+      pendingErrors.delete(id);
+    }
+  }
+  renderPendingPanel();
+  phoneTabsChanged();
+}
+
+/** One GET of the open decisions: at load and at the page's re-read. A 404 or a network error is "no items". */
+async function readPendingDecisions(): Promise<void> {
+  if (typeof document !== "undefined" && document.visibilityState !== "visible") {
+    return;
+  }
+  let res: Response;
+  try {
+    res = await fetch("/api/pending", {
+      cache: "no-store",
+      headers: { Accept: "application/json", ...pendingSeatHeaders() },
+    });
+  } catch (err) {
+    pendingUnavailable(err instanceof Error ? err.message : "network error");
+    pendingGone = null;
+    adoptPending({});
+    return;
+  }
+  if (res.status === 404) {
+    pendingUnavailable("404");
+    pendingGone = null;
+    adoptPending({});
+    return;
+  }
+  if (!res.ok) {
+    pendingUnavailable(`HTTP ${res.status}`); // the list on screen stays until a good read
+    return;
+  }
+  let body: unknown = null;
+  try {
+    body = await res.json();
+  } catch {
+    // not JSON: as a bad shape below
+  }
+  const next = parsePending(body);
+  if (next) {
+    pendingGone = parseDismissals(body);
+    adoptPending(next);
+    adoptReadMarks(parseReadMarks(body), parseMarkInfos(body));
+    void absorbReadSeenAway(); // a read that failed before is tried again at the re-read
+  } else {
+    pendingUnavailable("a body of another shape");
+  }
+}
+onUiEvent("pending", (ev) => {
+  const data = (ev as MessageEvent<string>).data;
+  const next = parsePendingJson(data);
+  if (next) {
+    pendingGone = parseDismissalsJson(data);
+    adoptPending(next);
+    adoptReadMarksText(data);
+  } else {
+    console.warn("[pending] an event of another shape was ignored");
+  }
+});
+
+// ─── Reports: Read and Discuss in the mega-chat (FORK 2026-12-06, report acts; tinker-ui.md §5.8BM) ───
+// A report is an exchange of the mega-chat that an agent or the system opened (a ticket's wake, a long job). Its
+// complete answer gets Read, which folds the whole exchange to one line, and Discuss, which types its title and topics
+// into the composer. The marks live in the page server's pending store (`read` beside `areas` on GET /api/pending and
+// the `pending` event; POST /api/pending/read), so a mark set on the phone folds the report on the laptop too. The
+// feed draws them (chat-units.ts, `reports`); the pure half is report-acts.ts.
+/** The server's marks: session key → report keys. */
+let readMarks: ReadMarks = {};
+let readMarksSig = "{}";
+/** Who set each of those marks and why (`marks` beside `read`): a butler's reason shows on the folded line. */
+let markInfos: MarkInfos = {};
+/** Marks set here that the server has not confirmed (`session\nkey` → read); kept for the page's life when it has no route. */
+const readLocal = new Map<string, boolean>();
+/** Report key → the one plain line of a mark the server did not take. */
+const reportErrors = new Map<string, string>();
+/** The complete reports of the chat on screen, as the last paint drew them. The taps read them, never the DOM. */
+let reportsNow = new Map<string, ReportFound>();
+/** Every exchange of that chat in the last paint (the seen rule reads them). */
+let exchangesNow: ExchangeMark[] = [];
+let readRouteWarned = false;
+
+/** The mega view is on screen: the area switch on and an area's root chat (Main's home chat counts) is the active tab. */
+function megaViewTab(): Tab | null {
+  const book = areaBookNow();
+  const tab = tabs.find((t) => t.id === activeTabId);
+  return book.on && tab && isRootTab(tab, book) ? tab : null;
+}
+
+/** The keys of the reports marked Read in one chat: the server's, with this page's own unconfirmed marks over them. */
+function readKeysNow(key: string): Set<string> {
+  const out = readKeysFor(readMarks, key, keysMatch);
+  for (const [k, read] of readLocal) {
+    const cut = k.indexOf("\n");
+    if (keysMatch(k.slice(0, cut), key)) {
+      if (read) {
+        out.add(k.slice(cut + 1));
+      } else {
+        out.delete(k.slice(cut + 1));
+      }
+    }
+  }
+  return out;
+}
+
+/** What updateChat hands the feed: nothing outside the mega view, so every other chat draws as before. */
+function reportDepsNow(): ReportDeps | undefined {
+  const key = sessionKey;
+  const found = new Map<string, ReportFound>();
+  const exchanges: ExchangeMark[] = [];
+  reportsNow = found;
+  exchangesNow = exchanges;
+  const tab = megaViewTab();
+  if (!key || !tab) {
+    return undefined;
+  }
+  const areaId = areaOfTab(areaBookNow(), tab);
+  let tickets: AreaTicket[] | null = null;
+  // FORK 2026-12-07 (mega-chat only): a report the butler wrote settles its ticket's unread result (the stamp rises to
+  // the report's time; a result AFTER the report stays unread = "with the butler"). Only in a butler area.
+  const reported: Array<{ ticket: string; at: number }> = [];
+  let settleQueued = false;
+  const butlerArea = areaHasButler(areaId);
+  return {
+    readKeys: readKeysNow(key),
+    tailInFlight: viewedTurnInFlight(),
+    errors: reportErrors,
+    marks: markInfosFor(markInfos, key, keysMatch),
+    seen: (x) => {
+      exchanges.push({ report: x.report, at: x.at });
+      if (x.found) {
+        found.set(x.found.key, x.found);
+        if (butlerArea && x.found.ticket && typeof x.at === "number") {
+          reported.push({ ticket: x.found.ticket, at: x.at });
+          if (!settleQueued) {
+            settleQueued = true;
+            queueMicrotask(() => settleTicketsReported(reported));
+          }
+        }
+      }
+    },
+    // FORK 2026-12-06 (report open, round 3): read only when the paint meets a complete report.
+    get tickets() {
+      return (tickets ??= areaTicketsNow(areaId));
+    },
+    keysMatch,
+  };
+}
+
+/**
+ * The tickets of an area as the tickets rail lists them (FORK 2026-12-06, report open, round 3): its open chats but
+ * the root (the rail's cards), then its asleep ones (the rail's chips, ticketsRailAsleep). Full answer opens only these.
+ */
+function areaTicketsNow(areaId: string): AreaTicket[] {
+  const book = areaBookNow();
+  const open = tabsInArea(book, tabs, areaId)
+    .filter((t) => !!t.sessionKey && !isRootTab(t, book))
+    .map((t) => ({ key: t.sessionKey ?? "", title: splitTabTitle(t.title).words || t.title }));
+  return [...open, ...ticketsRailAsleep(areaId).map((a) => ({ key: a.key, title: a.title }))];
+}
+
+/**
+ * Full answer: shows the ticket's whole answer over the mega-chat (openAnswerPeek; FORK 2026-12-07, mega-chat only: he
+ * never needs to open a ticket). Only the ticket the last paint named for that report, and only while it is still one
+ * of the area's tickets. Nothing is sent, the composer is left alone; the peek marks the ticket's chat seen.
+ */
+function openReportTicket(key: string, ticket: string): void {
+  const report = reportsNow.get(key);
+  const tab = megaViewTab();
+  if (!report || !tab || !ticket || !report.ticket || !keysMatch(report.ticket, ticket)) {
+    return;
+  }
+  const listed = areaTicketsNow(areaOfTab(areaBookNow(), tab)).find((t) =>
+    keysMatch(t.key, ticket),
+  );
+  if (listed) {
+    openAnswerPeek(listed.key);
+  }
+}
+
+/**
+ * FORK 2026-12-07 (mega-chat only): the butler's report named these tickets, so their unread results up to the report's
+ * time are settled (tab-attention.ts markSeen: the stamp only rises). Runs once per paint, after the feed drew.
+ */
+function settleTicketsReported(list: Array<{ ticket: string; at: number }>): void {
+  let changed = false;
+  for (const { ticket, at } of list.splice(0)) {
+    const tab = tabs.find((t) => !!t.sessionKey && sessionKeyMatches(ticket, t.sessionKey));
+    const k = tab?.sessionKey;
+    if (!k) {
+      continue;
+    }
+    const next = markSeen(tabSeen[k], undefined, at);
+    if (next) {
+      tabSeen[k] = next;
+      changed = true;
+    }
+  }
+  if (changed) {
+    storeTabSeen();
+    updateTicketsRail();
+  }
+}
+
+/**
+ * Seen (tab-attention.ts keeps one seen stamp per chat): when every exchange after the stamp is a report he marked
+ * Read, the chat is seen up to its last final, so it leaves every unread count (the area tab, the phone's fold, the
+ * window title, the chat's own glow) on this page and, through the desk file's stamps, on every other.
+ */
+function absorbReadSeen(): void {
+  const tab = megaViewTab();
+  const key = tab?.sessionKey;
+  const rec = key ? tabSeen[key] : undefined;
+  if (!key || !rec || !sessionKey || !keysMatch(key, sessionKey)) {
+    return;
+  }
+  if (!seenByReads(exchangesNow, readKeysNow(key), rec.s)) {
+    return;
+  }
+  const next = markSeen(rec, finalStampOf(sessionRowFor(key), rec));
+  if (next) {
+    tabSeen[key] = next;
+    storeTabSeen();
+  }
+}
+
+/**
+ * The same rule for a root chat this page does NOT show (another area on screen, the phone in its sheet, a page just
+ * loaded): its last rows are read once per change of its marks, its stamp or its final, and grouped by the feed's own
+ * code (chat-units.ts reportExchanges). Only an unread root with marks is read; a window that does not reach back to
+ * the stamp decides nothing.
+ */
+const readSeenAwaySig = new Map<string, string>();
+let readSeenAwayBusy = false;
+async function absorbReadSeenAway(): Promise<void> {
+  const book = areaBookNow();
+  if (!book.on || readSeenAwayBusy) {
+    return;
+  }
+  readSeenAwayBusy = true;
+  try {
+    const shown = megaViewTab();
+    for (const tab of tabs) {
+      const key = tab.sessionKey;
+      const rec = key ? tabSeen[key] : undefined;
+      if (!key || !rec || tab === shown || !isRootTab(tab, book) || !tabIsUnread(tab)) {
+        continue;
+      }
+      const read = readKeysNow(key);
+      if (read.size === 0) {
+        continue;
+      }
+      const final = finalStampOf(sessionRowFor(key), rec);
+      const sig = `${final}|${rec.s}|${[...read].toSorted().join(",")}`;
+      if (readSeenAwaySig.get(key) === sig) {
+        continue;
+      }
+      readSeenAwaySig.set(key, sig);
+      let rows: unknown[];
+      try {
+        const res = await req<{ messages?: unknown[] } | null>("chat.history", {
+          sessionKey: key,
+          limit: READ_SEEN_ROWS,
+        });
+        rows = Array.isArray(res?.messages) ? res.messages : [];
+      } catch {
+        readSeenAwaySig.delete(key); // try again at the next re-read
+        continue;
+      }
+      const now = tabSeen[key];
+      if (!now || !rowsCoverStamp(rows, now.s, READ_SEEN_ROWS)) {
+        continue;
+      }
+      normalizeHistoryRenderBlocks(rows);
+      const busy = sessionHasActiveRuns(key, sessionRowFor(key) as SessionRowForLiveness).live;
+      if (!seenByReads(reportExchanges(rows, extractUserText, busy), read, now.s)) {
+        continue;
+      }
+      const next = markSeen(now, finalStampOf(sessionRowFor(key), now));
+      if (next) {
+        tabSeen[key] = next;
+        storeTabSeen();
+      }
+    }
+  } finally {
+    readSeenAwayBusy = false;
+  }
+}
+
+/** The marks from the GET or the event; null (an older server sends none) changes nothing. */
+function adoptReadMarks(next: ReadMarks | null, infos: MarkInfos | null): void {
+  if (!next) {
+    return;
+  }
+  const sig = JSON.stringify([next, infos]);
+  if (sig === readMarksSig) {
+    return;
+  }
+  readMarksSig = sig;
+  readMarks = next;
+  markInfos = infos ?? {};
+  // A mark of this page the server now holds the same way is the server's.
+  for (const [k, read] of [...readLocal]) {
+    const cut = k.indexOf("\n");
+    if (
+      !readRouteWarned &&
+      readKeysFor(next, k.slice(0, cut), keysMatch).has(k.slice(cut + 1)) === read
+    ) {
+      readLocal.delete(k);
+    }
+  }
+  if (megaViewTab()) {
+    updateChat();
+    absorbReadSeen();
+  }
+  void absorbReadSeenAway();
+}
+function adoptReadMarksText(data: string): void {
+  try {
+    const body: unknown = JSON.parse(data);
+    adoptReadMarks(parseReadMarks(body), parseMarkInfos(body));
+  } catch {
+    // parsePendingJson already took this body; a `read` it cannot hold is no marks
+  }
+}
+
+/** The report's node on the page (its buttons, or its folded line), never a copy inside a folded report's body. */
+function reportNode(pane: HTMLElement, key: string): HTMLElement | null {
+  for (const n of pane.querySelectorAll<HTMLElement>("[data-report-key]")) {
+    if (n.dataset.reportKey === key && !n.closest(".report-body")) {
+      return n;
+    }
+  }
+  return null;
+}
+
+/**
+ * Repaint after a fold or an open without moving what he looks at. Folding: the line ends where the buttons ended,
+ * so what follows the report stays put. Opening: the exchange starts where the line was. Following the latest row,
+ * the pane keeps following.
+ */
+function repaintReport(key: string, folding: boolean): void {
+  const pane = $("messages");
+  const before = pane ? reportNode(pane, key) : null;
+  const top = pane?.getBoundingClientRect().top ?? 0;
+  const anchor = before
+    ? (folding ? before.getBoundingClientRect().bottom : before.getBoundingClientRect().top) - top
+    : null;
+  updateChat();
+  if (!pane || anchor === null || chatFollow) {
+    return;
+  }
+  const opener = reportsNow.get(key)?.openerUnit;
+  const after = folding ? reportNode(pane, key) : opener ? unitElement(pane, opener) : null;
+  if (!after) {
+    return;
+  }
+  const now =
+    (folding ? after.getBoundingClientRect().bottom : after.getBoundingClientRect().top) - top;
+  setChatScrollTop(pane, pane.scrollTop + (now - anchor));
+}
+
+/** Read (fold) or Open (unfold): set at once, then POST. A failure puts it back with one plain line. */
+async function setReportRead(key: string, read: boolean): Promise<void> {
+  const session = sessionKey;
+  if (!session) {
+    return;
+  }
+  const local = `${session}\n${key}`;
+  readLocal.set(local, read);
+  reportErrors.delete(key);
+  repaintReport(key, read);
+  absorbReadSeen();
+  // FORK 2026-12-06 (report acts, round 2): a Dismiss tells the butler who opened the report and what it was about.
+  const found = reportsNow.get(key);
+  const about = read && found ? dismissFields(found.openerText, found.source) : null;
+  let res: Response;
+  try {
+    res = await fetch("/api/pending/read", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...pendingSeatHeaders() },
+      body: JSON.stringify({ session, key, read, ...about }),
+    });
+  } catch (err) {
+    console.error("[report] the mark did not reach the page server", err);
+    putReportBack(local, key, read);
+    return;
+  }
+  let ok = false;
+  let json = false;
+  try {
+    const body = (await res.json()) as { ok?: unknown } | null;
+    json = true;
+    ok = res.ok && body?.ok === true;
+  } catch {
+    // not JSON: a server with no such route answers with its page
+  }
+  if (ok) {
+    readLocal.delete(local);
+    const keys = new Set(readMarks[session] ?? []);
+    if (read) {
+      keys.add(key);
+    } else {
+      keys.delete(key);
+    }
+    readMarks = { ...readMarks, [session]: [...keys] };
+    const infos = { ...markInfos[session] };
+    if (read) {
+      infos[key] = { at: Date.now(), by: "owner" };
+    } else {
+      delete infos[key];
+    }
+    markInfos = { ...markInfos, [session]: infos };
+    readMarksSig = JSON.stringify([readMarks, markInfos]);
+    return;
+  }
+  if (res.status === 404 || (res.ok && !json)) {
+    // An older server or the vite dev server: the mark stays on this page for its life.
+    if (!readRouteWarned) {
+      readRouteWarned = true;
+      console.warn("[report] this server keeps no Dismiss marks; they last until the page reloads");
+    }
+    return;
+  }
+  console.error(`[report] the page server refused the mark (HTTP ${res.status})`);
+  putReportBack(local, key, read);
+}
+
+function putReportBack(local: string, key: string, read: boolean): void {
+  readLocal.delete(local);
+  reportErrors.set(
+    key,
+    read
+      ? "Not dismissed: the page server did not take it. Try again."
+      : "Not opened for good: the page server did not take it. Try again.",
+  );
+  repaintReport(key, !read);
+}
+
+/** Discuss: the report's title and topics into the composer, from the answer's source in the page's data. */
+function discussReport(key: string): void {
+  const report = reportsNow.get(key);
+  const tab = megaViewTab();
+  if (!report || !tab) {
+    return;
+  }
+  const areaId = areaOfTab(areaBookNow(), tab);
+  const open = new Set(
+    pendingEntriesOf(areaId).flatMap((e) => (e.kind === "store" ? [e.item.id] : [])),
+  );
+  const box = $("chat-textarea") as HTMLTextAreaElement | null;
+  const d = reportDiscuss(report.source, open, box?.value ?? "", report.task);
+  setComposerText(d.text, d.caret);
+}
+
+/**
+ * THE list the panel draws for an area: the store's items, then the guard's open interventions of the area's tickets
+ * (not its root's: those are in the mega-chat itself). The panel's count and the phone fold's numbers read it.
+ */
+function pendingEntriesOf(areaId: string): PanelEntry[] {
+  // FORK 2026-12-06 (need dismiss): a guard's card he dismissed is left out here, so every count leaves it out too;
+  // its step stays held, and the ticket's own chat and its rail card still show it.
+  return panelEntries(
+    pendingAreas[areaId] ?? [],
+    pendingGuardsOf(areaId),
+    pendingHidden,
+    hiddenGuardIds(pendingGone, areaId),
+  );
+}
+
+/** The guard's open interventions of an area's tickets as cards, before any hiding (the foot line reads them too). */
+function pendingGuardsOf(areaId: string): GuardItem[] {
+  const book = areaBookNow();
+  const guards: GuardItem[] = [];
+  const open = amyUi.store.openInterventions();
+  if (open.length) {
+    for (const t of tabsInArea(book, tabs, areaId)) {
+      const key = t.sessionKey;
+      if (!key || isRootTab(t, book)) {
+        continue;
+      }
+      const title = splitTabTitle(t.title).words || t.title;
+      for (const iv of open) {
+        const g = sessionKeyMatches(iv.sessionKey, key)
+          ? guardItemOf(iv, key, title, holdText(iv))
+          : null;
+        if (g) {
+          guards.push(g);
+        }
+      }
+    }
+  }
+  return guards;
+}
+
+/** A ticket as the rail knows it: its tab's icon and words, else its stored row's label, else its key's short form. */
+function pendingTicketLook(key: string): TicketLook {
+  const tab = tabs.find((t) => !!t.sessionKey && sessionKeyMatches(t.sessionKey, key));
+  const label =
+    tab?.title ||
+    sessionRowLabel((sessionRowFor(key) ?? { key }) as SessionLabelSource, shortKey(key));
+  const parts = splitTabTitle(label);
+  return {
+    iconHtml: parts.icon ? uiLabel(escapeHtml(parts.icon)) : "",
+    name: parts.words || label || shortKey(key),
+  };
+}
+
+/** The folds he chose, per area (open by default), read back from the ui-state choice when it changed. */
+function pendingFoldsNow(): Record<string, boolean> {
+  let raw: string;
+  try {
+    raw = getChoice(PENDING_FOLDS_CHOICE, "{}");
+  } catch {
+    return pendingFolds; // storage refused: this page's own folds
+  }
+  if (raw !== pendingFoldsRaw) {
+    pendingFoldsRaw = raw;
+    pendingFolds = parsePlanFolds(raw);
+  }
+  return pendingFolds;
+}
+
+/** Draw the panel for the chat on screen; hidden (no height) outside a mega view or with nothing to show. */
+function renderPendingPanel(): void {
+  const el = $("pending-panel");
+  if (!el) {
+    return;
+  }
+  const book = areaBookNow();
+  const tab = tabs.find((t) => t.id === activeTabId);
+  const areaId = tab ? areaOfTab(book, tab) : MAIN_AREA_ID;
+  const shown = book.on && !!tab && isRootTab(tab, book);
+  // A guard entry a tap took off goes once its intervention is no longer open, or once the server hides it too
+  // (FORK 2026-12-06, need dismiss: the local mark gives way to the server's).
+  const openIds = new Set(amyUi.store.openInterventions().map((iv) => `guard:${iv.id}`));
+  const serverHid = new Set(
+    Object.values(pendingGone?.hidden ?? {}).flatMap((m) =>
+      Object.keys(m).map((g) => `guard:${g}`),
+    ),
+  );
+  for (const id of [...pendingHidden]) {
+    if (
+      id.startsWith("guard:") &&
+      (!openIds.has(id) || serverHid.has(id)) &&
+      !pendingInFlight.has(id)
+    ) {
+      pendingHidden.delete(id);
+      pendingErrors.delete(id);
+    }
+  }
+  // FORK 2026-12-07 (mega-chat only): the rail's green cards and badge read the same list as the panel, so a change of
+  // it (a card in, answered, dismissed, a hold opening or closing) redraws the rail once. No loop: the second pass
+  // finds the same signature.
+  const railSig = areaHasButler(areaId, book)
+    ? pendingEntriesOf(areaId)
+        .map((e) => `${entryId(e)}>${entryTicket(e)}`)
+        .join("|")
+    : "-";
+  if (railSig !== pendingRailSig) {
+    pendingRailSig = railSig;
+    scheduleTicketsRail();
+  }
+  const entries = shown ? pendingEntriesOf(areaId) : [];
+  const sent = pendingSent?.words ?? null;
+  // FORK 2026-12-08 (needs undo): the Undo control shows only in the area its act was made in.
+  const undo =
+    pendingUndo && shown && pendingUndo.action.area === areaId
+      ? undoLabel(pendingUndo.action)
+      : null;
+  const shape = panelShape(shown, entries.length, sent, undo);
+  if (shape === "hidden") {
+    el.hidden = true;
+    el.classList.remove("pd--note");
+    return;
+  }
+  const folded = shape === "list" && pendingFoldsNow()[areaId] === true;
+  el.hidden = false;
+  el.dataset.area = areaId;
+  el.classList.toggle("pd--folded", folded);
+  el.classList.toggle("pd--note", shape === "note");
+  const html = panelHtml(
+    {
+      entries,
+      folded,
+      now: Date.now(),
+      look: pendingTicketLook,
+      errors: pendingErrors,
+      sent,
+      canDismiss: pendingGone !== null,
+      undo,
+    },
+    escapeHtml,
+  );
+  if (html !== pendingPanelLast || !el.firstChild) {
+    const top = el.querySelector(".pd-list")?.scrollTop ?? 0;
+    el.innerHTML = html;
+    pendingPanelLast = html;
+    const list = el.querySelector(".pd-list");
+    if (list) {
+      list.scrollTop = top;
+    }
+  }
+}
+
+/** Say what a tap sent, for about 6 s; the panel keeps the line even when that was its last card. */
+function showPendingSent(words: string): void {
+  if (pendingSent) {
+    clearTimeout(pendingSent.timer);
+  }
+  pendingSent = {
+    words,
+    timer: setTimeout(() => {
+      pendingSent = null;
+      renderPendingPanel();
+    }, 6000),
+  };
+  renderPendingPanel();
+}
+
+/**
+ * The answer is in the ticket: tell the store. 409 (answered or dropped meanwhile) and 404 (no such route) are gone.
+ * FORK 2026-12-08 (needs undo): the answer's time from a 200 makes the Undo control; none from an older server.
+ */
+async function answerPending(item: PendingItem, option: number, id: string): Promise<void> {
+  try {
+    const res = await fetch("/api/pending/answer", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...pendingSeatHeaders() },
+      body: JSON.stringify({ area: item.area, id: item.id, option }),
+    });
+    if (res.ok) {
+      const at = await answerAt(res);
+      if (at) {
+        setPendingUndo({
+          kind: "answer",
+          area: item.area,
+          id: item.id,
+          at,
+          title: item.title,
+          sent: true,
+        });
+      }
+      return;
+    }
+    if (res.status === 409 || res.status === 404) {
+      return;
+    }
+    throw new Error(`HTTP ${res.status}`);
+  } catch (err) {
+    console.error("[pending] the option was sent but the list did not record it", err);
+    // The same tap again re-sends with the same idempotencyKey (the gateway drops the copy) and records it.
+    pendingHidden.delete(id);
+    pendingErrors.set(id, "Sent to the ticket, but not recorded here. Tap it again to record it.");
+    renderPendingPanel();
+    phoneTabsChanged();
+  }
+}
+
+/** A tap on an option (or a guard item's Allow) inside the panel. */
+async function onPendingAct(btn: HTMLButtonElement): Promise<void> {
+  const panel = $("pending-panel");
+  const card = btn.closest<HTMLElement>("[data-pending-id]");
+  if (!panel || !card || !panel.contains(card) || btn.disabled) {
+    return;
+  }
+  const id = card.dataset.pendingId ?? "";
+  if (!id || pendingInFlight.has(id)) {
+    return;
+  }
+  // The words come from the page's own list, by id and index, never from the DOM.
+  const entry = pendingEntriesOf(panel.dataset.area ?? "").find((e) => entryId(e) === id);
+  if (!entry) {
+    return;
+  }
+  let text: string;
+  let ticket: string;
+  let idempotencyKey: string;
+  let option = -1;
+  if (btn.hasAttribute("data-pending-allow")) {
+    // The one exception to the command check, reached only from an intervention of the guard's own store: its Allow
+    // words, built where the reply's Allow builds them.
+    if (entry.kind !== "guard" || !entry.guard.allow) {
+      return;
+    }
+    const iv = amyUi.store.openInterventions().find((x) => x.id === entry.guard.id);
+    const words = allowWords(iv?.grant);
+    if (!iv || !words) {
+      return;
+    }
+    text = words;
+    ticket = entry.guard.ticket;
+    idempotencyKey = `pending-allow-${iv.id}`;
+  } else {
+    if (entry.kind !== "store") {
+      return;
+    }
+    option = Number(btn.dataset.pendingOption);
+    const opt = Number.isInteger(option) ? entry.item.options[option] : undefined;
+    if (!opt) {
+      return;
+    }
+    if (isCommandLikeChoice(opt.text)) {
+      console.warn("[pending] refused a command-shaped option");
+      return;
+    }
+    text = opt.text;
+    ticket = entry.item.ticket;
+    // FORK 2026-12-08 (needs undo): the same key on a retry; a new one after an Undo reopened the card (optionKey).
+    idempotencyKey = optionKey(entry.item, option);
+  }
+  pendingInFlight.add(id);
+  for (const b of card.querySelectorAll<HTMLButtonElement>("button")) {
+    b.disabled = true;
+  }
+  pendingHidden.add(id);
+  pendingErrors.delete(id);
+  pendingCardLeftAt = performance.now();
+  renderPendingPanel();
+  phoneTabsChanged();
+  try {
+    await sendAsTyped(ticket, text, idempotencyKey);
+  } catch (err) {
+    console.error("[pending] the send failed", err);
+    pendingInFlight.delete(id);
+    pendingHidden.delete(id);
+    pendingErrors.set(
+      id,
+      err === "disconnected"
+        ? "Not sent: the gateway is not connected. Try again."
+        : "Not sent: the gateway did not take it. Try again.",
+    );
+    renderPendingPanel();
+    phoneTabsChanged();
+    return;
+  }
+  showPendingSent(sentWords(pendingTicketLook(ticket).name, text));
+  if (entry.kind === "store") {
+    await answerPending(entry.item, option, id);
+  }
+  pendingInFlight.delete(id);
+}
+
+/** The `at` of a route's 200 answer (`{ ok: true, at }`), or "" (an older server, or not JSON). */
+async function answerAt(res: Response): Promise<string> {
+  try {
+    const reply = (await res.json()) as { ok?: unknown; at?: unknown } | null;
+    return reply?.ok === true && typeof reply.at === "string" ? reply.at : "";
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * POST to a pending route (FORK 2026-12-06, need dismiss; contract C8; 2026-12-08 needs undo): its status (0 = no
+ * answer, or a 200 that is not the route's), its `why` and its `at`.
+ */
+async function postPendingRoute(
+  url: string,
+  body: Record<string, unknown>,
+): Promise<{ status: number; why: unknown; at: string }> {
+  let status = 0;
+  let why: unknown;
+  let at = "";
+  try {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...pendingSeatHeaders() },
+      body: JSON.stringify(body),
+    });
+    status = res.status;
+    let reply: { ok?: unknown; why?: unknown; at?: unknown } | null = null;
+    try {
+      reply = (await res.json()) as { ok?: unknown; why?: unknown; at?: unknown } | null;
+    } catch {
+      // not JSON: not the route's answer
+    }
+    why = reply?.why;
+    at = typeof reply?.at === "string" ? reply.at : "";
+    if (status === 200 && reply?.ok !== true) {
+      status = 0;
+    }
+  } catch (err) {
+    console.error("[pending] the request did not reach the page server", url, err);
+  }
+  return { status, why, at };
+}
+
+/** The one Undo control now takes back `action`; it goes after UNDO_MS or when a newer act replaces it. */
+function setPendingUndo(action: UndoAction): void {
+  if (pendingUndo) {
+    clearTimeout(pendingUndo.timer);
+  }
+  pendingUndo = {
+    action,
+    timer: setTimeout(() => {
+      pendingUndo = null;
+      renderPendingPanel();
+    }, UNDO_MS),
+  };
+  renderPendingPanel();
+}
+
+function clearPendingUndo(): void {
+  if (pendingUndo) {
+    clearTimeout(pendingUndo.timer);
+    pendingUndo = null;
+  }
+}
+
+/**
+ * Dismiss on a card (FORK 2026-12-06, need dismiss). Dismissed is seen, not answered: the card leaves at once and the
+ * page server is told, and that is all. Nothing goes to the ticket, nobody is woken, the composer is left alone. On a
+ * guard's card it only hides the card: no Allow words are built and nothing is sent, so the step stays held.
+ * FORK 2026-12-08 (needs undo): the Undo control can put it back.
+ */
+async function dismissPending(id: string): Promise<void> {
+  const panel = $("pending-panel");
+  const areaId = panel?.dataset.area ?? "";
+  if (!panel || !id || pendingInFlight.has(id) || pendingGone === null) {
+    return;
+  }
+  const entry = pendingEntriesOf(areaId).find((e) => entryId(e) === id);
+  if (!entry) {
+    return;
+  }
+  pendingInFlight.add(id);
+  pendingHidden.add(id);
+  pendingErrors.delete(id);
+  pendingCardLeftAt = performance.now();
+  renderPendingPanel();
+  phoneTabsChanged();
+  const r = await postPendingRoute("/api/pending/dismiss", dismissBody(areaId, entry));
+  const outcome = dismissOutcome(r.status, r.why);
+  pendingInFlight.delete(id);
+  if (outcome !== "ok") {
+    pendingHidden.delete(id);
+    showPendingSent(outcome);
+    phoneTabsChanged();
+    return;
+  }
+  if (r.status === 200) {
+    if (entry.kind === "store" && r.at) {
+      setPendingUndo({
+        kind: "dismiss",
+        area: entry.item.area || areaId,
+        id: entry.item.id,
+        at: r.at,
+        title: entry.item.title,
+      });
+    } else if (entry.kind === "guard") {
+      setPendingUndo({
+        kind: "hide",
+        area: areaId,
+        guard: entry.guard.id,
+        title: entry.guard.why || entry.guard.title,
+      });
+    }
+  }
+  // The server's event takes the card off every page; a store mark the list already settled goes now.
+  if (entry.kind === "store" && !(pendingAreas[areaId] ?? []).some((it) => it.id === id)) {
+    pendingHidden.delete(id);
+  }
+  renderPendingPanel();
+}
+
+/**
+ * The Undo control (FORK 2026-12-08, needs undo): his last Dismiss or accepted answer is taken back through the
+ * route that made it, conditional on that act's time. The server's event brings the card back on every page. Nothing
+ * sent is unsent, and an Allow is never undone (it never makes an Undo).
+ */
+async function undoPending(): Promise<void> {
+  const u = pendingUndo?.action;
+  if (!u) {
+    return;
+  }
+  clearPendingUndo();
+  pendingCardLeftAt = performance.now();
+  renderPendingPanel();
+  const call = undoRequest(u);
+  const r = await postPendingRoute(call.url, call.body);
+  const outcome = undoOutcome(r.status, r.why);
+  if (outcome !== "ok") {
+    showPendingSent(outcome);
+    return;
+  }
+  // no mark of this page keeps the card off once it is back
+  pendingHidden.delete(u.kind === "hide" ? `guard:${u.guard}` : u.id);
+  renderPendingPanel();
+  phoneTabsChanged();
+}
+
+/** The Discuss links of this tab (sessionStorage); an empty list when storage refuses. */
+function discussLinks(): DiscussLink[] {
+  try {
+    return parseDiscussLinks(sessionStorage.getItem(DISCUSS_LINKS_KEY));
+  } catch {
+    return [];
+  }
+}
+
+function storeDiscussLinks(links: readonly DiscussLink[]): void {
+  try {
+    if (links.length) {
+      sessionStorage.setItem(DISCUSS_LINKS_KEY, JSON.stringify(links.slice(-20)));
+    } else {
+      sessionStorage.removeItem(DISCUSS_LINKS_KEY);
+    }
+  } catch {
+    // storage refused: the card stays open until he answers it on the panel
+  }
+}
+
+/**
+ * Discuss on a card (FORK 2026-12-08, needs undo): the draft names the card (pendingDiscussDraft) after whatever he
+ * was typing. Nothing is sent and the card stays. A store card is tied to the draft (DiscussLink): it closes only when
+ * his own composer prompt into this mega-chat carries the draft's first line and the gateway takes it.
+ */
+function discussPending(id: string): void {
+  const el = $("pending-panel");
+  const areaId = el?.dataset.area ?? "";
+  const entry = pendingEntriesOf(areaId).find((x) => entryId(x) === id);
+  const root = tabs.find((t) => t.id === activeTabId)?.sessionKey ?? "";
+  if (!entry) {
+    return;
+  }
+  const box = $("chat-textarea") as HTMLTextAreaElement | null;
+  const ticket = entry.kind === "store" ? entry.item.ticket : entry.guard.ticket;
+  const d = pendingDiscussDraft(entry, pendingTicketLook(ticket).name, box?.value ?? "");
+  setComposerText(d.text, d.caret);
+  if (entry.kind === "store" && root) {
+    const rest = discussLinks().filter((l) => !(l.id === entry.item.id && l.root === root));
+    storeDiscussLinks([
+      ...rest,
+      {
+        area: entry.item.area || areaId,
+        id: entry.item.id,
+        root,
+        marker: d.marker,
+        title: entry.item.title,
+      },
+    ]);
+  }
+}
+
+/** Capture the card revision before handing the composer reply to the outbox. */
+function pendingDiscussReplies(sentKey: string, text: string): OutboxDiscussReply[] {
+  const { hit } = linksAnsweredBy(discussLinks(), sentKey, text, sessionKeyMatches);
+  return hit.flatMap(({ area, id }) => {
+    const item = pendingEntriesOf(area).find(
+      (entry) => entry.kind === "store" && entry.item.id === id,
+    );
+    if (item?.kind !== "store") {
+      return [];
+    }
+    const { title, at, round } = item.item;
+    return [{ area, id, title, at, round }];
+  });
+}
+
+/** Both the composer send and the outbox replay call this after gateway acknowledgement. */
+function notePendingDiscussSent(replies: readonly OutboxDiscussReply[] = []): void {
+  if (!Array.isArray(replies)) {
+    return;
+  }
+  for (const l of replies) {
+    void (async () => {
+      const r = await postPendingRoute("/api/pending/answer", {
+        area: l.area,
+        id: l.id,
+        discuss: true,
+        at: l.at,
+        round: l.round,
+      });
+      if (r.status === 200 && r.at) {
+        storeDiscussLinks(
+          discussLinks().filter((link) => link.area !== l.area || link.id !== l.id),
+        );
+        setPendingUndo({
+          kind: "answer",
+          area: l.area,
+          id: l.id,
+          at: r.at,
+          title: l.title,
+          sent: false,
+        });
+      } else if (r.status !== 200 && r.status !== 404 && r.status !== 409) {
+        console.error(
+          "[pending] a Discuss reply was sent but its card was not closed",
+          l.id,
+          r.status,
+        );
+      }
+    })();
+  }
+}
+
+/** Puts a ticket on screen the way its rail card does; an asleep one wakes as its chip wakes it. */
+function openPendingTicket(key: string): void {
+  const tab = tabs.find((t) => !!t.sessionKey && sessionKeyMatches(t.sessionKey, key));
+  if (tab) {
+    switchToTab(tab.id);
+    return;
+  }
+  fileUnfiledChat(key, activeAreaId());
+  openPairEnd(key, undefined);
+}
+
+/** FORK 2026-12-07 (mega-chat only): the area has a butler: the area book is on and the area has a root chat. */
+function areaHasButler(areaId: string, book: AreaBook = areaBookNow()): boolean {
+  return book.on && areaRootKey(book, areaId) !== null;
+}
+
+/** The ticket (session key) a panel card names. */
+function entryTicket(e: PanelEntry): string {
+  return e.kind === "store" ? e.item.ticket : e.guard.ticket;
+}
+
+/**
+ * FORK 2026-12-07 (mega-chat only): a click on a rail card that waits for him goes to its card on the panel: the area's
+ * mega-chat on screen, the panel unfolded, the card scrolled into view and flashed (pd-item--flash) for 1.7 s. `id` is
+ * the panel entry id (data-pending-id); "" only brings the mega-chat up. The panel paints on a later frame (a ticket
+ * on screen slides out first), so the card is looked for each frame for about a second.
+ */
+function showPanelCard(areaId: string, id: string): void {
+  if (!megaViewTab()) {
+    showAreaRoot(areaId);
+  }
+  if (!id) {
+    return;
+  }
+  const folds = pendingFoldsNow();
+  if (folds[areaId] === true) {
+    const next = withPlanFold(folds, areaId, false, false);
+    try {
+      setChoice(PENDING_FOLDS_CHOICE, serializePlanFolds(next), "{}");
+    } catch {
+      pendingFolds = next; // storage refused: this page only
+    }
+    renderPendingPanel();
+  }
+  const until = performance.now() + 1200;
+  let frame = 0;
+  const look = () => {
+    frame += 1;
+    if (megaViewTab()) {
+      renderPendingPanel();
+    }
+    const card = $("pending-panel")?.querySelector<HTMLElement>(
+      `[data-pending-id="${CSS.escape(id)}"]`,
+    );
+    if (card && frame >= 2) {
+      card.scrollIntoView({ block: "nearest" });
+      card.classList.add("pd-item--flash");
+      window.setTimeout(() => card.classList.remove("pd-item--flash"), 1700);
+      return;
+    }
+    if (performance.now() < until) {
+      requestAnimationFrame(look);
+    }
+  };
+  requestAnimationFrame(look);
+}
+
+// ─── The answer peek (FORK 2026-12-07, mega-chat only) ───
+// A ticket's whole answer over the mega-chat: one overlay (#answer-peek), the answer read from the ticket's history
+// and drawn with the chat's own markdown, so pictures, links and fs-links work as in the chat. It never switches chat;
+// "Open its chat" is his own choice. pure half: answer-peek.ts.
+let peekSeq = 0;
+let peekKey = "";
+let peekReturnFocus: HTMLElement | null = null;
+
+function answerPeekEl(): HTMLElement {
+  const have = document.getElementById("answer-peek");
+  if (have) {
+    return have;
+  }
+  const el = document.createElement("div");
+  el.id = "answer-peek";
+  el.hidden = true;
+  document.body.appendChild(el);
+  el.addEventListener("click", (e) => {
+    const t = e.target as HTMLElement;
+    if (t.closest("[data-peek-open]")) {
+      const key = peekKey;
+      closeAnswerPeek(false);
+      if (key) {
+        openPendingTicket(key);
+      }
+      return;
+    }
+    if (t.closest("[data-peek-close]")) {
+      closeAnswerPeek();
+    }
+  });
+  // Capture: the peek takes Escape before the boot listeners that close other things on the same key.
+  document.addEventListener(
+    "keydown",
+    (e) => {
+      if (e.key === "Escape" && !el.hidden) {
+        e.preventDefault();
+        e.stopPropagation();
+        closeAnswerPeek();
+      }
+    },
+    true,
+  );
+  return el;
+}
+
+function closeAnswerPeek(restoreFocus = true): void {
+  peekSeq += 1; // an answer still being read is dropped
+  peekKey = "";
+  const el = document.getElementById("answer-peek");
+  if (!el || el.hidden) {
+    return;
+  }
+  el.hidden = true;
+  el.innerHTML = "";
+  const back = peekReturnFocus;
+  peekReturnFocus = null;
+  if (restoreFocus && back?.isConnected) {
+    back.focus();
+  }
+}
+
+function drawPeek(el: HTMLElement, view: PeekView, focusClose: boolean): void {
+  const had = el.contains(document.activeElement);
+  el.innerHTML = peekHtml(view, escapeHtml);
+  if (focusClose || had) {
+    el.querySelector<HTMLElement>(".peek-x")?.focus();
+  }
+}
+
+function openAnswerPeek(key: string): void {
+  const el = answerPeekEl();
+  const mine = ++peekSeq;
+  if (el.hidden) {
+    peekReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  }
+  peekKey = key;
+  const look = pendingTicketLook(key);
+  const view = (state: PeekView["state"], bodyHtml = "", error?: string): PeekView => ({
+    title: look.name,
+    iconHtml: look.iconHtml,
+    state,
+    bodyHtml,
+    ...(error ? { error } : {}),
+  });
+  el.hidden = false;
+  drawPeek(el, view("loading"), true);
+  void (async () => {
+    let text = "";
+    try {
+      const res = await req<{ messages?: unknown[] } | null>("chat.history", {
+        sessionKey: key,
+        limit: TICKET_HISTORY_LIMIT,
+      });
+      text = lastAnswerOf(Array.isArray(res?.messages) ? res.messages : []);
+    } catch (err) {
+      console.error("[answer-peek] could not read the ticket's answer", key, err);
+      if (mine === peekSeq) {
+        drawPeek(
+          el,
+          view("error", "", "Could not read the answer. Try again, or open its chat."),
+          false,
+        );
+      }
+      return;
+    }
+    if (mine !== peekSeq) {
+      return; // a newer peek (or a close) came first
+    }
+    if (!text) {
+      drawPeek(el, view("empty"), false);
+      return;
+    }
+    drawPeek(el, view("ready", renderMarkdown(text)), false);
+    // He has read it: the ticket's chat is seen up to now.
+    const tab = tabs.find((t) => !!t.sessionKey && sessionKeyMatches(key, t.sessionKey));
+    const k = tab?.sessionKey;
+    if (k) {
+      const next = markSeen(tabSeen[k], undefined, Date.now());
+      if (next) {
+        tabSeen[k] = next;
+        storeTabSeen();
+        updateTicketsRail();
+      }
+    }
+  })();
+}
+
+/** The panel's clicks, delegated once on its static host. */
+function mountPendingPanel(): void {
+  const el = $("pending-panel");
+  if (!el) {
+    return;
+  }
+  el.addEventListener("click", (e) => {
+    // FORK 2026-12-06 (shots lane): a second tap right after a card left lands on the card that moved up. Ignored.
+    if (!tapSettled(performance.now(), pendingCardLeftAt)) {
+      e.preventDefault();
+      e.stopPropagation();
+      return;
+    }
+    const t = e.target as HTMLElement;
+    const open = t.closest<HTMLElement>("[data-pending-open]");
+    if (open?.dataset.pendingOpen) {
+      // FORK 2026-12-07 (mega-chat only): in a butler area the ticket's answer opens over the mega-chat.
+      if (areaHasButler(el.dataset.area || activeAreaId())) {
+        openAnswerPeek(open.dataset.pendingOpen);
+      } else {
+        openPendingTicket(open.dataset.pendingOpen);
+      }
+      return;
+    }
+    // FORK 2026-12-06 (need dismiss): Dismiss; 2026-12-08 (needs undo): Undo. Behind the same tap guard as the cards.
+    if (t.closest("[data-pending-dismiss]")) {
+      void dismissPending(t.closest<HTMLElement>("[data-pending-id]")?.dataset.pendingId ?? "");
+      return;
+    }
+    if (t.closest("[data-pending-undo]")) {
+      void undoPending();
+      return;
+    }
+    const act = t.closest<HTMLButtonElement>(
+      "button[data-pending-option], button[data-pending-allow]",
+    );
+    if (act) {
+      void onPendingAct(act);
+      return;
+    }
+    if (t.closest("[data-pending-discuss]")) {
+      discussPending(t.closest<HTMLElement>("[data-pending-id]")?.dataset.pendingId ?? "");
+      return;
+    }
+    if (t.closest(".pd-head") && !el.classList.contains("pd--note")) {
+      const areaId = el.dataset.area ?? "";
+      const folds = pendingFoldsNow();
+      const next = withPlanFold(folds, areaId, folds[areaId] !== true, false);
+      try {
+        setChoice(PENDING_FOLDS_CHOICE, serializePlanFolds(next), "{}");
+      } catch {
+        pendingFolds = next; // storage refused: this page only
+      }
+      renderPendingPanel();
+    }
+  });
+  void readPendingDecisions();
+}
+
+// ─── The opened ticket's head (FORK 2026-12-05, mega-chat phase 2, bible §5.88; tinker-ui.md §5.8BG) ───
+// With the area switch on, the chat on screen shows one line of facts under its title (#chat-head-sub), then a bar with
+// the Slave and Gantt switches and the Compact and Sleep buttons, then its plan (#ticket-head; ticket-head.ts draws
+// them). Each control is an act the page already has: the chat menu's "Set conversation slave…" picker and the slave
+// strip's Release, the chart's own open and close, the context panel's COMPACT (pressCacheAct), the rail's Sleep
+// (closeTab). It redraws with the chat head and on the tickets rail's frame (a plan event, a plan read, a sessions
+// update): no timer, no history read. The plan is the rail's map (ticketsRailPlans), asked once when it lacks the chat.
+let ticketBarLast = "";
+let ticketPlanLast = "";
+let ticketPlanFor = "";
+let ticketPlanFoldsRaw: string | null = null;
+let ticketPlanFolds: Record<string, boolean> = {};
+
+/** The plan folds the person chose, read back from the ui-state choice when it changed. */
+function ticketPlanFoldsNow(): Record<string, boolean> {
+  let raw: string;
+  try {
+    raw = getChoice(TICKET_PLAN_FOLDS_CHOICE, "{}");
+  } catch {
+    return ticketPlanFolds; // storage refused: this page's own folds
+  }
+  if (raw !== ticketPlanFoldsRaw) {
+    ticketPlanFoldsRaw = raw;
+    ticketPlanFolds = parsePlanFolds(raw);
+  }
+  return ticketPlanFolds;
+}
+
+/** The chat's plan, asked once through the rail's own queue (two reads at a time); its end redraws on the rail's frame. */
+function askTicketPlan(key: string): void {
+  const ck = canonSessionKey(key);
+  ticketsRailPlans.set(ck, null);
+  ticketsRailJobs.push(async () => {
+    try {
+      const res = await req<{ plan?: PanelPlan | null } | null>("prefrontal.plan.get", {
+        sessionKey: key,
+      });
+      if (res?.plan) {
+        ticketsRailPlans.set(ck, res.plan);
+      }
+    } catch {
+      // no planner on this gateway: no block
+    }
+  });
+  pumpTicketsRailReads();
+}
+
+/** The context panel's COMPACT state for the chat on screen, as the bar takes it. */
+function ticketCompactInput(st: CacheButtonState) {
+  return { disabled: st.disabled, reason: st.reason, title: st.title, armed: st.label !== st.act };
+}
+
+/** The bar's Compact between two draws: paintCacheButtons calls this whenever the panel's buttons change. */
+function paintTicketCompact(): void {
+  const btn = document.querySelector<HTMLElement>('#ticket-head [data-th-act="compact"]');
+  if (!btn) {
+    return;
+  }
+  const v = ticketCompactView(ticketCompactInput(viewedCacheButtonState("compact", Date.now())));
+  if (btn.textContent !== v.label) {
+    btn.textContent = v.label;
+  }
+  btn.dataset.hint = v.hint;
+  if (v.disabled) {
+    btn.setAttribute("aria-disabled", "true");
+  } else {
+    btn.removeAttribute("aria-disabled");
+  }
+}
+
+/** The subtitle under the chat's title, the bar and the plan block, for the chat on screen; hidden otherwise. */
+function renderTicketHead(): void {
+  const head = $("chat-head");
+  const sub = $("chat-head-sub");
+  const host = $("ticket-head");
+  if (!head || !sub || !host) {
+    return;
+  }
+  const shown = !head.hidden && areaModeOn() ? tabs.find((t) => t.id === activeTabId) : undefined;
+  // FORK 2026-12-05 (lane root, §5.8BI): the mega view has no facts, no bar and no plan.
+  const tab = shown && !isRootTab(shown) ? shown : undefined;
+  if (!tab) {
+    sub.hidden = true;
+    host.hidden = true;
+    head.classList.remove("chat-head--sub");
+    return;
+  }
+  const book = areaBookNow();
+  const key = tab.sessionKey ?? "";
+  const ck = key ? canonSessionKey(key) : "";
+  const row = key ? sessionRowFor(key) : undefined;
+  const run = tabsRunningNow().get(tab.id);
+  // The rail card's model chip and context gauge read the same two sources.
+  const modelId = run?.model || (typeof row?.model === "string" ? row.model : "");
+  const started = Number(row?.startedAt);
+  const subHtml = ticketSubHtml(
+    {
+      areaName: areaById(book, areaOfTab(book, tab)).name,
+      openedAt: Number.isFinite(started) && started > 0 ? started : null,
+      model: modelId ? shortModelLabel(modelId) : null,
+      ctx: ticketsRailCtx(row),
+    },
+    escapeHtml,
+  );
+  if (sub.dataset.html !== subHtml) {
+    sub.dataset.html = subHtml;
+    sub.innerHTML = subHtml;
+  }
+  sub.hidden = !subHtml;
+  head.classList.toggle("chat-head--sub", !!subHtml);
+
+  const pair = onScreenPair();
+  let chain: TicketChainRole = null;
+  if (pair?.role === "master") {
+    chain = { role: "master" };
+  } else if (pair) {
+    const title =
+      pair.otherTab?.title ??
+      (pair.otherKey
+        ? sessionRowLabel(
+            (sessionRowFor(pair.otherKey) ?? { key: pair.otherKey }) as SessionLabelSource,
+            "chat",
+          )
+        : "");
+    chain = { role: "slave", masterTitle: splitTabTitle(title).words || title };
+  }
+  const barHtml = ticketBarHtml(
+    ticketBarState({
+      chain,
+      gantt: { available: currentGanttBoards().has(tab.id), open: ganttViewFor === tab.id },
+      compact: ticketCompactInput(viewedCacheButtonState("compact", Date.now())),
+      canSleep: tab.id !== "tab-main",
+      onCard: ticketsRailOnScreen(),
+    }),
+    escapeHtml,
+  );
+
+  let planHtml = "";
+  if (ck) {
+    if (!ticketsRailPlans.has(ck)) {
+      askTicketPlan(key);
+    }
+    const view = planBlockView(ticketsRailPlans.get(ck) ?? null, ticketPlanFoldsNow()[ck]);
+    planHtml = view ? planBlockHtml(view, escapeHtml) : "";
+  }
+
+  host.hidden = false;
+  if (!host.firstElementChild) {
+    host.innerHTML = `<div class="th-bar" role="toolbar" aria-label="This chat"></div><section class="th-plan" aria-label="Plan" hidden></section>`;
+    ticketBarLast = "";
+    ticketPlanLast = "";
+  }
+  const barEl = host.querySelector<HTMLElement>(".th-bar");
+  const planEl = host.querySelector<HTMLElement>(".th-plan");
+  if (barEl && barHtml !== ticketBarLast) {
+    ticketBarLast = barHtml;
+    barEl.innerHTML = barHtml;
+  }
+  if (planEl && (planHtml !== ticketPlanLast || ck !== ticketPlanFor)) {
+    // A redraw of the same chat keeps the list where the person scrolled it; another chat opens at its present step.
+    const kept = ck === ticketPlanFor ? planEl.querySelector(".th-steps")?.scrollTop : undefined;
+    ticketPlanLast = planHtml;
+    ticketPlanFor = ck;
+    planEl.innerHTML = planHtml;
+    planEl.hidden = !planHtml;
+    const list = planEl.querySelector<HTMLElement>(".th-steps");
+    if (list && kept !== undefined) {
+      list.scrollTop = kept;
+    } else if (list && list.scrollHeight > list.clientHeight) {
+      const doing = list.querySelector<HTMLElement>(".th-step--doing");
+      if (doing) {
+        list.scrollTop = Math.max(0, doing.offsetTop - doing.offsetHeight);
+      }
+    }
+  }
+}
+
+/** The caret on the plan's head: fold or open this chat's plan, kept as the person's choice. */
+function toggleTicketPlanFold(): void {
+  const key = tabs.find((t) => t.id === activeTabId)?.sessionKey;
+  if (!key) {
+    return;
+  }
+  const ck = canonSessionKey(key);
+  const plan = ticketsRailPlans.get(ck) ?? null;
+  if (!planIsOpen(plan)) {
+    return;
+  }
+  const folds = ticketPlanFoldsNow();
+  const byDefault = planFoldedByDefault(plan.steps);
+  const folded = folds[ck] ?? byDefault;
+  try {
+    setChoice(
+      TICKET_PLAN_FOLDS_CHOICE,
+      serializePlanFolds(withPlanFold(folds, ck, !folded, byDefault)),
+      "{}",
+    );
+  } catch {
+    ticketPlanFolds = withPlanFold(folds, ck, !folded, byDefault); // storage refused: this page only
+  }
+  renderTicketHead();
+}
+
+/** A control of the bar or the plan's caret, pressed. */
+function onTicketAct(act: string, btn: HTMLElement): void {
+  if (act === "slave") {
+    const pair = onScreenPair();
+    if (pair?.role === "master") {
+      confirmReleaseChain(btn);
+    } else if (!pair) {
+      const r = btn.getBoundingClientRect();
+      openSlavePickMenu(activeTabId, r.left, r.bottom + 4);
+    }
+  } else if (act === "gantt") {
+    if (ganttViewFor === activeTabId) {
+      closeGanttView();
+    } else {
+      openGanttView(activeTabId);
+    }
+  } else if (act === "compact") {
+    pressCacheAct("compact");
+  } else if (act === "sleep") {
+    closeTab(activeTabId);
+  } else if (act === "fold") {
+    toggleTicketPlanFold();
+  }
+}
+
+// ─── The Projects panel by area, the slave strip and Watch (FORK 2026-12-05, mega-chat phase 2, tinker-ui.md §5.8BE) ───
+// With the area switch on, the side panel lists the areas (projects-panel.ts groups the chats; renderSessionRow draws each
+// row). The chat head's middle slot shows the slave of the chat on screen, or its master, and Watch opens a read-only
+// view of the slave's present turn under the head: the slave's own chat.history read through the child trail's pure
+// readers (child-trail.ts) and drawn by the job trail's renderer (job-trail.ts), as a subagent's row is in the chat.
+
+type PanelItem = { session: unknown; shortLabel: string };
+
+const isHeartbeatKey = (key: string): boolean =>
+  key.endsWith(":heartbeat") || key.split(":").pop() === "heartbeat";
+
+/** The person's chats grouped by area, pairs kept together (the panel and the chooser read the same grouping). */
+function projectsOf(items: readonly PanelItem[]) {
+  const book = areaBookNow();
+  const tabIndexOf = (key: string) =>
+    tabs.findIndex((t) => !!t.sessionKey && sessionKeyMatches(key, t.sessionKey));
+  const me = hiveMe?.admin ? hiveMe : null;
+  return groupProjects<PanelItem>({
+    areaIds: book.areas.map((a) => a.id),
+    chats: items,
+    keyOf: (it) => (it.session as { key: string }).key,
+    updatedAtOf: (it) => Number((it.session as { updatedAt?: unknown }).updatedAt) || 0,
+    tabIndexOf,
+    areaOf: (key) => {
+      const i = tabIndexOf(key);
+      return i >= 0 ? areaOfTab(book, tabs[i]) : areaOfSession(book, key);
+    },
+    pairs: liveTabChains().map((c) => ({
+      masterKey: c.masterKey,
+      slaveKey: c.slaveKey,
+      color: chainColor(c),
+    })),
+    match: (a, b) => sessionKeyMatches(a, b),
+    // FORK 2026-12-05 (lane root): each area's mega-chat first and marked.
+    isRoot: (key) => isRootKey(key, book),
+    ...(me
+      ? {
+          isOwn: (it: PanelItem) => {
+            const b = ownerBucket(it.session, me.operatorId);
+            return !b || b.id === "self";
+          },
+        }
+      : {}),
+  });
+}
+
+/** Folds this page has decided; an area seen for the first time takes its default, once the tabs are restored. */
+const seededProjectFolds = new Set<string>();
+function projectFold(key: string, foldedByDefault: boolean): boolean {
+  if (!seededProjectFolds.has(key) && initialized && tabs.length > 0) {
+    seededProjectFolds.add(key);
+    if (foldedByDefault) {
+      collapsedGroups.add(key);
+    } else {
+      collapsedGroups.delete(key);
+    }
+  }
+  return seededProjectFolds.has(key) ? collapsedGroups.has(key) : foldedByDefault;
+}
+
+function toggleProjectFold(key: string): void {
+  seededProjectFolds.add(key);
+  if (collapsedGroups.has(key)) {
+    collapsedGroups.delete(key);
+  } else {
+    collapsedGroups.add(key);
+  }
+  storeProjectFold(key);
+  updateSessionsPanel();
+}
+
+// FORK 2026-12-05 (lane drag, tinker-ui.md §5.8BE): the folds the person chose survive a reload. They are kept in one
+// desk-file choice (PROJECT_FOLDS_CHOICE, key → folded), read again whenever it changes (a boot hydrate, another device);
+// a fold nobody chose still takes its first-time default (projectFold).
+let projectFoldsRaw: string | null = null;
+function syncStoredProjectFolds(): void {
+  let raw: string;
+  try {
+    raw = getChoice(PROJECT_FOLDS_CHOICE, "{}");
+  } catch {
+    return; // storage refused: the page's own folds
+  }
+  if (raw === projectFoldsRaw) {
+    return;
+  }
+  projectFoldsRaw = raw;
+  for (const [key, folded] of Object.entries(parseProjectFolds(raw))) {
+    seededProjectFolds.add(key);
+    if (folded) {
+      collapsedGroups.add(key);
+    } else {
+      collapsedGroups.delete(key);
+    }
+  }
+}
+
+/** Keep the person's fold of one of the panel's own groups; other groups' keys stay in memory as before. */
+function storeProjectFold(key: string): void {
+  if (!isProjectFoldKey(key)) {
+    return;
+  }
+  try {
+    const folds = parseProjectFolds(getChoice(PROJECT_FOLDS_CHOICE, "{}"));
+    folds[key] = collapsedGroups.has(key);
+    setChoice(
+      PROJECT_FOLDS_CHOICE,
+      serializeProjectFolds(
+        folds,
+        areaBookNow().areas.map((a) => a.id),
+      ),
+      "{}",
+    );
+    projectFoldsRaw = null; // the next draw reads them back, this one with them
+  } catch {
+    // storage refused: the fold lasts as long as the page
+  }
+}
+
+// ─── Dragging the Projects panel's rows (FORK 2026-12-05, lane drag, tinker-ui.md §5.8BE) ───
+// The tab bar's gesture on the rows: TAB_DRAG_THRESHOLD_PX (a plain click still opens the chat), a ghost under the
+// pointer, a line where it lands. An open chat's row moves up or down in its area, or into another area; the tab list
+// follows (reorderTabs, then adjacentChainOrder, as endTabDrag), so the chooser and every list in tab order follow it.
+// A pair moves as one, taken by its master's row. A closed chat's row moves to another area's head only. A head is a
+// panel area head or an area tab: the row holds the pointer (setPointerCapture), so these handlers reach the tab bar.
+// Touch never lifts a row, so the phone's drawer keeps its scroll.
+type RowDropTarget = {
+  areaId: string;
+  /** Dropped on an area's head or tab: the area changes, the order does not. */
+  head: boolean;
+  /** Dropped in an area's list: before this chat's row; null after the last. */
+  beforeTabId: string | null;
+  line: { y: number; left: number; width: number } | null;
+};
+type RowDragState = {
+  pointerId: number;
+  /** The row that holds the pointer. */
+  handle: HTMLElement;
+  /** The dragged chat's tab; null for a closed chat. */
+  tabId: string | null;
+  key: string;
+  /** A pair's slave, which moves with its master. */
+  slave: { tabId: string | null; key: string | null } | null;
+  fromArea: string;
+  startX: number;
+  startY: number;
+  /** Where along the source the pointer took it: the ghost keeps that offset sideways. */
+  grabX: number;
+  passedThreshold: boolean;
+  /** The row, or the pair's box. */
+  source: HTMLElement;
+  ghost: HTMLElement;
+  line: HTMLElement;
+  /** The panel's scrolling box, found when the drag starts. */
+  scroller: HTMLElement | null;
+  target: RowDropTarget | null;
+};
+let rowDrag: RowDragState | null = null;
+/** The click that ends a row's drag is not a click on the row. */
+let rowDragJustEnded = false;
+/** A panel draw held back while a row was held. */
+let rowDragHeldPaint = false;
+
+function startRowDrag(ev: PointerEvent): void {
+  if (ev.button !== 0 || ev.pointerType === "touch" || rowDrag || !areaModeOn()) {
+    return;
+  }
+  const tgt = ev.target as HTMLElement;
+  // ✕, the bin and the carets keep their own press.
+  if (tgt.closest("button")) {
+    return;
+  }
+  const row = tgt.closest<HTMLElement>(".session-row[data-session-key]");
+  const fromArea = row?.closest<HTMLElement>("[data-proj-area]")?.dataset.projArea;
+  const key = row?.dataset.sessionKey;
+  // The slave's row alone does not lift: its pair moves by the master's row. An area's mega-chat never moves.
+  if (
+    !row ||
+    !fromArea ||
+    !key ||
+    row.classList.contains("proj-slave") ||
+    row.classList.contains("proj-root")
+  ) {
+    return;
+  }
+  const tab = tabs.find((t) => !!t.sessionKey && sessionKeyMatches(key, t.sessionKey));
+  const chain = row.classList.contains("proj-master")
+    ? liveTabChains().find((c) => !!c.masterKey && sessionKeyMatches(key, c.masterKey))
+    : undefined;
+  const source = (chain ? row.closest<HTMLElement>(".proj-pair") : null) ?? row;
+  row.setPointerCapture?.(ev.pointerId);
+  const rect = source.getBoundingClientRect();
+  // The clone inside the list's own classes, so it wears the row's look away from the panel.
+  const ghost = document.createElement("div");
+  ghost.className = "rpanel-body session-list projects-list proj-drag-ghost";
+  ghost.appendChild(source.cloneNode(true));
+  ghost.style.left = `${rect.left}px`;
+  ghost.style.top = `${rect.top}px`;
+  ghost.style.width = `${rect.width}px`;
+  document.body.appendChild(ghost);
+  const line = document.createElement("div");
+  line.className = "proj-drop-line";
+  line.hidden = true;
+  document.body.appendChild(line);
+  rowDrag = {
+    pointerId: ev.pointerId,
+    handle: row,
+    tabId: tab?.id ?? null,
+    key,
+    slave: chain
+      ? {
+          tabId: tabs.some((t) => t.id === chain.slave) ? chain.slave : null,
+          key: chain.slaveKey ?? null,
+        }
+      : null,
+    fromArea,
+    startX: ev.clientX,
+    startY: ev.clientY,
+    grabX: ev.clientX - rect.left,
+    passedThreshold: false,
+    source,
+    ghost,
+    line,
+    scroller: null,
+    target: null,
+  };
+}
+
+/** The nearest box that scrolls the list. */
+function rowScroller(from: HTMLElement): HTMLElement | null {
+  for (let el = from.parentElement; el && el !== document.body; el = el.parentElement) {
+    const oy = getComputedStyle(el).overflowY;
+    if ((oy === "auto" || oy === "scroll") && el.scrollHeight > el.clientHeight) {
+      return el;
+    }
+  }
+  return null;
+}
+
+/** Where the dragged row would land with the pointer over `under` at height `y`. */
+function rowDropTargetAt(
+  drag: RowDragState,
+  under: HTMLElement | null,
+  y: number,
+): RowDropTarget | null {
+  if (!under) {
+    return null;
+  }
+  const areaTab = under.closest<HTMLElement>("#tab-bar-scroll [data-area-id]");
+  const head = areaTab ? null : under.closest<HTMLElement>("#sessions-list [data-proj-area-head]");
+  const headArea = areaTab?.dataset.areaId ?? head?.dataset.projAreaHead;
+  if (headArea) {
+    return headArea === drag.fromArea
+      ? null
+      : { areaId: headArea, head: true, beforeTabId: null, line: null };
+  }
+  // A closed chat goes to a head only.
+  const body = drag.tabId ? under.closest<HTMLElement>("#sessions-list [data-proj-area]") : null;
+  const areaId = body?.dataset.projArea;
+  if (!body || !areaId) {
+    return null;
+  }
+  const boxes: RowBox[] = [];
+  for (const unit of body.querySelectorAll<HTMLElement>(
+    ":scope > .session-row, :scope > .proj-pair",
+  )) {
+    if (unit === drag.source) {
+      continue;
+    }
+    const lead = unit.matches(".session-row")
+      ? unit
+      : unit.querySelector<HTMLElement>(".session-row");
+    const k = lead?.dataset.sessionKey;
+    const tabId = k
+      ? tabs.find((t) => !!t.sessionKey && sessionKeyMatches(k, t.sessionKey))?.id
+      : undefined;
+    if (tabId) {
+      const r = unit.getBoundingClientRect();
+      boxes.push({ tabId, top: r.top, bottom: r.bottom });
+    }
+  }
+  const beforeTabId = rowDropBefore(boxes, y);
+  const bodyRect = body.getBoundingClientRect();
+  const lineY =
+    boxes.find((b) => b.tabId === beforeTabId)?.top ?? boxes.at(-1)?.bottom ?? bodyRect.top;
+  return {
+    areaId,
+    head: false,
+    beforeTabId,
+    line: { y: lineY, left: bodyRect.left, width: bodyRect.width },
+  };
+}
+
+/** The line where the row lands, and the head (and area tab) of the area it goes to when that is another one. */
+function paintRowDropTarget(drag: RowDragState): void {
+  for (const el of document.querySelectorAll(".proj-drop-area")) {
+    el.classList.remove("proj-drop-area");
+  }
+  const t = drag.target;
+  const area = t && (t.head || t.areaId !== drag.fromArea) ? CSS.escape(t.areaId) : null;
+  if (area) {
+    document
+      .querySelector(`#sessions-list [data-proj-area-head="${area}"]`)
+      ?.classList.add("proj-drop-area");
+    document
+      .querySelector(`#tab-bar-scroll [data-area-id="${area}"]`)
+      ?.classList.add("proj-drop-area");
+  }
+  const line = t?.line ?? null;
+  drag.line.hidden = !line;
+  if (line) {
+    drag.line.style.top = `${line.y - 1}px`;
+    drag.line.style.left = `${line.left}px`;
+    drag.line.style.width = `${line.width}px`;
+  }
+}
+
+function moveRowDrag(ev: PointerEvent): void {
+  const drag = rowDrag;
+  if (!drag || ev.pointerId !== drag.pointerId) {
+    return;
+  }
+  if (!drag.passedThreshold) {
+    const dx = ev.clientX - drag.startX;
+    const dy = ev.clientY - drag.startY;
+    if (dx * dx + dy * dy < TAB_DRAG_THRESHOLD_PX * TAB_DRAG_THRESHOLD_PX) {
+      return;
+    }
+    drag.passedThreshold = true;
+    drag.source.classList.add("proj-dragging");
+    drag.ghost.classList.add("proj-drag-ghost--up");
+    document.body.classList.add("proj-row-dragging");
+    window.getSelection()?.removeAllRanges();
+    drag.scroller = rowScroller(drag.source);
+  }
+  // Just under the pointer, so the line and the row it lands by stay in sight.
+  drag.ghost.style.left = `${ev.clientX - drag.grabX}px`;
+  drag.ghost.style.top = `${ev.clientY + 12}px`;
+  // The list scrolls under the pointer near its top and bottom, as the tab bar does at its ends.
+  const host = drag.scroller;
+  if (host) {
+    const r = host.getBoundingClientRect();
+    const fromTop = ev.clientY - r.top;
+    const fromBottom = r.bottom - ev.clientY;
+    if (fromTop >= 0 && fromTop < 40) {
+      host.scrollTop -= ((40 - fromTop) / 40) * 18;
+    } else if (fromBottom >= 0 && fromBottom < 40) {
+      host.scrollTop += ((40 - fromBottom) / 40) * 18;
+    }
+  }
+  drag.ghost.style.visibility = "hidden";
+  const under = document.elementFromPoint(ev.clientX, ev.clientY) as HTMLElement | null;
+  drag.ghost.style.visibility = "";
+  drag.target = rowDropTargetAt(drag, under, ev.clientY);
+  paintRowDropTarget(drag);
+}
+
+function endRowDrag(commit: boolean): void {
+  const drag = rowDrag;
+  if (!drag) {
+    return;
+  }
+  rowDrag = null;
+  drag.source.classList.remove("proj-dragging");
+  drag.ghost.remove();
+  drag.line.remove();
+  document.body.classList.remove("proj-row-dragging");
+  for (const el of document.querySelectorAll(".proj-drop-area")) {
+    el.classList.remove("proj-drop-area");
+  }
+  try {
+    drag.handle.releasePointerCapture?.(drag.pointerId);
+  } catch {
+    /* already released */
+  }
+  if (drag.passedThreshold) {
+    rowDragJustEnded = true;
+    // The click of this pointerup comes in the same task; none may come when the drop redraws the list.
+    setTimeout(() => {
+      rowDragJustEnded = false;
+    }, 0);
+  }
+  const held = rowDragHeldPaint;
+  rowDragHeldPaint = false;
+  if (commit && drag.passedThreshold && drag.target) {
+    dropRow(drag, drag.target);
+  } else if (held) {
+    // After the click this pointerup may still bring, so a plain click finds its row.
+    setTimeout(updateSessionsPanel, 0);
+  }
+}
+
+/** A row's drop: its area when it went to another one (a pair's slave with it), then its place in the tab list. */
+function dropRow(drag: RowDragState, t: RowDropTarget): void {
+  const now = Date.now();
+  const tab = drag.tabId ? tabs.find((x) => x.id === drag.tabId) : undefined;
+  if (t.areaId !== drag.fromArea) {
+    let book = assignChat(
+      areaBookNow(),
+      { tabId: tab?.id, sessionKey: tab?.sessionKey ?? drag.key },
+      t.areaId,
+      now,
+    );
+    if (drag.slave && (drag.slave.tabId || drag.slave.key)) {
+      book = assignChat(
+        book,
+        { tabId: drag.slave.tabId, sessionKey: drag.slave.key },
+        t.areaId,
+        now,
+      );
+    }
+    storeAreaBook(book);
+  }
+  if (tab && !t.head) {
+    const unit = new Set([tab.id, ...(drag.slave?.tabId ? [drag.slave.tabId] : [])]);
+    const place = tabDropPlace(
+      tabs.map((x) => x.id).filter((id) => !unit.has(id)),
+      tabsInArea(areaBookNow(), tabs, t.areaId)
+        .map((x) => x.id)
+        .filter((id) => !unit.has(id)),
+      t.beforeTabId,
+    );
+    if (place.move) {
+      // As endTabDrag: the new order, then a chained pair kept side by side behind the dragged master.
+      const next = adjacentChainOrder(
+        reorderTabs(tabs, tab.id, place.beforeId),
+        loadTabChains(),
+        tab.id,
+        (id) => id === "tab-main",
+      );
+      if (!next.every((x, i) => x.id === tabs[i]?.id)) {
+        tabs = next;
+        saveTabs();
+      }
+    }
+  }
+  renderTabs();
+  updateSessionsPanel();
+}
+
+/** The tab a middle click on a Projects row closes: an open chat's, the one its ✕ closes (never Main's). */
+function middleCloseTabOf(target: EventTarget | null): string | null {
+  if (!areaModeOn() || !(target instanceof Element)) {
+    return null;
+  }
+  const row = target.closest<HTMLElement>("[data-proj-area] .session-row");
+  return (
+    row?.querySelector<HTMLElement>(".session-close-btn[data-close-tab]")?.dataset.closeTab ?? null
+  );
+}
+
+/**
+ * The Projects panel's top: one fold per area, then "+ New area…", "Other users" (admin), and the head of the System
+ * fold with the heartbeat in it. `systemOpen`: the caller adds the other groups and closes the System body.
+ */
+function projectsPanelTop(groups: Map<string, PanelItem[]>): {
+  html: string;
+  count: number;
+  systemOpen: boolean;
+} {
+  const book = areaBookNow();
+  syncStoredProjectFolds();
+  const keyOf = (it: PanelItem) => (it.session as { key: string }).key;
+  const pinned = groups.get("pinned") ?? [];
+  const heartbeat = pinned.filter((it) => isHeartbeatKey(keyOf(it)));
+  const g = projectsOf(pinned.filter((it) => !isHeartbeatKey(keyOf(it))));
+  const running = tabsRunningNow();
+  // FORK 2026-12-06 (§5.8BI): "to review" counts what waits for the owner, not a butler ticket's answer.
+  const review = new Set(reviewTabIds());
+  const activeArea = activeAreaId();
+  const unitRows = (unit: ProjectUnit<PanelItem>) =>
+    unitHtml(
+      unit.color,
+      unit.rows.map((r) => {
+        const parts = pairRowParts(r, escapeHtml);
+        const tab = r.open
+          ? tabs.find((t) => !!t.sessionKey && sessionKeyMatches(r.key, t.sessionKey))
+          : undefined;
+        return renderSessionRow(r.item.session, r.item.shortLabel, {
+          // FORK 2026-12-05 (lane root): a mega-chat has no ✕ (and so no middle-click close).
+          ...(tab ? { closeTabId: tab.id === "tab-main" || r.root ? null : tab.id } : {}),
+          extraClass: parts.cls,
+          tagHtml: parts.tagHtml,
+          noteHtml: parts.noteHtml,
+        });
+      }),
+      escapeHtml,
+    );
+  let html = "";
+  for (const area of book.areas) {
+    const rows = g.areas.find((a) => a.areaId === area.id) ?? {
+      areaId: area.id,
+      open: [],
+      closed: [],
+    };
+    const status = areaStatus(tabsInArea(book, tabs, area.id), {
+      running,
+      unread: review,
+      activeTabId,
+    });
+    const folded = projectFold(PROJECT_FOLD.area(area.id), areaStartsFolded(rows));
+    html += areaHeadHtml(
+      {
+        area,
+        iconHtml: areaIconHtml(area),
+        status,
+        runColor: areaRunColor(status.thinking, running),
+        active: area.id === activeArea,
+        folded,
+      },
+      escapeHtml,
+    );
+    if (folded) {
+      continue;
+    }
+    html += `<div class="proj-area-body" data-proj-area="${escapeHtml(area.id)}">`;
+    if (rows.open.length === 0 && rows.closed.length === 0) {
+      html += NO_CHATS_HTML;
+    }
+    html += rows.open.map(unitRows).join("");
+    if (rows.closed.length > 0) {
+      const n = rows.closed.reduce((k, u) => k + u.rows.length, 0);
+      const closedFolded = projectFold(PROJECT_FOLD.closed(area.id), true);
+      html += closedHeadHtml(area.id, n, closedFolded, escapeHtml);
+      if (!closedFolded) {
+        html += `<div class="proj-closed-body">${rows.closed.map(unitRows).join("")}</div>`;
+      }
+    }
+    html += `${newChatRowHtml(area.id, escapeHtml)}</div>`;
+  }
+  html += newAreaRowHtml();
+  const me = hiveMe;
+  if (g.others.length > 0 && me) {
+    const folded = projectFold(PROJECT_FOLD.others, true);
+    html += tailFoldHtml(PROJECT_FOLD.others, "Other users", g.others.length, folded, escapeHtml);
+    if (!folded) {
+      // Today's owner headings, as groupByOwner gives them (no open chat here: those are in the areas).
+      const og = groupByOwner(
+        g.others,
+        (it) => it.session,
+        me.operatorId,
+        () => false,
+      );
+      html += `<div class="proj-tail-body">`;
+      og.ordered.forEach((it, i) => {
+        const head = og.headers.get(i);
+        if (head) {
+          html += `<div class="session-owner-head">👤 ${escapeHtml(head)}</div>`;
+        }
+        html += renderSessionRow(it.session, it.shortLabel);
+      });
+      html += `</div>`;
+    }
+  }
+  const systemCount =
+    heartbeat.length +
+    GROUP_ORDER.filter((k) => k !== "pinned").reduce((n, k) => n + (groups.get(k)?.length ?? 0), 0);
+  const systemFolded = projectFold(PROJECT_FOLD.system, true);
+  html += tailFoldHtml(PROJECT_FOLD.system, "System", systemCount, systemFolded, escapeHtml);
+  if (!systemFolded) {
+    html += `<div class="proj-tail-body">${heartbeat.map((it) => renderSessionRow(it.session, it.shortLabel)).join("")}`;
+  }
+  return { html, count: g.count, systemOpen: !systemFolded };
+}
+
+/** A stored chat opened from an area's rows goes to that area when the book has no place for it yet. */
+function fileUnfiledChat(key: string, areaId: string): void {
+  const book = areaBookNow();
+  if (!areasRecording(book) || book.chats[canonSessionKey(key)]) {
+    return;
+  }
+  if (tabs.some((t) => !!t.sessionKey && sessionKeyMatches(key, t.sessionKey))) {
+    return;
+  }
+  storeAreaBook(assignChat(book, { sessionKey: key }, areaId, Date.now()));
+}
+
+/** "Move to area ▸" for a chat with no tab open: its session moves (a pair follows its master). */
+function openMoveSessionToAreaMenu(key: string, x: number, y: number): void {
+  const book = areaBookNow();
+  if (isRootKey(key, book)) {
+    return; // FORK 2026-12-05 (lane root): a mega-chat stays in its area
+  }
+  const menu = showAreaMenu(
+    moveToAreaMenuHtml(book.areas, areaOfSession(book, key), escapeHtml),
+    x,
+    y,
+  );
+  menu.querySelectorAll<HTMLElement>("[data-move-area]").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      closeTabContextMenu();
+      storeAreaBook(
+        assignChat(areaBookNow(), { sessionKey: key }, btn.dataset.moveArea!, Date.now()),
+      );
+      updateSessionsPanel();
+    });
+  });
+}
+
+/** Right-click on a closed chat's row: Open, Move to area ▸, Delete (not on Main or the heartbeat). */
+function openClosedChatMenu(key: string, areaId: string, x: number, y: number): void {
+  const root = isRootKey(key);
+  const del =
+    isProtectedSessionKey(key) || root
+      ? ""
+      : `<div class="exec-context-sep"></div><button type="button" class="exec-context-item exec-context-item-warn" data-closed-act="delete">🗑 Delete session</button>`;
+  const menu = showAreaMenu(
+    `<button type="button" class="exec-context-item" data-closed-act="open">↗ Open</button>` +
+      (root
+        ? ""
+        : `<div class="exec-context-sep"></div><button type="button" class="exec-context-item" data-closed-act="move">🗂️ Move to area ▸</button>`) +
+      del,
+    x,
+    y,
+  );
+  menu.querySelectorAll<HTMLElement>("[data-closed-act]").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      closeTabContextMenu();
+      const act = btn.dataset.closedAct;
+      if (act === "open") {
+        fileUnfiledChat(key, areaId);
+        openPairEnd(key, undefined);
+      } else if (act === "move") {
+        openMoveSessionToAreaMenu(key, x, y);
+      } else if (act === "delete") {
+        void deleteSession(key);
+      }
+    });
+  });
+}
+
+/** "All in Projects…": the side panel and the Projects panel open, this area and its closed chats unfolded. */
+function showAreaInProjects(areaId: string): void {
+  const app = $("app");
+  if (app?.classList.contains("right-collapsed")) {
+    app.classList.remove("right-collapsed");
+    setFlag("topbar:models", true, true);
+  }
+  const panel = $("sessions-panel");
+  if (panel?.classList.contains("collapsed")) {
+    panel.classList.remove("collapsed");
+    setCollapsed("sessions-panel", false);
+  }
+  for (const key of [PROJECT_FOLD.area(areaId), PROJECT_FOLD.closed(areaId)]) {
+    seededProjectFolds.add(key);
+    collapsedGroups.delete(key);
+    storeProjectFold(key);
+  }
+  updateSessionsPanel();
+  requestAnimationFrame(() =>
+    document
+      .querySelector(`[data-proj-area-head="${CSS.escape(areaId)}"]`)
+      ?.scrollIntoView({ block: "start", behavior: "smooth" }),
+  );
+}
+
+/** The chat head's ▾: the area's open chats, its closed ones (newest 8), a new chat here. */
+function openAreaChooser(x: number, y: number): void {
+  const book = areaBookNow();
+  const areaId = activeAreaId();
+  const area = areaById(book, areaId);
+  const running = tabsRunningNow();
+  const open = tabsInArea(book, tabs, areaId).map((t) => {
+    const parts = splitTabTitle(t.title);
+    return {
+      tabId: t.id,
+      titleHtml: `${uiLabel(escapeHtml(parts.icon))} ${escapeHtml(parts.words)}`,
+      current: t.id === activeTabId,
+      review: t.id !== activeTabId && tabIsUnread({ sessionKey: t.sessionKey ?? undefined }),
+      thinking: running.has(t.id) ? areaRunColor([t.id], running) : null,
+      root: isRootTab(t, book),
+    };
+  });
+  const stored = (Array.isArray(sessions) ? (sessions as Array<{ key?: unknown }>) : [])
+    .filter(
+      (s): s is { key: string } =>
+        typeof s?.key === "string" &&
+        classifySession(s.key).group === "pinned" &&
+        !isHeartbeatKey(s.key) &&
+        !isPendingSessionDelete(s.key),
+    )
+    .map((s) => ({ session: s, shortLabel: classifySession(s.key).shortLabel }));
+  const closed = (projectsOf(stored).areas.find((a) => a.areaId === areaId)?.closed ?? [])
+    .flatMap((u) => u.rows)
+    .map((r) => ({
+      key: r.key,
+      title: sessionRowLabel(r.item.session as SessionLabelSource, r.item.shortLabel),
+    }));
+  const menu = showAreaMenu(chooserHtml(area, open, closed.length, escapeHtml), x, y);
+  menu.addEventListener("click", (ev) => {
+    const b = (ev.target as HTMLElement).closest<HTMLButtonElement>("button");
+    if (!b || b.disabled) {
+      return;
+    }
+    ev.stopPropagation();
+    closeTabContextMenu();
+    if (b.dataset.chooseTab) {
+      switchToTab(b.dataset.chooseTab);
+    } else if (b.dataset.chooseNew) {
+      openNewTab(undefined, { area: areaId });
+    } else if (b.dataset.chooseClosed) {
+      const sub = showAreaMenu(chooserClosedHtml(closed, escapeHtml), x, y);
+      sub.addEventListener("click", (e2) => {
+        const c = (e2.target as HTMLElement).closest<HTMLElement>("button");
+        if (!c) {
+          return;
+        }
+        e2.stopPropagation();
+        closeTabContextMenu();
+        if (c.dataset.chooseKey) {
+          fileUnfiledChat(c.dataset.chooseKey, areaId);
+          openPairEnd(c.dataset.chooseKey, undefined);
+        } else if (c.dataset.chooseAll) {
+          showAreaInProjects(areaId);
+        }
+      });
+    }
+  });
+}
+
+const slaveStops = new Map<string, StopMark>();
+const slaveLastLines = new Map<string, { stamp: number; text: string; loading: boolean }>();
+/** Rows read for the strip's last line: the end of the last reply, past its tool rows. */
+const SLAVE_LAST_LINE_LIMIT = 12;
+const SLAVE_WATCH_FIRST_LIMIT = 200;
+const SLAVE_WATCH_TAIL_LIMIT = 20;
+const SLAVE_WATCH_POLL_MS = 2_500;
+let slaveStripLast = "";
+let slaveWatch: {
+  key: string;
+  title: string;
+  color: string;
+  trail: JobTrail;
+  store: ChildRowStore;
+  timer: number;
+  busy: boolean;
+  painted: boolean;
+  error: string | null;
+} | null = null;
+
+/** The chain of the chat on screen: which end it is, and the other end (its open tab, else its stored key). */
+function onScreenPair(): {
+  chain: TabChain;
+  role: "master" | "slave";
+  otherTab: Tab | undefined;
+  otherKey: string | undefined;
+} | null {
+  const chain = chainOf(liveTabChains(), activeTabId);
+  if (!chain) {
+    return null;
+  }
+  const role = chain.master === activeTabId ? "master" : "slave";
+  const otherTab = tabs.find((t) => t.id === (role === "master" ? chain.slave : chain.master));
+  const otherKey =
+    otherTab?.sessionKey ?? (role === "master" ? chain.slaveKey : chain.masterKey) ?? undefined;
+  return { chain, role, otherTab, otherKey };
+}
+
+/** The slave's state from the sources the tab glow and the session row read. */
+function slaveRunState(key: string): ReturnType<typeof slaveState>["state"] {
+  const ck = canonSessionKey(key);
+  const info = sessionHasActiveRuns(key, sessionRowFor(key) as SessionRowForLiveness);
+  const pending = !info.live && sessionPending(key);
+  const tab = tabs.find((t) => !!t.sessionKey && sessionKeyMatches(key, t.sessionKey));
+  const r = slaveState({
+    running: info.live,
+    pending,
+    job: !info.live && !pending && !!sessionJobNow(key),
+    unread: !!tab && tabIsUnread({ sessionKey: tab.sessionKey ?? undefined }),
+    stop: slaveStops.get(ck) ?? null,
+    color: pending
+      ? "#D97757"
+      : resolveEegGlowColor({ model: info.model ?? "", provider: info.provider ?? "" }),
+  });
+  if (r.stop) {
+    slaveStops.set(ck, r.stop);
+  } else {
+    slaveStops.delete(ck);
+  }
+  return r.state;
+}
+
+/** The slave's last reply line: read once, then again each time a run of it has ended (a small chat.history). */
+function slaveLastLine(key: string, busy: boolean): string {
+  const ck = canonSessionKey(key);
+  const row = sessionRowFor(key);
+  const stamp = Number(row?.endedAt ?? row?.updatedAt ?? 0) || 0;
+  const cur = slaveLastLines.get(ck);
+  if (!cur || (!busy && !cur.loading && cur.stamp !== stamp)) {
+    const next = { stamp, text: cur?.text ?? "", loading: true };
+    slaveLastLines.set(ck, next);
+    void req<{ messages?: unknown[] } | null>("chat.history", {
+      sessionKey: key,
+      limit: SLAVE_LAST_LINE_LIMIT,
+    })
+      .then((res) => {
+        next.text = lastReplyLine(res?.messages ?? [], SLAVE_LINE_MAX);
+      })
+      .catch((err) => console.warn("[slave-strip] could not read the slave's last line", key, err))
+      .finally(() => {
+        next.loading = false;
+        renderSlaveStrip();
+      });
+  }
+  return cur?.text ?? "";
+}
+
+/** The chat head's middle slot: the slave strip of the chat on screen, or nothing. `refit`: the title changed too. */
+let slaveFitWidth = 0;
+function renderSlaveStrip(refit = false): void {
+  const head = $("chat-head");
+  const mid = $("chat-head-mid");
+  if (!head || !mid) {
+    return;
+  }
+  const pair = !head.hidden && areaModeOn() ? onScreenPair() : null;
+  let view: SlaveStripView | null = null;
+  if (pair?.otherKey || pair?.otherTab) {
+    const title =
+      pair.otherTab?.title ??
+      sessionRowLabel(
+        (sessionRowFor(pair.otherKey!) ?? { key: pair.otherKey! }) as SessionLabelSource,
+        "chat",
+      );
+    const parts = splitTabTitle(title);
+    const common = {
+      color: chainColor(pair.chain),
+      iconHtml: uiLabel(escapeHtml(parts.icon)),
+      title: parts.words,
+    };
+    if (pair.role === "slave") {
+      view = { role: "slave", ...common };
+    } else if (pair.otherKey) {
+      const state = slaveRunState(pair.otherKey);
+      view = {
+        role: "master",
+        ...common,
+        state,
+        lastLine: slaveLastLine(pair.otherKey, state.kind === "thinking"),
+        watching: !!slaveWatch && sessionKeyMatches(slaveWatch.key, pair.otherKey),
+      };
+    }
+  }
+  if (slaveWatch && !(view?.role === "master" && view.watching)) {
+    closeSlaveWatch({ repaint: false });
+  }
+  const html = slaveStripHtml(view, escapeHtml);
+  const changed = html !== slaveStripLast;
+  if (changed) {
+    slaveStripLast = html;
+    mid.innerHTML = html;
+    head.classList.toggle("chat-head--strip", !!view);
+  }
+  if (view && (changed || refit || head.clientWidth !== slaveFitWidth)) {
+    slaveFitWidth = head.clientWidth;
+    fitChatHead();
+  }
+}
+
+/** The strip gives way before the chat's title: first its last line, then its buttons' words (the hints keep them). */
+function fitChatHead(): void {
+  const head = $("chat-head");
+  if (!head || head.hidden) {
+    return;
+  }
+  head.classList.remove("chat-head--narrow", "chat-head--tight");
+  const strip = $("chat-head-mid")?.firstElementChild as HTMLElement | null;
+  if (!strip) {
+    return;
+  }
+  const over = () => strip.scrollWidth > strip.clientWidth + 1;
+  if (head.clientWidth < 900 || over()) {
+    head.classList.add("chat-head--narrow");
+  }
+  if (over()) {
+    head.classList.add("chat-head--tight");
+  }
+}
+
+/** Go to one end of a pair: its open tab, else open it as the row click does (both ends, this one on screen). */
+function openPairEnd(key: string | undefined, tab: Tab | undefined): void {
+  if (tab) {
+    switchToTab(tab.id);
+    return;
+  }
+  if (!key) {
+    return;
+  }
+  const hit = chainOfSession(liveTabChains(), key, sessionKeyMatches);
+  if (hit?.partnerKey) {
+    openChainedPair(key, hit);
+    return;
+  }
+  const opened = openSessionAsTab(key);
+  renderTabs();
+  switchToTab(opened.id);
+}
+
+// ═══════════════ TICKET CONTROLS (FORK 2026-12-08) ═══════════════
+// The owner asked (2026-12-08) to stop a thinking ticket, change its model and effort, close or delete it, and see its
+// share of the tokens, all from the mega-chat. The card in the tickets rail carries them (tickets-rail.ts controlsHtml);
+// scripts/openclaw-ticket.mjs gives the butler the same verbs.
+
+/** The ticket's stored model and effort, and the levels its model takes (the effort slider's per-model list). */
+function ticketPinsOf(row: Record<string, unknown> | undefined, runModel: string): TicketPins {
+  const m = typeof row?.modelOverride === "string" && row.modelOverride ? row.modelOverride : null;
+  const p =
+    typeof row?.providerOverride === "string" && row.providerOverride ? row.providerOverride : null;
+  const model = m ? (p && !m.includes("/") ? `${p}/${m}` : m) : null;
+  return {
+    model,
+    defaultModel: sessionsDefaultModel,
+    effort: typeof row?.thinkingLevel === "string" && row.thinkingLevel ? row.thinkingLevel : null,
+    efforts: allowedEffortLevels(model ?? (runModel || sessionsDefaultModel)),
+    ran: runModel || null,
+  };
+}
+
+/** Each chat's tokens (lower-case key), from sessions.usage over the seat's week; refreshed at most every 15 min. */
+let ticketUsage = new Map<string, TicketUsage>();
+let ticketUsageAt = 0;
+let ticketUsageBusy = false;
+const TICKET_USAGE_EVERY_MS = 15 * 60_000;
+
+function localDay(ms: number): string {
+  return new Date(ms).toLocaleDateString("sv-SE");
+}
+
+function maybeRefreshTicketUsage(): void {
+  if (ticketUsageBusy || Date.now() - ticketUsageAt < TICKET_USAGE_EVERY_MS || !areaModeOn()) {
+    return;
+  }
+  ticketUsageBusy = true;
+  // The Budget panel's reading of the Claude seat's week (budget.usage, kept live by the rate-limit headers).
+  const week = (
+    budgetUsageData as {
+      claude?: { limits?: { seven_day?: { utilization?: unknown; resets_at?: unknown } } };
+    } | null
+  )?.claude?.limits?.seven_day;
+  const resets = typeof week?.resets_at === "string" ? Date.parse(week.resets_at) : NaN;
+  const now = Date.now();
+  const since = localDay(Number.isFinite(resets) ? resets - 7 * 86_400_000 : now - 6 * 86_400_000);
+  const today = localDay(now);
+  const seatWeek =
+    typeof week?.utilization === "number" && Number.isFinite(week.utilization)
+      ? Math.round(week.utilization)
+      : null;
+  void req(
+    "sessions.usage",
+    { startDate: since, endDate: today, limit: 2000 },
+    { timeoutMs: 120_000 },
+  )
+    .then((res: { sessions?: UsageRow[] }) => {
+      ticketUsage = ticketUsageOf(res?.sessions ?? [], { today, since, seatWeek });
+      ticketUsageAt = Date.now();
+      updateTicketsRail();
+    })
+    .catch((err: unknown) => {
+      console.error("[ticket-usage] sessions.usage failed", err);
+      ticketUsageAt = Date.now() - TICKET_USAGE_EVERY_MS + 60_000; // try again in a minute
+    })
+    .finally(() => {
+      ticketUsageBusy = false;
+    });
+}
+
+/** Delete's first press arms it for 5 s; the second press within that time deletes. */
+const ticketDeleteArmed = new Map<string, number>();
+const TICKET_DELETE_ARM_MS = 5_000;
+
+function isTicketDeleteArmed(key: string): boolean {
+  const at = ticketDeleteArmed.get(canonSessionKey(key));
+  return at !== undefined && Date.now() - at < TICKET_DELETE_ARM_MS;
+}
+
+async function pressTicketDelete(key: string): Promise<void> {
+  const ck = canonSessionKey(key);
+  if (!isTicketDeleteArmed(key)) {
+    ticketDeleteArmed.set(ck, Date.now());
+    updateTicketsRail();
+    setTimeout(() => {
+      if (ticketDeleteArmed.has(ck) && !isTicketDeleteArmed(key)) {
+        ticketDeleteArmed.delete(ck);
+        updateTicketsRail();
+      }
+    }, TICKET_DELETE_ARM_MS + 50);
+    return;
+  }
+  ticketDeleteArmed.delete(ck);
+  // A running turn and its helpers are stopped first; the session's own teardown then finds nothing running.
+  await stopTicket(key, { quiet: true });
+  await deleteSession(key);
+  showToast("Ticket deleted. Its transcript stays in the archive.");
+}
+
+/**
+ * Stop: the composer's abort for the ticket's session (retried, as Stop must land), then every child run it set
+ * running (fork.subagents.stopChat). quiet: no toast (Delete's first step).
+ */
+async function stopTicket(key: string, opts: { quiet?: boolean } = {}): Promise<void> {
+  let aborted = false;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const res = (await req("chat.abort", { sessionKey: key })) as { aborted?: boolean } | null;
+      aborted = res?.aborted === true;
+      break;
+    } catch (err) {
+      if (attempt === 3) {
+        console.error("[ticket-stop] chat.abort failed", key, err);
+        if (!opts.quiet) showToast("Could not stop the ticket", true);
+        return;
+      }
+      await new Promise((r) => setTimeout(r, 400));
+    }
+  }
+  let killed = 0;
+  let tasks = 0;
+  try {
+    const res = (await req("fork.subagents.stopChat", { sessionKey: key })) as {
+      killed?: number;
+      tasks?: number;
+    } | null;
+    killed = Number(res?.killed) || 0;
+    tasks = Number(res?.tasks) || 0;
+  } catch (err) {
+    console.error("[ticket-stop] fork.subagents.stopChat failed", key, err);
+  }
+  if (!opts.quiet) {
+    const parts = [
+      killed ? `${killed} helper${killed === 1 ? "" : "s"}` : "",
+      tasks ? `${tasks} background job${tasks === 1 ? "" : "s"}` : "",
+    ].filter(Boolean);
+    const extra = parts.length ? ` and ${parts.join(" and ")}` : "";
+    showToast(
+      aborted || killed || tasks ? `Stopped the ticket${extra}.` : "The ticket was not thinking.",
+    );
+  }
+  updateTicketsRail();
+}
+
+/** The Model menu: "" is Auto (clears the pin); the default model is Auto too, and the toast says so. */
+async function setTicketModel(key: string, id: string): Promise<void> {
+  try {
+    await req(
+      "sessions.patch",
+      // The owner's own pick: a pay-per-token model needs his word, and this click is it.
+      { key, model: id || null, paidModelOk: true },
+      { timeoutMs: SESSION_MUTATION_TIMEOUT_MS },
+    );
+  } catch (err) {
+    console.error("[ticket-model] sessions.patch failed", key, err);
+    showToast(`Model not changed: ${err instanceof Error ? err.message : String(err)}`, true);
+    await loadSessions();
+    return;
+  }
+  // The page's own pin for this chat follows, so a send from its tab does not put the old one back.
+  if (id) modelPinBySession.set(key, id);
+  else modelPinBySession.delete(key);
+  saveModelPin(key, id);
+  const bare = (x: string) => x.slice(x.lastIndexOf("/") + 1);
+  const isDefault = !!id && !!sessionsDefaultModel && bare(id) === bare(sessionsDefaultModel);
+  showToast(
+    !id
+      ? "Model: Auto. Thalamus picks it each turn."
+      : isDefault
+        ? `${shortModelLabel(id)} is the default, so the ticket is on Auto: Thalamus may still pick another model.`
+        : `Model: ${shortModelLabel(id)}, from the next turn.`,
+  );
+  await loadSessions();
+}
+
+/** The Effort menu: "" is Auto (clears the stored level). */
+async function setTicketEffort(key: string, lvl: string): Promise<void> {
+  try {
+    await req(
+      "sessions.patch",
+      { key, thinkingLevel: lvl || null },
+      { timeoutMs: SESSION_MUTATION_TIMEOUT_MS },
+    );
+  } catch (err) {
+    console.error("[ticket-effort] sessions.patch failed", key, err);
+    showToast(`Effort not changed: ${err instanceof Error ? err.message : String(err)}`, true);
+    await loadSessions();
+    return;
+  }
+  if (lvl) effortPinBySession.set(key, lvl);
+  else effortPinBySession.delete(key);
+  saveEffortPin(key, lvl);
+  showToast(
+    lvl ? `Effort: ${lvl}, from the next turn.` : "Effort: Auto. Thalamus sets it each turn.",
+  );
+  await loadSessions();
+}
+
+/** Stop: the composer's abort, for the slave's session, with no question. The strip says "stopped" at once. */
+async function stopSlave(key: string): Promise<void> {
+  const ck = canonSessionKey(key);
+  slaveStops.set(ck, { landed: false });
+  renderSlaveStrip();
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      await req("chat.abort", { sessionKey: key });
+      return;
+    } catch (err) {
+      if (attempt === 3) {
+        console.error("[slave-strip] stop failed", key, err);
+        slaveStops.delete(ck);
+        showToast("Could not stop the slave", true);
+        renderSlaveStrip();
+      } else {
+        await new Promise((r) => setTimeout(r, 400));
+      }
+    }
+  }
+}
+
+/** Release, after a one-line confirm in the page's own popover: the menu's "Release chain". */
+function confirmReleaseChain(anchor: HTMLElement, tabId: string = activeTabId): void {
+  const r = anchor.getBoundingClientRect();
+  const menu = showAreaMenu(
+    `<div class="release-line"><span>Release the chain?</span><button type="button" class="release-yes" data-release="yes">Release</button><button type="button" class="release-no" data-release="no">Cancel</button></div>`,
+    r.right - 230,
+    r.bottom + 4,
+  );
+  menu.classList.add("release-pop");
+  menu.addEventListener("click", (ev) => {
+    const b = (ev.target as HTMLElement).closest<HTMLElement>("[data-release]");
+    if (!b) {
+      return;
+    }
+    ev.stopPropagation();
+    closeTabContextMenu();
+    if (b.dataset.release === "yes") {
+      saveTabChains(unlinkTab(loadTabChains(), tabId));
+      renderTabs();
+      updateSessionsPanel();
+    }
+  });
+}
+
+function slaveWatchDeps(): JobTrailDeps {
+  return {
+    esc,
+    md,
+    toolSummary: (name, input) => toolSummary(askToolName(name), input),
+    toolDetail: (name, input) => toolExpandedDetail(askToolName(name), input),
+    isExpanded: (tid) => expandedTools.has(tid),
+    modelIcon,
+    modelLabel: (m) => detailedModelLabel(m) || modelName(m),
+    dotColor: (model, provider) => resolveEegGlowColor({ model, provider }),
+  };
+}
+
+/** The Watch view's host, right under the chat head: read-only, its own scroll. */
+function slaveWatchEl(): HTMLElement | null {
+  let el = $("slave-watch");
+  if (el) {
+    return el;
+  }
+  const head = $("chat-head");
+  if (!head) {
+    return null;
+  }
+  el = document.createElement("div");
+  el.id = "slave-watch";
+  el.className = "slave-watch";
+  el.hidden = true;
+  el.setAttribute("role", "region");
+  el.setAttribute("aria-label", "What the slave is doing");
+  head.insertAdjacentElement("afterend", el);
+  el.addEventListener("click", (e) => {
+    const t = e.target as HTMLElement;
+    if (t.closest("[data-watch-close]")) {
+      closeSlaveWatch();
+      return;
+    }
+    // A tool row or a long task opens in place, as in the chat; nothing here acts on the slave.
+    const tid = t.closest<HTMLElement>(".tool-row[data-tid], .job-trail-prompt[data-tid]")?.dataset
+      .tid;
+    if (tid) {
+      if (expandedTools.has(tid)) {
+        expandedTools.delete(tid);
+      } else {
+        expandedTools.add(tid);
+      }
+      paintSlaveWatch();
+    }
+  });
+  return el;
+}
+
+function paintSlaveWatch(): void {
+  const box = slaveWatchEl();
+  if (!box) {
+    return;
+  }
+  const w = slaveWatch;
+  if (!w) {
+    box.hidden = true;
+    box.innerHTML = "";
+    return;
+  }
+  const agent = w.trail.agents[0];
+  const body =
+    w.error && !agent
+      ? `<div class="job-trail-quiet">Could not read the slave's work: ${escapeHtml(w.error)}</div>`
+      : !agent
+        ? `<div class="job-trail-quiet">Reading the slave's present turn…</div>`
+        : agent.entries.length === 0
+          ? `<div class="job-trail-quiet">Nothing in this turn yet.</div>`
+          : renderAgentWork(w.trail, agent, slaveWatchDeps());
+  const follow = !w.painted || box.scrollHeight - box.scrollTop - box.clientHeight < 24;
+  box.style.setProperty("--pair-color", w.color);
+  box.innerHTML =
+    `<div class="slave-watch-head"><span class="slave-watch-eye" aria-hidden="true">👁</span>` +
+    `<span class="slave-watch-title">${escapeHtml(w.title)}</span>` +
+    `<span class="slave-watch-meta">${agent?.running ? "working · " : ""}its present turn, read-only</span>` +
+    `<button type="button" class="slave-watch-close" data-watch-close="1" aria-label="Close" data-hint="Close (Esc)">✕</button></div>` +
+    `<div class="slave-watch-body">${body}</div>`;
+  box.hidden = false;
+  if (agent) {
+    w.painted = true;
+  }
+  if (follow) {
+    box.scrollTop = box.scrollHeight;
+  }
+}
+
+/** One read of the slave's history: the first reaches back far enough for its present turn, then a short tail. */
+async function pollSlaveWatch(): Promise<void> {
+  const w = slaveWatch;
+  if (!w || w.busy) {
+    return;
+  }
+  w.busy = true;
+  try {
+    const first = w.store.keys.length === 0;
+    const read = (limit: number) =>
+      req<{ messages?: unknown[] } | null>("chat.history", { sessionKey: w.key, limit });
+    let res = await read(first ? SLAVE_WATCH_FIRST_LIMIT : SLAVE_WATCH_TAIL_LIMIT);
+    if (!mergeChildRows(w.store, res?.messages ?? [], first)) {
+      res = await read(SLAVE_WATCH_FIRST_LIMIT);
+      mergeChildRows(w.store, res?.messages ?? [], true);
+    }
+    if (slaveWatch !== w) {
+      return;
+    }
+    const running = slaveRunState(w.key).kind === "thinking";
+    const changed = mergeTrail(w.trail, {
+      status: running ? "running" : "done",
+      agents: [
+        {
+          key: "run",
+          kind: "child",
+          label: w.title,
+          running,
+          ...(w.store.changed
+            ? { entries: presentTurn(childTrailEntries(childStoreRows(w.store))), reset: true }
+            : {}),
+        },
+      ],
+    });
+    w.error = null;
+    if (changed || first) {
+      paintSlaveWatch();
+    }
+  } catch (err) {
+    if (slaveWatch === w) {
+      w.error = err instanceof Error ? err.message : String(err);
+      paintSlaveWatch();
+    }
+  } finally {
+    w.busy = false;
+  }
+}
+
+function toggleSlaveWatch(key: string, title: string, color: string): void {
+  if (slaveWatch && sessionKeyMatches(slaveWatch.key, key)) {
+    closeSlaveWatch();
+    return;
+  }
+  closeSlaveWatch({ repaint: false });
+  slaveWatch = {
+    key,
+    title,
+    color,
+    trail: newJobTrail({ id: `slave:${key}`, label: title, session: key, source: key }),
+    store: newChildRowStore(),
+    timer: window.setInterval(() => void pollSlaveWatch(), SLAVE_WATCH_POLL_MS),
+    busy: false,
+    painted: false,
+    error: null,
+  };
+  paintSlaveWatch();
+  void pollSlaveWatch();
+  renderSlaveStrip();
+}
+
+function closeSlaveWatch(opts: { repaint?: boolean } = {}): void {
+  if (!slaveWatch) {
+    return;
+  }
+  window.clearInterval(slaveWatch.timer);
+  slaveWatch = null;
+  paintSlaveWatch();
+  if (opts.repaint !== false) {
+    renderSlaveStrip();
+  }
+}
+
+/** A press on the strip (the chat head's click listener). */
+function onSlaveStripAct(act: string, btn: HTMLElement): void {
+  const pair = onScreenPair();
+  if (!pair) {
+    return;
+  }
+  if (act === "release") {
+    confirmReleaseChain(btn);
+  } else if (act === "open" || act === "open-master") {
+    openPairEnd(pair.otherKey, pair.otherTab);
+  } else if (act === "stop" && pair.otherKey) {
+    void stopSlave(pair.otherKey);
+  } else if (act === "watch" && pair.otherKey) {
+    const title =
+      pair.otherTab?.title ??
+      sessionRowLabel(
+        (sessionRowFor(pair.otherKey) ?? { key: pair.otherKey }) as SessionLabelSource,
+        "chat",
+      );
+    toggleSlaveWatch(pair.otherKey, title, chainColor(pair.chain));
+  }
+}
+
+/** A book from the desk file that is newer than this page's (another device, or a sorter that wrote the file). */
+function adoptAreaBook(raw: string | undefined): boolean {
+  const local = areaBookNow();
+  const next = newerBook(local, raw);
+  if (next === local) {
+    return false;
+  }
+  storeAreaBook(next);
+  console.info(
+    `[areas] adopted the desk file's area book (at ${next.at}, ${next.areas.length} areas)`,
+  );
+  return true;
+}
+
+/** The Area tabs switch of the settings card. */
+function setAreaMode(on: boolean): void {
+  const book = areaBookNow();
+  if (book.on === on) {
+    return;
+  }
+  storeAreaBook(switchAreas(book, on, Date.now()));
+  if (!on && ganttViewFor) {
+    closeGanttView({ render: false });
+  }
+  renderTabs();
+  if (on) {
+    ensureRootOnScreen();
+  }
+}
+
+/** A context menu in the tab menu's style, closed by the same outside click and Escape. */
+function showAreaMenu(html: string, x: number, y: number): HTMLElement {
+  closeTabContextMenu();
+  const menu = document.createElement("div");
+  menu.className = "exec-context-menu";
+  menu.innerHTML = html;
+  menu.style.left = `${Math.min(x, window.innerWidth - 230)}px`;
+  menu.style.top = `${Math.min(y, window.innerHeight - 160)}px`;
+  document.body.appendChild(menu);
+  tabContextMenuEl = menu;
+  requestAnimationFrame(() => {
+    const r = menu.getBoundingClientRect();
+    if (r.right > window.innerWidth - 8) {
+      menu.style.left = `${window.innerWidth - r.width - 8}px`;
+    }
+    if (r.bottom > window.innerHeight - 8) {
+      menu.style.top = `${window.innerHeight - r.height - 8}px`;
+    }
+  });
+  return menu;
+}
+
+/** The floating one-line box of a tab rename, for an area: icon and name in one line ("🏭 Work"). */
+function openAreaNameBox(
+  x: number,
+  y: number,
+  initial: string,
+  commit: (label: { icon: string; name: string }) => void,
+): void {
+  const box = document.createElement("div");
+  box.style.cssText = "position:fixed;z-index:10000;";
+  const input = document.createElement("input");
+  input.type = "text";
+  input.value = initial;
+  input.placeholder = "📁 Area name";
+  input.spellcheck = false;
+  input.style.cssText =
+    "width:200px;font-size:11px;padding:3px 6px;background:var(--surface,#1a1a1a);color:var(--text,#eee);border:1px solid var(--accent,#d97757);border-radius:4px;outline:none;";
+  box.appendChild(input);
+  box.style.left = `${Math.min(x, window.innerWidth - 220)}px`;
+  box.style.top = `${Math.min(y, window.innerHeight - 44)}px`;
+  document.body.appendChild(box);
+  input.focus();
+  input.select();
+  let done = false;
+  const finish = (save: boolean) => {
+    if (done) {
+      return;
+    }
+    done = true;
+    box.remove();
+    const label = splitAreaLabel(input.value);
+    if (save && label.name) {
+      commit(label);
+    }
+  };
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      finish(true);
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      finish(false);
+    }
+  });
+  input.addEventListener("blur", () => finish(true));
+}
+
+function createMegaChatFromTabBar(anchor: HTMLElement): void {
+  const rect = anchor.getBoundingClientRect();
+  openAreaNameBox(rect.left, rect.bottom + 4, "", (label) => {
+    const now = Date.now();
+    const area = addArea(areaBookNow(), label, now);
+    storeAreaBook(switchAreas(area.book, true, now));
+    openArea(area.id);
+    updateSessionsPanel();
+  });
+}
+
+/** Rename an area (its tab's menu, its mega-chat's menu): its root chat takes the new name too. */
+function renameAreaBox(areaId: string, x: number, y: number): void {
+  const area = areaById(areaBookNow(), areaId);
+  openAreaNameBox(x, y, `${area.icon} ${area.name}`, (label) => {
+    storeAreaBook(renameArea(areaBookNow(), area.id, label, Date.now()));
+    renameAreaRoot(area.id);
+    renderTabs();
+  });
+}
+
+/** Right-click on an area tab: New chat here · Rename… · New area… · Move left · Move right · Delete. */
+function openAreaContextMenu(areaId: string, x: number, y: number): void {
+  const book = areaBookNow();
+  const area = areaById(book, areaId);
+  const i = book.areas.findIndex((a) => a.id === area.id);
+  const menu = showAreaMenu(
+    areaMenuHtml(
+      area,
+      { canLeft: i > 1, canRight: i > 0 && i < book.areas.length - 1 },
+      escapeHtml,
+    ),
+    x,
+    y,
+  );
+  menu.querySelectorAll<HTMLElement>("[data-area-action]").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      closeTabContextMenu();
+      const action = btn.dataset.areaAction;
+      const now = areaBookNow();
+      if (action === "new-chat") {
+        openNewTab(undefined, { area: area.id });
+      } else if (action === "rename") {
+        renameAreaBox(area.id, x, y);
+      } else if (action === "new-area") {
+        openAreaNameBox(x, y, "", (label) => {
+          storeAreaBook(addArea(areaBookNow(), label, Date.now()).book);
+          renderTabs();
+        });
+      } else if (action === "left" || action === "right") {
+        storeAreaBook(moveArea(now, area.id, action === "left" ? -1 : 1, Date.now()));
+        renderTabs();
+      } else if (action === "delete") {
+        const n = tabsInArea(now, tabs, area.id).length;
+        const what = n === 1 ? "Its open chat moves" : `Its ${n} open chats move`;
+        if (
+          window.confirm(`Delete the area "${area.name}"? ${what} to Main, with its closed chats.`)
+        ) {
+          storeAreaBook(removeArea(now, area.id, Date.now()));
+          renderTabs();
+        }
+      }
+    });
+  });
+}
+
+/** The chat menu's "Move to area ▸": every area; the chat moves and stays on screen. */
+function openMoveToAreaMenu(tabId: string, x: number, y: number): void {
+  const tab = tabs.find((t) => t.id === tabId);
+  // FORK 2026-12-05 (lane root): a root chat stays in its area.
+  if (!tab || isRootTab(tab)) {
+    return;
+  }
+  const book = areaBookNow();
+  const menu = showAreaMenu(moveToAreaMenuHtml(book.areas, areaOfTab(book, tab), escapeHtml), x, y);
+  menu.querySelectorAll<HTMLElement>("[data-move-area]").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      closeTabContextMenu();
+      const to = btn.dataset.moveArea!;
+      storeAreaBook(
+        assignChat(areaBookNow(), { tabId: tab.id, sessionKey: tab.sessionKey }, to, Date.now()),
+      );
+      renderTabs();
+    });
+  });
+}
+
+/** "Set conversation slave…" in area mode: pick from the other open chats of the same area (no tab to click). */
+function openSlavePickMenu(masterId: string, x: number, y: number): void {
+  const master = tabs.find((t) => t.id === masterId);
+  // FORK 2026-12-05 (lane root): a mega-chat drives no slave (the home chat still may).
+  if (!master || (master.id !== "tab-main" && isRootTab(master))) {
+    return;
+  }
+  const book = areaBookNow();
+  const candidates = tabsInArea(book, tabs, areaOfTab(book, master))
+    .filter((t) => t.id !== masterId && !isRootTab(t, book))
+    .map((t) => ({ id: t.id, title: t.title }));
+  const menu = showAreaMenu(slavePickMenuHtml(candidates, escapeHtml), x, y);
+  menu.querySelectorAll<HTMLElement>("[data-slave-tab]").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      closeTabContextMenu();
+      const slave = btn.dataset.slaveTab!;
+      // The same link the tab-bar pick makes (the capture-phase click handler below).
+      saveTabChains(linkTabs(loadTabChains(), masterId, slave));
+      snapshotChainKeys();
+      if (applyChainAdjacency()) {
+        saveTabs();
+      }
+      renderTabs();
+      updateSessionsPanel();
+    });
+  });
+}
+
 // FORK 2026-06-04 — jarvis-upgrade task-mpzcjw6n-n45zs (Tab name summary): right-click a tab to
 // rename it. Two actions: "Rename…" (manual, type a name) and "Auto-name" (an LLM summary via the
 // existing generateTabTitle, recency-weighted + the 🏷️ sentinel). Reuses the proven
@@ -26022,8 +31548,13 @@ function openTabContextMenu(tabId: string, x: number, y: number) {
   // excluded for Main (its title is force-restored on every loadTabs(), so a rename wouldn't stick),
   // but Clone IS offered on Main too — forking the primary conversation into a new tab is the most
   // useful case.
-  const renameItems =
-    tab.id === "tab-main"
+  // FORK 2026-12-05 (lane root, §5.8BI): an area's mega-chat is renamed with its area, never moved, deleted or chained
+  // (the home chat keeps its menu: it still works itself, and may drive a slave).
+  const root = isRootTab(tab);
+  const ownRoot = root && tab.id !== "tab-main";
+  const renameItems = ownRoot
+    ? `<button data-tab-action="rename-area" class="exec-context-item">✏️ Rename area…</button>`
+    : tab.id === "tab-main"
       ? ""
       : `<button data-tab-action="rename" class="exec-context-item">✏️ Rename…</button>
     <button data-tab-action="auto" class="exec-context-item">${AUTO_NAME_ICON} Auto-name</button>
@@ -26036,7 +31567,7 @@ function openTabContextMenu(tabId: string, x: number, y: number) {
   // sessions-panel bin — close-tab (×) only detaches. Hidden on Main, matching
   // the panel's protected-row rule (main + heartbeat cannot be deleted).
   const canDelete =
-    tab.id !== "tab-main" && !!tab.sessionKey && !isProtectedSessionKey(tab.sessionKey);
+    tab.id !== "tab-main" && !root && !!tab.sessionKey && !isProtectedSessionKey(tab.sessionKey);
   const deleteItem = canDelete
     ? `<div class="exec-context-sep"></div>
     <button data-tab-action="delete" class="exec-context-item exec-context-item-warn">🗑 Delete session</button>`
@@ -26047,21 +31578,32 @@ function openTabContextMenu(tabId: string, x: number, y: number) {
   const partner = chain
     ? tabs.find((t) => t.id === (chain.master === tab.id ? chain.slave : chain.master))
     : undefined;
-  const chainItems = `<div class="exec-context-sep"></div>
-    <button data-tab-action="chain" class="exec-context-item">⛓ Set conversation slave…</button>${
-      chain
-        ? `
+  const chainItems = `<div class="exec-context-sep"></div>${
+    ownRoot
+      ? ""
+      : `
+    <button data-tab-action="chain" class="exec-context-item">⛓ Set conversation slave…</button>`
+  }${
+    chain
+      ? `
     <button data-tab-action="unchain" class="exec-context-item">🔓 Release chain${
       partner
         ? ` (${chain.master === tab.id ? "slave" : "master"}: ${escapeHtml(partner.title)})`
         : ""
     }</button>`
-        : ""
-    }`;
+      : ""
+  }`;
+  // FORK 2026-12-05 (mega-chat phase 2): with the area tabs on, a chat can move to another area.
+  const moveItems =
+    areaModeOn() && !root
+      ? `<div class="exec-context-sep"></div>
+    <button data-tab-action="move-area" class="exec-context-item">🗂️ Move to area ▸</button>`
+      : "";
   menu.innerHTML = `
     ${renameItems}
     <button data-tab-action="clone" class="exec-context-item">⧉ Clone tab</button>
     ${chainItems}
+    ${moveItems}
     ${deleteItem}
   `;
   menu.style.left = `${Math.min(x, window.innerWidth - 200)}px`;
@@ -26082,6 +31624,11 @@ function openTabContextMenu(tabId: string, x: number, y: number) {
         void cloneTab(tabId);
       } else if (action === "rename") {
         openTabRename(tabId, x, y);
+      } else if (action === "rename-area") {
+        const areaId = rootAreaOf(areaBookNow(), tab.sessionKey, keysMatch);
+        if (areaId) {
+          renameAreaBox(areaId, x, y);
+        }
       } else if (action === "auto") {
         const t = tabs.find((tt) => tt.id === tabId);
         if (t) {
@@ -26099,7 +31646,14 @@ function openTabContextMenu(tabId: string, x: number, y: number) {
         const t = tabs.find((tt) => tt.id === tabId);
         if (t?.sessionKey) void deleteSession(t.sessionKey);
       } else if (action === "chain") {
-        beginChainPick(tabId, x, y);
+        // FORK 2026-12-05: area mode has no chat tabs to click; the other chats of the area are listed instead.
+        if (areaModeOn()) {
+          openSlavePickMenu(tabId, x, y);
+        } else {
+          beginChainPick(tabId, x, y);
+        }
+      } else if (action === "move-area") {
+        openMoveToAreaMenu(tabId, x, y);
       } else if (action === "unchain") {
         saveTabChains(unlinkTab(loadTabChains(), tabId));
       }
@@ -26118,7 +31672,8 @@ function closeTabContextMenu() {
 // commit, Escape cancels. Persists via the existing saveTabs + renderTabs + updateSessionsPanel.
 function openTabRename(tabId: string, x: number, y: number) {
   const tab = tabs.find((t) => t.id === tabId);
-  if (!tab || tab.id === "tab-main") {
+  // FORK 2026-12-05 (lane root): a root is renamed with its area, never by hand.
+  if (!tab || tab.id === "tab-main" || isRootTab(tab)) {
     return;
   }
   const box = document.createElement("div");
@@ -26144,28 +31699,7 @@ function openTabRename(tabId: string, x: number, y: number) {
     done = true;
     tabEditsInFlight -= 1;
     if (save) {
-      const v = input.value.trim();
-      if (v) {
-        // A typed emoji at the front is dropped: the icon is not part of the editable text.
-        const typed = splitTabTitle(v);
-        const words = leadingEmoji(v) ? typed.words : v;
-        tab.title = `${keptIcon} ${words || oldWords}`;
-        // FORK 2026-06-06 — u2-tab-naming: a manual rename is a deliberate title; lock it so
-        // loadSessions() won't overwrite it with the server fortune-cookie phrase. Persisted via
-        // saveTabs() → survives hard refresh AND gateway restart.
-        tab.titleLocked = true;
-        // FORK 2026-09-15 — u7-tab-naming: typed by the user ⇒ the auto-titler never touches it
-        // again (until an explicit right-click Auto-name).
-        tab.titleKind = "manual";
-        saveTabs();
-        // FORK 2026-06-10 — u3-tab-naming: also persist server-side (durable across any
-        // restart/browser/device, not just this browser's localStorage).
-        persistTabNameToServer(tab);
-        renderTabs();
-        updateSessionsPanel();
-        // A hand rename locks the name, and every lock refines the icon to fit the new words.
-        void refineTabIcon(tab);
-      }
+      commitTabRename(tab, input.value, keptIcon, oldWords);
     }
     box.remove();
   };
@@ -26179,6 +31713,36 @@ function openTabRename(tabId: string, x: number, y: number) {
     }
   });
   input.addEventListener("blur", () => commit(true));
+}
+
+/**
+ * A hand rename (the head's box, a card's field): the typed words after the kept icon, locked, stored on the server.
+ * FORK 2026-12-05 (lane root): lifted out of openTabRename so a ticket's card renames with the same lock and store.
+ */
+function commitTabRename(tab: Tab, typedRaw: string, keptIcon: string, oldWords: string): void {
+  const v = typedRaw.trim();
+  if (!v) {
+    return;
+  }
+  // A typed emoji at the front is dropped: the icon is not part of the editable text.
+  const typed = splitTabTitle(v);
+  const words = leadingEmoji(v) ? typed.words : v;
+  tab.title = `${keptIcon} ${words || oldWords}`;
+  // FORK 2026-06-06 — u2-tab-naming: a manual rename is a deliberate title; lock it so
+  // loadSessions() won't overwrite it with the server fortune-cookie phrase. Persisted via
+  // saveTabs() → survives hard refresh AND gateway restart.
+  tab.titleLocked = true;
+  // FORK 2026-09-15 — u7-tab-naming: typed by the user ⇒ the auto-titler never touches it
+  // again (until an explicit right-click Auto-name).
+  tab.titleKind = "manual";
+  saveTabs();
+  // FORK 2026-06-10 — u3-tab-naming: also persist server-side (durable across any
+  // restart/browser/device, not just this browser's localStorage).
+  persistTabNameToServer(tab);
+  renderTabs();
+  updateSessionsPanel();
+  // A hand rename locks the name, and every lock refines the icon to fit the new words.
+  void refineTabIcon(tab);
 }
 
 function escapeHtml(s: string): string {
@@ -26302,6 +31866,13 @@ function refreshAgentNameHeader(): void {
       }
       voiceSpeakerName = name;
       setAgentDocTitle(name);
+      // FORK 2026-12-05 (lane root): the mega-chat's composer names the page's own agent.
+      if (agentNameNow !== name) {
+        agentNameNow = name;
+        if (areaModeOn()) {
+          renderChatHead();
+        }
+      }
       let conductor = "";
       try {
         conductor = sessionStorage.getItem(CONDUCTOR_STORAGE_KEY) ?? "";
@@ -26327,6 +31898,9 @@ function refreshAgentNameHeader(): void {
 function refreshViewedSessionIndicators() {
   updateChat();
   updateBtn();
+  // FORK 2026-12-11: the chat queue's list is the viewed chat's.
+  chatQueueEditing = null;
+  void refreshChatQueue();
   // FORK 2026-09-07 — the agent NAME is viewed-session-scoped: a tab may belong to a different
   // agent, and each agent carries its own configured identity. The helper's contract is "every
   // viewed-session-scoped surface re-derives here", so it belongs as a DIRECT member.
@@ -26579,11 +32153,13 @@ function startAttachPolling(): void {
   if (!attachPollTimer) {
     // 2026-11-29 (battery D2): in the app, with nothing attached and no turn running in the viewed
     // chat, ask on every 5th tick (25 s). A tab switch, the page showing and focus still ask at once.
+    // FORK 2026-12-08 (offload v2, lane H; bug-log `attachments-poll-proc-scan-freeze`): the desktop
+    // page too. Each ask is a /proc scan on the gateway; an idle chat asked 12 times a minute.
     let ticks = 0;
     attachPollTimer = setInterval(() => {
       ticks++;
       const busy = attachRows.length > 0 || viewedSessionBusy();
-      if (attachPollAllowed() && appPollTickDue(isJarvisApp(window), busy, ticks)) {
+      if (attachPollAllowed() && appPollTickDue(true, busy, ticks)) {
         void refreshAttachments("poll");
       }
     }, ATTACH_POLL_MS);
@@ -26661,6 +32237,8 @@ function applyTabSwitch(tab: Tab) {
   saveCurrentTabState();
   // FORK 2026-10-05 — going to another chat leaves the Gantt chart; renderTabs below redraws.
   closeGanttView({ render: false });
+  // FORK 2026-12-07 (mega-chat only): the answer peek belongs to the chat it was opened over.
+  closeAnswerPeek(false);
 
   // FORK 2026-10-27 — the chat being left was read up to this instant; so is the one arrived at.
   refreshTabSeen({ stampNow: true });
@@ -26769,8 +32347,14 @@ function createTab(): Tab {
 }
 
 /** A new chat on screen with the cursor in its box: the "+" button, or a project with its name and a phrase to go on from. */
-function openNewTab(from?: { project: Project; draft: string }): void {
+function openNewTab(
+  from?: { project: Project; draft: string },
+  // FORK 2026-12-05: the area it opens in; by default the area of the chat on screen.
+  opts: { area?: string } = {},
+): void {
+  const area = opts.area ?? activeAreaId();
   const tab = createTab();
+  fileChatInArea(tab, area);
   if (from) {
     markProjectTab(tab, from.project);
     tabStates.get(tab.id)!.draft = from.draft;
@@ -26793,6 +32377,10 @@ function closeTab(tabId: string) {
   if (tabId === "tab-main") {
     return;
   }
+  // FORK 2026-12-05 (lane root, §5.8BI): an area's mega-chat is never closed or slept.
+  if (isRootTab(tabs.find((t) => t.id === tabId))) {
+    return;
+  }
   // FORK 2026-09-25 (the architect): a chained pair closes as one. The chain is KEPT, with both session
   // keys, so reopening either session from the panel brings both back. Only "Release chain" (or
   // deleting a session) unlinks. Main cannot close, so a pair with Main closes only its partner.
@@ -26812,6 +32400,12 @@ function closeSingleTab(tabId: string) {
   if (idx < 0) {
     return;
   }
+  // FORK 2026-12-05 (mega-chat phase 2): the closed chat stays in its area, and with the area tabs on the chat shown
+  // next is another one of the same area.
+  fileClosedChat(tabs[idx]);
+  // FORK 2026-12-05 (lane root): closing or sleeping the ticket on screen returns to its area's mega-chat.
+  const backToArea =
+    areaModeOn() && activeTabId === tabId ? areaOfTab(areaBookNow(), tabs[idx]) : null;
 
   tabs.splice(idx, 1);
   tabStates.delete(tabId);
@@ -26834,7 +32428,7 @@ function closeSingleTab(tabId: string) {
   void loadSessions();
 
   if (activeTabId === tabId) {
-    switchToTab("tab-main");
+    switchToTab((backToArea !== null ? ensureAreaRoot(backToArea)?.id : undefined) ?? "tab-main");
     // switchToTab already calls renderTabs + saveTabs
     return;
   }
@@ -26886,6 +32480,11 @@ async function resyncTabsFromFile(): Promise<void> {
       epochBefore,
       epochAfter: uiStateMirrorEpoch(),
     });
+    // FORK 2026-12-05 (mega-chat phase 2): the area book, newer by its stamp, in the same pass. After the decision on
+    // purpose: storing it schedules a mirror, which would otherwise hold this pass's tab list off.
+    if (adoptAreaBook(server.choices[AREA_BOOK_CHOICE])) {
+      renderTabs();
+    }
     if (!decision.adopt) {
       if (decision.reason === "same" || decision.reason === "server-empty") {
         tabResyncHeldSince = 0;
@@ -27058,6 +32657,7 @@ async function cloneTab(parentTabId: string) {
   };
   // Drop the clone immediately to the right of its parent.
   tabs.splice(parentIdx + 1, 0, clone);
+  fileChatInArea(clone, areaOfTab(areaBookNow(), parent)); // FORK 2026-12-05: a clone stays in its source's area
   tabStates.set(clone.id, freshTabState());
   saveTabs();
   renderTabs();
@@ -27139,8 +32739,12 @@ function updateBtn() {
   // predicate now: `sendWouldDefer()`, the same call send() makes.
   const willDefer = sendWouldDefer();
   btn.disabled = !connected;
-  btn.className = willDefer ? "queue" : "";
-  btn.textContent = uiText(willDefer ? "Queue" : "Send");
+  // FORK 2026-12-04 — ONE WORD, ONE COLOUR. The press sends in both states (the 2026-08-28 note
+  // below), and a yellow "Queue" still read as "held back". The owner asked that the button stop
+  // changing, so the label and the colour stay "Send". Only the title still says where the bubble
+  // is drawn while a reply is being written.
+  btn.className = "";
+  btn.textContent = uiText("Send");
   // FORK 2026-08-28 — SAY WHAT THE PRESS ACTUALLY DOES. The whole state was text-plus-colour with
   // no title and no aria-label, and the word "Queue" reads as "this will be held back" — which is
   // why reporting it as queued while being processed was a fair complaint. It is not
@@ -27153,7 +32757,167 @@ function updateBtn() {
       : "Sends now.",
   );
   btn.setAttribute("aria-label", btn.title);
+  // FORK 2026-12-11: the Queue button lives beside Send on a mega-chat only.
+  const qb = $("queue-btn") as HTMLButtonElement | null;
+  if (qb) {
+    const mega = isRootKey(sessionKey);
+    qb.hidden = !mega;
+    qb.disabled = !connected;
+    qb.title = uiText(
+      "Holds this prompt and sends it, as if you typed it, when this chat is idle.",
+    );
+    qb.setAttribute("aria-label", qb.title);
+  }
   refreshLook();
+}
+
+// ─── The chat queue (FORK 2026-12-11, owner request 12:14: prompts queued into a mega-chat, taken when it is idle) ───
+// The gateway holds the list (src/gateway/chat-queue.ts) and sends the first prompt when the mega-chat is idle. The
+// page only adds, edits and removes, and shows the list above the composer. It reads the list on a chat switch,
+// after each of its own changes, and every CHAT_QUEUE_POLL_MS while a mega-chat is on screen.
+const CHAT_QUEUE_POLL_MS = 5_000;
+let chatQueueKey: string | null = null;
+let chatQueueItems: ChatQueueItem[] = [];
+let chatQueueEditing: string | null = null;
+let chatQueueSeq = 0;
+
+function renderChatQueue(): void {
+  const host = $("chatq-strip");
+  if (!host) {
+    return;
+  }
+  const items = chatQueueKey && chatQueueKey === sessionKey ? chatQueueItems : [];
+  if (chatQueueEditing && !items.some((i) => i.id === chatQueueEditing)) {
+    chatQueueEditing = null;
+  }
+  // An open edit box keeps what he is typing: a poll does not redraw over it.
+  if (chatQueueEditing && host.querySelector(".chatq-edit")) {
+    return;
+  }
+  host.innerHTML = chatQueueStripHtml(items, chatQueueEditing);
+  host.hidden = items.length === 0;
+}
+
+async function refreshChatQueue(): Promise<void> {
+  const key = sessionKey;
+  if (!key || !connected || !isRootKey(key)) {
+    chatQueueKey = key ?? null;
+    chatQueueItems = [];
+    renderChatQueue();
+    return;
+  }
+  const seq = ++chatQueueSeq;
+  try {
+    const ans = await req("chatQueue.list", { sessionKey: key });
+    if (seq !== chatQueueSeq || key !== sessionKey) {
+      return;
+    }
+    chatQueueKey = key;
+    chatQueueItems = itemsFromAnswer(ans);
+    renderChatQueue();
+  } catch (err) {
+    console.error("[chat-queue] list failed", err);
+  }
+}
+
+function applyChatQueueAnswer(key: string, ans: unknown): void {
+  chatQueueSeq++;
+  if (key !== sessionKey) {
+    return;
+  }
+  chatQueueKey = key;
+  chatQueueItems = itemsFromAnswer(ans);
+  renderChatQueue();
+}
+
+/** The Queue button: the composer's text goes to the gateway's list with the tab's pins, and the box empties. */
+async function queueFromComposer(ta: HTMLTextAreaElement): Promise<void> {
+  const key = sessionKey;
+  const text = ta.value;
+  if (!key || !text.trim() || !isRootKey(key)) {
+    return;
+  }
+  if (pendingFiles.length) {
+    showToast(
+      uiText("Queue holds text only. Send the files with Send, or remove them first."),
+      true,
+      4500,
+    );
+    return;
+  }
+  const thinking = isModelPinnedFor(key) ? effortPinBySession.get(key) : undefined;
+  const model = modelPinBySession.get(key);
+  try {
+    const ans = await req("chatQueue.add", {
+      sessionKey: key,
+      text,
+      ...(model ? { model } : {}),
+      ...(thinking ? { thinking } : {}),
+    });
+    if (ta.value === text) {
+      ta.value = "";
+      ta.style.height = "auto";
+    }
+    saveDraftFor(activeTabId, ta.value);
+    const st = tabStates.get(activeTabId);
+    if (st) {
+      st.draft = ta.value;
+    }
+    applyChatQueueAnswer(key, ans);
+    console.info(`[chat-queue] queued into ${key}`);
+  } catch (err) {
+    console.error("[chat-queue] add failed", err);
+    showToast(
+      `${uiText("Could not queue it")}: ${String((err as Error)?.message ?? err)}`,
+      true,
+      5000,
+    );
+  }
+}
+
+async function onChatQueueClick(ev: Event): Promise<void> {
+  const btn = (ev.target as HTMLElement).closest("[data-chatq-act]") as HTMLElement | null;
+  const row = btn?.closest("[data-chatq-id]") as HTMLElement | null;
+  const key = sessionKey;
+  if (!btn || !row || !key) {
+    return;
+  }
+  const id = row.dataset.chatqId ?? "";
+  const act = btn.dataset.chatqAct;
+  try {
+    if (act === "edit") {
+      chatQueueEditing = id;
+      const host = $("chatq-strip");
+      if (host) {
+        host.innerHTML = chatQueueStripHtml(chatQueueItems, chatQueueEditing);
+        const box = host.querySelector(".chatq-edit") as HTMLTextAreaElement | null;
+        box?.focus();
+        box?.setSelectionRange(box.value.length, box.value.length);
+      }
+    } else if (act === "cancel") {
+      chatQueueEditing = null;
+      renderChatQueue();
+    } else if (act === "save") {
+      const box = row.querySelector(".chatq-edit") as HTMLTextAreaElement | null;
+      const ans = await req("chatQueue.update", { sessionKey: key, id, text: box?.value ?? "" });
+      chatQueueEditing = null;
+      const host = $("chatq-strip");
+      if (host) {
+        host.innerHTML = "";
+      }
+      applyChatQueueAnswer(key, ans);
+    } else if (act === "remove") {
+      const ans = await req("chatQueue.remove", { sessionKey: key, id });
+      if (chatQueueEditing === id) {
+        chatQueueEditing = null;
+      }
+      applyChatQueueAnswer(key, ans);
+    }
+  } catch (err) {
+    console.error(`[chat-queue] ${act} failed`, err);
+    showToast(String((err as Error)?.message ?? err), true, 5000);
+    void refreshChatQueue();
+  }
 }
 
 // ─── Error Description ───
@@ -27777,10 +33541,23 @@ const AA_INTELLIGENCE_INDEX: Record<string, number> = {
   // 2026-11-26: DeepInfra listings for the final Hy4 (11-21) and both Inkling 2 models (11-13, 11-24).
   "deepinfra/tencent/Hy4": 34.5714,
   // 2026-12-04: Hy4 Flash, open weights (tencent/Hy4-flash), sold by DeepInfra and OpenRouter at $0.07/$0.281.
+  // 2026-12-05: GLM 5.4 (first scored), Qwen4 35B A3B and Ling 3.2 Air, open weights, OpenRouter only
+  // ($1.40/$4.40, $0.06/$0.36, $0.50/$1.00). MiniMax M4 ($0.80/$3.10) and Qwen4 Max ($1.425/$4.275) are closed:
+  // plotted, never configured. OpenRouter holds no credit: billing label only.
+  "openrouter/z-ai/glm-5.4": 41.6819,
+  "openrouter/qwen/qwen4-35b-a3b": 24.7146,
+  "openrouter/inclusionai/ling-3.2-air": 23.4382,
+  "openrouter/minimax/minimax-m4": 46.6982,
+  "openrouter/qwen/qwen4-max": 42.7904,
+  // 2026-12-07: ERNIE 5.5 Flash Preview, open weights (Apache 2.0), Baidu seat on OpenRouter at $0.28/$1.13.
+  "openrouter/baidu/ernie-5.5-flash-preview": 31.2872,
   "deepinfra/tencent/Hy4-flash": 24.3039,
   "openrouter/tencent/hy4-flash": 24.3039,
   "deepinfra/thinkingmachines/Inkling-2-Small": 30.6792,
   "deepinfra/thinkingmachines/Inkling-2-Mini": 20.1315,
+  // 2026-12-08: Ling 3.2 Flash got its first seller. Open weights; DeepInfra, also listed on OpenRouter, $0.30/$0.90.
+  "deepinfra/inclusionAI/Ling-3.2-flash": 32.6594,
+  "openrouter/inclusionai/ling-3.2-flash": 32.6594,
 };
 
 function configuredIntelligenceIndex(
@@ -30743,6 +36520,10 @@ function updateSessionsPanel() {
   // before the early return below: the tab bar is not inside #sessions-list, so it must stay
   // in sync even when that element is absent (collapsed panel).
   syncTabActivityGlow();
+  // FORK 2026-12-05 (Projects panel lane): the slave strip reads the same run state, so it follows on the same beat.
+  renderSlaveStrip();
+  // FORK 2026-12-05 (tickets rail): and so does the rail.
+  scheduleTicketsRail();
   // 2026-11-29 (battery D3): in the app the closed right drawer is off screen but was rebuilt every
   // 5 s or less. Skip it there; it is painted once as it opens (watchRightDrawerForPaint).
   if (skipDrawerPanelPaint(isJarvisApp(window), document.body.classList)) {
@@ -30750,6 +36531,12 @@ function updateSessionsPanel() {
   }
   const el = $("sessions-list");
   if (!el) {
+    return;
+  }
+  // FORK 2026-12-05 (lane drag): a held row owns the list (its pointer, its ghost, its line); the draw waits for the drop,
+  // as renderTabs waits for a tab's drag.
+  if (rowDrag) {
+    rowDragHeldPaint = true;
     return;
   }
   // FORK 2026-06-11 — tinkerui-slider: the thinking slider now lives in the Models
@@ -30813,6 +36600,13 @@ function updateSessionsPanel() {
     );
   }
 
+  // FORK 2026-12-05 (Projects panel lane, tinker-ui.md §5.8BE): with the area switch on, the person's chats are listed
+  // by area (projectsPanelTop) and every other group goes into one System fold; the head counts the person's chats.
+  const projects = areaModeOn() ? projectsPanelTop(groups) : null;
+  if (projects && countEl) {
+    countEl.textContent = `(${projects.count})`;
+  }
+
   // FORK 2026-09-25 (the architect): a chained pair is always listed together, master row on top, slave
   // row directly below, joined by a small chain in the pair's metal colour (same eyelet →
   // collar idea as the tab-bar rope).
@@ -30825,7 +36619,7 @@ function updateSessionsPanel() {
   // FORK 2026-10-06 (the user: the admin sees every user's chats, grouped under their owner's tag).
   // Open tabs keep their place at the top; the rest of the main list is grouped by owner.
   let ownerHeaders: Map<number, string> | null = null;
-  if (hiveMe?.admin) {
+  if (hiveMe?.admin && !projects) {
     const pinnedRows = groups.get("pinned");
     if (pinnedRows) {
       const g = groupByOwner(
@@ -30859,16 +36653,23 @@ function updateSessionsPanel() {
     `<div class="session-chain-pair" style="--chain-color:${color}">${masterRow}<span class="session-chain-link" aria-hidden="true" title="master ⛓ slave">${SESSION_CHAIN_SVG}</span>${slaveRow}</div>`;
 
   const totalEntries = [...groups.values()].reduce((n, arr) => n + arr.length, 0);
-  if (!totalEntries) {
+  if (!totalEntries && !projects) {
     el.innerHTML = '<div style="padding:20px;color:var(--muted);font-size:11px">No sessions</div>';
     return;
   }
 
-  let html = '<div class="session-list">';
+  let html = projects ? '<div class="session-list projects-list">' : '<div class="session-list">';
 
   for (const groupKey of GROUP_ORDER) {
     const items = groups.get(groupKey);
+    if (projects && groupKey === "pinned") {
+      html += projects.html;
+      continue;
+    }
     if (!items || items.length === 0) {
+      continue;
+    }
+    if (projects && !projects.systemOpen) {
       continue;
     }
 
@@ -30936,6 +36737,9 @@ function updateSessionsPanel() {
     }
   }
 
+  if (projects?.systemOpen) {
+    html += "</div>";
+  }
   html += "</div>";
   el.innerHTML = html;
 
@@ -30946,6 +36750,47 @@ function updateSessionsPanel() {
 
     el.addEventListener("click", async (e) => {
       const tgt = e.target as HTMLElement;
+      // FORK 2026-12-05 (lane drag): the end of a row's drag is not a click on it.
+      if (rowDragJustEnded) {
+        rowDragJustEnded = false;
+        return;
+      }
+
+      // FORK 2026-12-05 (Projects panel lane): an open chat's ✕ closes it (the tab's close, never a delete), and the
+      // area folds' own controls: caret, name, + New chat, + New area.
+      const closeBtn = tgt.closest<HTMLElement>(".session-close-btn");
+      if (closeBtn) {
+        e.stopPropagation();
+        if (closeBtn.dataset.closeTab) {
+          closeTab(closeBtn.dataset.closeTab);
+        }
+        return;
+      }
+      const fold = tgt.closest<HTMLElement>("[data-proj-fold]");
+      if (fold?.dataset.projFold) {
+        toggleProjectFold(fold.dataset.projFold);
+        return;
+      }
+      const go = tgt.closest<HTMLElement>("[data-proj-go]");
+      if (go?.dataset.projGo) {
+        openArea(go.dataset.projGo);
+        return;
+      }
+      const newChat = tgt.closest<HTMLElement>("[data-proj-new-chat]");
+      if (newChat?.dataset.projNewChat) {
+        openNewTab(undefined, { area: newChat.dataset.projNewChat });
+        return;
+      }
+      const newArea = tgt.closest<HTMLElement>("[data-proj-new-area]");
+      if (newArea) {
+        const r = newArea.getBoundingClientRect();
+        openAreaNameBox(r.left, r.bottom + 4, "", (label) => {
+          storeAreaBook(addArea(areaBookNow(), label, Date.now()).book);
+          renderTabs();
+          updateSessionsPanel();
+        });
+        return;
+      }
 
       // ── Delete button (check FIRST — before row click swallows it) ──
       const delBtn = tgt.closest(".session-delete-btn") as HTMLElement | null;
@@ -30961,6 +36806,11 @@ function updateSessionsPanel() {
         const key = row.dataset.sessionKey;
         if (!key || key === sessionKey) {
           return;
+        }
+        // FORK 2026-12-05 (Projects panel lane): a stored chat opened from an area's rows opens in that area.
+        const inArea = row.closest<HTMLElement>("[data-proj-area]")?.dataset.projArea;
+        if (inArea) {
+          fileUnfiledChat(key, inArea);
         }
 
         // FORK 2026-09-25 (the architect): either end of a chained pair opens BOTH, side by side.
@@ -30987,17 +36837,94 @@ function updateSessionsPanel() {
         switchToTab(newTab.id);
       }
     });
+    // FORK 2026-12-05 (Projects panel lane): right-click on a chat row is the chat's own menu (the chat head's ⋯, with
+    // Move to area); a closed chat gets Open, Move to area and Delete. On an area head, the area's menu.
+    el.addEventListener("contextmenu", (e) => {
+      if (!areaModeOn()) {
+        return;
+      }
+      const tgt = e.target as HTMLElement;
+      const head = tgt.closest<HTMLElement>("[data-proj-area-head]");
+      if (head?.dataset.projAreaHead) {
+        e.preventDefault();
+        openAreaContextMenu(head.dataset.projAreaHead, e.clientX, e.clientY);
+        return;
+      }
+      const row = tgt.closest<HTMLElement>(".session-row[data-session-key]");
+      const areaId = row?.closest<HTMLElement>("[data-proj-area]")?.dataset.projArea;
+      const key = row?.dataset.sessionKey;
+      if (!row || !areaId || !key) {
+        return;
+      }
+      e.preventDefault();
+      const tab = tabs.find((t) => !!t.sessionKey && sessionKeyMatches(key, t.sessionKey));
+      if (tab) {
+        openTabContextMenu(tab.id, e.clientX, e.clientY);
+      } else {
+        openClosedChatMenu(key, areaId, e.clientX, e.clientY);
+      }
+    });
+    // FORK 2026-12-05 (lane drag): rows drag (startRowDrag and the rest above); Esc puts a held row back.
+    el.addEventListener("pointerdown", startRowDrag);
+    el.addEventListener("pointermove", moveRowDrag);
+    el.addEventListener("pointerup", (ev) => {
+      if (rowDrag?.pointerId === ev.pointerId) {
+        endRowDrag(true);
+      }
+    });
+    el.addEventListener("pointercancel", (ev) => {
+      if (rowDrag?.pointerId === ev.pointerId) {
+        endRowDrag(false);
+      }
+    });
+    el.addEventListener("lostpointercapture", (ev) => {
+      if (rowDrag?.pointerId === ev.pointerId) {
+        endRowDrag(false);
+      }
+    });
+    document.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape" && rowDrag) {
+        endRowDrag(false);
+      }
+    });
+    // FORK 2026-12-05 (lane drag): a middle click on an open chat's row closes it, as its ✕ does and as it closed a
+    // chat tab; on any other row it does nothing. The press is taken so the browser starts no autoscroll, and the
+    // release so Linux pastes no selected text into the composer (a middle click there pastes into the focused box).
+    const onAreaRow = (e: MouseEvent) =>
+      e.button === 1 &&
+      areaModeOn() &&
+      !!(e.target as Element).closest?.("[data-proj-area] .session-row");
+    el.addEventListener("mousedown", (e) => {
+      if (onAreaRow(e)) {
+        e.preventDefault();
+      }
+    });
+    el.addEventListener("mouseup", (e) => {
+      if (onAreaRow(e)) {
+        e.preventDefault();
+      }
+    });
+    el.addEventListener("auxclick", (e) => {
+      const tabId = e.button === 1 ? middleCloseTabOf(e.target) : null;
+      if (!tabId) {
+        return;
+      }
+      e.preventDefault();
+      closeTab(tabId);
+    });
   }
 
   // Wire group header clicks (toggle collapse)
   el.querySelectorAll(".session-group-header").forEach((hdr) => {
     hdr.addEventListener("click", () => {
       const group = (hdr as HTMLElement).dataset.group!;
+      seededProjectFolds.add(group);
       if (collapsedGroups.has(group)) {
         collapsedGroups.delete(group);
       } else {
         collapsedGroups.add(group);
       }
+      storeProjectFold(group);
       updateSessionsPanel();
     });
   });
@@ -31095,6 +37022,9 @@ function openSessionAsTab(key: string): Tab {
   } else if (sess?.label) {
     newTab.title = sess.label.slice(0, 30);
   }
+  // FORK 2026-12-05 (mega-chat phase 2): a chat opened again goes back to its area; a chat never filed joins the area
+  // on screen.
+  fileChatInArea(newTab, areaBookNow().chats[canonSessionKey(key)] ?? activeAreaId());
   return newTab;
 }
 
@@ -31132,7 +37062,18 @@ function sessionHasOpenTab(key: string): boolean {
   return tabs.some((t) => sessionKeyMatches(key, t.sessionKey));
 }
 
-function renderSessionRow(s: unknown, shortLabel: string): string {
+/** FORK 2026-12-05 (mega-chat phase 2): what the Projects panel adds to a row (projects-panel.ts). */
+type SessionRowOpts = {
+  /** An open chat's row: ✕ closes this tab instead of the bin (null: Main, which cannot close). */
+  closeTabId?: string | null;
+  /** Classes after the row's own (" proj-master", " proj-slave"). */
+  extraClass?: string;
+  /** Safe HTML before the label (the slave's tag) and after it (the other end's "(closed)"). */
+  tagHtml?: string;
+  noteHtml?: string;
+};
+
+function renderSessionRow(s: unknown, shortLabel: string, opts: SessionRowOpts = {}): string {
   const isActive = s.key === sessionKey || sessionKeyMatches(s.key);
   // FORK 2026-05-23: prefer the client-side tab.title for any session bound
   // to a known tab. Fixes two coupled bugs (paired with session-utils.ts
@@ -31217,11 +37158,19 @@ function renderSessionRow(s: unknown, shortLabel: string): string {
   // and heartbeat get a transparent no-action placeholder so their
   // details align with the rest — `visibility: hidden` keeps the
   // layout space, kills the click, no aria/data-hint exposure.
-  const deleteBtnHtml = isProtected
-    ? `<button class="session-delete-btn" aria-hidden="true" tabindex="-1" style="visibility:hidden;pointer-events:none">
+  const closeBtnHtml =
+    opts.closeTabId === undefined
+      ? null
+      : opts.closeTabId === null
+        ? `<button class="session-delete-btn session-close-btn" aria-hidden="true" tabindex="-1" style="visibility:hidden;pointer-events:none">✕</button>`
+        : `<button class="session-delete-btn session-close-btn" data-close-tab="${esc(opts.closeTabId)}" data-hint="Close chat" aria-label="Close chat">✕</button>`;
+  const deleteBtnHtml = closeBtnHtml
+    ? closeBtnHtml
+    : isProtected
+      ? `<button class="session-delete-btn" aria-hidden="true" tabindex="-1" style="visibility:hidden;pointer-events:none">
       <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
     </button>`
-    : `<button class="session-delete-btn" data-delete-key="${esc(s.key)}" data-hint="Delete session">
+      : `<button class="session-delete-btn" data-delete-key="${esc(s.key)}" data-hint="Delete session">
       <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
     </button>`;
   // FORK 2026-09-02 — `session-open` = this session has a tab open right now.
@@ -31234,8 +37183,8 @@ function renderSessionRow(s: unknown, shortLabel: string): string {
   const marks =
     (rowJob ? `<span class="session-job-mark" aria-label="background job">⚙</span>` : "") +
     (unread ? `<span class="session-unread-dot" aria-label="unread result"></span>` : "");
-  return `<div class="session-row${isActive ? " session-active" : ""}${openClass}${liveClass}${unreadClass}" data-session-key="${esc(s.key)}"${liveStyle}>
-    <span class="session-label" data-hint="${esc(label)}${rowJob ? ` · ⚙ ${esc(rowJob.label)}` : ""}">${marks}${uiLabel(esc(label))} ${channel}</span>
+  return `<div class="session-row${isActive ? " session-active" : ""}${openClass}${liveClass}${unreadClass}${opts.extraClass ?? ""}" data-session-key="${esc(s.key)}"${liveStyle}>
+    <span class="session-label" data-hint="${esc(label)}${rowJob ? ` · ⚙ ${esc(rowJob.label)}` : ""}">${opts.tagHtml ?? ""}${marks}${uiLabel(esc(label))}${opts.noteHtml ?? ""} ${channel}</span>
     <span class="session-stats">${tokens}${tokens && age ? " · " : ""}${age}</span>
     ${deleteBtnHtml}
   </div>`;
@@ -31529,10 +37478,13 @@ function init() {
     },
     // 2026-12-01: read only while the speaker button is on. A chat's waiting lines are read at once when it
     // opens (a 3 s wait was tried the same morning and dropped), in order, with a short breath between them.
-    enabled: () => document.getElementById("tb-voice")?.classList.contains("tb-active") ?? true,
+    // 2026-12-06: except a butler ticket's: opening one marks what it had waiting heard, unread (quietOpen below).
+    // 2026-12-05: the speaker is the Voice switch of the ⚙ card now; its state lives in settings-switches.ts.
+    enabled: () => voiceSwitch?.on() ?? true,
     away: () => getChoice(voiceAwayChoice(), "off") === "on",
     blocked: () => voiceReader?.active() ?? false,
     gapMs: 400,
+    quietOpen: (key: string) => isButlerTicketChat(key),
   };
   if (answerLines) {
     // FORK 2026-12-03: this page's own answers, spoken by this browser, on whatever machine it runs. The wav folder is
@@ -31550,8 +37502,13 @@ function init() {
       enabled: () => speechAllowed() && voiceQueue.enabled(),
     });
   } else if (pageIsRemote(location.hostname) || inPhoneApp()) {
+    // A mobile browser can reject autoplay until its first gesture. Wait before
+    // claiming a queued line. The Android app's WebView allows media without a tap.
+    const waitForGesture = !inPhoneApp() && matchMedia("(pointer: coarse)").matches;
+    if (waitForGesture) onFirstGesture(nudgeVoice);
     startVoicePolling({
       ...voiceQueue,
+      enabled: () => voiceQueue.enabled() && (!waitForGesture || speechAllowed()),
       // 2026-11-28: in the phone app the phone makes the voice itself (speakOnPhone); elsewhere the line is
       // made in this browser (speakInBrowser). The Pi's wav, which an English line may announce before it
       // exists, is the fallback once it is there (and the only voice for a line in another language).
@@ -31559,15 +37516,10 @@ function init() {
         speakOnPhone(text) ||
         speakInBrowser(text, () => {
           const epoch = voiceEpoch();
-          return wavReady(u).then(() =>
-            epoch !== voiceEpoch()
-              ? undefined
-              : inPhoneApp()
-                ? playAudioToEnd(u)
-                : localHelperAvailable().then((ok) =>
-                    ok ? playWithLocalHelper(u) : playAudioToEnd(u),
-                  ),
-          );
+          // FORK 2026-12-07 (need: ⏸ and ⏹ act on every purple line): the Pi's wav plays in
+          // this page, never through the Browser Relay helper. The helper's player runs in its own process, and
+          // ⏸ and ⏹ could not reach it. The helper still opens files (local-helper.ts).
+          return wavReady(u).then(() => (epoch !== voiceEpoch() ? undefined : playAudioToEnd(u)));
         }),
       prefetch: (u, line) => {
         prepareOnPhone(line.text || null);
@@ -31581,26 +37533,34 @@ function init() {
     <nav class="sidebar">
       <button class="nav-btn nav-active" data-tab="chat" data-hint="Chat"><svg viewBox="0 0 24 24" style="stroke:#D97757"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></button>
       <div class="nav-sep"></div>
-      <button class="nav-btn" data-tab="overview" data-hint="Overview"><svg viewBox="0 0 24 24" style="stroke:#4ade80"><line x1="12" x2="12" y1="20" y2="10"/><line x1="18" x2="18" y1="20" y2="4"/><line x1="6" x2="6" y1="20" y2="16"/></svg></button>
-      <button class="nav-btn" data-tab="channels" data-hint="Channels"><svg viewBox="0 0 24 24" style="stroke:#60a5fa"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg></button>
-      <button class="nav-btn" data-tab="sessions" data-hint="Sessions"><svg viewBox="0 0 24 24" style="stroke:#c084fc"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/><line x1="16" x2="8" y1="13" y2="13"/><line x1="16" x2="8" y1="17" y2="17"/></svg></button>
-      <button class="nav-btn" data-tab="usage" data-hint="Usage"><svg viewBox="0 0 24 24" style="stroke:#f59e0b"><line x1="12" x2="12" y1="20" y2="10"/><line x1="18" x2="18" y1="20" y2="4"/><line x1="6" x2="6" y1="20" y2="16"/></svg></button>
-      <button class="nav-btn" data-tab="cron" data-hint="Cron"><svg viewBox="0 0 24 24" style="stroke:#fb923c"><path d="M12 2v4"/><path d="m16.2 7.8 2.9-2.9"/><path d="M18 12h4"/><path d="m16.2 16.2 2.9 2.9"/><path d="M12 18v4"/><path d="m4.9 19.1 2.9-2.9"/><path d="M2 12h4"/><path d="m4.9 4.9 2.9 2.9"/></svg></button>
-      <div class="nav-sep"></div>
-      <button class="nav-btn" data-tab="agents" data-hint="Agents"><svg viewBox="0 0 24 24" style="stroke:#34d399"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg></button>
-      <button class="nav-btn" data-tab="skills" data-hint="Skills"><svg viewBox="0 0 24 24" style="stroke:#facc15"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg></button>
-      <button class="nav-btn" data-tab="nodes" data-hint="Nodes"><svg viewBox="0 0 24 24" style="stroke:#38bdf8"><rect width="20" height="14" x="2" y="3" rx="2"/><line x1="8" x2="16" y1="21" y2="21"/><line x1="12" x2="12" y1="17" y2="21"/></svg></button>
-      <div class="nav-sep"></div>
-      <button class="nav-btn" data-tab="config" data-hint="Config"><svg viewBox="0 0 24 24" style="stroke:#a1a1aa"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg></button>
-      <button class="nav-btn" data-tab="debug" data-hint="Debug"><svg viewBox="0 0 24 24" style="stroke:#f87171"><path d="m8 2 1.88 1.88"/><path d="M14.12 3.88 16 2"/><path d="M9 7.13v-1a3 3 0 1 1 6 0v1"/><path d="M12 20c-3.3 0-6-2.7-6-6v-3a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v3c0 3.3-2.7 6-6 6"/><path d="M12 20v-9"/><path d="M6.53 9C4.6 8.8 3 7.1 3 5"/><path d="M6 13H2"/><path d="M3 21c0-2.1 1.7-3.9 3.8-4"/><path d="M20.97 5c0 2.1-1.6 3.8-3.5 4"/><path d="M22 13h-4"/><path d="M17.2 17c2.1.1 3.8 1.9 3.8 4"/></svg></button>
-      <button class="nav-btn" data-tab="logs" data-hint="Logs"><svg viewBox="0 0 24 24" style="stroke:#94a3b8"><path d="M8 21h12a2 2 0 0 0 2-2v-2H10v2a2 2 0 1 1-4 0V5a2 2 0 1 0-4 0v3h4"/><path d="M19 17V5a2 2 0 0 0-2-2H4"/><path d="M15 8h-5"/><path d="M15 12h-5"/></svg></button>
       <button class="nav-btn" data-tab="recipes" data-hint="Recipes"><svg viewBox="0 0 24 24" style="stroke:#d4a574"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/><line x1="8" x2="16" y1="13" y2="13"/><line x1="8" x2="12" y1="17" y2="17"/><line x1="8" x2="10" y1="9" y2="9"/></svg></button>
       <!-- FORK 2026-11-03: what the token burner spends spare weekly tokens on (panels/token-burner-tab.ts). -->
       <button class="nav-btn" data-tab="token-burner" data-hint="Token burner"><svg viewBox="0 0 24 24" style="stroke:#e8603c"><path d="M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.07-2.14-.22-4.05 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.15.43-2.29 1-3a2.5 2.5 0 0 0 2.5 2.5z"/></svg></button>
       <!-- FORK 2026-12-03: the keeper's own registry page, in a new window on its origin (secrets-button.ts). -->
       ${SECRETS_BUTTON_HTML}
-      <button class="nav-btn" data-tab="users" data-hint="Users" style="display:none"><svg viewBox="0 0 24 24" style="stroke:#e879f9"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg></button>
+      <!-- FORK 2026-12-05 (mega-chat v2, bible 5.88): the upstream pages left the column. Their buttons stay here,
+           hidden, so every path that opens them still works (this column click path, switchTab, the page headers that
+           copy their icon, the Users button of multi-user mode); the More pages list of the settings card presses them. -->
+      <div class="nav-more" id="nav-more" hidden>
+        <button class="nav-btn" data-tab="overview" data-hint="Overview"><svg viewBox="0 0 24 24" style="stroke:#4ade80"><line x1="12" x2="12" y1="20" y2="10"/><line x1="18" x2="18" y1="20" y2="4"/><line x1="6" x2="6" y1="20" y2="16"/></svg></button>
+        <button class="nav-btn" data-tab="channels" data-hint="Channels"><svg viewBox="0 0 24 24" style="stroke:#60a5fa"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg></button>
+        <button class="nav-btn" data-tab="sessions" data-hint="Sessions"><svg viewBox="0 0 24 24" style="stroke:#c084fc"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/><line x1="16" x2="8" y1="13" y2="13"/><line x1="16" x2="8" y1="17" y2="17"/></svg></button>
+        <button class="nav-btn" data-tab="usage" data-hint="Usage"><svg viewBox="0 0 24 24" style="stroke:#f59e0b"><line x1="12" x2="12" y1="20" y2="10"/><line x1="18" x2="18" y1="20" y2="4"/><line x1="6" x2="6" y1="20" y2="16"/></svg></button>
+        <button class="nav-btn" data-tab="cron" data-hint="Cron"><svg viewBox="0 0 24 24" style="stroke:#fb923c"><path d="M12 2v4"/><path d="m16.2 7.8 2.9-2.9"/><path d="M18 12h4"/><path d="m16.2 16.2 2.9 2.9"/><path d="M12 18v4"/><path d="m4.9 19.1 2.9-2.9"/><path d="M2 12h4"/><path d="m4.9 4.9 2.9 2.9"/></svg></button>
+        <button class="nav-btn" data-tab="agents" data-hint="Agents"><svg viewBox="0 0 24 24" style="stroke:#34d399"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg></button>
+        <button class="nav-btn" data-tab="skills" data-hint="Skills"><svg viewBox="0 0 24 24" style="stroke:#facc15"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg></button>
+        <button class="nav-btn" data-tab="nodes" data-hint="Nodes"><svg viewBox="0 0 24 24" style="stroke:#38bdf8"><rect width="20" height="14" x="2" y="3" rx="2"/><line x1="8" x2="16" y1="21" y2="21"/><line x1="12" x2="12" y1="17" y2="21"/></svg></button>
+        <button class="nav-btn" data-tab="config" data-hint="Config"><svg viewBox="0 0 24 24" style="stroke:#a1a1aa"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg></button>
+        <button class="nav-btn" data-tab="debug" data-hint="Debug"><svg viewBox="0 0 24 24" style="stroke:#f87171"><path d="m8 2 1.88 1.88"/><path d="M14.12 3.88 16 2"/><path d="M9 7.13v-1a3 3 0 1 1 6 0v1"/><path d="M12 20c-3.3 0-6-2.7-6-6v-3a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v3c0 3.3-2.7 6-6 6"/><path d="M12 20v-9"/><path d="M6.53 9C4.6 8.8 3 7.1 3 5"/><path d="M6 13H2"/><path d="M3 21c0-2.1 1.7-3.9 3.8-4"/><path d="M20.97 5c0 2.1-1.6 3.8-3.5 4"/><path d="M22 13h-4"/><path d="M17.2 17c2.1.1 3.8 1.9 3.8 4"/></svg></button>
+        <button class="nav-btn" data-tab="logs" data-hint="Logs"><svg viewBox="0 0 24 24" style="stroke:#94a3b8"><path d="M8 21h12a2 2 0 0 0 2-2v-2H10v2a2 2 0 1 1-4 0V5a2 2 0 1 0-4 0v3h4"/><path d="M19 17V5a2 2 0 0 0-2-2H4"/><path d="M15 8h-5"/><path d="M15 12h-5"/></svg></button>
+        <button class="nav-btn" data-tab="users" data-hint="Users" style="display:none"><svg viewBox="0 0 24 24" style="stroke:#e879f9"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg></button>
+      </div>
+      <!-- FORK 2026-12-05: the foot of the column, the fortune above the settings (fortune-button.ts, settings-button.ts). -->
+      <div class="nav-foot" id="nav-foot"></div>
     </nav>
+    <!-- FORK 2026-12-05 (mega-chat phase 2): the gateway lamp and the Jev ring, fixed at the window's bottom-left corner,
+         two circles with their sentence in the hover (status-lights.ts). On the phone they sit at the left drawer's foot. -->
+    <div class="status-lights" id="status-lights"></div>
     <div class="topbar">
       <div class="logo" id="new-session-btn" data-hint="New session"><img src="${BASE}icon.png?v=4" alt="T" style="height:76px;width:auto" onmouseenter="this.src='${BASE}icon-neon.png?v=1'" onmouseleave="this.src='${BASE}icon.png?v=4'"><img src="${BASE}icon-neon.png?v=1" style="display:none" aria-hidden="true"></div>
       <!-- FORK 2026-09-07.
@@ -31617,7 +37577,7 @@ function init() {
       <div class="tab-bar" id="tab-bar">
         <button class="tab-nav tab-nav-left" id="tab-nav-left" data-hint="Scroll left">&#9664;</button>
         <div class="tab-bar-scroll" id="tab-bar-scroll"></div>
-        <button class="tab-add" id="tab-add" data-hint="New tab">+</button>
+        <button class="tab-add" id="tab-add" aria-label="New mega-chat" data-hint="New mega-chat">+</button>
         <button class="tab-nav tab-nav-right" id="tab-nav-right" data-hint="Scroll right">&#9654;</button>
       </div>
       <!-- FORK 2026-05-24 — bug task-mpjhzu3j-ma9ts (Tabs behavior): topbar
@@ -31638,15 +37598,11 @@ function init() {
                rebuild + restart, and beside it the frontend rebuild, the same pill in colour.
                Both are also the agent skill tinker-rebuild. -->
 
-          <!-- FORK 2026-05-12: Exec mode promoted to the leftmost slot — it is
-               the primary "mode" toggle in the topbar (per SPEC §0a / §7.1),
-               so it sits before the per-feature toggles. -->
-          <span id="tb-exec" class="topbar-icon-btn" data-hint="Exec mode — Control Panel HUD">🎯</span>
-          <!-- FORK 2026-04-18: Fractal injection toggle. Enabled = Jarvis adds a
-               🌿 FRACTAL (post-reflection) section. Disable for speed.
-               (Amygdala button + section removed 2026-06-07.) -->
-          <span id="tb-fractal" class="topbar-icon-btn tb-active" data-hint="Fractal reflection">🌿</span>
-          <span id="tb-voice" class="topbar-icon-btn tb-active" data-hint="Voice">🔊</span>
+          <!-- FORK 2026-12-05 (mega-chat v2, bible 5.88): the exec mode, timeline and side panel
+               buttons left this toolbox. Each panel now opens and closes from a small handle on its
+               own rim (panels/panel-handle.ts, ids rim-exec, rim-timeline, rim-side). -->
+          <!-- FORK 2026-12-05 (mega-chat v2, bible 5.88): the fractal and voice switches, the fortune and the settings
+               left this toolbox for the foot of the left column; the two switches are in the settings card. -->
           <!-- FORK 2026-12-01 (the architect): reading controls, shown only while the voice reads. The purple lines of a
                chat show ⏹ alone; a selection being read (voice-reader.ts) shows all four. -->
           <span id="tb-voice-ctl" class="voice-ctl" hidden>
@@ -31655,19 +37611,11 @@ function init() {
             <span id="vc-next" class="topbar-icon-btn" data-hint="Next paragraph" hidden>⏭</span>
             <span id="vc-stop" class="topbar-icon-btn" data-hint="Stop reading">⏹</span>
           </span>
-          <span id="tb-timeline" class="topbar-icon-btn tb-active" data-hint="Timeline">📊</span>
-          <!-- FORK 2026-04-27: renamed "Models" → "Side panel". The button
-               expands/collapses the entire right rpanel cluster (models,
-               sessions, prefrontal, …); the old "Models" label only described
-               the topmost section, which was confusing once the panel grew.
-               Story Mode (🎬) was removed entirely — collapsed-by-default is
-               the design contract per bible §5.6, and the per-tool click
-               toggle is the only override that should exist. -->
-          <span id="tb-models" class="topbar-icon-btn tb-active" data-hint="Side panel">🗂️</span>
         </div>
-        <!-- FORK 2026-10-22 (the Jev chip and its amygdala dot sit next to the gateway connected indicator): moved here from the composer. -->
+        <!-- FORK 2026-10-22 (the Jev chip and its amygdala dot sit next to the gateway connected indicator): moved here from the composer.
+             FORK 2026-12-05 (mega-chat phase 2): the gateway status and the Jev chip left for the lights at the window's
+             bottom-left corner (#status-lights); the guard's dot stays here alone. -->
         <span id="amy-dot-host"></span>
-        <span id="gw-status" style="color:var(--muted);font-size:11px;display:flex;align-items:center;gap:4px"><span class="status-dot gw-dot dot-red"></span> <span id="gw-label">Connecting…</span></span>
       </div>
     </div>
     <div id="recipe-banner" class="recipe-banner hidden">
@@ -31679,9 +37627,23 @@ function init() {
     </div>
     <div class="alt-view" id="alt-view"></div>
     <div class="chat-area">
+      <!-- FORK 2026-12-05 (mega-chat phase 2, bible 5.88): the chat head, shown only with the area tabs on. Left, the
+           area and the chat on screen; right, its chart, menu and close (renderChatHead). Static host: chat-head-mid
+           is a slot another strip fills, never rewritten here. -->
+      <div class="chat-head" id="chat-head" hidden><span class="chat-head-path" id="chat-head-path"></span><span class="chat-head-mid" id="chat-head-mid"></span><span class="chat-head-btns" id="chat-head-btns"></span><span class="th-sub" id="chat-head-sub" hidden></span></div>
+      <!-- FORK 2026-12-05 (mega-chat phase 2, tinker-ui.md 5.8BG): the opened ticket's bar (Slave, Gantt, Compact, Sleep)
+           and its plan block, right under the chat head; the head's last span is the line of facts under the title.
+           Static host, drawn by renderTicketHead and hidden with the area switch off. -->
+      <div class="th-host" id="ticket-head" hidden></div>
+      <!-- FORK 2026-12-06 (pending decisions, tinker-ui.md 5.8BK): every decision waiting for the owner, at the top of an
+           area's mega-chat, above the messages. Static host, drawn by renderPendingPanel; hidden (no height) unless the
+           mega view has something to show, so it never covers a message: the feed gets shorter. -->
+      <section id="pending-panel" class="pd" hidden aria-label="Decisions waiting for you"></section>
       <!-- FORK 2026-10-05 (the architect: a Gantt tab between a chain's master and slave). The live chart
            covers the chat area while its icon tab is active; the master chat keeps running under
            it, so its scroll and its stream are untouched. openGanttView / closeGanttView. -->
+      <section class="gantt-view" id="desktop-area-chart" aria-label="Area Gantt chart" hidden></section>
+      <div class="gantt-view" id="phone-area-chart" hidden></div>
       <div class="gantt-view" id="gantt-view" hidden><iframe title="Gantt chart" src="about:blank"></iframe></div>
       <!-- FORK 2026-10-06: the pane starts empty; "Connecting to the gateway" is the moving indicator
            (history-loading.ts), painted over it until the socket connects. -->
@@ -31709,15 +37671,19 @@ function init() {
       <!-- FORK 2026-12-04: files waiting for the next send (renderComposerFiles). Same zero-height
            rule as the recording chip. -->
       <div class="rec-chip file-chip" id="file-chip" hidden></div>
+      <!-- FORK 2026-12-11: the prompts waiting in this mega-chat's queue (renderChatQueue). Static host, hidden when
+           the list is empty, so the composer does not move. -->
+      <div class="chatq-strip" id="chatq-strip" hidden></div>
       <div class="chat-input">
         <textarea id="chat-textarea" placeholder="Message..." rows="1"></textarea>
         <button type="button" id="rec-btn" class="rec-btn"></button>
+        <button type="button" id="queue-btn" hidden>Queue</button>
         <button id="action-btn" disabled>Send</button>
       </div>
     </div>
     <div class="right-panels">
       <div class="rpanel" id="sessions-panel">
-        <div class="rpanel-header rpanel-header--toggle" id="sessions-header" title="Collapse / expand sessions"><span class="rpanel-caret">▾</span> 📋 Sessions <span id="sessions-count" class="sessions-count"></span><span class="ft-btns" id="ft-btns" hidden><button type="button" class="ft-btn" id="ft-pause" title="" aria-label="Pause everything" data-hint-wide data-hint="Pause everything"><svg viewBox="0 0 10 10" aria-hidden="true"><rect x="1.5" y="1" width="2.5" height="8" rx="0.6"/><rect x="6" y="1" width="2.5" height="8" rx="0.6"/></svg></button><button type="button" class="ft-btn" id="ft-play" title="" aria-label="Resume everything" data-hint-wide data-hint="Resume everything"><svg viewBox="0 0 10 10" aria-hidden="true"><path d="M2 1.2v7.6a.5.5 0 0 0 .76.43l6.1-3.8a.5.5 0 0 0 0-.86L2.76.77A.5.5 0 0 0 2 1.2z"/></svg></button><button type="button" class="ft-btn ft-restart" id="ft-restart" title="" aria-label="Rebuild and restart" data-hint-wide data-hint="Rebuild and restart"><svg viewBox="0 0 10 10" aria-hidden="true"><path class="ft-restart-arc" d="M8.3 5.9A3.4 3.4 0 1 1 7.4 2.6"/><path d="M8.9 0.9v2.6H6.3z"/></svg></button><button type="button" class="ft-btn ft-restart ft-restart-fe" id="ft-restart-fe" title="" aria-label="Rebuild the frontend" data-hint-wide data-hint="Rebuild the frontend"><svg viewBox="0 0 10 10" aria-hidden="true"><defs><linearGradient id="ft-fe-grad" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ff4d6d"/><stop offset="0.35" stop-color="#ffb703"/><stop offset="0.65" stop-color="#38d39f"/><stop offset="1" stop-color="#4d8dff"/></linearGradient></defs><path class="ft-restart-arc" d="M8.3 5.9A3.4 3.4 0 1 1 7.4 2.6" style="stroke:url(#ft-fe-grad)"/><path d="M8.9 0.9v2.6H6.3z" style="fill:url(#ft-fe-grad)"/></svg></button></span></div>
+        <div class="rpanel-header rpanel-header--toggle" id="sessions-header" title="Collapse / expand projects"><span class="rpanel-caret">▾</span> 📋 Projects <span id="sessions-count" class="sessions-count"></span><span class="ft-btns" id="ft-btns" hidden><button type="button" class="ft-btn" id="ft-pause" title="" aria-label="Pause everything" data-hint-wide data-hint="Pause everything"><svg viewBox="0 0 10 10" aria-hidden="true"><rect x="1.5" y="1" width="2.5" height="8" rx="0.6"/><rect x="6" y="1" width="2.5" height="8" rx="0.6"/></svg></button><button type="button" class="ft-btn" id="ft-play" title="" aria-label="Resume everything" data-hint-wide data-hint="Resume everything"><svg viewBox="0 0 10 10" aria-hidden="true"><path d="M2 1.2v7.6a.5.5 0 0 0 .76.43l6.1-3.8a.5.5 0 0 0 0-.86L2.76.77A.5.5 0 0 0 2 1.2z"/></svg></button><button type="button" class="ft-btn ft-restart" id="ft-restart" title="" aria-label="Rebuild and restart" data-hint-wide data-hint="Rebuild and restart"><svg viewBox="0 0 10 10" aria-hidden="true"><path class="ft-restart-arc" d="M8.3 5.9A3.4 3.4 0 1 1 7.4 2.6"/><path d="M8.9 0.9v2.6H6.3z"/></svg></button><button type="button" class="ft-btn ft-restart ft-restart-fe" id="ft-restart-fe" title="" aria-label="Rebuild the frontend" data-hint-wide data-hint="Rebuild the frontend"><svg viewBox="0 0 10 10" aria-hidden="true"><defs><linearGradient id="ft-fe-grad" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ff4d6d"/><stop offset="0.35" stop-color="#ffb703"/><stop offset="0.65" stop-color="#38d39f"/><stop offset="1" stop-color="#4d8dff"/></linearGradient></defs><path class="ft-restart-arc" d="M8.3 5.9A3.4 3.4 0 1 1 7.4 2.6" style="stroke:url(#ft-fe-grad)"/><path d="M8.9 0.9v2.6H6.3z" style="fill:url(#ft-fe-grad)"/></svg></button></span></div>
         <div id="sessions-list" class="rpanel-body">Loading...</div>
       </div>
       <div class="rpanel budget-panel-wrapper" id="models-panel">
@@ -31843,6 +37809,16 @@ function init() {
   // socket will not be authed for another ~400ms. Fill it from the last visit now.
   paintRightRailFromSnapshots();
 
+  // FORK 2026-12-05 (mega-chat phase 2): the corner lights; an open tooltip follows their changes.
+  statusLights = mountStatusLights($("status-lights")!, {
+    changed: () => {
+      reanchorOpenHint?.();
+      repaintOpenHint?.();
+    },
+  });
+  updateDots();
+  statusLights.setJev(jevChip.html());
+
   // FORK 2026-10-21. The phone's side-key long press reaches the Jarvis app as ACTION_ASSIST;
   // the app's speech recognizer calls this with the words (apps/android jarvis/JarvisAssist.kt).
   // false = not ready yet (socket closed); the app retries for 30 s.
@@ -31851,7 +37827,7 @@ function init() {
     if (text.trim() && pdfDictate(text)) return true;
     if (!connected || !ws || ws.readyState !== WebSocket.OPEN) return false;
     if (!text.trim()) return true;
-    if (!tabs.some((t) => t.id === activeTabId)) $("tab-add")?.click();
+    if (!tabs.some((t) => t.id === activeTabId)) openNewTab();
     void sendFromComposer(text);
     return true;
   };
@@ -31892,7 +37868,7 @@ function init() {
 
   // FORK 2026-10-19 (the architect: phone app) — phone mode (src/phone/phone-mode.ts) over this skeleton,
   // and the live tab re-sync (resyncTabsFromFile) on visible, on focus and every 20 s.
-  initPhoneMode({
+  const phoneMode = initPhoneMode({
     getTabs: () => tabs,
     getActiveTabId: () => activeTabId,
     isZenTab,
@@ -31915,9 +37891,36 @@ function init() {
       const tab = tabs.find((t) => t.id === id);
       return !!tab && tabIsUnread(tab);
     },
+    // FORK 2026-12-06 (§5.8BI): the header dot lights for a chat that waits for the owner, not a butler ticket.
+    waitsForOwner: (id) => reviewTabIds().includes(id),
     switchToTab,
     closeTab,
-    newTab: () => $("tab-add")?.click(),
+    newMegaChat: () => createMegaChatFromTabBar($("phone-chat-btn")!),
+    // FORK 2026-12-05 (mega-chat phase 2): with the area tabs on, the dropdown groups the chats under their areas.
+    toggleChart: (id) => {
+      if (unmountPhoneChart) {
+        reportPhoneChart("phone-gantt-tap", "stage=toggle closing=true");
+        closePhoneChart();
+      } else openPhoneChart(id);
+    },
+    closeChart: phoneChartBack,
+    reportChartVisibility: (detail) => reportPhoneChart("phone-gantt-visibility", detail),
+    reportChartTap: (detail) => reportPhoneChart("phone-gantt-tap", detail),
+    areaGroups: () => {
+      if (!areaModeOn()) {
+        return null;
+      }
+      const book = areaBookNow();
+      // FORK 2026-12-05 (lane root): each area's mega-chat first, marked, with no ✕.
+      return areaGroups(book, tabs).map((g) =>
+        Object.assign(g, { rootId: rootTabOf(g.id, book)?.id ?? null }),
+      );
+    },
+    // FORK 2026-12-06 (pending decisions, §5.8BK): a folded area's summary counts what waits in the area from the
+    // panel's own list (pendingEntriesOf), each entry once, so its numbers add up to the panel's count: the guard's open
+    // interventions (an ask = a question for the owner; any other kind but a note = a step held until he allows it) and
+    // the store's open decisions.
+    areaWaits: (areaId) => waitsOf(pendingEntriesOf(areaId)),
     openTabMenu: openTabContextMenu,
     resetSession: () => $("new-session-btn")?.click(),
     openSessions: () => {
@@ -31940,15 +37943,33 @@ function init() {
   window.addEventListener("focus", () => refreshDocTitle());
   window.addEventListener("blur", () => refreshDocTitle());
   watchTabStaleness(); // a page hidden a while holds its tab list back until it has re-read the file
-  document.addEventListener("visibilitychange", () => void resyncTabsFromFile());
-  window.addEventListener("focus", () => void resyncTabsFromFile());
-  setInterval(() => void resyncTabsFromFile(), 20_000);
+  // FORK 2026-12-06 (pending decisions): the same re-read reads the open decisions, the stream's fallback.
+  const rereadDesk = () => {
+    void resyncTabsFromFile();
+    void readPendingDecisions();
+  };
+  document.addEventListener("visibilitychange", rereadDesk);
+  window.addEventListener("focus", rereadDesk);
+  setInterval(rereadDesk, 20_000);
 
   // FORK 2026-10-06 — multi-user mode: ask the hive door who this page belongs to. Admins get the
   // USERS panel at the bottom of the rail and an owner-grouped chat list. Single-user: no-op.
   void getHiveMe().then((me) => {
     hiveMe = me;
     if (!me) return;
+    // FORK 2026-12-11 — per-person look: themes/<operatorId>.css if it exists; nobody else is touched.
+    const themeId = String(me.operatorId ?? "").replace(/[^a-z0-9_-]/gi, "");
+    if (themeId) {
+      void fetch(`${BASE}themes/${themeId}.css`, { method: "HEAD" })
+        .then((r) => {
+          if (!r.ok || !(r.headers.get("content-type") ?? "").includes("css")) return;
+          const l = document.createElement("link");
+          l.rel = "stylesheet";
+          l.href = `${BASE}themes/${themeId}.css`;
+          document.head.appendChild(l);
+        })
+        .catch(() => {});
+    }
     if (me.mainTitle && me.mainTitle !== mainTabTitle) {
       mainTabTitle = me.mainTitle;
       const main = tabs.find((t) => t.id === "tab-main");
@@ -32079,7 +38100,10 @@ function init() {
     ta.style.height = "auto";
     ta.style.height = `${ta.scrollHeight}px`;
   }
-  ta.addEventListener("input", () => {
+  ta.addEventListener("input", (event) => {
+    if (event.isTrusted && (nativeRecording || dictationSession || dictationStart)) {
+      void stopRecording();
+    }
     autoResizeTA();
     // FORK 2026-06-06: persist the unsent draft to the ACTIVE tab's per-tab key
     // AND mirror it into that tab's TabState.draft so a tab switch (which
@@ -32131,7 +38155,7 @@ function init() {
   // take is stopped first, and its words stay in the box. Press the mic again for another take.
   // FORK 2026-12-04 — waiting files ride the same send (composerFilePromptText).
   const sendComposer = async (refocus: boolean) => {
-    if (recorder || nativeRecording || dictationSession) {
+    if (recorder || nativeRecording || dictationSession || dictationStart) {
       await stopRecording();
     }
     const files = !filesInFlight && pendingFiles.length ? pendingFiles.slice() : null;
@@ -32159,12 +38183,30 @@ function init() {
   $("action-btn")!.addEventListener("click", () => {
     void sendComposer(true);
   });
-  $("rec-btn")!.addEventListener("click", () => {
-    if (recorder || nativeRecording || dictationSession) {
-      void stopRecording();
-    } else {
-      void startRecording();
+  // FORK 2026-12-11: Queue holds the prompt in the gateway until this mega-chat is idle (queueFromComposer).
+  $("queue-btn")!.addEventListener("click", () => {
+    void queueFromComposer(ta).then(() => ta.focus());
+  });
+  $("chatq-strip")!.addEventListener("click", (ev) => {
+    void onChatQueueClick(ev);
+  });
+  setInterval(() => {
+    if (document.visibilityState === "visible" && connected && isRootKey(sessionKey)) {
+      void refreshChatQueue();
     }
+  }, CHAT_QUEUE_POLL_MS);
+  // FORK 2026-12-07: a tap records or stops as before; a press and hold (or a right click) picks the language.
+  wireDictationLangHold($("rec-btn")!, {
+    tap: () => {
+      if (recorder || nativeRecording || dictationSession || dictationStart) {
+        void stopRecording();
+      } else {
+        void startRecording();
+      }
+    },
+    busy: () =>
+      recorder !== null || nativeRecording || dictationSession !== null || dictationStart !== null,
+    changed: () => renderRecorder(),
   });
   renderRecorder();
   $("file-chip")?.addEventListener("click", (ev) => {
@@ -32468,7 +38510,10 @@ function init() {
         //
         // Fire-and-forget by design: a tab that has never sent has no server entry yet, so
         // there is nothing to clear and the imminent chat.send establishes any pin anyway.
-        req("sessions.patch", { key: sessionKey, model: stop.id || null }).catch(() => {});
+        // The owner's own pick: a pay-per-token model needs his word, and this click is it.
+        req("sessions.patch", { key: sessionKey, model: stop.id || null, paidModelOk: true }).catch(
+          () => {},
+        );
         // FORK 2026-07-21 (the architect): the new model may not support the pinned effort
         // (e.g. "max"/"minimal" on a GPT model, or "xhigh" on Grok). Clamp the
         // effort pin into the new model's allowed set — clear to Auto if it no
@@ -32616,13 +38661,7 @@ function init() {
   }
 
   // ─── Fractal injection toggle (FORK 2026-04-18; amygdala removed 2026-06-07) ───
-  const fraBtn = $("tb-fractal")!;
-  applyInjectToggleChrome();
-  fraBtn.addEventListener("click", () => {
-    injectToggles = { ...injectToggles, fractal: !injectToggles.fractal };
-    saveInjectToggles(injectToggles);
-    applyInjectToggleChrome();
-  });
+  // FORK 2026-12-05: now a switch in the ⚙ card of the left column, mounted with the card (FRACTAL_SETTINGS_SWITCH).
 
   // FORK 2026-04-27: Story Mode toggle + handler removed. The topbar 🎬 was
   // deleted; collapsed-by-default with per-tool click-to-expand is the only
@@ -32767,6 +38806,86 @@ function init() {
     ev.stopPropagation();
     void copyQuoteText(copyBtn);
   });
+  // FORK 2026-12-06 (choice buttons): a tap on a live choice button in the chat feed sends its text
+  // as the owner's next prompt (sendOwnerTap). Every button of the message locks at once, so a
+  // double tap sends once; the repaint then draws the block answered (chat-units.ts). A disabled
+  // button, or one outside the feed (md() draws them inert everywhere else), does nothing.
+  // Review round 1: only a button of the page's own live block, never one inside an html-render card
+  // (an agent can write that markup by hand), and never a command (parseChoices already refuses one).
+  document.addEventListener("click", (ev) => {
+    const btn = (ev.target as HTMLElement | null)?.closest(
+      ".choice-btn",
+    ) as HTMLButtonElement | null;
+    const text = btn?.dataset.choiceSend ?? "";
+    if (
+      !btn ||
+      btn.disabled ||
+      !btn.closest("#messages") ||
+      !btn.closest(".choices.choices--live[data-choices]") ||
+      btn.closest(".chat-html-inline") ||
+      !text.trim()
+    ) {
+      return;
+    }
+    if (isCommandLikeChoice(text)) {
+      console.warn("[choices] refused a command-shaped option");
+      return;
+    }
+    ev.preventDefault();
+    ev.stopPropagation();
+    const scope = btn.closest(".msg") ?? btn.closest(".choices");
+    const locked = [...(scope?.querySelectorAll<HTMLButtonElement>(".choice-btn") ?? [btn])];
+    for (const b of locked) {
+      b.disabled = true;
+    }
+    btn.classList.add("choice-btn--chosen");
+    // A send that landed repainted the row, so these nodes are gone. Still on the page = nothing was
+    // sent (no session to address it to): give the buttons back.
+    const unlock = () => {
+      if (!btn.isConnected) {
+        return;
+      }
+      for (const b of locked) {
+        b.disabled = false;
+      }
+      btn.classList.remove("choice-btn--chosen");
+    };
+    sendOwnerTap(text).then(unlock, (err: unknown) => {
+      console.error("[choices] tap send failed", err);
+      unlock();
+    });
+  });
+  // FORK 2026-12-06 (report acts; tinker-ui.md §5.8BM): Read folds a report, its folded line opens it again, Discuss
+  // types its title and topics into the composer, Full answer shows the ticket's answer over the mega-chat. Only the page's own markup in the
+  // feed acts: a key the last paint drew as a report, never a copy inside an html-render card or inside a folded
+  // report's hidden body.
+  document.addEventListener("click", (ev) => {
+    const btn = (ev.target as HTMLElement | null)?.closest<HTMLButtonElement>(
+      "button[data-report-read], button[data-report-discuss], button[data-report-open], button[data-report-full]",
+    );
+    const key = btn?.closest<HTMLElement>("[data-report-key]")?.dataset.reportKey ?? "";
+    if (
+      !btn ||
+      !btn.closest("#messages") ||
+      btn.closest(".chat-html-inline") ||
+      btn.closest(".report-body") ||
+      !reportsNow.has(key)
+    ) {
+      return;
+    }
+    ev.preventDefault();
+    ev.stopPropagation();
+    if (btn.hasAttribute("data-report-discuss")) {
+      discussReport(key);
+      return;
+    }
+    // FORK 2026-12-06 (report open, round 3); 2026-12-07 (mega-chat only): Full answer shows the ticket's answer over the mega-chat.
+    if (btn.hasAttribute("data-report-full")) {
+      openReportTicket(key, btn.dataset.reportFull ?? "");
+      return;
+    }
+    void setReportRead(key, btn.hasAttribute("data-report-read"));
+  });
   document.addEventListener("click", (ev) => {
     const target = ev.target as HTMLElement | null;
     const link = target?.closest(".fs-link") as HTMLElement | null;
@@ -32871,62 +38990,57 @@ function init() {
   notePhoneAwayTab();
 
   // ─── Voice mute toggle (§5.36) ───
-  const voiceBtn = $("tb-voice")!;
-  const muteApi = "/tinker/api/jarvis-mute";
-  fetch(muteApi, { headers: houseHeaders() })
-    .then((r) => (r.ok ? r.json() : Promise.reject()))
-    .then((d: { muted: boolean }) => voiceBtn.classList.toggle("tb-active", !d.muted))
-    .catch(() => {});
-  voiceBtn.addEventListener("click", () => {
-    const willMute = voiceBtn.classList.contains("tb-active");
-    voiceBtn.classList.toggle("tb-active", !willMute);
-    if (willMute) stopVoiceQueue(); // 2026-12-01: off means quiet now, not after this line
-    fetch(muteApi, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", ...houseHeaders() },
-      body: JSON.stringify({ muted: willMute }),
-    })
-      .then((r) => (r.ok ? r.json() : Promise.reject()))
-      .then((d: { muted: boolean }) => voiceBtn.classList.toggle("tb-active", !d.muted))
-      .catch(() => {
-        voiceBtn.classList.toggle("tb-active", !willMute);
-        voiceBtn.classList.add("tb-error");
-        setTimeout(() => voiceBtn.classList.remove("tb-error"), 5000);
-      });
+  // FORK 2026-12-05 (mega-chat v2, bible §5.88): the 🔊 of the top bar became the Voice switch of the ⚙ card. The
+  // state and its round trip to the gateway moved to settings-switches.ts, unchanged; the voice queue reads it there.
+  const voice = startVoiceSwitch({
+    fetch: (...args) => fetch(...args),
+    headers: houseHeaders,
+    silence: stopVoiceQueue,
+    changed: refreshSettingsSwitches,
   });
+  voiceSwitch = voice;
 
-  // ─── Timeline toggle (bottom panels expand/collapse) ───
-  // FORK 2026-05-12: persist collapsed state across hard refresh. Without this, the
-  // panel visibility silently reset to "visible" on every reload even though the
-  // topbar button is a toggle the user expects to remember its position.
-  // FORK 2026-08-02 (the architect): moved to the unified ui-state store. NOTE the inversion:
-  // the "topbar:timeline" flag means BUTTON ACTIVE (panel visible, default true); the
-  // legacy key meant COLLAPSED.
-  const tlBtn = $("tb-timeline")!;
+  // ─── Timeline and side panel: a handle on each panel's rim ───
+  // FORK 2026-05-12: the open/closed state survives a hard refresh.
+  // FORK 2026-08-02 (the architect): moved to the unified ui-state store. NOTE the inversion: the
+  // "topbar:timeline" / "topbar:models" flags mean PANEL VISIBLE (default true); the legacy keys
+  // meant COLLAPSED.
+  // FORK 2026-12-05 (mega-chat v2, bible §5.88): the 📊 and 🗂️ top-bar buttons became handles on
+  // the rim of their own panel (panels/panel-handle.ts). The flags keep their names, so the state
+  // already saved carries over.
   if (!getFlag("topbar:timeline", true)) {
     app.classList.add("bottom-collapsed");
-    tlBtn.classList.remove("tb-active");
   }
-  tlBtn.addEventListener("click", () => {
-    const collapsed = app.classList.toggle("bottom-collapsed");
-    tlBtn.classList.toggle("tb-active", !collapsed);
-    setFlag("topbar:timeline", !collapsed, true);
+  mountPanelHandle(app, {
+    id: "rim-timeline",
+    name: uiText("Timeline"),
+    edge: "top",
+    isOpen: () => !app.classList.contains("bottom-collapsed"),
+    setOpen: (open) => {
+      app.classList.toggle("bottom-collapsed", !open);
+      setFlag("topbar:timeline", open, true);
+    },
   });
-
-  // ─── Models toggle (right panels expand/collapse) ───
-  // FORK 2026-05-12: persist collapsed state — same rationale as the timeline
-  // toggle directly above (same inversion too: "topbar:models" means BUTTON
-  // ACTIVE / panel visible, default true).
-  const mdBtn = $("tb-models")!;
+  // The side panel is the whole right cluster (sessions, models, prefrontal, …), with the bottom-right
+  // panel under it.
   if (!getFlag("topbar:models", true)) {
     app.classList.add("right-collapsed");
-    mdBtn.classList.remove("tb-active");
   }
-  mdBtn.addEventListener("click", () => {
-    const collapsed = app.classList.toggle("right-collapsed");
-    mdBtn.classList.toggle("tb-active", !collapsed);
-    setFlag("topbar:models", !collapsed, true);
+  mountPanelHandle(app, {
+    id: "rim-side",
+    name: uiText("Side panel"),
+    edge: "left",
+    isOpen: () => !app.classList.contains("right-collapsed"),
+    setOpen: (open) => {
+      app.classList.toggle("right-collapsed", !open);
+      setFlag("topbar:models", open, true);
+    },
   });
+  // FORK 2026-12-05 (mega-chat phase 2, tinker-ui.md §5.8BF): the tickets rail between the chat and the side panel,
+  // with its own handle on its left rim. Drawn only with the area switch on.
+  mountTicketsRail(app);
+  // FORK 2026-12-06 (pending decisions, tinker-ui.md §5.8BK): the panel at the top of the mega-chat.
+  mountPendingPanel();
 
   // FORK 2026-09-10: FE/BE rebuild buttons. Hit tinker-prod-ui on this origin
   // (/api/rebuild/*), not the gateway. FORK 2026-10-03: a success reloads only the page whose
@@ -33365,20 +39479,81 @@ function init() {
   }
   bindFreezeThawButtons();
 
-  // ─── Exec mode toggle (Control Panel HUD: graphs + calendar + tasks) ───
+  // ─── Exec mode (Control Panel HUD: graphs + calendar + tasks) ───
   // FORK 2026-05-11 (tinkerclaw-control-panel Phase C MVP). The HUD is
   // rendered on demand into the page as a position:absolute aside; styles
   // live in tinker-ui/src/styles/base.css under the `.exec-panel` rules.
-  const execBtn = $("tb-exec")!;
+  // FORK 2026-12-05: its 🎯 top-bar button became the handle on the panel's rim (#rim-exec, mounted
+  // with the exec-mode state further down).
+  // FORK 2026-12-05 (mega-chat v2, bible §5.88): the fortune and settings buttons left the top bar for the foot of
+  // the left column, and the column's Config button merged into the settings one.
+  const navFoot = $("nav-foot")!;
   if (newChatName) {
-    mountFortuneButton(execBtn.parentElement!, lookSetting?.lang ?? "en");
+    mountFortuneButton(navFoot, lookSetting?.lang ?? "en");
   }
   look?.mount();
   projects?.mount(() => switchTab("chat"));
-  mountSettingsButton(execBtn.parentElement!, {
+  // Read only layout after the phone handle has finished its slide. Never record desk content.
+  document.addEventListener(
+    "click",
+    (event) => {
+      if (!phoneMode.isActive() || !(event.target instanceof Element)) return;
+      const handle = event.target.closest("#phone-tab-exec");
+      if (!handle) return;
+      const before = handle.getAttribute("aria-expanded");
+      setTimeout(() => {
+        const p = document.getElementById("exec-panel");
+        const r = p?.getBoundingClientRect();
+        const rect = r ? [r.x, r.y, r.width, r.height].map(Math.round).join(",") : "absent";
+        const hit = document.elementFromPoint(innerWidth / 2, innerHeight / 2);
+        const detail = `before=${before} after=${handle.getAttribute("aria-expanded")} chat=${activeTab === "chat"} exec=${app.classList.contains("exec-mode")} bottomCollapsed=${app.classList.contains("bottom-collapsed")} rect=${rect} centerInPanel=${Boolean(hit && p?.contains(hit))} charts=${p?.querySelectorAll(".pg-chart").length ?? 0} scroll=${p?.scrollTop}/${p?.scrollHeight}`;
+        void fetch("/api/page-load", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Tinker-Action": "page-load" },
+          body: JSON.stringify({ cause: "phone-exec-tap", bundle: OWN_BUNDLE, detail }),
+        }).catch((err) => console.error("[phone-exec-tap]", err));
+      }, 350);
+    },
+    true,
+  );
+  // Trace the handset-only Configuration failure without recording chat or settings data.
+  document.addEventListener(
+    "click",
+    (event) => {
+      if (!phoneMode.isActive()) return;
+      const card = document.getElementById("settings-menu");
+      if (!card) return;
+      const target = event.target instanceof Element ? event.target : null;
+      const hit = target?.closest("#settings-menu, #nav-settings, nav.sidebar, .phone-backdrop");
+      const location =
+        hit?.id || (hit?.matches("nav.sidebar") ? "sidebar" : hit ? "backdrop" : "other");
+      const item = target?.closest('button[role="menuitem"]');
+      const config =
+        location === "settings-menu" && Boolean(item && !item.hasAttribute("data-page"));
+      setTimeout(() => {
+        const detail = `target=${location} allSettings=${config} cardOpen=${Boolean(document.getElementById("settings-menu"))} drawerOpen=${document.body.classList.contains("phone-left-open")} configOpen=${activeTab === "config"}`;
+        void fetch("/api/page-load", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Tinker-Action": "page-load" },
+          body: JSON.stringify({ cause: "phone-settings-tap", bundle: OWN_BUNDLE, detail }),
+        }).catch((err) => console.error("[phone-settings-tap]", err));
+      }, 0);
+    },
+    true,
+  );
+  mountSettingsButton(navFoot, {
     text: uiText,
     fillLook: look?.fillMenu,
-    openConfig: () => switchTab("config"),
+    switches: [
+      voiceSettingsSwitch(voice),
+      FRACTAL_SETTINGS_SWITCH,
+      areaTabsSettingsSwitch({ on: areaModeOn, set: setAreaMode }),
+    ],
+    pages: morePages,
+    openConfig: () => {
+      if (phoneMode.isActive()) phoneMode.closeAll();
+      switchTab("config");
+    },
   });
   let execPanelEl: HTMLElement | null = null;
   let execTasksTimer: ReturnType<typeof setInterval> | null = null;
@@ -39624,23 +45799,34 @@ function init() {
   const execPersisted = getFlag("topbar:exec", false);
   if (execPersisted) {
     app.classList.add("exec-mode");
-    execBtn.classList.add("tb-active");
     void loadExecTasks();
     startExecPolling();
   }
 
-  execBtn.addEventListener("click", () => {
-    const isExec = app.classList.toggle("exec-mode");
-    execBtn.classList.toggle("tb-active", isExec);
-    setFlag("topbar:exec", isExec, false);
-    if (isExec) {
-      void loadExecTasks();
-      startExecPolling();
-    } else {
-      stopExecPolling();
-    }
-    // Re-evaluate exec-panel visibility: only visible when tab=chat AND exec-mode.
-    applyExecPanelVisibility();
+  // FORK 2026-12-05 (mega-chat v2, bible §5.88): the exec panel opens and closes from the handle on
+  // its right rim, the edge that faces the chat (the side panel's handle is on the far right and the
+  // timeline's on the bottom strip, so this edge is free). phone-mode.ts presses this same handle
+  // from the phone's exec rim tab.
+  mountPanelHandle(app, {
+    id: "rim-exec",
+    name: uiText("Exec mode — Control Panel HUD"),
+    edge: "right",
+    controls: "exec-panel",
+    isOpen: () => app.classList.contains("exec-mode"),
+    setOpen: (open) => {
+      // The panel is built on first use. Building it (closed) and reading its width before the class
+      // flips gives the first opening a starting point, so it slides like every later one.
+      if (open) void ensureExecPanel().offsetWidth;
+      app.classList.toggle("exec-mode", open);
+      setFlag("topbar:exec", open, false);
+      if (open) {
+        void loadExecTasks();
+        startExecPolling();
+      } else {
+        stopExecPolling();
+      }
+      applyExecPanelVisibility();
+    },
   });
 
   // ─── Sidebar tab switching ───
@@ -39653,15 +45839,15 @@ function init() {
   let activeTab = "chat";
 
   // FORK 2026-05-14 — panels.md contract: exec-panel implies tab=chat.
-  // Called from both the Dev/Exec toggle and switchTab so the two axes stay
-  // consistent. Uses inline style override so the CSS `#app.exec-mode .exec-panel
-  // { display: flex }` rule is suppressed when tab≠chat.
+  // Called from both the exec handle and switchTab so the two axes stay
+  // consistent. Uses inline style override so the CSS `#app.exec-mode .exec-panel`
+  // rule is suppressed when tab≠chat.
+  // FORK 2026-12-05: a closed panel is drawn by CSS now (it slides out behind the left column and
+  // ends hidden), so display:none here is only for another page; setting it on close would cut the slide.
   function applyExecPanelVisibility(): void {
     const execPanel = document.querySelector(".exec-panel") as HTMLElement | null;
     if (!execPanel) return;
-    const isExecMode = app.classList.contains("exec-mode");
-    const isChatTab = activeTab === "chat";
-    execPanel.style.display = isExecMode && isChatTab ? "" : "none";
+    execPanel.style.display = activeTab === "chat" ? "" : "none";
   }
 
   type AltTab =
@@ -39704,6 +45890,13 @@ function init() {
     "recipe-detail": "#e3b341",
   };
 
+  // The phone's rim tabs (phone-mode.ts, children of body) are not the chat page's: its drawers open from any page.
+  function showRimHandles(show: boolean): void {
+    document.querySelectorAll<HTMLElement>("#app > .rim-handle").forEach((h) => {
+      h.style.display = show ? "" : "none";
+    });
+  }
+
   function switchTab(tab: string) {
     if (tab === activeTab) {
       return;
@@ -39721,6 +45914,8 @@ function init() {
       ctxTimeline.style.display = "";
       rightPanels.style.display = "";
       bottomRight.style.display = "";
+      // FORK 2026-12-05: the panel handles belong to the chat page, like their panels.
+      showRimHandles(true);
       // FORK 2026-05-14 — panels.md: exec-panel visible only when tab=chat + exec-mode.
       applyExecPanelVisibility();
       return;
@@ -39731,6 +45926,7 @@ function init() {
     ctxTimeline.style.display = "none";
     rightPanels.style.display = "none";
     bottomRight.style.display = "none";
+    showRimHandles(false);
     // FORK 2026-05-14 — panels.md: exec-panel hides when tab≠chat.
     applyExecPanelVisibility();
     altView.classList.add("alt-active");
@@ -42405,6 +48601,29 @@ function init() {
   $("tab-bar-scroll")!.addEventListener("click", (e) => {
     const tgt = e.target as HTMLElement;
 
+    // FORK 2026-12-05 (mega-chat phase 2): an area tab, or its "to review" words.
+    const areaEl = tgt.closest("[data-area-id]") as HTMLElement | null;
+    if (areaEl) {
+      // FORK 2026-12-05 (lane drag): the end of an area tab's drag is not a click.
+      if (tabDragDidReorder) {
+        tabDragDidReorder = false;
+        return;
+      }
+      // FORK 2026-12-05 (lane root): the drag's pointer capture sends the click to the area tab itself, so the
+      // "to review" words under the pointer are found by their place.
+      const under = document.elementFromPoint(e.clientX, e.clientY);
+      const review = (tgt.closest("[data-area-review]") ??
+        (under && areaEl.contains(under)
+          ? under.closest("[data-area-review]")
+          : null)) as HTMLElement | null;
+      if (review) {
+        openAreaReview(review.dataset.areaReview!);
+      } else {
+        openArea(areaEl.dataset.areaId!);
+      }
+      return;
+    }
+
     const closeBtn = tgt.closest("[data-tab-close]") as HTMLElement | null;
     if (closeBtn) {
       e.stopPropagation();
@@ -42443,9 +48662,12 @@ function init() {
       if (chainOverlay?.isPicking()) return;
       const tgt = ev.target as HTMLElement;
       if (tgt.closest("[data-tab-close]")) return;
-      const tabEl = tgt.closest("[data-tab-id]") as HTMLElement | null;
-      const tabId = tabEl?.dataset.tabId;
-      if (!tabEl || !tabId) return;
+      // FORK 2026-12-05 (lane drag): an area tab takes the same gesture; Main's stays first, so it does not lift.
+      const areaEl = tgt.closest("[data-area-id]") as HTMLElement | null;
+      const kind = areaEl ? "area" : "tab";
+      const tabEl = areaEl ?? (tgt.closest("[data-tab-id]") as HTMLElement | null);
+      const tabId = areaEl ? areaEl.dataset.areaId : tabEl?.dataset.tabId;
+      if (!tabEl || !tabId || (kind === "area" && tabId === MAIN_AREA_ID)) return;
       tabEl.setPointerCapture?.(ev.pointerId);
       const rect = tabEl.getBoundingClientRect();
       const ghost = tabEl.cloneNode(true) as HTMLElement;
@@ -42462,6 +48684,7 @@ function init() {
       const indicator = document.createElement("div");
       indicator.className = "tab-drop-indicator";
       tabDrag = {
+        kind,
         pointerId: ev.pointerId,
         tabId,
         startX: ev.clientX,
@@ -42498,20 +48721,31 @@ function init() {
       drag.ghost.style.visibility = "";
       if (!under) return;
       if (under === drag.indicator || under.closest(".tab-drop-indicator")) return;
-      const over = under.closest("[data-tab-id]") as HTMLElement | null;
+      const area = drag.kind === "area";
+      const over = under.closest(area ? "[data-area-id]" : "[data-tab-id]") as HTMLElement | null;
       // Hovering the source (or empty chrome) must not jump the marker to the end.
       if (!over || over === drag.source) return;
-      const overId = over.dataset.tabId ?? null;
+      const overId = (area ? over.dataset.areaId : over.dataset.tabId) ?? null;
       const overRect = over.getBoundingClientRect();
       const closerToStart = ev.clientX < overRect.left + overRect.width / 2;
-      const beforeId = dropBeforeId(
-        tabs.map((t) => t.id).filter((id) => id !== drag.tabId),
-        overId,
-        closerToStart,
-      );
+      // FORK 2026-12-05 (lane drag): an area lands by the same rule, never before Main (areaDropBefore).
+      const beforeId = area
+        ? areaDropBefore(
+            areaBookNow().areas.map((a) => a.id),
+            drag.tabId,
+            overId,
+            closerToStart,
+          )
+        : dropBeforeId(
+            tabs.map((t) => t.id).filter((id) => id !== drag.tabId),
+            overId,
+            closerToStart,
+          );
       const parent = host ?? scroll;
       if (beforeId) {
-        const beforeEl = parent.querySelector(`[data-tab-id="${beforeId}"]`);
+        const beforeEl = parent.querySelector(
+          area ? `[data-area-id="${CSS.escape(beforeId)}"]` : `[data-tab-id="${beforeId}"]`,
+        );
         if (beforeEl) parent.insertBefore(drag.indicator, beforeEl);
       } else {
         parent.appendChild(drag.indicator);
@@ -42527,6 +48761,13 @@ function init() {
     });
   }
 
+  // FORK 2026-12-05 (lane drag): a middle click on a tab, chat or area, pastes no selected text into the composer
+  // (Linux pastes on the release of a middle click that the page leaves alone).
+  $("tab-bar-scroll")!.addEventListener("mouseup", (e) => {
+    if (e.button === 1 && (e.target as Element).closest?.("[data-tab-id], [data-area-id]")) {
+      e.preventDefault();
+    }
+  });
   // Middle-click to close tab
   $("tab-bar-scroll")!.addEventListener("auxclick", (e) => {
     if (e.button !== 1) {
@@ -42549,6 +48790,10 @@ function init() {
     ? null
     : createChainOverlay({
         chains: () => {
+          // FORK 2026-12-05: no chat tabs in area mode, so no rope is drawn; the chain data is untouched.
+          if (areaModeOn()) {
+            return [];
+          }
           const open = new Set(tabs.map((t) => t.id));
           return loadTabChains().filter((c) => open.has(c.master) && open.has(c.slave));
         },
@@ -42614,6 +48859,13 @@ function init() {
 
   // FORK 2026-06-04 — task-mpzcjw6n-n45zs (Tab name summary): right-click a tab → rename / auto-name.
   $("tab-bar-scroll")!.addEventListener("contextmenu", (e) => {
+    // FORK 2026-12-05: an area tab has its own menu.
+    const areaEl = (e.target as HTMLElement).closest("[data-area-id]") as HTMLElement | null;
+    if (areaEl?.dataset.areaId) {
+      e.preventDefault();
+      openAreaContextMenu(areaEl.dataset.areaId, e.clientX, e.clientY);
+      return;
+    }
     const tabEl = (e.target as HTMLElement).closest("[data-tab-id]") as HTMLElement | null;
     const tabId = tabEl?.dataset.tabId;
     if (!tabId) {
@@ -42632,11 +48884,158 @@ function init() {
   });
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
+      // FORK 2026-12-05: Esc also closes the slave's Watch view, once no menu is open.
+      if (!tabContextMenuEl && slaveWatch) {
+        closeSlaveWatch();
+      }
       closeTabContextMenu();
     }
   });
 
-  $("tab-add")!.addEventListener("click", () => openNewTab());
+  $("tab-add")!.addEventListener("click", (e) => {
+    createMegaChatFromTabBar(e.currentTarget as HTMLElement);
+  });
+
+  // FORK 2026-12-05 (mega-chat phase 2): the chat head's buttons, its title (double click renames, right click is the
+  // chat's menu), and line two of the area tabs refitted when the window changes width.
+  {
+    const head = $("chat-head")!;
+    const at = (el: HTMLElement) => el.getBoundingClientRect();
+    head.addEventListener("click", (e) => {
+      // FORK 2026-12-05 (Projects panel lane): the slave strip in the middle slot.
+      const strip = (e.target as HTMLElement).closest<HTMLElement>("[data-strip-act]");
+      if (strip?.dataset.stripAct) {
+        e.stopPropagation();
+        onSlaveStripAct(strip.dataset.stripAct, strip);
+        return;
+      }
+      const btn = (e.target as HTMLElement).closest("[data-head-act]") as HTMLElement | null;
+      const act = btn?.dataset.headAct;
+      if (!btn || !act || act === "title") {
+        return;
+      }
+      // The document's click closes the tab menu; this click opens it.
+      e.stopPropagation();
+      if (act === "menu") {
+        openTabContextMenu(activeTabId, at(btn).right - 220, at(btn).bottom + 4);
+      } else if (act === "pick") {
+        openAreaChooser(at(btn).left, at(btn).bottom + 4);
+      } else if (act === "back") {
+        // FORK 2026-12-05 (lane root): ‹ <area> goes back to the area's mega-chat.
+        showAreaRoot(activeAreaId());
+      } else if (act === "close") {
+        closeTab(activeTabId);
+      } else if (act === "area-gantt") {
+        if (desktopAreaChart) {
+          closeDesktopAreaChart();
+        } else {
+          const tab = tabs.find((t) => t.id === activeTabId);
+          const book = areaBookNow();
+          if (tab && isRootTab(tab, book) && !isJarvisApp(window))
+            openDesktopAreaChart(tab, areaOfTab(book, tab));
+        }
+      } else if (act === "gantt") {
+        if (ganttViewFor === activeTabId) {
+          closeGanttView();
+        } else {
+          openGanttView(activeTabId);
+        }
+      }
+    });
+    head.addEventListener("dblclick", (e) => {
+      const title = (e.target as HTMLElement).closest(
+        '[data-head-act="title"]',
+      ) as HTMLElement | null;
+      // FORK 2026-12-05 (lane root): while the rail is on screen, a ticket is renamed on its card.
+      if (title && chatHeadPartsNow?.rename !== false) {
+        openTabRename(activeTabId, at(title).left, at(title).bottom + 4);
+      }
+    });
+    head.addEventListener("contextmenu", (e) => {
+      if (!(e.target as HTMLElement).closest('[data-head-act="title"]')) {
+        return;
+      }
+      e.preventDefault();
+      openTabContextMenu(activeTabId, e.clientX, e.clientY);
+    });
+    // FORK 2026-12-05 (lane ticket, tinker-ui.md §5.8BG): the opened ticket's bar and its plan's caret. A control the
+    // bar marks unavailable does nothing; its hint says why.
+    $("ticket-head")!.addEventListener("click", (e) => {
+      const btn = (e.target as HTMLElement).closest<HTMLElement>("[data-th-act]");
+      const act = btn?.dataset.thAct;
+      if (!btn || !act || btn.getAttribute("aria-disabled") === "true") {
+        return;
+      }
+      if (act === "slave") {
+        // The document's click closes a menu; this click opens the picker or the confirm.
+        e.stopPropagation();
+      }
+      onTicketAct(act, btn);
+    });
+    window.addEventListener("resize", () => {
+      if (areaModeOn()) {
+        fitAreaLines();
+        fitChatHead();
+        fitDesktopAreaChart();
+      }
+    });
+    // FORK 2026-12-05 (lane root, §5.8BI): Escape in a ticket, with the composer empty and nothing else on the page
+    // wanting the key (a menu, a dialog, an overlay, a card being renamed, a drag, Watch, a drawer), goes back to the
+    // area's mega-chat. Several boot listeners (Watch, the chat menu, the drags, chain picking) close their thing on
+    // the same key without marking it used, so what wants the key is read in the capture phase, before any of them.
+    const escapeWantedElsewhere = (): boolean =>
+      !!(
+        tabContextMenuEl ||
+        slaveWatch ||
+        rowDrag ||
+        tabDrag ||
+        ticketsRailRenaming ||
+        chainOverlay?.isPicking() ||
+        document.body.classList.contains("phone-right-open") ||
+        document.body.classList.contains("phone-left-open") ||
+        document.body.classList.contains("phone-tickets-open") ||
+        document.querySelector(
+          '.exec-context-menu, .sc-overlay, .kit-modal-backdrop, [role="dialog"], dialog[open], [aria-modal="true"], .topbar-card:not([hidden])',
+        )
+      );
+    let escapeBusyAtPress = false;
+    window.addEventListener(
+      "keydown",
+      (e) => {
+        if (e.key === "Escape") {
+          escapeBusyAtPress = escapeWantedElsewhere();
+        }
+      },
+      { capture: true },
+    );
+    document.addEventListener("keydown", (e) => {
+      if (e.key !== "Escape") {
+        return;
+      }
+      const busyAtPress = escapeBusyAtPress;
+      escapeBusyAtPress = false;
+      if (e.defaultPrevented || e.isComposing || !areaModeOn()) {
+        return;
+      }
+      if (!chatHeadPartsNow || chatHeadPartsNow.view !== "ticket") {
+        return;
+      }
+      const box = $("chat-textarea") as HTMLTextAreaElement | null;
+      const where = e.target as HTMLElement | null;
+      const fromComposer = !!box && where === box;
+      if (!fromComposer && where !== document.body && where !== document.documentElement) {
+        return;
+      }
+      if (box && box.value.trim() !== "") {
+        return;
+      }
+      if (busyAtPress || escapeWantedElsewhere()) {
+        return;
+      }
+      e.preventDefault();
+      showAreaRoot(activeAreaId());
+    });
+  }
 
   $("tab-nav-left")!.addEventListener("click", () => {
     const scroll = $("tab-bar-scroll");

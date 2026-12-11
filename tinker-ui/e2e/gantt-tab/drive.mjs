@@ -589,6 +589,70 @@ check(
   "7. and closes the chart",
 );
 
+// A separate synthetic desk checks the area header without any worker board or feed.
+const areaCtx = await browser.newContext({ viewport: { width: 1500, height: 900 } });
+const areaPage = await areaCtx.newPage();
+const areaBook = JSON.stringify({
+  v: 1,
+  at: Date.now() + 1000,
+  on: true,
+  areas: [
+    { id: "main", name: "Main", icon: "🏠" },
+    { id: "work", name: "Work", icon: "🧪" },
+  ],
+  tabs: { "tab-m": "work", "tab-s": "work" },
+  chats: { [MASTER]: "work", [SLAVE]: "work" },
+  roots: { work: MASTER },
+});
+const areaChoices = { "tab:active": "tab-m", "areas:book": areaBook };
+await areaPage.route("**/api/ui-state*", (route) =>
+  route.fulfill({ json: { tabs: tabsSeed, choices: areaChoices } }),
+);
+await areaPage.route("**/api/gantt/boards", (route) => route.fulfill({ json: { boards: [] } }));
+let areaRequests = 0;
+await areaPage.route("**/api/gantt/area/work?*", (route) => {
+  areaRequests++;
+  return route.fulfill({ status: 403 });
+});
+await areaPage.addInitScript(
+  ([tabs, ch]) => {
+    localStorage.setItem("tinker-tabs", JSON.stringify(tabs));
+    localStorage.setItem("tinker.uiChoices", JSON.stringify(ch));
+  },
+  [tabsSeed, areaChoices],
+);
+await areaPage.goto(`http://127.0.0.1:${UI_PORT}/tinker/?token=mock`);
+const areaButton = areaPage
+  .locator("#chat-head-path")
+  .getByRole("button", { name: "Gantt", exact: true });
+const areaPane = areaPage.locator("#desktop-area-chart");
+await areaButton.click();
+await areaPane.getByText(/Timeline unavailable/).waitFor();
+check(areaRequests === 1, "area Gantt opens the right area's timeline without a worker board");
+await areaPane.getByRole("button", { name: "Retry" }).click();
+await areaPane.getByText(/Timeline unavailable/).waitFor();
+check(areaRequests === 2, "retry makes another request and denial stays unavailable");
+await areaPane.getByRole("button", { name: "Back to chat" }).click();
+await areaPane.waitFor({ state: "hidden" });
+await areaPage.waitForFunction(() => !history.state?.desktopAreaChart);
+check(
+  (await areaButton.getAttribute("aria-expanded")) === "false",
+  "Back to chat closes the area Gantt",
+);
+await areaButton.click();
+await areaPage.keyboard.press("Escape");
+await areaPane.waitFor({ state: "hidden" });
+await areaPage.waitForFunction(() => !history.state?.desktopAreaChart);
+check(
+  await areaButton.evaluate((button) => document.activeElement === button),
+  "Escape restores focus to the Gantt button",
+);
+await areaButton.click();
+await areaPage.goBack();
+await areaPane.waitFor({ state: "hidden" });
+check(await areaButton.isVisible(), "browser Back returns to the same mega-chat");
+await areaCtx.close();
+
 check(pageErrors.length === 0, "no page errors", pageErrors.join(" | "));
 await browser.close();
 if (failures.length) {

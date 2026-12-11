@@ -111,6 +111,17 @@ export function detectSystemNotice(text: unknown): SystemNotice | null {
     return null;
   }
   const { rest, advice } = unwrap(text);
+  const failurePrefix = "__ERR_ENV__:";
+  if (rest.startsWith(failurePrefix)) {
+    try {
+      const failure = JSON.parse(rest.slice(failurePrefix.length));
+      if (failure?.kind === "error" && typeof failure.headline === "string") {
+        return { kind: "system", headline: failure.headline, detail: "", who: "the gateway" };
+      }
+    } catch {
+      return null;
+    }
+  }
   const mark = SYSTEM_MARK.exec(rest);
   if (!mark) {
     return null;

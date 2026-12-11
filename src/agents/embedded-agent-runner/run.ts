@@ -10,6 +10,8 @@ import { emitAgentPlanEvent } from "../../infra/agent-events.js";
 import { sleepWithAbort } from "../../infra/backoff.js";
 import { freezeDiagnosticTraceContext } from "../../infra/diagnostic-trace-context.js";
 import { formatErrorMessage } from "../../infra/errors.js";
+import { thalamusRouteUnavailable } from "../../infra/thalamus-billing.js";
+import { getGrokSeatAvailability, isGrokCliEndpoint } from "../../infra/usage-snapshot-store.js";
 import { getGlobalHookRunner } from "../../plugins/hook-runner-global.js";
 import { resolveProviderAuthProfileId } from "../../plugins/provider-runtime.js";
 import { enqueueCommandInLane } from "../../process/command-queue.js";
@@ -76,6 +78,7 @@ import {
   shouldPreferExplicitConfigApiKeyAuth,
 } from "../model-auth.js";
 import { ensureOpenClawModelsJson } from "../models-config.js";
+import { assertPaidModelAdmission, currentPaidModelAdmission } from "../paid-model-admission.js";
 import { resolveProviderIdForAuth } from "../provider-auth-aliases.js";
 import { buildAgentRuntimeAuthPlan } from "../runtime-plan/auth.js";
 import { buildAgentRuntimePlan } from "../runtime-plan/build.js";
@@ -317,6 +320,7 @@ function buildHandledReplyPayloads(reply?: ReplyPayload) {
 export async function runEmbeddedPiAgent(
   params: RunEmbeddedPiAgentParams,
 ): Promise<EmbeddedPiRunResult> {
+  const approvedPaidModel = currentPaidModelAdmission(params.runId);
   // Resolve sessionKey early so all downstream consumers (hooks, LCM, compaction)
   // receive a non-null key even when callers omit it. See #60552.
   const effectiveSessionKey = backfillSessionKey({
@@ -450,6 +454,13 @@ export async function runEmbeddedPiAgent(
       provider = hookSelection.provider;
       modelId = hookSelection.modelId;
       const legacyBeforeAgentStartResult = hookSelection.legacyBeforeAgentStartResult;
+      const unavailable =
+        params.config && thalamusRouteUnavailable(params.config, `${provider}/${modelId}`, false);
+      if (unavailable)
+        throw new Error(
+          `Not running ${provider}/${modelId}: ${unavailable}. The model selection is unchanged.`,
+        );
+      assertPaidModelAdmission({ provider, model: modelId }, approvedPaidModel);
       const agentHarness = selectAgentHarness({
         provider,
         modelId,
@@ -486,6 +497,7 @@ export async function runEmbeddedPiAgent(
           model: modelId,
         });
       }
+      assertPaidModelAdmission({ provider: model.provider, model: model.id }, approvedPaidModel);
       let runtimeModel = model;
 
       const resolvedRuntimeModel = resolveEffectiveRuntimeModel({
@@ -914,6 +926,47 @@ export async function runEmbeddedPiAgent(
           if (!runtimeAuthState && apiKeyInfo) {
             resolvedStreamApiKey = (apiKeyInfo as ApiKeyInfo).apiKey;
           }
+          // Check every attempt after credential selection, including profile
+          // failover. A provider alias does not turn an API key into a seat.
+          const authMode = (apiKeyInfo as ApiKeyInfo | null)?.mode;
+          const attemptModel = applyAuthHeaderOverride(
+            applyLocalNoAuthHeaderOverride(effectiveModel, apiKeyInfo),
+            // Runtime exchange puts its credential in authStorage, not this header.
+            runtimeAuthState ? null : apiKeyInfo,
+            params.config,
+          );
+          const grokCli = isGrokCliEndpoint(attemptModel.baseUrl);
+          if (grokCli) {
+            const authorization = Object.entries(attemptModel.headers ?? {}).filter(
+              ([name]) => name.toLowerCase() === "authorization",
+            );
+            const availability =
+              !pluginHarnessOwnsTransport &&
+              resolvedStreamApiKey &&
+              authorization.every(([, value]) => value === `Bearer ${resolvedStreamApiKey}`)
+                ? getGrokSeatAvailability(resolvedStreamApiKey)
+                : "unverified";
+            if (availability !== "available") {
+              throw new Error(
+                `refused: Grok CLI subscription quota is ${availability} for this credential`,
+              );
+            }
+          }
+          assertPaidModelAdmission(
+            {
+              provider: attemptModel.provider,
+              model: attemptModel.id,
+              auth:
+                attemptModel.provider === "xai"
+                  ? grokCli
+                    ? undefined
+                    : "api-key"
+                  : authMode === "api-key" || authMode === "oauth"
+                    ? authMode
+                    : undefined,
+            },
+            approvedPaidModel,
+          );
           const runtimePlan = buildAgentRuntimePlan({
             provider,
             modelId,
@@ -977,6 +1030,7 @@ export async function runEmbeddedPiAgent(
             imageOrder: params.imageOrder,
             clientTools: params.clientTools,
             disableTools: params.disableTools,
+            providerToolsOff: params.providerToolsOff,
             provider,
             modelId,
             // Use the harness selected before model/auth setup for the actual
@@ -984,15 +1038,7 @@ export async function runEmbeddedPiAgent(
             // bootstrap but drift back to PI when the attempt is created.
             agentHarnessId: agentHarness.id,
             runtimePlan,
-            model: applyAuthHeaderOverride(
-              applyLocalNoAuthHeaderOverride(effectiveModel, apiKeyInfo),
-              // When runtime auth exchange produced a different credential
-              // (runtimeAuthState is set), the exchanged token lives in
-              // authStorage and the SDK will pick it up automatically.
-              // Skip header injection to avoid leaking the pre-exchange key.
-              runtimeAuthState ? null : apiKeyInfo,
-              params.config,
-            ),
+            model: attemptModel,
             resolvedApiKey: resolvedStreamApiKey,
             authProfileId: lastProfileId,
             authProfileIdSource: lockedProfileId ? "user" : "auto",

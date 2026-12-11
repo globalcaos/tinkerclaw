@@ -5,13 +5,15 @@ import path from "node:path";
 import { STATE_DIR } from "../../config/paths.js";
 import {
   getLatestDump,
+  getLatestResponses,
   getLatestRun,
   getDumpByIndex,
   getRunForSession,
   getDumpForSession,
   getDumpByIndexForSession,
+  getResponseForSession,
 } from "../../forensic/dump-writer.js";
-import type { ForensicRun } from "../../forensic/dump-writer.js";
+import type { ForensicRunSummary } from "../../forensic/dump-writer.js";
 import { withLedgerCompletion } from "../../forensic/llm-ledger.js";
 import { isForensicMode, setForensicMode } from "../../forensic/mode.js";
 import type { GatewayRequestHandlers, RespondFn } from "./types.js";
@@ -306,29 +308,46 @@ function toSlim(dump: any): any {
 }
 
 // ─── Build slim run overview (for L0 treemap) ───
-function toSlimRun(run: ForensicRun): any {
-  const firstTs = run.dumps[0]?.meta?.timestamp
-    ? new Date(run.dumps[0].meta.timestamp).getTime()
-    : 0;
+// FORK 2026-12-09 (bug id `forensic-run-whole-reads`): from the run's index alone; no call is read for it.
+function toSlimRun(run: ForensicRunSummary): any {
+  const firstTs = run.calls[0]?.timestamp ? new Date(run.calls[0].timestamp).getTime() : 0;
   return {
     runId: run.runId,
-    callCount: run.dumps.length,
-    totalChars: run.dumps.reduce((s, d) => s + (d.totals?.chars ?? 0), 0),
-    estimatedTokens: run.dumps.reduce((s, d) => s + (d.totals?.estimated_tokens ?? 0), 0),
+    callCount: run.calls.length,
+    totalChars: run.calls.reduce((s, c) => s + c.chars, 0),
+    estimatedTokens: run.calls.reduce((s, c) => s + c.tokens, 0),
     startedAt: run.startedAt,
-    calls: run.dumps.map((d, i) => {
-      const ts = d.meta?.timestamp ? new Date(d.meta.timestamp).getTime() : 0;
+    calls: run.calls.map((c, i) => {
+      const ts = c.timestamp ? new Date(c.timestamp).getTime() : 0;
       return {
         index: i,
-        model: d.meta?.model ?? "",
-        provider: d.meta?.provider ?? "",
-        timestamp: d.meta?.timestamp ?? "",
-        totalChars: d.totals?.chars ?? 0,
-        estimatedTokens: d.totals?.estimated_tokens ?? 0,
+        model: c.model,
+        provider: c.provider,
+        timestamp: c.timestamp,
+        totalChars: c.chars,
+        estimatedTokens: c.tokens,
         deltaMsFromFirst: ts && firstTs ? ts - firstTs : 0,
       };
     }),
   };
+}
+
+/** The call nearest to `timestamp` (ms), within a minute; -1 for none. */
+function callNear(run: ForensicRunSummary | null, timestamp: number): number {
+  if (!run) {
+    return -1;
+  }
+  let bestIdx = -1,
+    bestDelta = Infinity;
+  for (let i = 0; i < run.calls.length; i++) {
+    const ts = new Date(run.calls[i]?.timestamp ?? "").getTime();
+    const delta = Math.abs(ts - timestamp);
+    if (delta < bestDelta) {
+      bestDelta = delta;
+      bestIdx = i;
+    }
+  }
+  return bestIdx >= 0 && bestDelta < 60_000 ? bestIdx : -1;
 }
 
 // ─── Build slim response data for treemap (groups content blocks by type) ───
@@ -397,6 +416,8 @@ export const forensicHandlers: GatewayRequestHandlers = {
   // actually requested; `getLatestRun()` touches no disk at all and returns null on a
   // cold LRU, which surfaces below as NO_DATA. Accurate statement: in-memory LRU, plus a
   // single-file read on a miss — never a directory scan.
+  // FORK 2026-12-09: the LRU holds an index per chat log, and a call is read from the file by range when it is asked
+  // for (bug id `forensic-run-whole-reads`); the run overview comes from the index alone.
   "forensic.getLive": async ({ params, respond }) => {
     const sk = typeof params?.sessionKey === "string" ? params.sessionKey : undefined;
     const dump = sk ? getDumpForSession(sk) : getLatestDump();
@@ -427,21 +448,9 @@ export const forensicHandlers: GatewayRequestHandlers = {
       dump = sk ? getDumpByIndexForSession(sk, callIndex) : getDumpByIndex(callIndex);
     } else if (timestamp !== undefined) {
       // Fuzzy match by timestamp — find the dump closest to the given ms
-      const run = sk ? getRunForSession(sk) : getLatestRun();
-      if (run) {
-        let bestIdx = -1,
-          bestDelta = Infinity;
-        for (let i = 0; i < run.dumps.length; i++) {
-          const ts = new Date(run.dumps[i]?.meta?.timestamp ?? "").getTime();
-          const delta = Math.abs(ts - timestamp);
-          if (delta < bestDelta) {
-            bestDelta = delta;
-            bestIdx = i;
-          }
-        }
-        if (bestIdx >= 0 && bestDelta < 60_000) {
-          dump = run.dumps[bestIdx];
-        }
+      const bestIdx = callNear(sk ? getRunForSession(sk) : getLatestRun(), timestamp);
+      if (bestIdx >= 0) {
+        dump = sk ? getDumpByIndexForSession(sk, bestIdx) : getDumpByIndex(bestIdx);
       }
     } else {
       dump = sk ? getDumpForSession(sk) : getLatestDump();
@@ -554,29 +563,21 @@ export const forensicHandlers: GatewayRequestHandlers = {
     if (callIndex !== undefined) {
       dumpIdx = callIndex;
     } else if (timestamp !== undefined && run) {
-      let bestIdx = -1,
-        bestDelta = Infinity;
-      for (let i = 0; i < run.dumps.length; i++) {
-        const ts = new Date(run.dumps[i]?.meta?.timestamp ?? "").getTime();
-        const delta = Math.abs(ts - timestamp);
-        if (delta < bestDelta) {
-          bestDelta = delta;
-          bestIdx = i;
-        }
-      }
-      if (bestIdx >= 0 && bestDelta < 60_000) {
+      const bestIdx = callNear(run, timestamp);
+      if (bestIdx >= 0) {
         dumpIdx = bestIdx;
       }
     }
 
     // Handle response summarization
     if (component === "response") {
-      if (!run?.responses?.length) {
+      const responses: any[] | null = sk ? getResponseForSession(sk) : getLatestResponses();
+      if (!responses?.length) {
         respond(false, undefined, { code: "NO_DATA", message: "No response data for this call." });
         return;
       }
-      const idx = dumpIdx ?? run.responses.length - 1;
-      const content = run.responses[idx];
+      const idx = dumpIdx ?? responses.length - 1;
+      const content = responses[idx];
       if (!content || !Array.isArray(content) || content.length === 0) {
         respond(false, undefined, { code: "NO_DATA", message: "No response data at this index." });
         return;
@@ -617,7 +618,9 @@ export const forensicHandlers: GatewayRequestHandlers = {
     const dump =
       dumpIdx !== undefined
         ? run
-          ? run.dumps[dumpIdx]
+          ? sk
+            ? getDumpByIndexForSession(sk, dumpIdx)
+            : getDumpByIndex(dumpIdx)
           : undefined
         : sk
           ? getDumpForSession(sk)
@@ -647,17 +650,22 @@ export const forensicHandlers: GatewayRequestHandlers = {
   "forensic.getResponseLive": async ({ params, respond }) => {
     const sk = typeof params?.sessionKey === "string" ? params.sessionKey : undefined;
     const run = sk ? getRunForSession(sk) : getLatestRun();
-    if (!run || !run.responses?.length) {
+    const responses: any[] | null = run
+      ? sk
+        ? getResponseForSession(sk)
+        : getLatestResponses()
+      : null;
+    if (!run || !responses?.length) {
       respond(false, undefined, { code: "NO_DATA", message: "No response data yet." });
       return;
     }
-    const calls = run.responses.map((content: any[], i: number) => {
+    const calls = responses.map((content: any[], i: number) => {
       const slim = buildResponseSlim(content);
-      const callModel = run.dumps?.[i]?.meta?.model ?? "";
+      const callModel = run.calls[i]?.model ?? "";
       return { index: i, model: callModel, ...slim };
     });
     // Use the LAST dump's model (most recent — reflects failover if any)
-    const model = run.dumps?.at(-1)?.meta?.model ?? run.dumps?.[0]?.meta?.model ?? "";
+    const model = run.calls.at(-1)?.model || run.calls[0]?.model || "";
     respond(true, {
       runId: run.runId,
       callCount: calls.length,
@@ -671,13 +679,12 @@ export const forensicHandlers: GatewayRequestHandlers = {
   "forensic.getResponseDetail": async ({ params, respond }) => {
     const sk = typeof params?.sessionKey === "string" ? params.sessionKey : undefined;
     const callIndex = typeof params?.callIndex === "number" ? params.callIndex : undefined;
-    const run = sk ? getRunForSession(sk) : getLatestRun();
-    if (!run || !run.responses?.length) {
+    const responses: any[] | null = sk ? getResponseForSession(sk) : getLatestResponses();
+    if (!responses?.length) {
       respond(false, undefined, { code: "NO_DATA", message: "No response data yet." });
       return;
     }
-    const content =
-      callIndex != null ? run.responses[callIndex] : run.responses[run.responses.length - 1];
+    const content = callIndex != null ? responses[callIndex] : responses[responses.length - 1];
     if (!content) {
       respond(false, undefined, {
         code: "NOT_FOUND",

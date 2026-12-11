@@ -1,0 +1,30 @@
+{
+  "name": "@globalcaos/tinker-heavy-guard",
+  "version": "0.1.0",
+  "description": "Refuses heavy shell commands on the gateway's machine and names the command that runs them on a bigger one.",
+  "license": "Apache-2.0",
+  "files": [
+    "index.ts",
+    "api.ts",
+    "src/",
+    "heavy-rules.sample.json",
+    "openclaw.plugin.json",
+    "README.md"
+  ],
+  "type": "module",
+  "openclaw": {
+    "extensions": [
+      "./index.ts"
+    ],
+    "release": {
+      "publishToClawHub": false,
+      "publishToNpm": false
+    },
+    "compat": {
+      "pluginApi": ">=2026.4.25"
+    },
+    "build": {
+      "openclawVersion": "2026.4.25"
+    }
+  }
+}

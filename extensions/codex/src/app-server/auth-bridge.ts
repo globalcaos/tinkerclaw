@@ -7,18 +7,27 @@ import {
   type AuthProfileCredential,
   type OAuthCredential,
 } from "openclaw/plugin-sdk/agent-runtime";
-import type { CodexAppServerClient } from "./client.js";
+import { CodexBillingRefusal, type CodexAppServerClient } from "./client.js";
 import type { CodexAppServerStartOptions } from "./config.js";
 import type { ChatgptAuthTokensRefreshResponse } from "./protocol-generated/typescript/v2/ChatgptAuthTokensRefreshResponse.js";
-import type { GetAccountResponse } from "./protocol-generated/typescript/v2/GetAccountResponse.js";
 import type { LoginAccountParams } from "./protocol-generated/typescript/v2/LoginAccountParams.js";
-import { resolveCodexAppServerSpawnEnv } from "./transport-stdio.js";
 
 const CODEX_APP_SERVER_AUTH_PROVIDER = "openai-codex";
-const OPENAI_CODEX_DEFAULT_PROFILE_ID = "openai-codex:default";
-const CODEX_API_KEY_ENV_VAR = "CODEX_API_KEY";
-const OPENAI_API_KEY_ENV_VAR = "OPENAI_API_KEY";
-const CODEX_APP_SERVER_API_KEY_ENV_VARS = [CODEX_API_KEY_ENV_VAR, OPENAI_API_KEY_ENV_VAR];
+
+/**
+ * FORK 2026-12-08 (offload v2 review): the metered OpenAI key never reaches a codex process. The
+ * gateway's environment holds `OPENAI_API_KEY` (from `~/.openclaw/.env`) for other features; a
+ * codex child that inherits it, or that is logged in with it, bills GPT turns per token instead of
+ * on the ChatGPT seat. So a stdio child always starts without these three, whatever the auth
+ * profile, and nothing logs a codex app-server in from the environment. The app-server unit drops
+ * the same three (`UnsetEnvironment=` in scripts/codex-app-server-unit.mjs). An explicit `api_key`
+ * auth profile for `openai-codex` is still honoured: that is the owner naming a key for codex.
+ */
+export const CODEX_APP_SERVER_BLOCKED_ENV_VARS = [
+  "OPENAI_API_KEY",
+  "CODEX_API_KEY",
+  "OPENAI_BASE_URL",
+] as const;
 
 export async function bridgeCodexAppServerStartOptions(params: {
   startOptions: CodexAppServerStartOptions;
@@ -28,14 +37,24 @@ export async function bridgeCodexAppServerStartOptions(params: {
   if (params.startOptions.transport !== "stdio") {
     return params.startOptions;
   }
+  return withClearedEnvironmentVariables(params.startOptions, CODEX_APP_SERVER_BLOCKED_ENV_VARS);
+}
+
+export function assertCodexProfileBillingAllowed(params: {
+  agentDir: string;
+  authProfileId?: string;
+  paidModelApproved?: boolean;
+}): void {
+  const profileId = params.authProfileId?.trim();
+  if (!profileId || params.paidModelApproved) {
+    return;
+  }
   const store = ensureAuthProfileStore(params.agentDir, { allowKeychainPrompt: false });
-  const shouldClearInheritedOpenAiApiKey = shouldClearOpenAiApiKeyForCodexAuthProfile({
-    store,
-    authProfileId: params.authProfileId,
-  });
-  return shouldClearInheritedOpenAiApiKey
-    ? withClearedEnvironmentVariables(params.startOptions, CODEX_APP_SERVER_API_KEY_ENV_VARS)
-    : params.startOptions;
+  if (store.profiles[profileId]?.type === "api_key") {
+    throw new CodexBillingRefusal(
+      "refused: Codex app-server API key profile is metered; explicit owner approval is required (--paid)",
+    );
+  }
 }
 
 export async function applyCodexAppServerAuthProfile(params: {
@@ -48,18 +67,10 @@ export async function applyCodexAppServerAuthProfile(params: {
     agentDir: params.agentDir,
     authProfileId: params.authProfileId,
   });
+  // No profile: codex keeps the login it already has (its own auth.json, the ChatGPT seat). The
+  // upstream fallback logged it in with OPENAI_API_KEY / CODEX_API_KEY from the environment, which
+  // is the metered key (CODEX_APP_SERVER_BLOCKED_ENV_VARS above).
   if (!loginParams) {
-    if (params.startOptions?.transport !== "stdio") {
-      return;
-    }
-    const env = resolveCodexAppServerSpawnEnv(params.startOptions, process.env);
-    const fallbackLoginParams = await resolveCodexAppServerEnvApiKeyLoginParams({
-      client: params.client,
-      env,
-    });
-    if (fallbackLoginParams) {
-      await params.client.request("account/login/start", fallbackLoginParams);
-    }
     return;
   }
   await params.client.request("account/login/start", loginParams);
@@ -119,23 +130,6 @@ async function resolveCodexAppServerAuthProfileLoginParamsInternal(params: {
     );
   }
   return loginParams;
-}
-
-async function resolveCodexAppServerEnvApiKeyLoginParams(params: {
-  client: CodexAppServerClient;
-  env: NodeJS.ProcessEnv;
-}): Promise<LoginAccountParams | undefined> {
-  const apiKey = readFirstNonEmptyEnv(params.env, CODEX_APP_SERVER_API_KEY_ENV_VARS);
-  if (!apiKey) {
-    return undefined;
-  }
-  const response = await params.client.request<GetAccountResponse>("account/read", {
-    refreshToken: false,
-  });
-  if (response.account || !response.requiresOpenaiAuth) {
-    return undefined;
-  }
-  return { type: "apiKey", apiKey };
 }
 
 async function resolveLoginParamsForCredential(
@@ -204,24 +198,6 @@ function isCodexAppServerAuthProvider(provider: string): boolean {
   return resolveProviderIdForAuth(provider) === CODEX_APP_SERVER_AUTH_PROVIDER;
 }
 
-function shouldClearOpenAiApiKeyForCodexAuthProfile(params: {
-  store: ReturnType<typeof ensureAuthProfileStore>;
-  authProfileId?: string;
-}): boolean {
-  const profileId = params.authProfileId?.trim();
-  const credential = profileId
-    ? params.store.profiles[profileId]
-    : params.store.profiles[OPENAI_CODEX_DEFAULT_PROFILE_ID];
-  return isCodexSubscriptionCredential(credential);
-}
-
-function isCodexSubscriptionCredential(credential: AuthProfileCredential | undefined): boolean {
-  if (!credential || !isCodexAppServerAuthProvider(credential.provider)) {
-    return false;
-  }
-  return credential.type === "oauth" || credential.type === "token";
-}
-
 function withClearedEnvironmentVariables(
   startOptions: CodexAppServerStartOptions,
   envVars: readonly string[],
@@ -235,16 +211,6 @@ function withClearedEnvironmentVariables(
     ...startOptions,
     clearEnv: [...clearEnv, ...missingEnvVars],
   };
-}
-
-function readFirstNonEmptyEnv(env: NodeJS.ProcessEnv, keys: readonly string[]): string | undefined {
-  for (const key of keys) {
-    const value = env[key]?.trim();
-    if (value) {
-      return value;
-    }
-  }
-  return undefined;
 }
 
 function buildChatgptAuthTokensParams(

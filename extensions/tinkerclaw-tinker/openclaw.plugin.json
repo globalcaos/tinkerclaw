@@ -35,6 +35,10 @@
             "default": "full",
             "description": "simple: one reading column, the side bar behind a \"More\" button, a greeting on an empty chat, and no timings or other instruments in the conversation."
           },
+          "openAtLatest": {
+            "type": "boolean",
+            "description": "Open every tab at its latest row instead of the row it was left on. Off by default."
+          },
           "foldSteps": {
             "type": "boolean",
             "default": false,
@@ -186,6 +190,9 @@
     },
     "look.layout": {
       "label": "Layout"
+    },
+    "look.openAtLatest": {
+      "label": "Open tabs at the latest message"
     },
     "look.foldSteps": {
       "label": "Fold the steps of a running turn"

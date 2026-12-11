@@ -22,6 +22,19 @@
 import type { ToolBufferedEvent } from "./tool-buffer.types.js";
 
 const buffers = new Map<string, ToolBufferedEvent[]>();
+/** When each run last recorded an event (the orphan expiry below compares against it). */
+const lastRecordedAt = new Map<string, number>();
+
+/**
+ * FORK 2026-12-09 (gateway RAM, lane CHURN; bug-log `tinker-bridge-tool-buffer-orphans`): how long a
+ * run's buffer may outlive the stream that filled it before it is dropped unread. The turn-end drain
+ * (`onTurnComplete`) runs seconds after the stream ends, a compaction in between at most minutes;
+ * a buffer still here after this is one no drain will come for (an attempt that threw before its
+ * turn-end hooks), and until now it stayed for the life of the process, tool results included.
+ */
+export const TOOL_BUFFER_ORPHAN_GRACE_MS = 30 * 60_000;
+
+const orphanStats = { runsDropped: 0, eventsDropped: 0 };
 
 // FORK (Mechanism A): `event` is stored verbatim, so a START event's optional
 // `textOffset` (the assistant-text char count before the tool fired) is
@@ -37,6 +50,7 @@ export function recordToolEvent(runId: string | undefined, event: ToolBufferedEv
     buffers.set(runId, arr);
   }
   arr.push(event);
+  lastRecordedAt.set(runId, Date.now());
 }
 
 /** Atomically read + clear all buffered events for a runId. */
@@ -46,7 +60,44 @@ export function consumeToolEventsForRun(runId: string): ToolBufferedEvent[] {
     return [];
   }
   buffers.delete(runId);
+  lastRecordedAt.delete(runId);
   return arr;
+}
+
+/**
+ * Called when a stream that recorded into `runId` ends, however it ended. After the grace, the
+ * buffer is dropped if it is still there AND nothing was recorded into it since the stream ended
+ * (a retry of the run that is still recording keeps it; the drain having run leaves nothing to
+ * drop). The timer never holds the process open. `onDrop` gets the count, for the caller's log.
+ */
+export function expireToolEventsForRunLater(
+  runId: string | undefined,
+  opts: { graceMs?: number; onDrop?: (runId: string, events: number) => void } = {},
+): void {
+  if (!runId || !buffers.has(runId)) {
+    return;
+  }
+  const endedAt = Date.now();
+  const timer = setTimeout(() => {
+    const arr = buffers.get(runId);
+    if (!arr) {
+      return;
+    }
+    const last = lastRecordedAt.get(runId);
+    if (last !== undefined && last > endedAt) {
+      return;
+    }
+    discardToolEventsForRun(runId);
+    orphanStats.runsDropped += 1;
+    orphanStats.eventsDropped += arr.length;
+    opts.onDrop?.(runId, arr.length);
+  }, opts.graceMs ?? TOOL_BUFFER_ORPHAN_GRACE_MS);
+  timer.unref?.();
+}
+
+/** Runs buffered now, and what the orphan expiry dropped since start (diagnostics and tests). */
+export function toolBufferStats(): { runs: number; runsDropped: number; eventsDropped: number } {
+  return { runs: buffers.size, ...orphanStats };
 }
 
 /**
@@ -61,6 +112,7 @@ export function peekToolEventsForRun(runId: string): ToolBufferedEvent[] {
 /** Drop a buffer without reading it (called when a turn aborts). */
 export function discardToolEventsForRun(runId: string): void {
   buffers.delete(runId);
+  lastRecordedAt.delete(runId);
 }
 
 export type { ToolBufferedEvent };

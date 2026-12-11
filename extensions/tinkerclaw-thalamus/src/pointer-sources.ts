@@ -194,13 +194,21 @@ export function createPointerSources(d: {
 }) {
   const readNotes = d.readNotes ?? readNoteDocs;
   const readCatalog = d.readCatalog ?? readChatCatalog;
+  // The newer of the database and its write-ahead log: rows a writer left in `-wal` without a
+  // checkpoint change the catalogue too, and the index is rebuilt only when this moves.
   const catalogMtime =
     d.catalogMtime ??
     (async (p: string) => {
+      let main: number;
       try {
-        return (await stat(p)).mtimeMs;
+        main = (await stat(p)).mtimeMs;
       } catch {
         return undefined;
+      }
+      try {
+        return Math.max(main, (await stat(`${p}-wal`)).mtimeMs);
+      } catch {
+        return main;
       }
     });
 
@@ -210,11 +218,16 @@ export function createPointerSources(d: {
   const lastWork = new Map<string, number>();
   let builtAt = 0;
   let catalogAt: number | undefined;
+  let catalogPath: string | undefined;
   let lastCheck = 0;
   let building: Promise<void> | undefined;
+  /** Chat index builds since start (stats; the test proves an unchanged catalogue is not rebuilt). */
+  let chatBuilds = 0;
 
   const buildChats = (path: string, mtime: number | undefined): void => {
+    chatBuilds += 1;
     catalogAt = mtime;
+    catalogPath = path;
     lastWork.clear();
     const rows = path && mtime !== undefined ? (readCatalog(path) ?? []) : [];
     const docs: PointerDoc[] = [];
@@ -251,8 +264,15 @@ export function createPointerSources(d: {
           notes = createPointerIndex(read.docs ?? []);
         }
         notesSig = read.sig;
+        // FORK 2026-12-09 (gateway RAM, lane CHURN): the chat index (up to 20,000 catalogue rows,
+        // ~27 MB of index each time) is rebuilt only when the catalogue's path or mtime moved, like
+        // the notes above and the once-a-minute check below. It used to be rebuilt on every
+        // 10-minute refresh, for a file written once a night.
         const path = d.chatCatalog();
-        buildChats(path, path ? await catalogMtime(path) : undefined);
+        const mtime = path ? await catalogMtime(path) : undefined;
+        if (!chats || path !== catalogPath || mtime !== catalogAt) {
+          buildChats(path, mtime);
+        }
         builtAt = d.now();
         lastCheck = builtAt;
       } catch (err) {
@@ -281,7 +301,7 @@ export function createPointerSources(d: {
     }
     void catalogMtime(path).then(
       (m) => {
-        if (m !== catalogAt) {
+        if (m !== catalogAt || path !== catalogPath) {
           try {
             buildChats(path, m);
           } catch (err) {
@@ -317,7 +337,7 @@ export function createPointerSources(d: {
       };
     },
 
-    stats: () => ({ notes: notes?.size ?? 0, chats: chats?.size ?? 0, builtAt }),
+    stats: () => ({ notes: notes?.size ?? 0, chats: chats?.size ?? 0, builtAt, chatBuilds }),
   };
 }
 

@@ -29,6 +29,8 @@ verify:
     cmd: cd "${BIBLE_DIR:-$HOME/src/tinkerclaw/TINKER_UI_DESIGN_BIBLE}/.." && node scripts/bible/session-naming-clone-title.mjs
   - name: u8 — page and server ask the same function for a chat's provisional name, with the same setting
     cmd: cd "${BIBLE_DIR:-$HOME/src/tinkerclaw/TINKER_UI_DESIGN_BIBLE}/.." && python3 -c 't=open("tinker-ui/src/app.ts").read(); assert t.count("provisionalChatName(") == 3 and "DEFAULT_NEW_CHAT_NAME" in t, "createTab, /clear and the retry rule must all mint through provisionalChatName(key, newChatName)"'
+  - name: u9 — no two open chats share a name or an icon; every mint site goes through tab-name-unique.ts
+    cmd: cd "${BIBLE_DIR:-$HOME/src/tinkerclaw/TINKER_UI_DESIGN_BIBLE}/.." && test -f tinker-ui/src/tab-name-unique.test.ts && python3 -c 't=open("tinker-ui/src/app.ts").read(); assert t.count("enforceUniqueTabNames(") >= 3, "the pass must run after sessions.list and after chain/ticket requests"; assert "distinctWords(" in t and "inUseTabNames(" in t, "the titler must keep its answer distinct"' && grep -qF '"--label", label' scripts/openclaw-ticket.mjs
   - name: u7 — a tab name has an ORIGIN (fortune/auto/manual); manual is NEVER auto-renamed, auto refreshes only on a subject shift, fortune is named at the first prompt
     cmd: cd "${BIBLE_DIR:-$HOME/src/tinkerclaw/TINKER_UI_DESIGN_BIBLE}/.." && node scripts/bible/session-naming-title-kind.mjs
   - name: u4 — client collapses an exact doubled title + dedups generation via a runtime (non-persisted) set
@@ -182,6 +184,17 @@ Some people find a line of poetry on every new tab distracting. Every chat that 
 **Titles in the user's language.** The title prompt and its examples are in English, so the namer often titled a Spanish chat in English. Plugin config `titleLanguage: "messages"` (`tinkerclaw-tinker`) adds one line to the prompt, `titleLanguageInstruction` in `tab-title-policy.ts`. Left out or `"model"`: the prompt is the same as before, to the byte.
 
 **A chat opened from a project** (`tinker-ui.md` §5.8BA, 2026-12-04) is named at birth: `markProjectTab` gives the tab the project's icon and name with `titleKind: "manual"` and `titleLocked`, so no titler and no `loadSessions()` touches it. The name goes to the server with the first prompt (the send-time title block in `send()`), not when the tab opens: `sessions.patch` creates the session, and a chat that is opened and never used would stay in the list.
+
+## No two open chats share a name or an icon (u9 — 2026-12-05)
+
+The owner asked that chat names and icons never repeat. Before u9 only the model titler walked its icon for uniqueness (`pickUniqueTabIcon`); four other mint sites did not. On 2026-12-05 the desk held one area's icon and name three times (an area root made again leaves the old root wearing the area's name), "🦞 TinkerClaw" twice, "slave" five times (a chain request names its slave "slave"), 📱 and 🏷️ twice, and a ticket with no icon ("butler proof").
+
+- **The rule lives in one pure module,** `tinker-ui/src/tab-name-unique.ts` (`planUniqueNames`). A root (the home chat, an area's mega-chat) keeps its area's icon and name, and that pair is reserved even while the root is closed. Among the other named chats the leftmost keeps a contested name or icon; each later one gets a different one. A new icon is the relevant one (`summaryToEmoji`) or the next free one in `EMOJI_CATALOG`. A new name comes from what the chat is: a slave becomes "slave of <master>", a chat wearing an area's name becomes "<area> old mega-chat"; only when that is taken does a counter word follow ("two", "three"), never "(2)". Icons compare without the variation selector (⚙️ = ⚙).
+- **A placeholder is left alone:** a fortune-kind chat ("New chat") has no name yet; its first prompt names it.
+- **Where it runs:** `enforceUniqueTabNames(source)` at the end of `loadSessions()` and after `applyChainRequests()` (tickets and slaves). It waits for the desk file (`uiStateHydrateOutcome() === "ok"`), so a root is never taken for a copy during boot, and a guest seat never renames. A rename keeps the chat's `titleKind` (a manual name stays manual) and goes to the server like any rename; an auto chat whose words moved is asked again for a name from its own prompts. Journal line in the browser console: `[tabs] unique name (<source>): "<old>" -> "<new>"`.
+- **The titler sees every name:** `generateTabTitle` hands the model every other open chat's words plus the area names (was: locked ones only, eight at most). An answer that still repeats one is asked again once, naming the clash; if that repeats too, `distinctWords` adds a counter word. `inUseTabIcons` counts the area icons as taken.
+- **The ticket wake bubble** carries the ticket's own name: `openclaw-ticket.mjs send` passes `--label <ticket title>` to `wake-on-finish.mjs`. Without it the watcher read the session label of a chat the page had not named yet and titled the bubble "New chat".
+- **Tests:** `tinker-ui/src/tab-name-unique.test.ts` (the 2026-12-05 desk comes out with no repeat, roots untouched); `extensions/tinkerclaw-megachat/cli/openclaw-ticket.test.mjs` (the label reaches the watcher).
 
 ## Verify
 

@@ -71,6 +71,12 @@ import {
 } from "./acp-spawn-parent-stream.js";
 import { resolveAgentConfig, resolveDefaultAgentId } from "./agent-scope.js";
 import { AGENT_LANE_SUBAGENT } from "./lanes.js";
+import { parseModelRef } from "./model-selection-normalize.js";
+import {
+  resolveDefaultModelForAgent,
+  resolveSubagentSpawnModelSelection,
+} from "./model-selection.js";
+import { paidModelRefusal } from "./paid-model-admission.js";
 import { resolveSandboxRuntimeStatus } from "./sandbox/runtime-status.js";
 import { resolveRequesterOriginForChild } from "./spawn-requester-origin.js";
 import { resolveSpawnedWorkspaceInheritance } from "./spawned-context.js";
@@ -1126,6 +1132,16 @@ export async function spawnAcpDirect(
   ctx: SpawnAcpContext,
 ): Promise<SpawnAcpResult> {
   const cfg = getRuntimeConfig();
+  if (params.model?.trim()) {
+    const agentId = normalizeAgentId(params.agentId);
+    const fallback = resolveDefaultModelForAgent({ cfg, agentId });
+    const raw = resolveSubagentSpawnModelSelection({ cfg, agentId, modelOverride: params.model });
+    const ref = parseModelRef(raw, fallback.provider);
+    const refusal = ref ? paidModelRefusal(ref) : undefined;
+    if (refusal) {
+      return { status: "forbidden", error: refusal, errorCode: "runtime_policy" };
+    }
+  }
   const requesterInternalKey = resolveRequesterInternalSessionKey({
     cfg,
     requesterSessionKey: ctx.agentSessionKey,

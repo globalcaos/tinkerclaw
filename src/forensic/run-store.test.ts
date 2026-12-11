@@ -2,6 +2,7 @@
  * The forensic run keeps every call whole and every piece once (bug id `forensic-run-rewrite`, 2026-12-03).
  * The old store wrote the whole conversation again for each call: a chat of 129 calls was a 268 MB file holding 5 MB of
  * different messages, rewritten twice per turn from memory, and the gateway that held it was killed for its size.
+ * Since 2026-12-09 (bug id `forensic-run-whole-reads`) the run is a log that only grows, read back by range.
  */
 import fs from "node:fs";
 import os from "node:os";
@@ -64,6 +65,12 @@ function call(n: number) {
 /** What a reader gets, as plain JSON. */
 const plain = (v: unknown) => JSON.parse(JSON.stringify(v));
 
+/** Every call of the chat, read back one by one. */
+function all(mod: typeof import("./dump-writer.js")): unknown[] {
+  const n = mod.getRunForSession(SK)?.calls.length ?? 0;
+  return Array.from({ length: n }, (_unused, i) => mod.getDumpByIndexForSession(SK, i));
+}
+
 describe("forensic run store", () => {
   it("a long chat's file grows with what is new, not with the whole conversation at each call", async () => {
     const mod = await import("./dump-writer.js");
@@ -92,9 +99,24 @@ describe("forensic run store", () => {
     const cold = await import("./dump-writer.js");
     const run = cold.getRunForSession(SK);
     expect(run?.runId).toBe("run-5");
-    expect(plain(run?.dumps)).toEqual(captured);
+    expect(plain(all(cold))).toEqual(captured);
     expect(cold.getResponseForSession(SK, 5)).toEqual([{ type: "text", text: "the end" }]);
     expect(cold.getDumpByIndexForSession(SK, 2).conversation_history.messages).toHaveLength(6);
+  });
+
+  it("the history's size is counted from each message once, and equals its JSON length", async () => {
+    const mod = await import("./dump-writer.js");
+    const input = call(3);
+    await mod.captureForensicDump(input);
+    const dump = mod.getDumpForSession(SK);
+    expect(dump.conversation_history.chars).toBe(JSON.stringify(input.messages).length);
+    expect(dump.conversation_history.by_role.user.chars).toBe(
+      input.messages
+        .filter((m) => (m as { role?: string }).role === "user")
+        .reduce((n: number, m: unknown) => n + JSON.stringify(m).length, 0),
+    );
+    await mod.captureForensicDump({ ...input, messages: [] });
+    expect(mod.getDumpForSession(SK).conversation_history.chars).toBe(2);
   });
 
   it("a call keeps its text when the live message changes after it", async () => {
@@ -123,29 +145,68 @@ describe("forensic run store", () => {
     const before = fs.statSync(file()).size;
     vi.resetModules();
     const cold = await import("./dump-writer.js");
-    expect(plain(cold.getRunForSession(SK)?.dumps)).toEqual(calls);
+    expect(plain(all(cold))).toEqual(calls);
     await cold.captureForensicDump(call(30));
     expect(fs.statSync(file()).size).toBeLessThan(before / 5);
     vi.resetModules();
     const again = await import("./dump-writer.js");
-    expect(plain(again.getRunForSession(SK)?.dumps.slice(0, 30))).toEqual(calls);
-    expect(again.getRunForSession(SK)?.dumps).toHaveLength(31);
+    expect(plain(all(again).slice(0, 30))).toEqual(calls);
+    expect(again.getRunForSession(SK)?.calls).toHaveLength(31);
   });
 
-  it("a file that cannot be read is set aside, never written over", async () => {
+  it("a file of the old form that cannot be read is set aside, never written over", async () => {
     const mod = await import("./dump-writer.js");
     await mod.captureForensicDump(call(0));
-    const cut = fs.readFileSync(file(), "utf8").slice(0, -40);
+    const old = {
+      runId: "run-0",
+      startedAt: "2026-11-27T20:21:15.896Z",
+      dumps: [plain(mod.getDumpForSession(SK))],
+    };
+    const cut = JSON.stringify(old).slice(0, -40);
     fs.writeFileSync(file(), cut, "utf8");
     vi.resetModules();
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const cold = await import("./dump-writer.js");
     await cold.captureForensicDump(call(1));
-    expect(cold.getRunForSession(SK)?.dumps).toHaveLength(1);
+    expect(cold.getRunForSession(SK)?.calls).toHaveLength(1);
     const aside = fs.readdirSync(dir()).filter((f) => f.includes(".unreadable-"));
     expect(aside).toHaveLength(1);
     expect(fs.readFileSync(path.join(dir(), aside[0]), "utf8")).toBe(cut);
     expect(warn.mock.calls.flat().join(" ")).toContain("unreadable");
+  });
+
+  it("a log whose last write was cut short goes on after its last whole line", async () => {
+    const mod = await import("./dump-writer.js");
+    await mod.captureForensicDump(call(0));
+    await mod.captureForensicDump(call(1));
+    const whole = fs.readFileSync(file(), "utf8");
+    fs.writeFileSync(file(), whole.slice(0, -40), "utf8"); // the second call's line, cut
+    vi.resetModules();
+    const cold = await import("./dump-writer.js");
+    expect(cold.getRunForSession(SK)?.calls).toHaveLength(1);
+    await cold.captureForensicDump(call(2));
+    expect(cold.getRunForSession(SK)?.calls).toHaveLength(2);
+    expect(fs.readdirSync(dir()).filter((f) => f.includes(".unreadable-"))).toEqual([]);
+    vi.resetModules();
+    const again = await import("./dump-writer.js");
+    expect(again.getDumpByIndexForSession(SK, 1).current_prompt.text).toBe("prompt 2");
+    expect(again.getDumpByIndexForSession(SK, 1).conversation_history.messages).toEqual(
+      plain(call(2).messages),
+    );
+  });
+
+  it("memory holds an index, not the calls: a long chat costs a few bytes per piece", async () => {
+    const mod = await import("./dump-writer.js");
+    for (let n = 0; n < 40; n++) {
+      await mod.captureForensicDump(call(n));
+    }
+    const { listCaches } = await import("../infra/cache-accounting.js");
+    const row = listCaches().find((r) => r.name === "forensic.run-index");
+    expect(row?.entries).toBe(1);
+    // 80 messages + 13 sections + 1 tool list in the pool, 40 calls; the file holds every text of them
+    expect(row!.bytes).toBeLessThan(40_000);
+    expect(fs.statSync(file()).size).toBeGreaterThan(row!.bytes);
+    expect(row!.limitBytes).toBeGreaterThan(0);
   });
 
   it("the file reader agrees with JSON.parse at every chunk size", () => {

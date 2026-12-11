@@ -13,8 +13,10 @@
 // A chat seen for the first time is seeded at "now": nothing that ended before it is news.
 //
 // Also the WINDOW TITLE, which shows both states: a spinner while the active chat is busy (a gear and
-// the job's label when the busy state is a job), and "(n)" for the unread chats while the window is in
-// the background. One writer of document.title, fed by app.ts's one activity clock.
+// the job's label when the busy state is a job), and "(n)" for the unread chats that wait for the owner
+// while the window is in the background: since 2026-12-06 (tinker-ui.md §5.8BI) app.ts leaves out a butler
+// ticket, whose answer its area's root chat reads. One writer of document.title, fed by app.ts's one
+// activity clock.
 
 /** ui-state choice holding the per-session stamps, as JSON. */
 export const TAB_SEEN_CHOICE = "tab:seen";
@@ -143,7 +145,8 @@ export type TitleBusy =
 
 /**
  * document.title from its parts. `background` = the window is hidden or not focused, the only time
- * the unread count is in the title (in front of him, the tab strip says it).
+ * the unread count is in the title (in front of him, the tab strip says it). `unread` = the chats that
+ * wait for the owner (app.ts reviewTabIds), not every unread chat.
  *   "Jarvis" · "◐ Jarvis" · "◓ ⚙ build +1 — Jarvis" · "(2) Jarvis" · "(1) ◑ Jarvis"
  */
 export function composeWindowTitle(opts: {

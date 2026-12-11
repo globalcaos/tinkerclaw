@@ -13,10 +13,13 @@
 import { resolveStorePath } from "../config/sessions/paths.js";
 import { loadSessionStoreEntry } from "../config/sessions/store-load.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
+import { relCostLookup } from "../shared/rel-cost-table.js";
 import type { ThalamusBoardLike } from "../shared/thalamus-board-like.js";
 import { thalamusCandidates } from "../shared/thalamus-candidates.js";
-import { THALAMUS_DEFAULT_BIAS_IDX } from "../shared/thalamus-frontier.js";
+import { frontierRungsFor, THALAMUS_DEFAULT_BIAS_IDX } from "../shared/thalamus-frontier.js";
+import { THALAMUS_ROLE_PAIRS } from "../shared/thalamus-role-routing.js";
 import { readOrcaBias } from "./orca-bias-store.js";
+import { thalamusBillingForKey } from "./thalamus-billing.js";
 import {
   buildThalamusBoardParts,
   buildThalamusCatalog,
@@ -38,6 +41,7 @@ export function readThalamusBoard(
   const snapshot = getUsageSnapshot() ?? undefined;
   const dialIdx = readOrcaBias() ?? THALAMUS_DEFAULT_BIAS_IDX;
   const suggestion = thalamusSuggestionFor(dialIdx);
+  const billingForKey = thalamusBillingForKey(cfg, nowMs);
   const parts = buildThalamusBoardParts({
     catalog,
     thalamusCandidates,
@@ -45,6 +49,7 @@ export function readThalamusBoard(
     nowMs,
     allowedModelKeys: undefined,
     suggestedModelKey: suggestion?.key,
+    billingForKey,
     // The config's own provider list: the shadow router has no session-scoped catalog in hand.
     windowRows: Object.entries(cfg.models?.providers ?? {}).flatMap(([provider, p]) =>
       (p?.models ?? []).map((m) => ({ provider, id: m.id, contextWindow: m.contextWindow })),
@@ -55,6 +60,19 @@ export function readThalamusBoard(
   const cooled = readThalamusCooling({ nowMs });
   return {
     rungs: parts.rungs,
+    roleRungs: (role) =>
+      THALAMUS_ROLE_PAIRS[role].flatMap((key) => {
+        const model = catalog[key];
+        const billing = billingForKey(key);
+        if (!model || billing.kind !== "subscription" || billing.availability !== "available")
+          return [];
+        const cost = relCostLookup(key);
+        if (cost === undefined) return [];
+        return frontierRungsFor(key, model.intelligenceIndex, cost).map((r) => ({
+          ...r,
+          headroom: billing.headroom,
+        }));
+      }),
     ...(parts.secondOpinionRungs.length > 0
       ? { secondOpinionRungs: parts.secondOpinionRungs }
       : {}),

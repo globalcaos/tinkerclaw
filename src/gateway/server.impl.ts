@@ -1053,6 +1053,12 @@ export async function startGatewayServer(
       configHash: () => resolveConfigSnapshotHash(startupLastGoodSnapshot),
     });
 
+    // FORK 2026-12-11: the chat queue's drain (chat-queue.ts); its first pass waits out the boot grace.
+    if (!minimalTestGateway) {
+      const { startChatQueueDrain } = await import("./chat-queue.js");
+      startChatQueueDrain();
+    }
+
     attachGatewayWsHandlers({
       wss,
       clients,

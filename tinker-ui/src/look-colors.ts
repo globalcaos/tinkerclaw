@@ -58,6 +58,7 @@ const LIGHT_SIGNALS = {
   "--orange": "#a3560f",
   "--purple": "#6d4c97",
   "--blue": "#2c649f",
+  "--teal": "#1f716f",
 };
 
 /** The variables a theme sets on :root. */

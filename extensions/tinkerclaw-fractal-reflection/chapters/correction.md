@@ -9,6 +9,19 @@ should have", "why did you", "that's wrong", "again") or a checking question ("d
 "did you remember to X?", "did you forget Y?"). A checking question IS a correction: he asks
 because he expects the step was skipped, and when the true answer is "partly", he was right.
 
+### When the correction is a bug report
+
+"X broke", "X has regressed", "X stopped working": the bug is the subject, not a detour the turn
+took beside it. Before the four moves, answer three questions from the record. Was its origin found
+and proven (a log line, a file, a diff), or only suspected? Is a fix running, and who owns it? What
+did this turn's own actions make worse (a brief that collides with other work, a reused name, a
+claim with no evidence)? For a regression the first question is what changed since it last worked.
+A suspect with no evidence stays labelled a guess. A turn that only routed the report owes no fix,
+but the reflection checks that the brief it sent cannot collide with other work. (2026-12-07: two
+reflections on a routed budget-panel regression wrote up a login detour, called it a suspect with
+no evidence, and missed that the brief told the ticket to close the tmux name the next login
+reused; the code he pasted minutes later was lost.)
+
 ### Four moves, in order, before anything else
 
 - [ ] **1. Name the wrong decision** in one line: what was done or skipped, and in which turn.
@@ -19,6 +32,11 @@ because he expects the step was skipped, and when the true answer is "partly", h
       and commit it if the file lives in a repo. A local script, a one-project check or a memory
       file may come too, but none of them counts as the fix: they load for one task, the recipe
       loads for every run of it. "Fix the column" (below) means the procedure's column.
+      **The step must sit in the first 20 lines the engine injects.** A recipe chip is those 20
+      lines, not the whole file. A rule that lives only in a later step is not loaded, and the next
+      turn will skip it. After the edit, print the first 20 lines and confirm the new rule is in
+      them. (2026-12-10: unpaid-seat was written into step 2; "is it fixed now?" ran `check`
+      because the chip stopped at the summary.)
 - [ ] **Replay the changed step** on the artifact that escaped and watch it flag it: a fix that
       would pass the same artifact again is not a fix. (2026-10-03: the first figure fix fired only
       on a paper with no figure, and the paper that escaped had one D2 drawing. Running the step's

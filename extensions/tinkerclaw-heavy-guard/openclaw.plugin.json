@@ -1,0 +1,40 @@
+{
+  "id": "tinkerclaw-heavy-guard",
+  "name": "Heavy Guard",
+  "description": "Refuses heavy shell commands (test suites and builds, video encodes, renders, container builds and runs, LaTeX, Blender/Unreal) that a model starts on the gateway's own machine, and answers with the exact command that runs them on a bigger machine. The rules are a JSON file the owner keeps; the hosts that may take the work come from the pigov host registry. Fails open.",
+  "activation": {
+    "onStartup": true
+  },
+  "enabledByDefault": false,
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "rulesPath": {
+        "type": "string",
+        "description": "The heavy-rules JSON file (rule language in README.md; heavy-rules.sample.json beside this file). Default ~/.openclaw/heavy-rules.json. No file: every command runs."
+      },
+      "statePath": {
+        "type": "string",
+        "description": "The host registry (pigov state.json). Default $XDG_RUNTIME_DIR/pi-gov/state.json. No file: heavy commands are logged as such but never refused."
+      },
+      "offFile": {
+        "type": "string",
+        "description": "While this file exists the guard lets every command run. Default ~/.openclaw/heavy-guard.off. The environment variable OPENCLAW_HEAVY_GUARD=off does the same."
+      },
+      "logPath": {
+        "type": "string",
+        "description": "One line per refusal is appended here (and to the gateway log). Default ~/.openclaw/logs/heavy-guard.log."
+      },
+      "tools": {
+        "type": "array",
+        "items": { "type": "string" },
+        "description": "Tool names whose `command` parameter is a shell command line. Default exec, bash, shell, local_shell, exec_command."
+      },
+      "defaultCwd": {
+        "type": "string",
+        "description": "The folder an exec call without `workdir` runs in (the agent workspace), used to name the folder in the replacement command."
+      }
+    }
+  }
+}

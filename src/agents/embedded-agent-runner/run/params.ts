@@ -111,6 +111,12 @@ export type RunEmbeddedPiAgentParams = {
   clientTools?: ClientToolDefinition[];
   /** Disable built-in tools for this run (LLM-only mode). */
   disableTools?: boolean;
+  /**
+   * FORK 2026-12-05: a provider that runs its own tool loop (the cc-bridge's Claude Code CLI) starts with no tools of its
+   * own either: no built-in tool, no MCP server. `disableTools` only empties OpenClaw's tool list, which such a provider
+   * never reads. For a judge that must answer in text and never act (the guard's stand-in for Jev).
+   */
+  providerToolsOff?: boolean;
   provider?: string;
   model?: string;
   /** Session-pinned embedded harness id. Prevents runtime hot-switching. */

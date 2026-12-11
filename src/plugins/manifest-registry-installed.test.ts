@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   readPersistedInstalledPluginIndex,
   writePersistedInstalledPluginIndex,
+  writePersistedInstalledPluginIndexSync,
 } from "./installed-plugin-index-store.js";
 import type { InstalledPluginIndex } from "./installed-plugin-index.js";
 import {
@@ -102,39 +103,112 @@ describe("loadPluginManifestRegistryForInstalledIndex", () => {
     expect(readFileSync.mock.calls.length).toBe(readsAfterFirstLoad);
   });
 
-  it("refreshes the installed-index manifest registry cache when manifest files change", () => {
+  // FORK 2026-12-08 (turn-latency.md §14-R1): the manifest files are stat'ed once per index object per 5 s window,
+  // no longer on every lookup. A hand edit of a manifest is seen when the window ends; an install, a refresh, a
+  // config change or an explicit clear is seen by the next call.
+  describe("when a manifest file changes without an index refresh", () => {
+    function setup() {
+      const rootDir = makeTempDir();
+      const manifestPath = path.join(rootDir, "openclaw.plugin.json");
+      writePlugin(rootDir, "installed", "installed-");
+      const index = createIndex(rootDir);
+      const env = {
+        OPENCLAW_VERSION: "2026.4.25",
+        VITEST: "true",
+      };
+      const t0 = Date.now();
+      const clock = vi.spyOn(Date, "now").mockReturnValue(t0);
+      const load = () =>
+        loadPluginManifestRegistryForInstalledIndex({ index, env, includeDisabled: true });
+      const first = load();
+      expect(first.plugins[0]?.modelSupport).toEqual({ modelPrefixes: ["installed-"] });
+      writePlugin(rootDir, "installed", "updated-installed-");
+      const nextMtime = new Date(t0 + 5000);
+      fs.utimesSync(manifestPath, nextMtime, nextMtime);
+      return { rootDir, index, env, t0, clock, load, first };
+    }
+
+    it("keeps the cached registry inside the recheck window", () => {
+      const { t0, clock, load, first } = setup();
+      clock.mockReturnValue(t0 + 4_999);
+      expect(load()).toBe(first);
+    });
+
+    it("reloads the registry once the window has passed", () => {
+      const { t0, clock, load, first } = setup();
+      clock.mockReturnValue(t0 + 5_001);
+      const second = load();
+      expect(second).not.toBe(first);
+      expect(second.plugins[0]?.modelSupport).toEqual({ modelPrefixes: ["updated-installed-"] });
+    });
+
+    it("reloads at once after clearInstalledManifestRegistryCache", () => {
+      const { load, first } = setup();
+      clearInstalledManifestRegistryCache();
+      const second = load();
+      expect(second).not.toBe(first);
+      expect(second.plugins[0]?.modelSupport).toEqual({ modelPrefixes: ["updated-installed-"] });
+    });
+
+    it("reloads at once when this process writes a persisted index (install, uninstall, refresh)", () => {
+      const { index, load, first } = setup();
+      writePersistedInstalledPluginIndexSync(index, { stateDir: makeTempDir() });
+      const second = load();
+      expect(second).not.toBe(first);
+      expect(second.plugins[0]?.modelSupport).toEqual({ modelPrefixes: ["updated-installed-"] });
+    });
+
+    it("reloads at once for a new index object (the persisted index was rewritten)", () => {
+      const { index, env, first } = setup();
+      const second = loadPluginManifestRegistryForInstalledIndex({
+        index: { ...index, plugins: [...index.plugins] },
+        env,
+        includeDisabled: true,
+      });
+      expect(second).not.toBe(first);
+      expect(second.plugins[0]?.modelSupport).toEqual({ modelPrefixes: ["updated-installed-"] });
+    });
+  });
+
+  it("keys a config change into the next lookup, inside the recheck window", () => {
     const rootDir = makeTempDir();
-    const manifestPath = path.join(rootDir, "openclaw.plugin.json");
     writePlugin(rootDir, "installed", "installed-");
     const index = createIndex(rootDir);
-    const env = {
-      OPENCLAW_VERSION: "2026.4.25",
-      VITEST: "true",
-    };
+    const env = { OPENCLAW_VERSION: "2026.4.25", VITEST: "true" };
+    vi.spyOn(Date, "now").mockReturnValue(Date.now());
 
-    const first = loadPluginManifestRegistryForInstalledIndex({
+    const first = loadPluginManifestRegistryForInstalledIndex({ index, env, config: {} });
+    const sameConfig = loadPluginManifestRegistryForInstalledIndex({ index, env, config: {} });
+    const reloaded = loadPluginManifestRegistryForInstalledIndex({
       index,
       env,
-      includeDisabled: true,
-    });
-    expect(first.plugins[0]?.modelSupport).toEqual({
-      modelPrefixes: ["installed-"],
+      config: { plugins: { deny: ["installed"] } },
     });
 
-    writePlugin(rootDir, "installed", "updated-installed-");
-    const nextMtime = new Date(Date.now() + 5000);
-    fs.utimesSync(manifestPath, nextMtime, nextMtime);
+    expect(sameConfig).toBe(first);
+    expect(reloaded).not.toBe(first);
+  });
 
-    const second = loadPluginManifestRegistryForInstalledIndex({
-      index,
-      env,
-      includeDisabled: true,
-    });
+  it("stats each manifest once per index per window, not per lookup", () => {
+    const rootDir = makeTempDir();
+    writePlugin(rootDir, "installed", "installed-");
+    const index = createIndex(rootDir);
+    const env = { OPENCLAW_VERSION: "2026.4.25", VITEST: "true" };
+    const t0 = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(t0);
+    loadPluginManifestRegistryForInstalledIndex({ index, env, includeDisabled: true });
+    const statSync = vi.spyOn(fs, "statSync");
+    const manifestStats = () =>
+      statSync.mock.calls.filter((call) => String(call[0]).startsWith(rootDir)).length;
 
-    expect(second).not.toBe(first);
-    expect(second.plugins[0]?.modelSupport).toEqual({
-      modelPrefixes: ["updated-installed-"],
-    });
+    for (let i = 0; i < 100; i += 1) {
+      loadPluginManifestRegistryForInstalledIndex({ index, env, includeDisabled: true });
+    }
+    expect(manifestStats()).toBe(0);
+
+    clock.mockReturnValue(t0 + 5_001);
+    loadPluginManifestRegistryForInstalledIndex({ index, env, includeDisabled: true });
+    expect(manifestStats()).toBe(1);
   });
 
   it("bypasses the installed-index manifest registry cache when disabled", () => {

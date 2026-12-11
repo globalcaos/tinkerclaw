@@ -34,7 +34,7 @@ describe("shared/rel-cost-table", () => {
       const claimants = allRowsMatching("nex-n2-mini");
       // THREE rows genuinely claim this id (its own, /nex-n2/, and the \bmini\b
       // catch-all) — order, not exclusivity, is what decides the price.
-      expect(claimants.map((r) => r4(r.relCost))).toEqual([0.1, 1.0, 0.3079]);
+      expect(claimants.map((r) => r4(r.relCost))).toEqual([0.1, 1.0, 0.1903]);
       expect(relCostFor("nex-n2-mini")).toBe(0.1);
       expect(indexOfRowMatching("nex-n2-mini")).toBeLessThan(indexOfRowMatching("nex-n2-pro"));
     });
@@ -49,10 +49,10 @@ describe("shared/rel-cost-table", () => {
     });
 
     // FORK 2026-09-09: the ChatGPT seat now serves Astra, so openai-codex/ takes the
-    // MEASURED ChatGPT Plus seat (3.4212 since 2026-09-23) and the generic /gpt-6-astra/ row stays at the $50 list
+    // MEASURED ChatGPT Plus seat (2.1148 since the measured Pro 500 week, 2026-12-11; 3.4212 from 2026-09-23) and the generic /gpt-6-astra/ row stays at the $50 list
     // for any metered twin. Two rows is the point — a seat pin must not inherit cash.
     it("prices openai-codex Astra as the ChatGPT seat, metered twin as cash", () => {
-      expect(r4(relCostFor("openai-codex/gpt-6-astra"))).toBe(3.4212);
+      expect(r4(relCostFor("openai-codex/gpt-6-astra"))).toBe(2.1148);
       expect(relCostFor("openai/gpt-6-astra")).toBe(50.0);
     });
 
@@ -129,8 +129,8 @@ describe("shared/rel-cost-table", () => {
       ["xai/grok-4.6", 0.1173],
       ["claude-code/claude-opus-5", 0.4886],
       ["claude-code/claude-opus-5-5", 0.3909],
-      ["openai-codex/gpt-5.6-sol", 1.3685],
-      ["openai/gpt-5.6-luna", 0.0821],
+      ["openai-codex/gpt-5.6-sol", 0.8459],
+      ["openai/gpt-5.6-luna", 0.0508],
     ];
 
     it.each(FIXTURE)("prices %s at %f", (id, expected) => {
@@ -146,8 +146,8 @@ describe("shared/rel-cost-table", () => {
       expect(claims("xai/grok-4.6")).toEqual([0.1173]);
       expect(claims("claude-code/claude-opus-5")).toEqual([0.4886]);
       expect(claims("claude-code/claude-opus-5-5")).toEqual([0.3909, 0.4886]);
-      expect(claims("openai-codex/gpt-5.6-sol")).toEqual([1.3685, 0.6842]);
-      expect(claims("openai/gpt-5.6-luna")).toEqual([0.0821, 0.6842]);
+      expect(claims("openai-codex/gpt-5.6-sol")).toEqual([0.8459, 0.423]);
+      expect(claims("openai/gpt-5.6-luna")).toEqual([0.0508, 0.423]);
     });
 
     // The deepest stack in the table and its best single canary for a reorder:
@@ -155,14 +155,14 @@ describe("shared/rel-cost-table", () => {
     // catch-all, the native gpt-5.5 row and the native gpt-5 row.
     it("prices M365 Copilot Think Deeper on its own seat row, never a github-copilot row", () => {
       expect(allRowsMatching("copilot/copilot-think-deeper").map((row) => r4(row.relCost))).toEqual(
-        [1.3685],
+        [0.8459],
       );
-      expect(r4(relCostFor("copilot/copilot-think-deeper"))).toBe(1.3685);
+      expect(r4(relCostFor("copilot/copilot-think-deeper"))).toBe(0.8459);
     });
 
     it("resolves the four-deep github-copilot/gpt-5.5 stack to the Copilot row", () => {
       expect(allRowsMatching("github-copilot/gpt-5.5").map((row) => r4(row.relCost))).toEqual([
-        16.71, 6.69, 2.0527, 0.6842,
+        16.71, 6.69, 1.2689, 0.423,
       ]);
       expect(relCostFor("github-copilot/gpt-5.5")).toBe(16.71);
     });
@@ -189,7 +189,7 @@ describe("shared/rel-cost-table", () => {
         at100("Pro 5× €100"),
         at100("Pro 10× €200"),
         at100("Pro 25× €500"),
-      ]).toEqual([19.5, 15.6, 19.5, 19.5, 19.5]);
+      ]).toEqual([31.5, 25.2, 31.5, 31.5, 31.5]); // measured Pro 500 week 2026-12-11 (was 19.5 / 15.6 / 19.5 / 19.5 / 19.5)
     });
 
     it("draws our own seat's circle at PLAN_UTIL of its 100% waypoint", () => {
@@ -229,7 +229,7 @@ describe("shared/rel-cost-table", () => {
 
     it("routes a copilot ref to the Copilot row and the bare name to the native row", () => {
       expect(relCostFor("gpt-5.5", "github-copilot")).toBe(16.71);
-      expect(r4(relCostFor("gpt-5.5"))).toBe(2.0527);
+      expect(r4(relCostFor("gpt-5.5"))).toBe(1.2689);
     });
 
     // The gateway's own failure shape: a config entry carrying no model string at

@@ -2,6 +2,7 @@ import type { ReplyPayload } from "../auto-reply/reply-payload.js";
 import { SILENT_REPLY_TOKEN } from "../auto-reply/tokens.js";
 import { emitCacheTelemetry } from "../infra/cache-telemetry.js";
 import { formatErrorMessage } from "../infra/errors.js";
+import { thalamusRouteUnavailable } from "../infra/thalamus-billing.js";
 import { getGlobalHookRunner } from "../plugins/hook-runner-global.js";
 import { loadCliSessionHistoryMessages } from "./cli-runner/session-history.js";
 import type { PreparedCliRunContext, RunCliAgentParams } from "./cli-runner/types.js";
@@ -14,6 +15,7 @@ import {
   runAgentHarnessLlmInputHook,
   runAgentHarnessLlmOutputHook,
 } from "./harness/lifecycle-hook-helpers.js";
+import { assertPaidModelAdmission, currentPaidModelAdmission } from "./paid-model-admission.js";
 
 function buildHandledReplyPayloads(reply?: ReplyPayload) {
   const normalized = reply ?? { text: SILENT_REPLY_TOKEN };
@@ -63,6 +65,16 @@ function buildCliHookAssistantMessage(params: {
 }
 
 export async function runCliAgent(params: RunCliAgentParams): Promise<EmbeddedPiRunResult> {
+  if (params.model) {
+    const key = `${params.provider}/${params.model}`;
+    const unavailable = params.config && thalamusRouteUnavailable(params.config, key, false);
+    if (unavailable)
+      throw new Error(`Not running ${key}: ${unavailable}. The model selection is unchanged.`);
+    assertPaidModelAdmission(
+      { provider: params.provider, model: params.model },
+      currentPaidModelAdmission(params.runId),
+    );
+  }
   // Cron gate must fire before prepareCliRunContext — that call allocates
   // backend resources released only by runPreparedCliAgent's try…finally.
   params.onExecutionStarted?.();

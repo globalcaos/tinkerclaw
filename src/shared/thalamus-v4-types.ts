@@ -236,7 +236,8 @@ export type LedgerRow = {
   durationMs: number;
   ttftMs?: number;
   stopReason?: string;
-  outcome: OutcomeState | "error";
+  /** `corrected`: the owner repeated or corrected the work (live grading, 2026-12-11). */
+  outcome: OutcomeState | "error" | "corrected";
   refused: boolean;
   moneyBasis: MoneyBasis;
 };

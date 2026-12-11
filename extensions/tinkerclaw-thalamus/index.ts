@@ -141,6 +141,7 @@ export default definePluginEntry({
               api.runtime.agent.resolveAgentWorkspaceDir(c as typeof api.config, id),
           },
           cfg.tutor.timeoutMs,
+          join(cfg.dataDir, "tutor-tmp"),
         ),
       });
     if (!shared) {

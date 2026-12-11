@@ -71,6 +71,7 @@ import {
 import { evictSessionTranscript } from "../session-eviction.js";
 import { branchBeforeLastPrompt, type BranchResult } from "../session-rewind.js";
 import { reactivateCompletedSubagentSession } from "../session-subagent-reactivation.js";
+import { readSessionMessageCount } from "../session-utils.fs.js";
 import {
   archiveFileOnDisk,
   listSessionsFromStore,
@@ -91,7 +92,12 @@ import {
 } from "../session-utils.js";
 import { applySessionsPatchToStore } from "../sessions-patch.js";
 import { resolveSessionKeyFromResolveParams } from "../sessions-resolve.js";
-import { checkTabContract, isAgentTabMessage, loadChains } from "../tab-chain-contract.js";
+import {
+  checkTabContract,
+  isAgentTabMessage,
+  loadAreaView,
+  loadChains,
+} from "../tab-chain-contract.js";
 import { chatHandlers, createChatAbortOps } from "./chat.js";
 import { suggestTitleViaBridge } from "./suggest-title.js";
 import type {
@@ -310,7 +316,7 @@ function isDisplayNameOnlyPatch(params: { [k: string]: unknown }): boolean {
   );
 }
 
-const MODEL_PATCH_KEYS = new Set(["key", "model"]);
+const MODEL_PATCH_KEYS = new Set(["key", "model", "paidModelOk"]);
 // FORK 2026-08-06 — the Tinker UI model picker. A patch that ONLY sets the session
 // model (or clears it with `model: null`) is safe to accept from the webchat client,
 // because that client can ALREADY write a durable override through `chat.send`'s
@@ -326,9 +332,22 @@ const MODEL_PATCH_KEYS = new Set(["key", "model"]);
 // Deliberately NARROW: `model` is the only mutable field allowed through, and only
 // when it is the whole patch. Every other session-metadata mutation stays behind
 // rejectWebchatSessionMutation.
-function isModelOnlyPatch(params: { [k: string]: unknown }): boolean {
+export function isModelOnlyPatch(params: { [k: string]: unknown }): boolean {
   const keys = Object.keys(params).filter((k) => params[k] !== undefined);
   return keys.includes("model") && keys.every((k) => MODEL_PATCH_KEYS.has(k));
+}
+
+const THINKING_PATCH_KEYS = new Set(["key", "thinkingLevel"]);
+// FORK 2026-12-08 — the ticket card's Effort menu (tinker-ui tickets-rail.ts). A patch that ONLY sets the
+// session's thinking level (or clears it with `thinkingLevel: null`, back to Auto) is accepted from the
+// webchat client for the same reason as the model one above: that client can ALREADY store it for good by
+// typing `/think <level>` through chat.send (persistInlineDirectives writes sessionEntry.thinkingLevel). It
+// adds no authority. The owner sets a ticket's effort from the mega-chat without sending it a message, and
+// the stored level then pins every turn, the butler's included (get-reply-directives.ts storedThinkLevel).
+// As narrow as the model carve-out: `thinkingLevel` alone, the whole patch.
+export function isThinkingOnlyPatch(params: { [k: string]: unknown }): boolean {
+  const keys = Object.keys(params).filter((k) => params[k] !== undefined);
+  return keys.includes("thinkingLevel") && keys.every((k) => THINKING_PATCH_KEYS.has(k));
 }
 
 function buildDashboardSessionKey(agentId: string): string {
@@ -571,7 +590,8 @@ async function handleSessionSend(params: {
     return;
   }
 
-  // FORK 2026-10-15 (bible §5.8AG): a tab speaking into another chat needs a master-slave contract.
+  // FORK 2026-10-15 (bible tinker-ui.md §5.8AK): a tab speaking into another chat needs a master-slave contract.
+  // FORK 2026-12-05: or the sender and the target are an area's root chat and one of its own tickets.
   const outgoing =
     typeof (p as { message?: unknown }).message === "string"
       ? (p as { message: string }).message
@@ -582,6 +602,7 @@ async function handleSessionSend(params: {
       fromKey: fromSessionKey,
       toKey: canonicalKey,
       chains: loadChains(),
+      areas: loadAreaView(),
     });
     if (!verdict.ok) {
       console.error(
@@ -610,7 +631,9 @@ async function handleSessionSend(params: {
     interruptedActiveRun = interruptResult.interrupted;
   }
 
-  const messageSeq = readSessionMessages(entry.sessionId, storePath, entry.sessionFile).length + 1;
+  // FORK 2026-12-09 (gateway RAM, transcript lane): the count only, from the read cache when it is
+  // current, never a copy of every served row of the transcript on each prompt.
+  const messageSeq = readSessionMessageCount(entry.sessionId, storePath, entry.sessionFile) + 1;
   let sendAcked = false;
   let sendPayload: unknown;
   let sendCached = false;
@@ -1007,6 +1030,9 @@ export const sessionsHandlers: GatewayRequestHandlers = {
           key: target.canonicalKey,
           label: normalizeOptionalString(p.label),
           model: normalizeOptionalString(p.model),
+          ...(p.paidModelOk === true && client?.connect.scopes?.includes(ADMIN_SCOPE)
+            ? { paidModelOk: true }
+            : {}),
         },
         loadGatewayModelCatalog: context.loadGatewayModelCatalog,
       });
@@ -1168,7 +1194,9 @@ export const sessionsHandlers: GatewayRequestHandlers = {
       }
       await updateSessionStore(target.storePath, (store) => {
         const cur = store[canonicalKey];
-        if (!cur) return;
+        if (!cur) {
+          return;
+        }
         store[canonicalKey] = {
           ...cur,
           sessionId: prev.sessionId,
@@ -1208,7 +1236,9 @@ export const sessionsHandlers: GatewayRequestHandlers = {
     const nextFile = branch.sessionFile;
     await updateSessionStore(target.storePath, (store) => {
       const cur = store[canonicalKey];
-      if (!cur) return;
+      if (!cur) {
+        return;
+      }
       store[canonicalKey] = {
         ...cur,
         sessionId: nextId,
@@ -1644,6 +1674,7 @@ export const sessionsHandlers: GatewayRequestHandlers = {
     if (
       !isDisplayNameOnlyPatch(p as unknown as { [k: string]: unknown }) &&
       !isModelOnlyPatch(p as unknown as { [k: string]: unknown }) &&
+      !isThinkingOnlyPatch(p as unknown as { [k: string]: unknown }) &&
       rejectWebchatSessionMutation({ action: "patch", client, isWebchatConnect, respond })
     ) {
       return;
@@ -1659,7 +1690,11 @@ export const sessionsHandlers: GatewayRequestHandlers = {
         cfg,
         store,
         storeKey: primaryKey,
-        patch: p,
+        patch: {
+          ...p,
+          paidModelOk:
+            p.paidModelOk === true && client?.connect.scopes?.includes(ADMIN_SCOPE) === true,
+        },
         loadGatewayModelCatalog: context.loadGatewayModelCatalog,
       });
     });

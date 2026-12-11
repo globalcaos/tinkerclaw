@@ -114,6 +114,67 @@ export async function warmLocalDictation(
   }
 }
 
+const punctuationCommands: Record<string, Record<string, string>> = {
+  en: {
+    comma: ",",
+    "full stop": ".",
+    "insert period": ".",
+    "question mark": "?",
+    "exclamation mark": "!",
+    "exclamation point": "!",
+    "new line": "\n",
+    "new paragraph": "\n\n",
+  },
+  es: {
+    coma: ",",
+    "punto final": ".",
+    "punto y seguido": ".",
+    "signo de interrogación": "?",
+    "signo de exclamación": "!",
+    "nueva línea": "\n",
+    "nuevo párrafo": "\n\n",
+  },
+  ca: {
+    coma: ",",
+    "punt final": ".",
+    "punt i seguit": ".",
+    "signe d'interrogació": "?",
+    "signe d'exclamació": "!",
+    "nova línia": "\n",
+    "nou paràgraf": "\n\n",
+  },
+};
+
+export function applySpokenPunctuation(text: string, language: string): string {
+  const commands = punctuationCommands[language.split("-")[0]];
+  if (!commands) return text;
+  const phrases = Object.keys(commands).join("|").replaceAll("'", "['’]");
+  // The recognizer can add its own punctuation after a spoken command.
+  const spoken = new RegExp(`(?<![\\p{L}\\p{N}])(?:${phrases})(?![\\p{L}\\p{N}])[,.;:!?]?`, "giu");
+  return text
+    .replace(
+      spoken,
+      (match) =>
+        commands[
+          match
+            .toLowerCase()
+            .replaceAll("’", "'")
+            .replace(/[,.;:!?]$/, "")
+        ],
+    )
+    .replace(/[ \t]+(?=[,.!?\n])/g, "")
+    .replace(/(\n+)[ \t]+/g, "$1");
+}
+
+/** Preserve the recognizer's punctuation and names; never infer a boundary from a pause. */
+export function formatComposerDictation(text: string, language: string): string {
+  return applySpokenPunctuation(text, language).replace(
+    /(^|[.!?](?:[”’"»)]*)\s+|\n+)([\s“"«¿¡(]*)(\p{Ll})/gu,
+    (_, boundary: string, opening: string, letter: string) =>
+      boundary + opening + letter.toUpperCase(),
+  );
+}
+
 function startRecognition(speech: LocalRecognition, track?: MediaStreamTrack): boolean {
   try {
     if (track) {
@@ -173,12 +234,13 @@ export function startLocalDictation(
     }
   };
   speech.addEventListener("result", (event) => {
+    if (settled) return;
     const { results } = event as Event & { results: ArrayLike<RecognitionResult> };
     const { finals, interim } = readTranscript(results);
     transcript = finals;
     onUpdate?.(finals, interim);
   });
-  speech.addEventListener("error", () => settle(""));
+  speech.addEventListener("error", () => settle(transcript));
   speech.addEventListener("end", () => settle(transcript));
   const started = startRecognition(speech, track);
   if (!started) {
@@ -186,6 +248,7 @@ export function startLocalDictation(
   }
   return {
     started,
+    result,
     stop(): Promise<string> {
       if (!settled && !stopping) {
         stopping = true;

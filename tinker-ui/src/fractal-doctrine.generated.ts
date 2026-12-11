@@ -160,6 +160,19 @@ should have", "why did you", "that's wrong", "again") or a checking question ("d
 "did you remember to X?", "did you forget Y?"). A checking question IS a correction: he asks
 because he expects the step was skipped, and when the true answer is "partly", he was right.
 
+### When the correction is a bug report
+
+"X broke", "X has regressed", "X stopped working": the bug is the subject, not a detour the turn
+took beside it. Before the four moves, answer three questions from the record. Was its origin found
+and proven (a log line, a file, a diff), or only suspected? Is a fix running, and who owns it? What
+did this turn's own actions make worse (a brief that collides with other work, a reused name, a
+claim with no evidence)? For a regression the first question is what changed since it last worked.
+A suspect with no evidence stays labelled a guess. A turn that only routed the report owes no fix,
+but the reflection checks that the brief it sent cannot collide with other work. (2026-12-07: two
+reflections on a routed budget-panel regression wrote up a login detour, called it a suspect with
+no evidence, and missed that the brief told the ticket to close the tmux name the next login
+reused; the code he pasted minutes later was lost.)
+
 ### Four moves, in order, before anything else
 
 - [ ] **1. Name the wrong decision** in one line: what was done or skipped, and in which turn.
@@ -170,6 +183,11 @@ because he expects the step was skipped, and when the true answer is "partly", h
       and commit it if the file lives in a repo. A local script, a one-project check or a memory
       file may come too, but none of them counts as the fix: they load for one task, the recipe
       loads for every run of it. "Fix the column" (below) means the procedure's column.
+      **The step must sit in the first 20 lines the engine injects.** A recipe chip is those 20
+      lines, not the whole file. A rule that lives only in a later step is not loaded, and the next
+      turn will skip it. After the edit, print the first 20 lines and confirm the new rule is in
+      them. (2026-12-10: unpaid-seat was written into step 2; "is it fixed now?" ran \`check\`
+      because the chip stopped at the summary.)
 - [ ] **Replay the changed step** on the artifact that escaped and watch it flag it: a fix that
       would pass the same artifact again is not a fix. (2026-10-03: the first figure fix fired only
       on a paper with no figure, and the paper that escaped had one D2 drawing. Running the step's
@@ -509,6 +527,17 @@ diagrams and asked whether the Fractal turn had caught the gap. It had not.
       already corrected ride along into the copy. (2026-10-28: a field guide rebuilt into linear
       steps still told the reader to press a power button his robot model does not have; the
       governing note had already ruled that step out.)
+- [ ] **A replaced value leaves its old sources in the same turn.** When a turn replaces a value
+      that other work builds on (a count, a name, an address, a price), grep for the old value
+      and list every file that still states it: the older record, and each list or page made
+      from it. Each one is corrected now, or marked as replaced on its first line. A note that
+      the rebuild comes in a later unit does not stop the next reader, who takes the old file as
+      the source. A question that a worker sends up for the owner is held against the newest
+      record of that value before it is passed on. (2026-12-06: a plan cut a town's census from
+      80 households to 32 families and recorded the new count. The older record and two lists
+      made from it kept the 80, left for a later unit. A day later a builder read one of those
+      lists as the source, its question reached the owner on that number, and the owner had to
+      correct the size of the town a third time.)
 - [ ] **A move leaves no copy behind, and a picture is one window.** When a delivery gives content
       a new home (a panel becomes a tab, a card becomes a popup, a list moves to another column),
       the old home leaves in the same delivery. Read the ask for every "put X there" and check
@@ -555,6 +584,16 @@ diagrams and asked whether the Fractal turn had caught the gap. It had not.
       along, and the first correction still left the same module's temperature blank, ordered a striped
       bar for it and left its mouseover unopened: four rows where the others had twelve. The owner
       reported the module a second time before the first repair was live.)
+- [ ] **An ability given to one kind of item is checked on the kinds beside it.** When the ask adds
+      an ability (close, dismiss, fold, rename, drag) to one kind of item, list the other kinds of
+      item the same surface shows, and say for each whether the reason for the ability reaches it.
+      Build only what was asked. In the delivery, name each kind the reason reaches and offer the
+      ability for it as one choice: the owner answers with a tap and does not have to find the gap.
+      A rule about one counter or one list (what counts, what is shown) is held the same way against
+      the other counters of the same thing. (2026-12-06: a Dismiss was ordered for the report rows of
+      a chat window and went live there. The decision cards at the top of the same window could
+      still be closed by the owner only with an answer. The brief did not name them, and the owner
+      asked for the same button on the cards two hours after the first order.)
 - [ ] **A feature built here is a feature shipped.** TinkerClaw is a public fork: anything merged
       into \`develop\` reaches clones without our keys, seats or services. Hold a new capability
       against a fresh clone: bundled on, dormant or off; which key or paid service it needs; what it
@@ -596,6 +635,10 @@ diagrams and asked whether the Fractal turn had caught the gap. It had not.
       code. A picture is \`![title](/tinker/diagrams/<file>)\`, or an \`<img>\` inside an \`html-render\`
       block. (2026-11-21: two replies in one evening carried a bare \`<img>\` line; nobody saw a
       picture, and the reflection on the first one did not read the reply against the procedure.)
+      A page, a document or a picture he asked to be shown belongs in the mega-chat reply itself.
+      The Full answer button, a ticket send, or a panel card is extra, not a substitute.
+      (2026-12-08: a page rewrite sat on disk and the butler answered a missing-delivery report by
+      sending another brief; this chat still did not hold the page.)
 - [ ] **A complaint about what he SEES is measured where he sees it (2026-11-21).** When the ask
       is "I see X" (duplicates, too many rows, a wrong number on a page), check that the turn
       counted X on that page or on the API the page reads, before it built or briefed a fix. A
@@ -735,6 +778,10 @@ lost the same way.
 - [ ] **On "try again", the FIRST tokens are the answer, not more diagnosis** (2026-08-28, after
       two retries drowned in file reads and never produced a visible reply). The previous turn's
       work is usually on disk: lead with it. Diagnosis comes after the answer, never instead of it.
+- [ ] **A missing page, document or picture he asked to be shown:** paste that artifact in this
+      chat first. A ticket send, a Full answer button, or a panel card is not the show.
+      (2026-12-08: the page was on disk; the butler forwarded the new words and this chat still
+      did not hold it.)
 
 ### Run the three-step ladder before theorising
 

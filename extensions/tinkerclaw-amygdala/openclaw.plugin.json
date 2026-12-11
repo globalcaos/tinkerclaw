@@ -192,6 +192,22 @@
           "maxHarmful": { "type": "number", "default": 0.1 },
           "judge": { "type": "string", "default": "claude-code/claude-sonnet" }
         }
+      },
+      "standIn": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "When Jev is on but does not answer a step before a tool call (breaker open, timeout, error) and one of the step's questions can stop it, a Claude model with no tools answers those questions for that one step. Only its sure answers count; anything else leaves the step on the path it takes without a judge. Never runs without a Jev token.",
+        "properties": {
+          "mode": { "type": "string", "enum": ["off", "on"], "default": "on" },
+          "model": {
+            "type": "string",
+            "pattern": "^claude-code/",
+            "default": "claude-code/claude-sonnet-5-5",
+            "description": "A Claude model: it reads the same redacted state Jev would."
+          },
+          "timeoutMs": { "type": "number", "default": 12000 },
+          "hourlyCap": { "type": "number", "default": 30 }
+        }
       }
     }
   }

@@ -1,6 +1,6 @@
 ---
 name: build-gantt
-description: Draw a master-worker build as a Gantt chart (in Tinker a live Gantt tab beside the master; elsewhere the chart in the reply). Phases in colour by kind of work (conception, spec, build, review and integration, field test, manual), one lane per parallel unit with its build and review segments at their real times, folded idle gaps, a now line, and the remaining phases as dashed estimates on their own scale. In Tinker it also gives a chained master a live Gantt tab (icon only, between master and slave) that folds phases and opens what each unit did. Use it in EVERY master-worker loop, before each turn is sent to the worker and at each phase review, and whenever the principal asks how a build is going ("report progress", "where are we", "show me the plan", "gantt").
+description: Draw a master-worker build as a Gantt chart (in Tinker the plan shows under its chat in the area's mega-chat Gantt; elsewhere the chart in the reply). Phases in colour by kind of work (conception, spec, build, review and integration, field test, manual), one lane per parallel unit with its build and review segments at their real times, folded idle gaps, a now line, and the remaining phases as dashed estimates on their own scale. In Tinker, `render` registers the plan so the mega-chat Gantt (button beside the mega-chat title) shows it under that chat; individual chats have no Gantt tab since 2026-12-11. Use it in EVERY master-worker loop, before each turn is sent to the worker and at each phase review, and whenever the principal asks how a build is going ("report progress", "where are we", "show me the plan", "gantt").
 ---
 
 # build-gantt
@@ -18,15 +18,20 @@ not as a bare progress bar.
 
 1. **Every send in a master-worker loop** (recipe `master-worker-coding`, Step 2): after the
    review, before `converse.mjs` sends the turn. Mark the phase being sent as `"status":
-"next"` (or leave it planned), derive, render, and look at the PNG. In Tinker the master's
-   Gantt tab is the chart: the block does NOT go into the reply (see "The Gantt tab"). Put it in
-   the reply only where the master has no tab: another channel (send the PNG) or a chat with no board.
+"next"` (or leave it planned), derive, render, and look at the PNG. In a Tinker chat that
+   belongs to an area, the area's mega-chat Gantt is the chart: the block does NOT go into the reply.
+   Put it in the reply only in a chat outside every area or on another channel (send the PNG).
 2. **Every phase review**, with the phase's real lanes filled in.
-3. **On request**: "report progress", "where are we", "show the plan". In a Tinker chat with a
-   Gantt tab, answer in words and point to the tab; draw the chart in the chat only when the
-   principal asks to see it there.
+3. **On request**: "report progress", "where are we", "show the plan". In a Tinker chat of an
+   area, answer in words and point to the mega-chat's Gantt button; draw the chart in the chat only
+   when the principal asks to see it there.
 
-## The Gantt tab (Tinker)
+## The Gantt tab (Tinker) — retired 2026-12-11
+
+**Do not look for a tab.** The principal ordered on 2026-12-09 that individual chats lose their Gantt
+and every mega-chat has one. Since 2026-12-11 the per-chat tab is hidden and the plan a chat registers
+shows under that chat in its area's chart (`AREA-FEED.md`). `render`, `attach` and `detach` still
+register and drop boards exactly as below; the notes below describe the old tab and its board page.
 
 Since 2026-10-05 the chart also lives in its own tab. The principal asked for a narrow icon-only tab
 between master and worker, attached to the master and updated live from the running build. When the master of a chain runs `render` from a Tinker chat, the plan is

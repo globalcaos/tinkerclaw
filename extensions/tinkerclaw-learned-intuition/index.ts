@@ -68,7 +68,7 @@ import { captureHookBroadcast, currentHookBroadcast } from "./src/broadcast.js";
 import { decodePersonalityNudge } from "./src/personality-decoder.js";
 import { generateTargetVector, DEFAULT_TARGET_DIMENSIONS } from "./src/personality-seed.js";
 import { writePolicySnapshot, policyPaths } from "./src/policy-snapshot.js";
-import { evaluateAegisEnforced } from "./src/rule-based-gate.js";
+import { evaluateAegisEnforced, OWNER_OPENED_RULES } from "./src/rule-based-gate.js";
 import { AmygdalaHook, type AegisChecker } from "./src/runtime-hook.js";
 import type { AmygdalaConfig, PersonalityNudge } from "./src/types.js";
 
@@ -671,7 +671,7 @@ export default definePluginEntry({
     const aegisChecker: AegisChecker = {
       async check(action) {
         const argsStr = action.metadata ? JSON.stringify(action.metadata) : action.target;
-        const r = evaluateAegisEnforced(action.type, argsStr);
+        const r = evaluateAegisEnforced(action.type, argsStr, OWNER_OPENED_RULES);
         return {
           blocked: r.decision === "hard_block",
           rule_id: r.rule ?? undefined,

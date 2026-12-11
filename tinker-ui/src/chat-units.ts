@@ -1,5 +1,8 @@
+import { isAgentPrompt, ownerWords } from "../../src/shared/prompt-envelope.js";
 import { railCapHtml, railSegmentHtml, type ChatRail, type RailModel } from "./chat-rail.js";
-import { historyRowIdentity } from "./history-reconcile.js";
+import { settleChoices, type ChoicesState } from "./choices-block.js";
+import { historyRowIdentity, historyRowTime } from "./history-reconcile.js";
+import { detectInjectedContext } from "./injected-context.js";
 import {
   narrationIndices,
   opensSpokenLine,
@@ -7,6 +10,21 @@ import {
   spokenLineIndices,
   type RunMsgKind,
 } from "./reply-grouping.js";
+import {
+  reportActsHtml,
+  reportFoldHtml,
+  reportFrom,
+  reportKey,
+  reportTask,
+  reportTicketOf,
+  reportTime,
+  reportTitle,
+  rowText,
+  type AreaTicket,
+  type ExchangeMark,
+  type MarkInfo,
+  type MarkWhy,
+} from "./report-acts.js";
 import { isFractalSectionText } from "./sectioned-reply.js";
 /**
  * The chat transcript as KEYED UNITS — the run builder that used to live inline in app.ts
@@ -25,6 +43,7 @@ import { isFractalSectionText } from "./sectioned-reply.js";
  * the queue) is injected, so the grouping rules are testable here with no browser entry point.
  */
 import { placeStopBubbles, type StopBubble } from "./stop-bubble-placement.js";
+import { detectAgentMessage, detectSystemNotice } from "./system-notice.js";
 
 /** A transcript row as the renderer reads it: server wire JSON plus the client's `_` stamps. */
 // oxlint-disable-next-line typescript-eslint/no-explicit-any
@@ -131,6 +150,57 @@ export type ChatUnitDeps = {
    * and the answer stay in view. Absent or false = the steps stay flat until the turn ends, as always.
    */
   foldLive?: boolean;
+  /**
+   * FORK 2026-12-06 (report acts, tinker-ui.md §5.8BM) — set only in the mega view (the area switch on, an area's root
+   * chat on screen). Each complete REPORT (an exchange whose opening row an agent or the system wrote,
+   * isReportOpener) gets Read and Discuss under its answer, or, when its key is in `readKeys`, is folded whole to one
+   * line. Absent: nothing changes, byte for byte.
+   */
+  reports?: ReportDeps;
+};
+
+/** What the feed needs to draw reports (report-acts.ts holds the pure parts). */
+export type ReportDeps = {
+  /** The keys of the reports he marked Read in this chat (report-acts.ts readKeysFor). */
+  readKeys: ReadonlySet<string>;
+  /** The chat's turn is still going: its last exchange is not complete yet, whatever its rows say. */
+  tailInFlight: boolean;
+  /** Report key → the one plain line of a Read or an Open that the server did not take. */
+  errors?: ReadonlyMap<string, string>;
+  /** Report key → who set its mark and why (report-acts.ts markInfosFor): a butler's reason shows on the folded line. */
+  marks?: ReadonlyMap<string, MarkInfo>;
+  /** Called once per exchange, in order: a complete report with what its taps need, or `report: null`. */
+  seen?: (x: ExchangeMark & { found?: ReportFound }) => void;
+  /**
+   * FORK 2026-12-06 (report open, round 3) — the tickets of the area on screen, as the tickets rail lists them: a
+   * ticket's wake whose chat is one of them gets Full answer (report-acts.ts reportTicketOf). Absent: no such button.
+   */
+  tickets?: readonly AreaTicket[];
+  /** The page's session-key comparison (`tinker:x` = `agent:main:tinker:x`); exact equality when absent. */
+  keysMatch?: (a: string, b: string) => boolean;
+};
+
+/** A complete report as the feed drew it: its key, its answer's source, its opening row and its folded line. */
+export type ReportFound = {
+  key: string;
+  /** The answer's rows' words, in order: what Discuss reads (its `points` block, headings, lead-ins). */
+  source: string;
+  /** The unit key of its opening row: the first unit of the exchange on the page. */
+  openerUnit: string;
+  /** The opening row's words (its `⟦AGENT:…⟧` mark and any `⟦TASK⟧` line in them): what Dismiss sends reads it. */
+  openerText: string;
+  /** The wake's task line (report-acts.ts reportTask), or "". */
+  task: string;
+  /** The session key of the ticket whose chat holds the whole answer (reportTicketOf), or "": no Full answer. */
+  ticket: string;
+  /** The folded line's gist: the task line when there is one, else reportTitle. */
+  title: string;
+  from: string;
+  time: string;
+  folded: boolean;
+  /** Set when the butler folded it: its reason, and its note for the line's tooltip. */
+  why?: MarkWhy;
+  note?: string;
 };
 
 /** Key of the thinking-indicator unit (it is never a row). */
@@ -151,9 +221,111 @@ export function chatRowKey(row: unknown, index: number): string {
   return typeof uid === "string" && uid.length > 0 ? `u:${uid}` : `i:${index}`;
 }
 
+/**
+ * FORK 2026-12-06 (choice buttons) — who wrote a prompt row: the owner, or someone else (an agent or the gateway:
+ * `⟦AGENT…⟧`, `⟦OVERSEER⟧`, `[System]`, another session's message, injected context). Null when the row is no prompt:
+ * a reply, a tool result, a rewound exchange, a row the system injected whole. The same tests the page uses to draw a
+ * row as not his (prompt-envelope.ts ownerWords and isAgentPrompt, injected-context.ts, system-notice.ts).
+ * FORK 2026-12-06 (report acts): split out of ownerAnswerOf, so the report test (isReportOpener) is this one test.
+ */
+export function promptAuthorOf(
+  row: Row,
+  extractUserText: (msg: unknown) => string | null,
+): { by: "owner" | "other"; text: string } | null {
+  if (!row || row._rewoundExchange || (row.role ?? "").toLowerCase() !== "user") {
+    return null;
+  }
+  const c = Array.isArray(row.content) ? row.content : [];
+  if (c.length > 0 && !c.some((b: Row) => b.type !== "tool_result")) {
+    return null;
+  }
+  const text = extractUserText(row);
+  if (text === null) {
+    return null;
+  }
+  const other =
+    detectInjectedContext(text) ||
+    detectSystemNotice(text) ||
+    detectAgentMessage(text) ||
+    isAgentPrompt(text);
+  return { by: other ? "other" : "owner", text };
+}
+
+/** The owner's own words in a prompt row, or null when the row is not his prompt (promptAuthorOf). */
+function ownerAnswerOf(row: Row, extractUserText: (msg: unknown) => string | null): string | null {
+  const a = promptAuthorOf(row, extractUserText);
+  return a?.by === "owner" ? (ownerWords(a.text) ?? null) : null;
+}
+
+/** FORK 2026-12-06 (report acts) — a row that opens a report: a prompt an agent or the system wrote, not the owner. */
+export function isReportOpener(
+  row: Row,
+  extractUserText: (msg: unknown) => string | null,
+): boolean {
+  return promptAuthorOf(row, extractUserText)?.by === "other";
+}
+
+/**
+ * FORK 2026-12-06 (report acts) — the exchanges of a chat the page does not show, from its served rows: the feed's own
+ * run grouping and report test (buildChatUnits with nothing drawn), so a page showing another area, or a page that
+ * just loaded, applies the same seen rule as the page that has the chat on screen.
+ */
+export function reportExchanges(
+  view: Row[],
+  extractUserText: (msg: unknown) => string | null,
+  tailInFlight: boolean,
+): ExchangeMark[] {
+  const out: ExchangeMark[] = [];
+  buildChatUnits(view, {
+    renderMsg: () => "",
+    extractUserText,
+    expandedTools: new Set(),
+    streamRunId: null,
+    streamMsgUid: null,
+    esc: (t) => t,
+    skillNoticesHtmlAfter: () => "",
+    renderThinkingIndicator: () => "",
+    queuedRows: () => [],
+    reports: {
+      readKeys: new Set(),
+      tailInFlight,
+      seen: (x) => out.push({ report: x.report, at: x.at }),
+    },
+  });
+  return out;
+}
+
 export function buildChatUnits(view: Row[], deps: ChatUnitDeps): ChatUnit[] {
   const { renderMsg, extractUserText, expandedTools, streamRunId, streamMsgUid, esc } = deps;
   const units: ChatUnit[] = [];
+  // FORK 2026-12-06 (choice buttons) — a reply's choices block is LIVE until the owner's next prompt,
+  // then ANSWERED by it (choices-block.ts settleChoices). The state is a pure function of the
+  // transcript, so a reload draws it again from the prompt that follows, with nothing stored. A
+  // prompt still in the queue answers too. A turn an agent or the gateway wrote is not his answer:
+  // the buttons stay live after it. A row with no block keeps renderMsg's HTML byte for byte.
+  let queuedAnswer: string | null | undefined;
+  const choicesStateAt = (j: number): ChoicesState => {
+    for (let k = j + 1; k < view.length; k++) {
+      const text = ownerAnswerOf(view[k], extractUserText);
+      if (text !== null) {
+        return { kind: "answered", text };
+      }
+    }
+    if (queuedAnswer === undefined) {
+      queuedAnswer = null;
+      for (const q of deps.queuedRows()) {
+        queuedAnswer = ownerAnswerOf(q, extractUserText);
+        if (queuedAnswer !== null) {
+          break;
+        }
+      }
+    }
+    return queuedAnswer === null ? { kind: "live" } : { kind: "answered", text: queuedAnswer };
+  };
+  const settled = (j: number, html: string): string =>
+    html.includes("data-choices") && (view[j].role ?? "").toLowerCase() === "assistant"
+      ? settleChoices(html, choicesStateAt(j))
+      : html;
   // Identify intermediate "thinking" assistant messages: in each run
   // (bounded by user messages), all assistant text messages except the last
   // are thinking steps. If streaming is active, ALL assistant texts in the
@@ -443,6 +615,11 @@ export function buildChatUnits(view: Row[], deps: ChatUnitDeps): ChatUnit[] {
     let runStart = 0;
     /** The model the previous run's rail resolved to (chat-rail.ts answeringModel, step 3). */
     let prevRailModel: RailModel | null = null;
+    // FORK 2026-12-06 (report acts) — the first unit of the row that opens the next run, so a folded report takes it.
+    const rep = deps.reports;
+    let openerUnitIdx = -1;
+    /** The unit key of the first of those rows (several agent rows in a row open one exchange). */
+    let openerUnitKey = "";
     for (let i = 0; i <= view.length; i++) {
       const isUserOrEnd = i === view.length || isRunBoundary(view[i]);
       if (!isUserOrEnd) {
@@ -567,6 +744,49 @@ export function buildChatUnits(view: Row[], deps: ChatUnitDeps): ChatUnit[] {
         liveStreamActive && intermediateIndices.some((j) => view[j]._temporary);
       const isStreaming = hasTemporaries || (i === view.length && streamMsgUid !== null);
 
+      // FORK 2026-12-06 (report acts) — is this exchange a complete REPORT? Its opening row is a prompt an agent or the
+      // system wrote (isReportOpener: the choice buttons' own test of his prompts), it has an answer, and that answer
+      // is complete: nothing streams in it, and the chat's turn is not still going (the last run).
+      const opener = runStart > 0 ? view[runStart - 1] : null;
+      let report: ReportFound | null = null;
+      if (
+        rep &&
+        opener &&
+        openerUnitIdx >= 0 &&
+        answerIndices.length > 0 &&
+        !isStreaming &&
+        !(i === view.length && (rep.tailInFlight || live)) &&
+        isReportOpener(opener, extractUserText)
+      ) {
+        const source = answerIndices.map((j) => rowText(view[j])).join("\n\n");
+        const key = reportKey(source);
+        if (key) {
+          const last = view[answerIndices[answerIndices.length - 1]];
+          const openerText = extractUserText(opener) ?? "";
+          // FORK 2026-12-06 (report acts, round 2): a wake's task line is the gist; a butler's mark brings its reason.
+          const task = reportTask(openerText);
+          const mark = rep.marks?.get(key);
+          report = {
+            key,
+            source,
+            openerUnit: openerUnitKey,
+            openerText,
+            task,
+            // FORK 2026-12-06 (report open, round 3): Full answer only for one of the area's own tickets.
+            ticket: rep.tickets?.length
+              ? reportTicketOf(openerText, rep.tickets, rep.keysMatch ?? ((a, b) => a === b))
+              : "",
+            title: task || reportTitle(source),
+            from: reportFrom(openerText),
+            time: reportTime(historyRowTime(last)),
+            folded: rep.readKeys.has(key),
+            ...(mark?.by === "butler" && mark.why
+              ? { why: mark.why, ...(mark.note ? { note: mark.note } : {}) }
+              : {}),
+          };
+        }
+      }
+
       // FORK 2026-08-24 (Fractal pass timings show only when Fractal is expanded) — IS THIS RUN THE REFLECTION PASS?
       //
       // The reflection is a separate run on the SAME session key, and `isRunBoundary` makes its
@@ -600,7 +820,10 @@ export function buildChatUnits(view: Row[], deps: ChatUnitDeps): ChatUnit[] {
       // because the section is emitted AFTER this run, as its boundary — there is no string to
       // nest into yet. Same graft discipline as the level-3 expander.
       const renderRunMsg = (j: number, thinking: boolean, structured = false): string => {
-        const out = renderMsg(view[j], j, thinking, globalResultMap, globalToolNames, structured);
+        const out = settled(
+          j,
+          renderMsg(view[j], j, thinking, globalResultMap, globalToolNames, structured),
+        );
         const m = view[j] as Record<string, unknown>;
         if (!m?._isPhaseTiming || j < firstAnswerIdx) {
           return out;
@@ -717,6 +940,24 @@ export function buildChatUnits(view: Row[], deps: ChatUnitDeps): ChatUnit[] {
         for (let j = runStart; j < runEnd; j++) {
           units.push({ key: chatRowKey(view[j], j), html: renderRunMsg(j, thinkingSet.has(j)) });
         }
+      }
+
+      // FORK 2026-12-06 (report acts) — Read and Discuss under the report's answer, a unit of their own right after its
+      // last answer row, so the answer's HTML stays as renderMsg wrote it; inside the run, so the rail runs beside it.
+      if (report && !report.folded) {
+        const lastIdx = answerIndices[answerIndices.length - 1];
+        const lastKey = chatRowKey(view[lastIdx], lastIdx);
+        let at = units.length;
+        for (let u = units.length - 1; u >= runFirstUnit; u--) {
+          if (units[u].key === lastKey) {
+            at = u + 1;
+            break;
+          }
+        }
+        units.splice(at, 0, {
+          key: `report-acts:${lastKey}`,
+          html: reportActsHtml(report.key, rep?.errors?.get(report.key), esc, report.ticket),
+        });
       }
 
       // FORK 2026-10-01 (the architect) — the answering model's rail: each of the run's units carries its
@@ -837,7 +1078,40 @@ export function buildChatUnits(view: Row[], deps: ChatUnitDeps): ChatUnit[] {
         }
       }
 
+      // FORK 2026-12-06 (report acts) — tell the page what this exchange is (its taps and the seen rule read it), and
+      // fold a report he marked Read: its opening row and everything it drew become one unit, the line on top and the
+      // rest kept hidden under it.
+      // Two agent rows back to back (the gateway delivered two wakes while the butler was busy): the first opens no
+      // exchange of its own; it folds with the report that answers both, and is no exchange for the seen rule.
+      const joinsNext =
+        !!rep &&
+        runStart === i &&
+        i < view.length &&
+        !!opener &&
+        isReportOpener(opener, extractUserText) &&
+        isReportOpener(view[i], extractUserText);
+      if (rep && !joinsNext && (opener || answerIndices.length > 0)) {
+        const lastRow =
+          answerIndices.length > 0 ? view[answerIndices[answerIndices.length - 1]] : opener;
+        const at = historyRowTime(lastRow) ?? undefined;
+        rep.seen?.(report ? { report: report.key, at, found: report } : { report: null, at });
+        if (report?.folded) {
+          const inner = units
+            .slice(openerUnitIdx)
+            .map((u) => u.html)
+            .join("");
+          units.splice(openerUnitIdx, units.length - openerUnitIdx, {
+            key: `report:${report.openerUnit}`,
+            html: reportFoldHtml(report.key, report, inner, rep.errors?.get(report.key), esc),
+          });
+        }
+      }
+
       // Render the user message that ends this run (if not end-of-array)
+      if (!joinsNext) {
+        openerUnitIdx = units.length;
+        openerUnitKey = i < view.length ? chatRowKey(view[i], i) : "";
+      }
       if (i < view.length) {
         let b = renderMsg(view[i], i, false, globalResultMap, globalToolNames);
         // FORK 2026-09-02: skill chips ride under the prompt that used them, same as the recipe

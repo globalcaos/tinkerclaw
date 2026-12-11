@@ -43,7 +43,19 @@ export function firstText(result: unknown): string | null {
   return null;
 }
 
-export function embeddedExplainRun(api: EmbeddedRunApi, timeoutMs: number): RunOnce {
+export function embeddedExplainRun(
+  api: EmbeddedRunApi,
+  timeoutMs: number,
+  /**
+   * FORK 2026-12-05: `toolsOff` starts the model with no tools at all, its provider's own included (the stand-in judge,
+   * stand-in.ts); `sessionKey` names its one-shot sessions; `ungoverned` skips the side-run governor's queue, for a call
+   * a tool call is waiting on: the governor runs one side run at a time and holds them while the owner reads, which a
+   * 12 s clock cannot wait out. Such a caller bounds itself (stand-in.ts: an hourly cap, two at once). Absent: the
+   * explainer's run, unchanged.
+   */
+  o: { toolsOff?: boolean; sessionKey?: string; ungoverned?: boolean } = {},
+): RunOnce {
+  const sessionBase = o.sessionKey ?? EXPLAIN_SESSION_KEY;
   return async (prompt, rung, signal) => {
     const slash = rung.indexOf("/");
     if (slash <= 0) throw new Error(`bad rung ${rung}`);
@@ -51,7 +63,9 @@ export function embeddedExplainRun(api: EmbeddedRunApi, timeoutMs: number): RunO
     const agentId = defaultAgentId(cfg);
     // FORK 2026-11-29: a side run waits for the side-run governor's slot. The caller's own clock still ends the wait;
     // a withdrawn request fails the rung the way a timeout does.
-    const lease = await acquireSideRun({ kind: "amygdala", signal });
+    const lease = o.ungoverned
+      ? { release: (): void => undefined }
+      : await acquireSideRun({ kind: "amygdala", signal });
     if (!lease) {
       throw signal.reason instanceof Error ? signal.reason : new Error("side run withdrawn");
     }
@@ -62,7 +76,7 @@ export function embeddedExplainRun(api: EmbeddedRunApi, timeoutMs: number): RunO
         sessionId: runId,
         // One session per run: a shared key put every review on one serial lane, where they waited ~150 s and then
         // hit their own clock (all failing "timeout", 2026-10-13). Still `temp:*`, so Jev and restart recovery skip it.
-        sessionKey: `${EXPLAIN_SESSION_KEY}:${runId}`,
+        sessionKey: `${sessionBase}:${runId}`,
         agentId,
         sessionFile: join(dir, "run.jsonl"),
         workspaceDir: api.resolveAgentWorkspaceDir(cfg, agentId),
@@ -72,6 +86,7 @@ export function embeddedExplainRun(api: EmbeddedRunApi, timeoutMs: number): RunO
         provider: rung.slice(0, slash),
         model: rung.slice(slash + 1),
         disableTools: true,
+        ...(o.toolsOff ? { providerToolsOff: true } : {}),
         modelRun: true,
         promptMode: "none",
         thinkLevel: "off",

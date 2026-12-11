@@ -160,7 +160,8 @@ class JarvisNativeBridge(
       }
       "recStart" -> {
         recorderUsed = true
-        recorder.start()
+        // 2026-12-07: the dictation language the page's record button holds (en-US, es-ES, ca-ES); empty = the phone's.
+        recorder.start(first)
       }
       "recStop" -> if (recorderUsed) recorder.stop()
       "voices" ->
@@ -328,7 +329,7 @@ fun jarvisDocumentStartScript(
             readCtl: function (cmd, arg) { send("readCtl", [str(cmd), str(arg)]); },
             // 2026-12-04: the record button is dictation. Answers come back as "jarvis-native"
             // events {ev:"rec", state:"started"|"partial"|"final"|"ended"|"error", text}.
-            recStart: function () { send("recStart", []); },
+            recStart: function (lang) { send("recStart", [str(lang)]); },
             recStop: function () { send("recStop", []); },
             voices: function () { send("voices", []); },
             synth: function (id, text, rate, lang) { send("synth", [str(id), str(text), str(rate), str(lang)]); },

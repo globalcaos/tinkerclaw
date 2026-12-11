@@ -43,6 +43,7 @@ export function compilePolicy(o: {
   v31Enforcing: boolean;
   now?: number;
   opened?: ReadonlySet<string>;
+  asRun?: ReadonlySet<string>;
 }): PolicyJson {
   return {
     version: 1,
@@ -51,7 +52,7 @@ export function compilePolicy(o: {
     floorActive: computeFloorActive(o.mode, o.v31Enforcing),
     aegisHookOn: o.v31Enforcing,
     failClosed: true,
-    rules: serializeRules(o.opened),
+    rules: serializeRules(o.opened, o.asRun),
   };
 }
 

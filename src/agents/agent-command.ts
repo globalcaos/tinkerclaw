@@ -16,6 +16,8 @@ import {
 } from "../infra/agent-events.js";
 import { formatErrorMessage } from "../infra/errors.js";
 import { buildOutboundSessionContext } from "../infra/outbound/session-context.js";
+import { thalamusRouteUnavailable } from "../infra/thalamus-billing.js";
+import { modelChoiceOwned, pickOwnedModel } from "../infra/thalamus-call-router.js";
 import { createSubsystemLogger } from "../logging/subsystem.js";
 import { normalizeAgentId } from "../routing/session-key.js";
 import { resolveAgentIdFromSessionKey } from "../routing/session-key.js";
@@ -24,7 +26,9 @@ import { filterInboundText } from "../secret-keeper/api.js";
 import { applyVerboseOverride } from "../sessions/level-overrides.js";
 import { applyModelOverrideToSessionEntry } from "../sessions/model-overrides.js";
 import { resolveSendPolicy } from "../sessions/send-policy.js";
+import { toGptBoardKey } from "../shared/gpt-runtime.js";
 import { normalizeOptionalString } from "../shared/string-coerce.js";
+import { THALAMUS_ROLE_PAIRS } from "../shared/thalamus-role-routing.js";
 import { sanitizeForLog } from "../terminal/ansi.js";
 import { createTrajectoryRuntimeRecorder } from "../trajectory/runtime.js";
 import { resolveMessageChannel } from "../utils/message-channel.js";
@@ -62,8 +66,10 @@ import {
   parseModelRef,
   resolveConfiguredModelRef,
   resolveDefaultModelForAgent,
+  resolveSubagentConfiguredModelSelection,
   resolveThinkingDefault,
 } from "./model-selection.js";
+import { approvedSessionPaidModel } from "./paid-model-admission.js";
 import { resolveProviderIdForAuth } from "./provider-auth-aliases.js";
 import { normalizeSpawnedRunMetadata } from "./spawned-context.js";
 import { resolveAgentTimeoutMs } from "./timeout.js";
@@ -757,6 +763,47 @@ async function agentCommandInternal(
       allowAnyModel = allowed.allowAny ?? false;
     }
 
+    const spawnSite =
+      sessionEntry?.thalamusSpawnSite ??
+      (sessionEntry?.spawnDepth &&
+      !resolveSubagentConfiguredModelSelection({ cfg, agentId: sessionAgentId })
+        ? "subagent"
+        : undefined);
+    const managedSpawn =
+      !hasExplicitRunOverride &&
+      storedModelOverrideSource === "auto" &&
+      spawnSite &&
+      (sessionEntry?.thalamusSpawnSite || modelChoiceOwned(spawnSite));
+    if (managedSpawn && spawnSite && sessionEntry && sessionStore && sessionKey) {
+      const role =
+        spawnSite === "subagent" && (sessionEntry.spawnDepth ?? 1) <= 1 ? "worker" : "slave";
+      const current = modelKey(
+        sessionEntry.providerOverride?.trim() || defaultProvider,
+        sessionEntry.modelOverride ?? "",
+      );
+      if (
+        !THALAMUS_ROLE_PAIRS[role].includes(toGptBoardKey(current)) ||
+        thalamusRouteUnavailable(cfg, current, true) ||
+        (!allowAnyModel && !allowedModelKeys.has(current))
+      ) {
+        const replacement = pickOwnedModel(spawnSite, { prompt: opts.message ?? body, role });
+        const ref = replacement && parseModelRef(replacement.model, defaultProvider);
+        if (!ref || (!allowAnyModel && !allowedModelKeys.has(modelKey(ref.provider, ref.model)))) {
+          throw new Error("No eligible subscription model for this subagent.");
+        }
+        const { updated } = applyModelOverrideToSessionEntry({
+          entry: sessionEntry,
+          selection: ref,
+          selectionSource: "auto",
+        });
+        if (!thinkOnce && !thinkOverride && replacement?.thinking) {
+          resolvedThinkLevel = normalizeThinkLevel(replacement.thinking);
+        }
+        if (updated)
+          await persistSessionEntry({ sessionStore, sessionKey, storePath, entry: sessionEntry });
+      }
+    }
+
     if (sessionEntry && sessionStore && sessionKey && hasStoredOverride) {
       const entry = sessionEntry;
       const overrideProvider = sessionEntry.providerOverride?.trim() || defaultProvider;
@@ -962,7 +1009,9 @@ async function agentCommandInternal(
           model,
           runId,
           agentDir,
-          fallbacksOverride: effectiveFallbacksOverride,
+          fallbacksOverride: managedSpawn ? [] : effectiveFallbacksOverride,
+          ...(managedSpawn ? { strictSubscription: true } : {}),
+          approvedPaidModel: approvedSessionPaidModel(sessionEntry),
           // FORK: onFallbackStep dropped from runWithModelFallback signature in
           // chunk-23. Recorder is preserved on the call-site closure for future
           // re-wire when the new fallback-event surface is identified.

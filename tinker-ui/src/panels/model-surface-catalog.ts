@@ -60,7 +60,10 @@ export function panelIdsDownToCopilot(idsSmartestFirst: string[]): string[] {
   const paidOpen = new Set(
     idsSmartestFirst.filter((id) => id.startsWith(PAID_OPEN_PREFIX)).slice(0, PAID_OPEN_KEPT),
   );
-  return idsSmartestFirst.filter((id, at) => at <= i || paidOpen.has(id));
+  // Spark models run on local hardware and may have no intelligence score.
+  return idsSmartestFirst.filter(
+    (id, at) => at <= i || paidOpen.has(id) || id.startsWith("spark-ollama/"),
+  );
 }
 
 // One version per model NAME, the newest only, in every list the owner picks from.

@@ -88,7 +88,7 @@ type GqlData = Record<string, unknown>;
 
 const VIEWER_QUERY = "query{viewer{id}}";
 const HISTORY_QUERY =
-  "query($owner:String!,$name:String!,$after:String,$since:DateTime,$authorId:ID){repository(owner:$owner,name:$name){defaultBranchRef{target{...on Commit{history(first:100,after:$after,since:$since,author:{id:$authorId}){pageInfo{hasNextPage endCursor}nodes{committedDate additions deletions}}}}}}}";
+  "query($owner:String!,$name:String!,$after:String,$since:GitTimestamp,$authorId:ID){repository(owner:$owner,name:$name){defaultBranchRef{target{...on Commit{history(first:100,after:$after,since:$since,author:{id:$authorId}){pageInfo{hasNextPage endCursor}nodes{committedDate additions deletions}}}}}}}";
 
 async function githubGraphql(
   query: string,

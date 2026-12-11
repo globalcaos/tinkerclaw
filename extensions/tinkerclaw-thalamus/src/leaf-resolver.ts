@@ -1,3 +1,20 @@
+import {
+  approxTokens,
+  classifyTaskDomain,
+  type GptRuntime,
+  isReservedKey,
+  type LeafModelChoice,
+  type LeafModelRequest,
+  type LeafModelResolver,
+  type ModelChoiceSite,
+  peerOf,
+  rankRoleRoutes,
+  resolvePeerFirst,
+  supplyOfKey,
+  type ThalamusBoardLike,
+  toGptRuntimeKey,
+  type Unit,
+} from "openclaw/plugin-sdk/fork-thalamus";
 // THALAMUS v4 — the orchestrate leaf resolver (charter phase E, first consumer; design doc section 12).
 //
 // WHAT THIS IS FOR. `openclaw-orchestrate` scripts call `agent(task, { model: "auto" })`. This picks the model for that one
@@ -17,17 +34,7 @@
 // fixed model as the fallback, so an empty answer changes nothing.
 //
 // NEVER THE RESERVED MODEL (2026-12-04). A helper that names no model builds what a dearer one designed: see architect.ts.
-
-import {
-  approxTokens,
-  classifyTaskDomain,
-  type LeafModelChoice,
-  type LeafModelRequest,
-  type LeafModelResolver,
-  type ModelChoiceSite,
-  type ThalamusBoardLike,
-  type Unit,
-} from "openclaw/plugin-sdk/fork-thalamus";
+import { modelCoolingKey } from "../../../src/shared/thalamus-supply.js";
 import { builderBoard, type StopModel } from "./architect.js";
 import type { ThalamusConfig } from "./config.js";
 import type { PlanRequest, Scheduler } from "./scheduler.js";
@@ -48,12 +55,37 @@ export type LeafResolverDeps = {
   stopModel?: StopModel;
   record: (row: Omit<FreshPointRow, "ts" | "mode">) => void;
   onError?: (err: unknown) => void;
+  /** Which runtime a GPT pick runs on (`resolveGptRuntime` of the live gateway config); absent = embedded. */
+  gptRuntime?: () => GptRuntime;
 };
 
 /** Whether a pick for this site is handed back, or only written down. */
 export function leafActsFor(cfg: ThalamusConfig, site: ModelChoiceSite): boolean {
   if (cfg.mode !== "enforce") return false;
   return site === "orchestrate-auto" ? cfg.enforce.orchestrateAuto : cfg.enforce.ownModelChoices;
+}
+
+/**
+ * GPT FIRST for workers (2026-12-08 18:27, the owner asked Thalamus to prefer GPT over Claude). The pick is made among
+ * the allowed providers as before; then a pick whose peer sits on the first seat (Opus to Sol, Sonnet to Terra) runs
+ * on the peer, at the same effort when the peer has it, when that seat is on the board, not spent and not cooling.
+ * Otherwise the pick stands: that is the fallback. Pure.
+ */
+export function peerFirstLeaf(
+  key: string,
+  effort: string | undefined,
+  full: ThalamusBoardLike,
+  first: string | undefined,
+): { key: string; effort: string | undefined; from: string } | undefined {
+  if (!first) return undefined;
+  const peer = peerOf(key);
+  if (!peer || supplyOfKey(peer) !== first || supplyOfKey(key) === first) return undefined;
+  const seat = full.supplies.get(supplyOfKey(peer));
+  if (seat?.spent || full.cooling?.has(supplyOfKey(peer))) return undefined;
+  const rungs = full.rungs.filter((r) => r.key === peer);
+  if (rungs.length === 0) return undefined;
+  const same = rungs.find((r) => r.effort === effort);
+  return { key: peer, effort: same ? same.effort : effort, from: key };
 }
 
 export function createLeafResolver(
@@ -78,6 +110,55 @@ export function createLeafResolver(
         const nowMs = d.now();
         const full = d.board(nowMs);
         if (!full) return undefined;
+        if (req.role && site !== "round-table") {
+          const role = req.role;
+          const id = `leaf:${nowMs}:${++n}`;
+          const estIn = approxTokens(req.prompt) + LEAF_PROMPT_OVERHEAD_TOKENS;
+          // The live board already admits only locally included/verified billing routes.
+          // Role placement uses the two subscription seats, never second-opinion rungs.
+          const roleRows = full.roleRungs?.(role);
+          const candidates = (roleRows ?? full.rungs).flatMap((r) => {
+            if (!/^(claude-code|openai-codex|codex)\//.test(r.key) || isReservedKey(r.key)) {
+              return [];
+            }
+            const supply = supplyOfKey(r.key);
+            const seat = full.supplies.get(supply);
+            const window = full.contextWindowFor(r.key);
+            const cooledModel = modelCoolingKey(r.key);
+            if (
+              (!roleRows && seat?.spent) ||
+              full.cooling?.has(supply) ||
+              (cooledModel && full.cooling?.has(cooledModel as typeof supply)) ||
+              (window !== undefined && estIn + LEAF_EXPECTED_OUT_TOKENS > window)
+            )
+              return [];
+            return [
+              {
+                key: r.key,
+                effort: r.effort,
+                headroom:
+                  "headroom" in r && typeof r.headroom === "number" ? r.headroom : undefined,
+              },
+            ];
+          });
+          const [pick] = rankRoleRoutes({ role, promptText: req.prompt, candidates });
+          const acts = Boolean(pick) && leafActsFor(cfg, site);
+          d.record({
+            id,
+            runId: id,
+            kind: "leaf",
+            acted: acts,
+            reason: !pick ? "no-option" : acts ? "picked" : "would-pick",
+            ...(pick ? { model: pick.key } : {}),
+            detail: { site, role, label: req.label, effort: pick?.effort },
+          });
+          if (!pick || !acts) return undefined;
+          picks += 1;
+          return {
+            model: toGptRuntimeKey(pick.key, d.gptRuntime?.() ?? "embedded"),
+            ...(pick.effort ? { thinking: pick.effort } : {}),
+          };
+        }
         const allowed = new Set(cfg.orchestrate.allowedLeafProviders);
         const board: ThalamusBoardLike = builderBoard(
           {
@@ -126,8 +207,14 @@ export function createLeafResolver(
           });
           return undefined;
         }
-        const key = dec.chosen.rung.key;
-        const effort = dec.chosen.rung.effort;
+        const swap = peerFirstLeaf(
+          dec.chosen.rung.key,
+          dec.chosen.rung.effort,
+          full,
+          resolvePeerFirst(process.env.OPENCLAW_THALAMUS_PEER_FIRST),
+        );
+        const key = swap?.key ?? dec.chosen.rung.key;
+        const effort = swap ? swap.effort : dec.chosen.rung.effort;
         d.record({
           id,
           runId: id,
@@ -139,6 +226,7 @@ export function createLeafResolver(
             effort,
             price: dec.chosen.price,
             site,
+            ...(swap ? { peerOf: swap.from } : {}),
             ...(req.label ? { label: req.label } : {}),
             declaredWrites: (req.writes ?? []).length,
             declaredReads: (req.reads ?? []).length,
@@ -147,7 +235,12 @@ export function createLeafResolver(
         });
         if (!acts) return undefined;
         picks += 1;
-        return { model: key, ...(effort ? { thinking: effort } : {}) };
+        // OFFLOAD v2 (2026-12-08): the record keeps the board's key; the leaf runs a GPT pick as `codex/<id>` (the
+        // codex app-server unit, out of the gateway) when the unit is configured and OPENCLAW_GPT_RUNTIME allows it.
+        return {
+          model: toGptRuntimeKey(key, d.gptRuntime?.() ?? "embedded"),
+          ...(effort ? { thinking: effort } : {}),
+        };
       } catch (err) {
         d.onError?.(err);
         return undefined;

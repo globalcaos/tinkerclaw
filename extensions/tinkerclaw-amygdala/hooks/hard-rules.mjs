@@ -37,6 +37,7 @@ import {
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { onlyMentions } from "./as-run.mjs";
 
 const DATA_DIR = process.env.AMYGDALA_DATA_DIR || join(homedir(), ".openclaw", "data", "amygdala");
 // One amygdala (2026-10-15, the architect): this is the AEGIS hard-rule layer of the digital amygdala (J11 v6.7 §6.1), moved
@@ -865,6 +866,14 @@ async function main() {
       ? execText + programBodies(toolInput.command, payload.cwd)
       : execText;
 
+  // 2026-12-04: the rules marked `asRun` read what the command runs, not every word in it (as-run.mjs). Writing a script
+  // is not running it, so the body of a script the agent wrote in the last day is read when the command copies it to
+  // another machine, as it already is when the command runs it here.
+  const shipped =
+    /^bash$/i.test(toolName) && typeof toolInput?.command === "string"
+      ? shippedBodies(toolInput.command, payload.cwd)
+      : "";
+
   const enforcement = policy.hookEnforcement !== false;
   let sampledAllow = false;
   let observed = null;
@@ -878,7 +887,9 @@ async function main() {
           ? programText
           : r.ownerIntent === "delete"
             ? deleteText
-            : execText;
+            : r.asRun
+              ? execText + shipped
+              : execText;
     if (!text) continue;
     let re;
     try {
@@ -887,6 +898,19 @@ async function main() {
       continue;
     }
     if (!re.test(text)) continue;
+
+    if (r.asRun && onlyMentions(r.id, re, text)) {
+      spool({
+        ts: new Date().toISOString(),
+        tool: toolName,
+        target: String(text).slice(0, 200),
+        decision: "mention",
+        rule: r.id,
+        enforced: true,
+        src: "cc-hook",
+      });
+      continue;
+    }
 
     // Everything under /tmp is scratch, recursive deletes included.
     if (
@@ -1025,7 +1049,7 @@ async function main() {
         // A general "yes, do it" in chat does not clear this deny (2026-10-12, a Pi SSD
         // format refused three times after the owner's go). Only the owner's own typed
         // "allow <code>" for this exact command does, once (owner grant, see above).
-        `AMYGDALA hard rule (AEGIS) [${r.id}]: ${r.explanation}. Blocked. ${agenda ? "This deletion does not match anything the owner asked for in his recent prompts, which is how a side agenda looks. Do not delete it on your own initiative: either drop it, or tell the owner in one sentence what it is and why the task needs it gone. " : r.ownerIntent === "delete" ? 'Asking for help ("free some space", "clean up") is not an instruction to delete. Do this instead: (1) ask the owner ONE specific question that names exactly what would be deleted and its size, e.g. "Delete the 12 Timeshift snapshots from 2022-08-18 to 2026-10-06 (about 195 GB), keeping today\'s?"; (2) give them the exact reply that unblocks it, as a plain sentence starting with the word Delete and naming the same items, e.g. Delete the 12 old Timeshift snapshots. It must be their own message, unquoted and with no negation (not, never, don\'t) in that sentence; it then opens deletions for 30 minutes. Agent scratch under /tmp/<name> is always allowed. ' : r.ownerIntent === "secret" ? 'Using a stored password needs the owner\'s express words. Do this instead: ask the owner ONE specific question naming the secret and what it is for, e.g. "Use the MIC password to add mic-710aix to the docker group?", and give them the exact reply that unblocks it, a plain sentence in their own words such as: Use the MIC password to add my user to the docker group. It must be their own message, unquoted and with no negation; it then opens that kind of access for 30 minutes. ' : ""}${r.id === "FS_DESTRUCTIVE_ROOT" && /\s\/tmp\/[^/\s]+/.test(execText) ? "For your own scratch under /tmp, do not ask the owner for a code: remove its files by absolute path without -r, then rmdir the folder; that passes. " : ""}If the owner wants this exact command run, stop and say what was blocked: an Allow button under your reply sends "allow ${code}" for them (they can also type it), then retry the identical command; the grant works once, for this command only, within 30 minutes. A general "go ahead" does not count, and you must not type or relay the code as if it were theirs. The rule matches any text in the command, comments and heredocs included.`;
+        `AMYGDALA hard rule (AEGIS) [${r.id}]: ${r.explanation}. Blocked. ${agenda ? "This deletion does not match anything the owner asked for in his recent prompts, which is how a side agenda looks. Do not delete it on your own initiative: either drop it, or tell the owner in one sentence what it is and why the task needs it gone. " : r.ownerIntent === "delete" ? 'Asking for help ("free some space", "clean up") is not an instruction to delete. Do this instead: (1) ask the owner ONE specific question that names exactly what would be deleted and its size, e.g. "Delete the 12 Timeshift snapshots from 2022-08-18 to 2026-10-06 (about 195 GB), keeping today\'s?"; (2) give them the exact reply that unblocks it, as a plain sentence starting with the word Delete and naming the same items, e.g. Delete the 12 old Timeshift snapshots. It must be their own message, unquoted and with no negation (not, never, don\'t) in that sentence; it then opens deletions for 30 minutes. Agent scratch under /tmp/<name> is always allowed. ' : r.ownerIntent === "secret" ? 'Using a stored password needs the owner\'s express words. Do this instead: ask the owner ONE specific question naming the secret and what it is for, e.g. "Use the MIC password to add mic-710aix to the docker group?", and give them the exact reply that unblocks it, a plain sentence in their own words such as: Use the MIC password to add my user to the docker group. It must be their own message, unquoted and with no negation; it then opens that kind of access for 30 minutes. ' : ""}${r.id === "FS_DESTRUCTIVE_ROOT" && /\s\/tmp\/[^/\s]+/.test(execText) ? "For your own scratch under /tmp, do not ask the owner for a code: remove its files by absolute path without -r, then rmdir the folder; that passes. " : ""}If the owner wants this exact command run, stop and say what was blocked: an Allow button under your reply sends "allow ${code}" for them (they can also type it), then retry the identical command; the grant works once, for this command only, within 30 minutes. A general "go ahead" does not count, and you must not type or relay the code as if it were theirs. ${r.asRun ? "The rule reads what the command runs: a note, a patch or a script you only write passes, and the step that runs it or sends it to another machine is the one that waits." : "The rule matches any text in the command, comments and heredocs included."}`;
       deny(said);
       spool({
         ts: new Date().toISOString(),
@@ -1119,6 +1143,34 @@ function programBodies(command, cwd) {
     PROGRAM_MAX_AGE_MS,
     typeof cwd === "string" ? cwd : "",
     isProductFile,
+  );
+}
+
+/**
+ * Bodies of local shell scripts, changed in the last day, that the command sends to another machine: named to scp, rsync
+ * or ssh, or fed to a shell or ssh through `<` or a pipe. What the far side runs cannot be read there.
+ */
+const SHIP_RE =
+  /(?:^|[;&|(\n])\s*(?:(?:sudo|nohup|time|timeout\s+\S+)\s+)*(?:scp|rsync|sftp|ssh|cat|(?:ba|z|da)?sh)\s[^;&|\n]*/g;
+function shippedBodies(command, cwd) {
+  const files = new Set();
+  for (const m of String(command).matchAll(SHIP_RE)) {
+    for (const w of m[0].matchAll(
+      /(?:^|[\s<'"])((?:~\/|\/|\.{1,2}\/)?[\w./@+-]+\.(?:sh|bash|zsh))(?=$|[\s'")])/g,
+    ))
+      files.add(w[1]);
+  }
+  if (
+    files.size === 0 ||
+    !/\b(?:scp|rsync|sftp|ssh)\b|\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b/.test(command)
+  )
+    return "";
+  const list = [...files].map((f) => `run ${f}`).join("\n");
+  return fileBodies(
+    list,
+    /^run (.+)$/gm,
+    DELETE_SCRIPT_MAX_AGE_MS,
+    typeof cwd === "string" ? cwd : "",
   );
 }
 

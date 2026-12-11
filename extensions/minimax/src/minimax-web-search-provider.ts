@@ -26,6 +26,7 @@ const MiniMaxSearchSchema = {
       maximum: 10,
     },
   },
+  required: ["query"],
 } satisfies Record<string, unknown>;
 
 export function createMiniMaxWebSearchProvider(): WebSearchProviderPlugin {

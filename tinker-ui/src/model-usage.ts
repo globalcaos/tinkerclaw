@@ -1,3 +1,4 @@
+import { billingRoute } from "../../src/shared/account-billing.js";
 import { providerExhausted, toResetMs, type QuotaWindow } from "../../src/shared/quota-window.js";
 
 export interface ModelUsageInfo {
@@ -374,6 +375,15 @@ function chatGptSignInDead(chatgpt: JsonRecord): ModelUsageInfo | null {
   return { topPct: 100, bottomPct: 100, tooltip, disconnected: true };
 }
 
+/** The meter's plan_type → the name on OpenAI's price page (2026-12-08). */
+const CHATGPT_PLAN_NAMES: Readonly<Record<string, string>> = {
+  plus: "Plus",
+  pro: "Pro",
+  promax: "Pro 500 (25× Plus)",
+  team: "Business",
+  business: "Business",
+};
+
 function getChatGptUsage(chatgptValue: unknown, nowMs: number): ModelUsageInfo | null {
   const chatgpt = asRecord(chatgptValue);
   const dead = chatgpt ? chatGptSignInDead(chatgpt) : null;
@@ -418,9 +428,12 @@ function getChatGptUsage(chatgptValue: unknown, nowMs: number): ModelUsageInfo |
       iso: firstString(window, ["resets_at", "reset_at", "resetAt"]),
     })),
   );
-  // No trailing plan line (2026-07-31: the plan is not wanted here). The block
-  // is the windows and the reset; account identity is panel chrome, not quota.
-  const tooltip = formatUsageTooltip(lines, resetIso, nowMs);
+  // FORK 2026-12-08: the owner asked to see the new OpenAI seat and its allowance; the plan the meter READ
+  // (wham/usage plan_type, sent as plus_limits.plan) heads the hover. It replaces the 2026-07-31 "no plan line"
+  // rule. Known names are spelled out; an unknown one is shown as the meter wrote it.
+  const planRaw = asString(asRecord(chatgpt.plus_limits)?.plan);
+  const planName = planRaw ? (CHATGPT_PLAN_NAMES[planRaw.toLowerCase()] ?? planRaw) : undefined;
+  const tooltip = `${planName ? `ChatGPT ${planName}\n` : ""}${formatUsageTooltip(lines, resetIso, nowMs)}`;
 
   return {
     topPct: clampPct(windows[0].utilization),
@@ -555,8 +568,18 @@ export function getModelUsage(
   const modelConfig = asRecord(modelConfigValue);
   const name = modelId.split("/").slice(1).join("/") || modelId;
 
+  const billing = asRecord(asRecord(budgetUsage.billingRoutes)?.[provider]);
+  const billingNote =
+    billing?.kind === "subscription"
+      ? `Included quota: ${billing.availability}`
+      : billing?.kind === "metered"
+        ? "Metered route"
+        : "Execution billing unverified";
+  const withBilling = (usage: ModelUsageInfo | null): ModelUsageInfo | null =>
+    usage && billing ? { ...usage, tooltip: `${usage.tooltip}\n${billingNote}` } : usage;
+
   if (provider === "codex" || provider === "openai-codex") {
-    return getChatGptUsage(budgetUsage.chatgpt, nowMs);
+    return withBilling(getChatGptUsage(budgetUsage.chatgpt, nowMs));
   }
 
   if (provider === "anthropic" || provider === "claude-code") {
@@ -608,14 +631,14 @@ export function getModelUsage(
         : [];
     });
     if (reserves.length === 0 || (matched && !asString(claude?.account))) {
-      return live;
+      return withBilling(live);
     }
     const reserve = reserves[0].usage;
     const liveName = asString(claude?.accountLabel) ?? "this account";
     const reserveText = reserves.map((r) => `${r.name} · reserve\n${r.usage.tooltip}`).join("\n");
     return {
       ...live,
-      tooltip: `${liveName} · in use\n${live.tooltip}\n${reserveText}`,
+      tooltip: `${liveName} · in use\n${live.tooltip}\n${reserveText}${billing ? `\n${billingNote}` : ""}`,
       reserve: {
         topPct: reserve.topPct,
         bottomPct: reserve.bottomPct,
@@ -660,7 +683,7 @@ export function getModelUsage(
     };
   }
 
-  if (provider === "openai") {
+  if (provider === "openai" && billingRoute(provider, name) === "metered") {
     const openaiCosts = asRecord(budgetUsage.openaiCosts);
     const monthSpend = asNumber(openaiCosts?.monthSpend);
     if (monthSpend == null) {
@@ -733,7 +756,14 @@ export function getModelUsage(
     return {
       topPct: usage,
       bottomPct: usage,
-      tooltip: formatUsageTooltip([{ label, pct: usage }, ...productLines], resetIso, nowMs),
+      tooltip: formatUsageTooltip([{ label, pct: usage }, ...productLines], resetIso, nowMs, [
+        xai?.on_demand_cap_cents === 0
+          ? "Reported on-demand cap: zero"
+          : typeof xai?.on_demand_cap_cents === "number"
+            ? "On-demand cap: nonzero"
+            : "On-demand cap: unverified",
+        ...(billing ? [billingNote] : []),
+      ]),
       resetIso,
       // One pool, so nothing to order: the single window IS the binding one.
       ...exhaustionOf([{ usedPercent: usage, resetAtMs: toResetMs(resetIso) }], nowMs),

@@ -7,6 +7,7 @@ import {
 } from "../agents/payload-redaction.js";
 import { getQueuedFileWriter, type QueuedFileWriter } from "../agents/queued-file-writer.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
+import { registerCache } from "../infra/cache-accounting.js";
 import { parseBooleanValue } from "../utils/boolean.js";
 import { safeJsonStringify } from "../utils/safe-json.js";
 import { drainDeferredJobs, enqueueDeferred } from "./deferred-queue.js";
@@ -133,6 +134,87 @@ function truncateOversizedTrajectoryEvent(
   return undefined;
 }
 
+/**
+ * FORK 2026-12-09 (gateway RAM, lane CHURN) — a tool's schema is run through the redaction and the
+ * secret detector once, not on every run: the same few hundred schemas went through the full
+ * detector pass at the start of every model run. Remembered by the schema object, and by its JSON
+ * text for a tool set built afresh per run. The sanitized tree is shared and read-only: the
+ * recorder copies event data before it changes anything (sanitizeDiagnosticPayloadWithoutDetector
+ * returns a fresh tree). The set of distinct schemas is the set of tools installed; the entry
+ * ceiling only guards against a schema that embeds something per run.
+ */
+const TOOL_SCHEMA_MEMO_MAX_ENTRIES = 1_000;
+let toolSchemaByObject = new WeakMap<object, unknown>();
+const toolSchemaByText = new Map<string, unknown>();
+let toolSchemaTextBytes = 0;
+const toolSchemaMemoStats = { hits: 0, misses: 0, evictions: 0 };
+
+registerCache("trajectory.tool-schemas", () => ({
+  entries: toolSchemaByText.size,
+  bytes: toolSchemaTextBytes,
+  bytesBasis: "utf8",
+  limitBytes: null,
+  limitEntries: TOOL_SCHEMA_MEMO_MAX_ENTRIES,
+  ...toolSchemaMemoStats,
+  note: "tool schema JSON → its sanitized copy, recorded in each run's trajectory",
+}));
+
+/** Test seam: forget the sanitized schemas. */
+export function __resetToolSchemaMemoForTest(): void {
+  toolSchemaByObject = new WeakMap();
+  toolSchemaByText.clear();
+  toolSchemaTextBytes = 0;
+  toolSchemaMemoStats.hits = 0;
+  toolSchemaMemoStats.misses = 0;
+  toolSchemaMemoStats.evictions = 0;
+}
+
+/** Test seam: the memo's counters. */
+export function __toolSchemaMemoStatsForTest(): Readonly<typeof toolSchemaMemoStats> {
+  return { ...toolSchemaMemoStats };
+}
+
+function sanitizedToolSchema(parameters: unknown): unknown {
+  if (!parameters || typeof parameters !== "object") {
+    return sanitizeDiagnosticPayload(parameters);
+  }
+  if (toolSchemaByObject.has(parameters)) {
+    toolSchemaMemoStats.hits += 1;
+    return toolSchemaByObject.get(parameters);
+  }
+  let text: string | undefined;
+  try {
+    text = JSON.stringify(parameters);
+  } catch {
+    text = undefined;
+  }
+  if (text !== undefined && toolSchemaByText.has(text)) {
+    const hit = toolSchemaByText.get(text);
+    toolSchemaByText.delete(text);
+    toolSchemaByText.set(text, hit);
+    toolSchemaByObject.set(parameters, hit);
+    toolSchemaMemoStats.hits += 1;
+    return hit;
+  }
+  toolSchemaMemoStats.misses += 1;
+  const sanitized = sanitizeDiagnosticPayload(parameters);
+  toolSchemaByObject.set(parameters, sanitized);
+  if (text !== undefined) {
+    toolSchemaByText.set(text, sanitized);
+    toolSchemaTextBytes += Buffer.byteLength(text, "utf8");
+    while (toolSchemaByText.size > TOOL_SCHEMA_MEMO_MAX_ENTRIES) {
+      const oldest = toolSchemaByText.keys().next().value;
+      if (oldest === undefined) {
+        break;
+      }
+      toolSchemaByText.delete(oldest);
+      toolSchemaTextBytes -= Buffer.byteLength(oldest, "utf8");
+      toolSchemaMemoStats.evictions += 1;
+    }
+  }
+  return sanitized;
+}
+
 export function toTrajectoryToolDefinitions(
   tools: ReadonlyArray<{ name?: string; description?: string; parameters?: unknown }>,
 ): TrajectoryToolDefinition[] {
@@ -146,7 +228,7 @@ export function toTrajectoryToolDefinitions(
         {
           name,
           description: tool.description,
-          parameters: sanitizeDiagnosticPayload(tool.parameters),
+          parameters: sanitizedToolSchema(tool.parameters),
         },
       ];
     })

@@ -177,6 +177,7 @@ export type ModelChoiceSite =
 
 export type LeafModelRequest = {
   prompt: string;
+  role?: "worker" | "slave";
   label?: string;
   /** What the unit reads and what it changes, as the script declared them. Only the declared writes are ever trusted. */
   reads?: string[];

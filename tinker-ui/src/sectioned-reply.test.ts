@@ -467,3 +467,175 @@ describe("✨ DEEPER — the curiosity sense's bubble (2026-10-01)", () => {
     expect(html).toContain("msg-deeper");
   });
 });
+
+// FORK 2026-12-05 — 📡 RADAR: ideas from liked videos, after ✨ DEEPER and before the closing card, drawn as a
+// bubble of their own (DEEPER's shape, a teal border). Order in a reply: answer, deeper, radar, card, fractal.
+describe("📡 RADAR — its own bubble after ✨ DEEPER (2026-12-05)", () => {
+  const md = (t: string) => `<p>${t}</p>`;
+  const esc = (t: string) => t;
+  const draw = (text: string) => renderSectionedReply(splitSectionedReply(text)!, "", md, esc);
+  const card = '```html-render\n<div style="color:#3b2a1a">Summary</div>\n```';
+  const radar = "A liked video shows [a small model](https://example.org/v) that runs on a phone.";
+
+  it("radar alone: a reply that is only a 📡 RADAR section is a sectioned bubble with the radar label", () => {
+    const sec = splitSectionedReply(`📡 RADAR\n\n${radar}`)!;
+    expect(sec.radar).toBe(radar);
+    expect(sec.deeper).toBeUndefined();
+    expect(isSectionedBubble(sec)).toBe(true);
+    const html = draw(`📡 RADAR\n\n${radar}`);
+    expect(html).toBe(
+      `<div class="msg assistant msg-radar"><div class="radar-label">📡 Radar</div><p>${radar}</p></div>`,
+    );
+  });
+
+  it("answer + deeper + radar + card: four parts in that order, the card drawn once after the radar bubble", () => {
+    const reply = `**Jarvis:** *Done.*\n\nThe answer.\n\n✨ DEEPER\n\n**Question:** why?\n\n📡 RADAR\n\n${radar}\n\n${card}`;
+    const sec = splitSectionedReply(reply)!;
+    expect(sec.other).toBe("**Jarvis:** *Done.*\n\nThe answer.");
+    expect(sec.deeper).toBe("**Question:** why?");
+    expect(sec.radar).toBe(`${radar}\n\n${card}`);
+    const html = draw(reply);
+    const ans = html.indexOf("The answer.");
+    const dee = html.indexOf('class="msg assistant msg-deeper"');
+    const rad = html.indexOf('class="msg assistant msg-radar"');
+    const cardAt = html.indexOf("```html-render");
+    expect(ans).toBeGreaterThanOrEqual(0);
+    expect(dee).toBeGreaterThan(ans);
+    expect(rad).toBeGreaterThan(dee);
+    expect(cardAt).toBeGreaterThan(rad);
+    expect(html.split("html-render").length).toBe(2);
+    expect(html.slice(rad, cardAt)).toContain(`${radar}</p></div><div class="msg assistant"><p>`);
+    expect(html).toContain("✨ Deeper");
+    expect(html).toContain('<div class="radar-label">📡 Radar</div>');
+  });
+
+  it("radar + card without deeper: the card comes off the radar body and draws after it", () => {
+    const html = draw(`The answer.\n\n📡 RADAR\n\n${radar}\n\n${card}`);
+    expect(html).not.toContain("msg-deeper");
+    const rad = html.indexOf("msg-radar");
+    const cardAt = html.indexOf("```html-render");
+    expect(html.indexOf("The answer.")).toBeLessThan(rad);
+    expect(cardAt).toBeGreaterThan(rad);
+    expect(html.slice(rad, cardAt)).toContain('</div><div class="msg assistant">');
+    expect(html.split("html-render").length).toBe(2);
+  });
+
+  it("a radar section holding only the card draws no empty radar bubble", () => {
+    const html = draw(`The answer.\n\n📡 RADAR\n\n${card}`);
+    expect(html).not.toContain("msg-radar");
+    expect(html).toContain("html-render");
+  });
+
+  it("radar written before deeper: the card still comes off the end of the last body, drawn once", () => {
+    const html = draw(`The answer.\n\n📡 RADAR\n\n${radar}\n\n✨ DEEPER\n\nWhy?\n\n${card}`);
+    const dee = html.indexOf("msg-deeper");
+    const rad = html.indexOf("msg-radar");
+    const cardAt = html.indexOf("```html-render");
+    expect(dee).toBeGreaterThan(0);
+    expect(rad).toBeGreaterThan(dee);
+    expect(cardAt).toBeGreaterThan(rad);
+    expect(html.split("html-render").length).toBe(2);
+  });
+
+  it("radar then fractal: the reflection stays its own fold after the radar bubble", () => {
+    const sec = splitSectionedReply(`The answer.\n\n📡 RADAR\n\n${radar}\n\n🌿 FRACTAL: clean.`)!;
+    expect(sec.radar).toBe(radar);
+    expect(sec.fractal).toBe("clean.");
+    const html = renderSectionedReply(sec, "", md, esc);
+    const rad = html.indexOf("msg-radar");
+    expect(rad).toBeGreaterThan(html.indexOf("The answer."));
+    expect(html.indexOf("fractal-details")).toBeGreaterThan(rad);
+  });
+
+  it("is told by the same tolerance as ✨ DEEPER: a marker mid-sentence is no section, a heading is", () => {
+    const shapes = [
+      "I will add a MARK section tomorrow.",
+      "Plain answer, and the MARK idea below.",
+      "Done.MARK\n\nbody",
+      "Done. MARK body",
+      "Answer.\n\nMARK\n\nbody",
+      "Answer.\n\n## **MARK:**\n\nbody",
+      "Answer.\n\n### MARK: body",
+      "Answer.\n\n__MARK__\nbody",
+    ];
+    for (const shape of shapes) {
+      const deeper = splitSectionedReply(shape.replace("MARK", "✨ DEEPER"))?.deeper;
+      const radarBody = splitSectionedReply(shape.replace("MARK", "📡 RADAR"))?.radar;
+      expect([shape, radarBody]).toEqual([shape, deeper]);
+    }
+    expect(splitSectionedReply("I will add a 📡 RADAR section tomorrow.")).toBeNull();
+    expect(splitSectionedReply("Answer.\n\n📡 radar\n\nbody")?.radar).toBe("body");
+    expect(splitSectionedReply("Answer.\n\n📡RADAR body")?.radar).toBe("body");
+  });
+
+  it("`📡 RADAR` never reaches the page as text, the label does", () => {
+    const html = draw(
+      `The answer, and the 📡 RADAR below.\n\n✨ DEEPER\n\nSee the **📡 RADAR** part.\n\n📡 RADAR\n\nAs the 📡 RADAR says: ${radar}`,
+    );
+    expect(html).not.toMatch(/📡\s*(?:\*\*|__)?\s*RADAR/);
+    expect(html).toContain("📡 Radar");
+    expect(html).toContain(radar);
+    expect(scrubResidualSectionMarkers("intro\n📡 RADAR\nbody")).toBe("intro\nbody");
+  });
+
+  it("stamps the radar bubble with the row's history identity, like the deeper bubble", () => {
+    const html = renderSectionedReply(
+      splitSectionedReply(`The answer.\n\n📡 RADAR\n\n${radar}\n\n${card}`)!,
+      "",
+      md,
+      esc,
+      "",
+      () => "",
+      "",
+      (part) => ` data-oc-id="ext:abc" data-oc-part="${part}"`,
+    );
+    expect(html).toContain(
+      'class="msg assistant msg-radar" data-oc-id="ext:abc" data-oc-part="radar"',
+    );
+    expect(html).toContain('<div class="msg assistant" data-oc-id="ext:abc" data-oc-part="card">');
+  });
+});
+
+// The HTML a reply with ✨ DEEPER and no 📡 RADAR rendered before RADAR existed, byte for byte (written out from the
+// renderer of develop 2466c72632f0 and run against it). A change for RADAR must leave these strings alone.
+describe("✨ DEEPER with no 📡 RADAR renders as before (2026-12-05)", () => {
+  const md = (t: string) => `<p>${t}</p>`;
+  const card = '```html-render\n<div style="color:#3b2a1a">Summary</div>\n```';
+
+  it("answer + deeper + card", () => {
+    const html = renderSectionedReply(
+      splitSectionedReply(
+        `**Jarvis:** *Done.*\n\nThe answer.\n\n✨ DEEPER\n\n**Question:** why?\n\n${card}`,
+      )!,
+      "",
+      md,
+      (t) => t,
+    );
+    expect(html).toBe(
+      '<div class="msg assistant"><p>**Jarvis:** *Done.*\n\nThe answer.</p></div>' +
+        '<div class="msg assistant msg-deeper"><div class="deeper-label">✨ Deeper</div><p>**Question:** why?</p></div>' +
+        `<div class="msg assistant"><p>${card}</p></div>`,
+    );
+  });
+
+  it("answer + deeper + fractal, with identity, anchor and fold attributes", () => {
+    const html = renderSectionedReply(
+      splitSectionedReply(
+        "The build is green.\n\n✨ DEEPER\nA question: why?\n\n🌿 FRACTAL: clean.",
+      )!,
+      "<span>2s</span>",
+      md,
+      (t) => t,
+      ' data-fractal-parent-run="r1"',
+      (key) => ` data-fold="${key}"`,
+      "u1",
+      (part) => ` data-oc-part="${part}"`,
+    );
+    expect(html).toBe(
+      '<div class="msg assistant" data-oc-part="main"><p>The build is green.</p><span>2s</span></div>' +
+        '<div class="msg assistant msg-deeper" data-oc-part="deeper"><div class="deeper-label">✨ Deeper</div><p>A question: why?</p></div>' +
+        '<details class="fractal-details" data-fractal-parent-run="r1" data-fold="f:u1">' +
+        '<summary class="fractal-summary">🌿 clean.</summary><div class="msg msg-fractal"><p>clean.</p></div></details>',
+    );
+  });
+});

@@ -70,6 +70,26 @@ function makeSuccessfulRunResult(provider = "google", model = "gemini-2.0-flash"
 // ---------- tests ----------
 
 describe("runCronIsolatedAgentTurn — cron model override forwarding (#58065)", () => {
+  it.each(["deepinfra", "openrouter"])(
+    "refuses a legacy %s job before the runner",
+    async (provider) => {
+      resolveAllowedModelRefMock.mockReturnValue({ ref: { provider, model: "vendor/model" } });
+      const result = await runCronIsolatedAgentTurn(
+        makeParams({
+          job: makeJob({
+            payload: { kind: "agentTurn", message: "test", model: `${provider}/vendor/model` },
+          }),
+        }),
+      );
+      expect(result).toMatchObject({
+        status: "error",
+        error: expect.stringContaining("pay-per-token"),
+      });
+      expect(runWithModelFallbackMock).not.toHaveBeenCalled();
+      expect(runEmbeddedPiAgentMock).not.toHaveBeenCalled();
+    },
+  );
+
   let previousFastTestEnv: string | undefined;
 
   beforeEach(() => {

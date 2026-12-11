@@ -61,6 +61,10 @@ This directory IS the bible. The monolithic `TINKER_UI_DESIGN_BIBLE.md` was spli
    - "who speaks the purple line, the gateway or the browser, and in which voice?" → `tinker-ui.md` §5.8AY (the queue and its keys: §5.20 V17, V18)
    - "what is behind the ⚙ in the top bar: color themes, big text, simple layout, Yes/No buttons, and who sets their defaults?" → `tinker-ui.md` §5.8AZ
    - "where do the projects in the side bar come from, what may their window write, and when does a chat count as long?" → `tinker-ui.md` §5.8BA
+   - "how is a reply split into bubbles, and what are the ✨ Deeper and 📡 Radar bubbles and the closing card after them?" → `tinker-ui.md` §5.8BC
+   - "what are the buttons under an agent's question (a ```choices block), when are they live, and what does a tap send?" → `tinker-ui.md` §5.8BJ
+   - "what is the panel at the top of the mega-chat, where do its decisions come from, and where does a tap on one of its options go?" → `tinker-ui.md` §5.8BK
+   - "what are Dismiss (it was Read) and Discuss under a report in the mega-chat, what does Dismiss fold, what does a butler's fold show, what does the wake's ⟦TASK⟧ line become, and what does Discuss type into the composer?" → `tinker-ui.md` §5.8BM
    - "why does the chat open where it does / when does it follow the last line / where does a tab, a reload or a restart put me / why did an opened fold close?" → `tinker-ui.md` §5.20 (the viewport map)
    - "which panel is visible when / how do tabs and Dev↔Exec interact / what hides what?" → `panels.md`
    - "how does a panel/tab/button remember its collapsed or pressed state across a reload?" → `ui-persistence.md`

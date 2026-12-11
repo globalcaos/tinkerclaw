@@ -14,6 +14,7 @@ import {
   resolveClaudeCliSessionFilePath,
 } from "./cli-session-history.claude.js";
 import {
+  hasCoveringAssistantTimestamp,
   hasValueWithin,
   isOtherModelAnswer,
   mergeImportedChatHistoryMessages,
@@ -171,12 +172,55 @@ function cliMsgHasText(m: unknown): boolean {
   return false;
 }
 
+type ImportAnswer = { t: number; message: unknown };
+
+/** A joined copy is stored at the end of its turn; its segments were written up to this much earlier. */
+const IMPORT_PIECE_LOOKBACK_MS = 30 * 60 * 1000;
+/** Shorter texts ("Done.") occur inside unrelated answers and prove nothing. */
+const IMPORT_PIECE_MIN_CHARS = 40;
+
+function cliMsgPlainText(m: unknown): string {
+  const content = (m as { content?: unknown } | null)?.content;
+  const raw =
+    typeof content === "string"
+      ? content
+      : Array.isArray(content)
+        ? content
+            .map((b: { type?: unknown; text?: unknown } | null) =>
+              b?.type === "text" && typeof b.text === "string" ? b.text : "",
+            )
+            .join("\n")
+        : "";
+  return raw.replace(/\s+/g, " ").trim();
+}
+
+/** Does the import hold a piece of this local answer, written shortly before it was stored? */
+function importHoldsPieceOf(
+  local: unknown,
+  t: number,
+  importAnswers: readonly ImportAnswer[],
+): boolean {
+  const whole = cliMsgPlainText(local);
+  return importAnswers.some((answer) => {
+    if (answer.t < t - IMPORT_PIECE_LOOKBACK_MS || answer.t > t + IMPORT_ASSISTANT_SLOT_COVER_MS) {
+      return false;
+    }
+    const piece = cliMsgPlainText(answer.message);
+    return piece.length >= IMPORT_PIECE_MIN_CHARS && whole.includes(piece);
+  });
+}
+
 /**
  * Drop local coalesced assistant-TEXT blobs that an imported assistant message covers (within
  * IMPORT_ASSISTANT_SLOT_COVER_MS) so the import's native per-step segments win the subsequent merge.
  * Conservative: keeps user/tool/empty messages, keeps assistants with no resolvable timestamp, keeps
  * another model's answers (isOtherModelAnswer: no import re-provides a GPT or Grok turn), and keeps
  * any local assistant the import does NOT cover (never loses a turn the import lacks).
+ *
+ * FORK 2026-12-04: coverage is one TURN, not one five-minute clock. A later user prompt starts a new
+ * turn, so an import on the other side of that prompt is not a re-providing of the earlier answer.
+ * The joined copy can be stored minutes after its last segment, next to the following turn, so across
+ * a prompt the proof is the text: it goes only when the import holds a piece of it.
  */
 export function dropImportCoveredLocalAssistants(
   localMessages: unknown[],
@@ -196,12 +240,20 @@ export function dropImportCoveredLocalAssistants(
    * (OPENCLAW_IMPORT_FLOOD_MAX_RATIO=100) the answer is served; at the shipped ratio of 3 it is not.
    */
   coveredFloorTs?: number,
+  /** FORK 2026-12-04 — the import's answers, the proof needed to cover across a user prompt. */
+  importAnswers: readonly ImportAnswer[] = [],
 ): unknown[] {
   if (importAssistantTimestamps.length === 0) {
     return localMessages;
   }
   // FORK 2026-11-28: a binary search over the sorted timestamps (same answer as the scan).
   const sortedImportTs = importAssistantTimestamps.toSorted((a, b) => a - b);
+  const sortedUserTs = localMessages
+    .flatMap((m) => {
+      const userTs = cliMsgRole(m) === "user" ? cliMsgTimestamp(m) : undefined;
+      return userTs === undefined ? [] : [userTs];
+    })
+    .toSorted((a, b) => a - b);
   return localMessages.filter((m) => {
     if (cliMsgRole(m) !== "assistant" || !cliMsgHasText(m) || isOtherModelAnswer(m)) {
       return true;
@@ -213,7 +265,17 @@ export function dropImportCoveredLocalAssistants(
     if (coveredFloorTs !== undefined && t < coveredFloorTs) {
       return true;
     }
-    return !hasValueWithin(sortedImportTs, t, IMPORT_ASSISTANT_SLOT_COVER_MS);
+    if (!hasValueWithin(sortedImportTs, t, IMPORT_ASSISTANT_SLOT_COVER_MS)) {
+      return true;
+    }
+    return (
+      !hasCoveringAssistantTimestamp(
+        sortedImportTs,
+        sortedUserTs,
+        t,
+        IMPORT_ASSISTANT_SLOT_COVER_MS,
+      ) && !importHoldsPieceOf(m, t, importAnswers)
+    );
   });
 }
 
@@ -235,6 +297,10 @@ export function dropImportCoveredLocalAssistants(
  * alone made hard-refresh show either the current spawn OR the prior spawn, but never
  * both. We collect every distinct candidate and let the merge sort them into one
  * timeline.
+ *
+ * Only the NEWEST map id is imported, on purpose (measured 2026-12-04: one open tab had 152 spawns,
+ * 1.35 GB of transcripts). An older spawn's answer lives in the local store; the turn boundary in
+ * coversAssistantSlot is what keeps the newest spawn from hiding it.
  *
  * What REVOKES provenance is a reset, not a model switch: session-reset-service nulls
  * cliSessionBindings / cliSessionIds / claudeCliSessionId and mints a fresh OpenClaw
@@ -592,12 +658,14 @@ function mergeCliSessionImports(
   // delete the only copy of the answer. cliMsgHasText is already the local side's rule
   // (dropImportCoveredLocalAssistants keeps no-text locals); the two sides of "covers" must agree.
   const importAssistantTimestamps: number[] = [];
+  const importAnswers: ImportAnswer[] = [];
   for (const importedMessages of effectiveImports) {
     for (const m of importedMessages) {
       if (cliMsgRole(m) === "assistant" && cliMsgHasText(m)) {
         const t = cliMsgTimestamp(m);
         if (t !== undefined) {
           importAssistantTimestamps.push(t);
+          importAnswers.push({ t, message: m });
         }
       }
     }
@@ -627,6 +695,7 @@ function mergeCliSessionImports(
     params.localMessages,
     importAssistantTimestamps,
     coveredFloorTs,
+    importAnswers,
   );
   for (const importedMessages of effectiveImports) {
     merged = mergeImportedChatHistoryMessages({

@@ -34,8 +34,7 @@ body.phone #app.right-collapsed {
 /* ── what phone mode does not show ── */
 body.phone .topbar,
 body.phone .context-timeline,
-body.phone .bottom-right-panel,
-body.phone .exec-panel {
+body.phone .bottom-right-panel {
   display: none !important;
 }
 
@@ -235,6 +234,20 @@ body.phone .chat-input button {
 body.phone .chat-input button.rec-btn {
   min-width: 44px;
 }
+/* FORK 2026-12-11: Queue and Send share the row with the mic; Queue gives up width first. */
+body.phone .chat-input #queue-btn {
+  min-width: 56px;
+  padding: 0 8px;
+}
+body.phone .chatq-strip {
+  font-size: 14px;
+  max-height: 25vh;
+}
+body.phone .chatq-strip button {
+  min-height: 32px;
+  min-width: 32px;
+  font-size: 14px;
+}
 /* The strips where a thumb starts most edge swipes do not scroll, so nothing gave them a
    touch-action: the browser took a slow sideways drag there (pointercancel) and the drawer snapped
    back. Same rule as the scrollers: vertical pans and zoom stay the browser's, sideways is ours.
@@ -318,6 +331,11 @@ body.phone .phone-drawer-tools {
   padding: 12px 4px 0;
   border-top: 1px solid var(--border);
 }
+/* 2026-12-05: the column's foot (⚙) already sits at the bottom; the toolbox follows it there instead of splitting the
+   free space with it. */
+body.phone nav.sidebar .nav-foot ~ .phone-drawer-tools {
+  margin-top: 0;
+}
 body.phone .phone-drawer-tools .topbar-controls {
   /* base.css end-aligns it in the topbar grid; Chrome honours justify-self in block layout too */
   justify-self: stretch;
@@ -332,6 +350,28 @@ body.phone .phone-drawer-tools .toolbox {
   flex-wrap: wrap;
   gap: 8px;
 }
+/* FORK 2026-12-07: the reading controls float under the header while the voice reads (phone-mode.ts moves them out of
+   the drawer: a fixed box inside the drawer's transform would slide away with it). */
+body.phone > #tb-voice-ctl {
+  position: fixed;
+  top: calc(var(--phone-top) + 6px);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 8500;
+  gap: 6px;
+  padding: 4px 8px;
+  background: rgba(42, 22, 64, 0.92);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.35);
+}
+body.phone > #tb-voice-ctl .topbar-icon-btn {
+  min-width: 44px;
+  min-height: 44px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 20px;
+  color: #ffe600;
+}
 body.phone .phone-drawer-tools .topbar-icon-btn {
   min-width: 44px;
   min-height: 44px;
@@ -341,9 +381,26 @@ body.phone .phone-drawer-tools .topbar-icon-btn {
   font-size: 20px;
   border-radius: 10px;
 }
-body.phone .phone-drawer-tools #gw-status {
-  font-size: 13px !important;
-  padding: 0 6px;
+/* 2026-12-05: the corner lights (status-lights.ts) sit at the drawer's foot, in its flow, where the gateway's word and
+   the Jev chip were; a tap shows a light's sentence under them for a few seconds. */
+body.phone .status-lights {
+  position: static;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 2px 6px 0;
+}
+body.phone .status-lights .status-say {
+  flex-basis: 100%;
+  /* The drawer is as wide as its content: the sentence wraps inside it instead of widening it. */
+  contain: inline-size;
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.4;
+  white-space: pre-line;
+}
+/* A tap fires the mouseover that shows the page's tooltip (app.ts): on a light, the line under it says it instead. */
+body.phone:has(.status-lights [data-hint]:hover) #global-hint {
+  visibility: hidden;
 }
 
 body.phone .right-panels {
@@ -359,9 +416,15 @@ body.phone.phone-right-open .right-panels {
   transform: none;
 }
 body.phone #app.right-collapsed .right-panels {
-  opacity: 1;
+  visibility: visible;
   overflow-y: auto;
   pointer-events: auto;
+  /* 2026-12-05: the desktop's closed side panel sets its own transition (base.css), which took the
+     drawer's slide away while the side panel was marked closed. The drawer keeps its slide. */
+  transition: transform 0.26s var(--phone-ease);
+}
+body.phone.phone-dragging #app .right-panels {
+  transition: none;
 }
 body.phone .right-panels .rpanel-header {
   min-height: 44px;
@@ -380,6 +443,7 @@ body.phone .phone-backdrop {
 }
 body.phone.phone-left-open .phone-backdrop,
 body.phone.phone-right-open .phone-backdrop,
+body.phone.phone-tickets-open .phone-backdrop,
 body.phone.phone-sheet-open .phone-backdrop {
   opacity: 1;
   pointer-events: auto;
@@ -539,39 +603,54 @@ body.phone .exec-context-menu .exec-context-item {
 }
 
 /* 2026-10-19 22:46 (the architect) — phone layout of the desktop toolbar:
-   - left drawer keeps only 🌿 Fractal and 🔊 Voice, stacked, so the drawer can be narrow;
+   - left drawer keeps only 🌿 Fractal and 🔊 Voice, stacked, so the drawer can be narrow
+     (2026-12-05: both are switches in the ⚙ card at the foot of the drawer now; the 🥠 stays off the phone);
    - 🗂️ side panel and 📊 timeline are not used on the phone (both panels open by swiping);
-   - 🎯 exec mode lives in the header (#phone-exec-btn), so its toolbar copy is hidden here;
+   - 🎯 exec mode lives in the header (#phone-exec-btn);
+   - 2026-12-05: those three left the desktop toolbar for handles on their panels' rims
+     (.rim-handle, panels/panel-handle.ts); the phone shows none of the desktop's, it has its own
+     rim tabs (below), and the 🎯 left the header for one of them;
    - the header drops ☰, + and ⋯ (swipes open the drawers; no new session from the phone). */
 body.phone {
   --phone-left-w: min(46vw, 180px);
+}
+/* Keep the settings card inside the compact drawer's width. Put its destination
+   first so it is reachable even when the remaining controls need to scroll. */
+body.phone #settings-menu {
+  display: flex;
+  flex-direction: column;
+  width: calc(var(--phone-left-w) - 16px);
+  max-height: calc(var(--phone-vh, 100dvh) - 16px);
+  touch-action: pan-y;
+}
+body.phone #settings-menu > button[role="menuitem"] {
+  order: -1;
+  min-height: 44px;
+}
+body.phone #settings-menu .settings-pages {
+  grid-template-columns: minmax(0, 1fr);
 }
 body.phone .phone-drawer-tools .toolbox {
   flex-direction: column;
   flex-wrap: nowrap;
   align-items: flex-start;
 }
-body.phone .phone-drawer-tools #tb-exec,
-body.phone .phone-drawer-tools #tb-timeline,
-body.phone .phone-drawer-tools #tb-models,
-body.phone .phone-drawer-tools #tb-fortune {
+body.phone #nav-fortune,
+body.phone #app > .rim-handle {
   display: none !important;
 }
+/* Hidden aliases of the rim tabs since 2026-12-05 (phone-mode.ts presses the same paths). */
 body.phone #phone-menu-btn,
 body.phone #phone-new-btn,
-body.phone #phone-more-btn {
+body.phone #phone-more-btn,
+body.phone #phone-exec-btn {
   display: none !important;
 }
-body.phone #phone-exec-btn.tb-active {
-  background: rgba(255, 255, 255, 0.14);
-  border-radius: 8px;
-}
-/* Exec mode on the phone: the exec panel alone, full screen under the header; 🎯 again returns. */
-body.phone #app.exec-mode .chat-area {
-  display: none !important;
-}
-body.phone #app.exec-mode .exec-panel {
-  display: flex !important;
+/* Exec mode on the phone: the exec panel alone, full width under the header. 2026-12-05: it slides in
+   from the left edge (base.css's transform + clip-path, 200 ms ease-out) instead of appearing at once,
+   over the chat, which hides once covered and shows at once when the panel starts back. Another page
+   hides the panel (app.ts applyExecPanelVisibility, an inline display). */
+body.phone .exec-panel {
   position: fixed;
   top: var(--phone-top);
   left: 0;
@@ -582,11 +661,141 @@ body.phone #app.exec-mode .exec-panel {
   z-index: 25;
   overflow: auto;
 }
+body.phone #app.exec-mode .chat-area {
+  padding-left: 0;
+  visibility: hidden;
+  transition: visibility 0s linear 200ms;
+}
+body.phone #app.exec-mode .chat-area::before {
+  left: 0;
+}
 
-/* 2026-10-20 (the architect): the left drawer is as wide as its content (10px labels, 🌿 🔊), no wider. */
+/* ── rim tabs (2026-12-05, mega-chat v2 on the phone; tinker-ui.md "Panel handles") ──
+   The desktop handles' wood and chevron (base.css .rim-handle, look.css for themed looks), sized for a
+   thumb: 18 px proud of the edge, 56 px tall, a 44 px wide target. Nav and exec on the left edge, tickets
+   and the panels on the right (2026-12-06), in the middle third of the screen (42 % and 58 % of its
+   height: the upper tab, then the lower one, on both sides), clear of the header and the composer. A closed panel leaves its tab at the screen's edge; an open one carries it
+   on its rim, in the drawer's own slide. Over the chat and the exec panel, under the backdrop, except
+   the open drawer's own tab. */
+.phone-rim-tab[hidden] {
+  display: none !important;
+}
+body.phone .phone-rim-tab {
+  position: fixed;
+  z-index: 1050;
+  top: calc(var(--phone-vh, 100dvh) * 0.42 - 28px);
+  width: 18px;
+  height: 56px;
+  margin: 0;
+  touch-action: pan-y pinch-zoom;
+  -webkit-tap-highlight-color: transparent;
+  transition:
+    transform 0.26s var(--phone-ease),
+    opacity 0.26s var(--phone-ease),
+    color 0.15s,
+    box-shadow 0.25s;
+}
+body.phone .phone-rim-tab .rim-chevron {
+  width: 10px;
+  height: 15px;
+}
+/* The target: the tab plus the strip beside it on the chat's side, 44 px wide, 64 px tall. */
+body.phone .phone-rim-tab::after {
+  content: "";
+  position: absolute;
+  top: -4px;
+  bottom: -4px;
+  left: 0;
+  width: 44px;
+}
+body.phone #phone-tab-nav,
+body.phone #phone-tab-exec {
+  left: 0;
+}
+body.phone #phone-tab-tickets,
+body.phone #phone-tab-panels {
+  left: auto;
+  right: 0;
+}
+body.phone #phone-tab-tickets::after,
+body.phone #phone-tab-panels::after {
+  left: auto;
+  right: 0;
+}
+body.phone #phone-tab-panels {
+  top: calc(var(--phone-vh, 100dvh) * 0.58 - 28px);
+}
+body.phone #phone-tab-exec {
+  top: calc(var(--phone-vh, 100dvh) * 0.58 - 28px);
+  /* the exec panel's own slide */
+  transition:
+    transform 200ms ease-out,
+    opacity 0.26s var(--phone-ease),
+    color 0.15s,
+    box-shadow 0.25s;
+}
+body.phone.phone-left-open #phone-tab-nav {
+  transform: translateX(var(--phone-nav-w, 180px));
+}
+body.phone.phone-right-open #phone-tab-panels,
+body.phone.phone-tickets-open #phone-tab-tickets {
+  transform: translateX(calc(-1 * var(--phone-right-w)));
+}
+body.phone.phone-left-open #phone-tab-nav,
+body.phone.phone-left-drag #phone-tab-nav,
+body.phone.phone-right-open #phone-tab-panels,
+body.phone.phone-right-drag #phone-tab-panels,
+body.phone.phone-tickets-open #phone-tab-tickets,
+body.phone.phone-tickets-drag #phone-tab-tickets {
+  z-index: 1210;
+}
+body.phone.phone-dragging .phone-rim-tab {
+  transition: none;
+}
+/* A drawer open or under the finger: only its own tab shows. The others would sit dimmed beside it at
+   the same height (the right drawer's rim is 33 px from the left edge on a 412 px screen). */
+body.phone:is(.phone-left-open, .phone-left-drag) .phone-rim-tab:not(#phone-tab-nav),
+body.phone:is(.phone-right-open, .phone-right-drag) .phone-rim-tab:not(#phone-tab-panels),
+body.phone:is(.phone-tickets-open, .phone-tickets-drag) .phone-rim-tab:not(#phone-tab-tickets) {
+  opacity: 0;
+  pointer-events: none;
+}
+/* The exec panel is the screen's full width, so its open tab hangs inside the right edge, the flat side
+   on the edge and its target toward the panel. 2026-12-06: the panels tab took its old place there (58 %),
+   so the open tab hangs lower, at 74 %, and both still answer a thumb. */
+body.phone.phone-exec-open #phone-tab-exec {
+  transform: translate(calc(100vw - 18px), calc(var(--phone-vh, 100dvh) * 0.16));
+  border-left: 1px solid #20170f;
+  border-right: 0;
+  border-radius: 8px 0 0 8px;
+}
+body.phone.look-themed.phone-exec-open #phone-tab-exec {
+  border-left-color: var(--border);
+}
+body.phone.phone-exec-open #phone-tab-exec::after {
+  left: auto;
+  right: 0;
+}
+/* The keyboard is up (phone-mode.ts keyboardUp): nothing floats over what is typed. */
+body.phone.phone-keyboard .phone-rim-tab {
+  visibility: hidden;
+}
+/* Less motion asked for: drawers, tabs, backdrop and the exec panel jump to their new state. */
+@media (prefers-reduced-motion: reduce) {
+  body.phone nav.sidebar,
+  body.phone .right-panels,
+  body.phone .tk-rail,
+  body.phone .phone-backdrop,
+  body.phone .phone-rim-tab,
+  body.phone #app .chat-area {
+    transition: none !important;
+  }
+}
+
+/* Let short labels use less space and cap longer ones at the compact drawer width. */
 body.phone nav.sidebar {
   width: max-content;
-  max-width: 70vw;
+  max-width: var(--phone-left-w);
 }
 
 /* 2026-10-20 (the architect): the + row that ends the tab list. */
@@ -716,3 +925,147 @@ body.phone .phone-title-words {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+/* FORK 2026-12-05 (mega-chat phase 2, bible 5.88): with the area tabs on, the chat dropdown groups the chats under
+   their area (phone-mode.ts areaGroups): a quiet heading with the area's icon and name, never a row to tap. The phone's
+   header already names the chat, so the desktop's chat head is not shown here. */
+body.phone .phone-sheet-area {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 16px 4px 19px;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+  border-top: 1px solid var(--border);
+  pointer-events: none;
+}
+body.phone .phone-sheet-tools + .phone-sheet-area {
+  border-top: 0;
+}
+body.phone .phone-sheet-area .tab-icon {
+  font-size: 14px;
+  letter-spacing: 0;
+}
+/* FORK 2026-12-06 — each area has ONE header: its mega-chat's row (.phone-sheet-head), or the plain heading when the
+   mega-chat is not open. The header carries the fold pill (chat count + ▾/▸); folded, a summary line of counts follows
+   (phone-mode.ts foldHtml, summaryHtml). The tickets sit indented under their header. */
+body.phone .phone-sheet-row.phone-sheet-head,
+body.phone .phone-sheet-list.grouped .phone-sheet-area {
+  min-height: 52px;
+  border-top: 1px solid var(--border);
+  font-size: 16px;
+  font-weight: 600;
+}
+body.phone .phone-sheet-list.grouped .phone-sheet-area {
+  padding: 4px 4px 4px 19px;
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--text, inherit);
+}
+body.phone .phone-sheet-list.grouped .phone-sheet-area .tab-icon {
+  font-size: 18px;
+}
+body.phone .phone-sheet-area-name {
+  flex: 1 1 auto;
+}
+body.phone .phone-sheet-tools + .phone-sheet-head {
+  border-top: 0;
+}
+body.phone .phone-sheet-list.grouped .phone-sheet-row:not(.phone-sheet-head) {
+  padding-left: 34px;
+  font-size: 14.5px;
+}
+body.phone .phone-sheet-fold {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-width: 68px;
+  height: 40px;
+  margin: 0 4px 0 2px;
+  padding: 0 12px;
+  border: 2px solid var(--accent);
+  border-radius: 20px;
+  background: transparent;
+  color: var(--accent);
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: 0;
+  text-transform: none;
+  cursor: pointer;
+}
+/* FORK 2026-12-06 (report acts): only the OPEN dropdown's pill takes taps. With `pointer-events: auto` on the base
+   rule the pill of the closed, invisible dropdown caught taps meant for the feed under it (a report's Discuss). */
+body.phone.phone-sheet-open .phone-sheet-fold {
+  pointer-events: auto;
+}
+body.phone .phone-sheet-fold.folded {
+  background: var(--accent);
+  color: var(--bg, #1b140d);
+}
+body.phone .phone-sheet-fold:active {
+  filter: brightness(1.2);
+}
+body.phone .phone-fold-chev {
+  font-size: 18px;
+  line-height: 1;
+}
+body.phone .phone-sheet-sum {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 2px 16px 12px 34px;
+  cursor: pointer;
+  font-size: 13px;
+}
+body.phone .phone-sum-part {
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+body.phone .phone-sum-part b {
+  color: var(--text, inherit);
+}
+body.phone .phone-sum-thinking {
+  border-color: var(--run, var(--accent));
+  color: var(--run, var(--accent));
+}
+body.phone .phone-sum-blocked {
+  border-color: #e5534b;
+  color: #e5534b;
+}
+body.phone .phone-sum-waiting {
+  border-color: #e8b86d;
+  color: #e8b86d;
+}
+body.phone .phone-sum-new {
+  border-color: #3fb950;
+  color: #3fb950;
+}
+body.phone .phone-sum-thinking b,
+body.phone .phone-sum-blocked b,
+body.phone .phone-sum-waiting b,
+body.phone .phone-sum-new b {
+  color: inherit;
+}
+body.phone .chat-head {
+  display: none;
+}
+
+body.phone .phone-gantt {
+  min-width: 46px; height: 44px; padding: 0 6px; border-radius: 9px;
+  border: 1px solid #ad8c63; background: #443222; color: #ffe4b9;
+  font: 600 13px/1 system-ui;
+}
+body.phone .phone-gantt[hidden] { display: none; }
+body.phone .chat-area > #phone-area-chart:not([hidden]) {
+  position: fixed; inset: var(--phone-top) 0 0 !important; z-index: 980;
+}
+body.phone .area-gantt-close { width: 44px; height: 44px; bottom: max(8px,env(safe-area-inset-bottom)); }
+body.phone #phone-area-chart .area-gantt-close {position:absolute;right:4px;z-index:2;border:1px solid #aa8055;background:#413023;color:#ffe1ac;border-radius:6px;}

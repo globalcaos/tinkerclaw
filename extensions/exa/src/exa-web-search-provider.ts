@@ -61,6 +61,7 @@ const ExaSearchSchema = {
     },
   },
   additionalProperties: false,
+  required: ["query"],
 } satisfies Record<string, unknown>;
 
 export function createExaWebSearchProvider(): WebSearchProviderPlugin {

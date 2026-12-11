@@ -24,6 +24,12 @@ export function formatJevStatus(s: JevAvailability, source: "gateway" | "local")
   if (s.breakerOpen) {
     lines.push("  paused for a moment after errors (the token is fine)");
   }
+  if (s.fallback?.active) {
+    const at = s.fallback.since ? ` since ${new Date(s.fallback.since).toLocaleTimeString()}` : "";
+    lines.push(
+      `  stand-in: ${s.fallback.judge ?? "another model"} judges in Jev's place${at}, until Jev answers again`,
+    );
+  }
   if (s.lastProbe) {
     lines.push(
       `  last answer: ${s.lastProbe.ok ? "ok" : `failed${s.lastProbe.status ? ` (HTTP ${s.lastProbe.status})` : ""}`}`,

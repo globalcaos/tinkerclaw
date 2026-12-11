@@ -121,7 +121,8 @@ describe("the setting", () => {
     const calls = APP.split("\n").filter((line) =>
       /\bprojects\b\S*\.(mount|refresh|iconAttribute)/.test(line),
     );
-    expect(calls).toHaveLength(3);
+    // mount, refresh, the chat tab's icon, and the chat head's icon (area tabs, 2026-12-05).
+    expect(calls).toHaveLength(4);
     expect(calls.every((line) => line.includes("projects?."))).toBe(true);
     expect(APP).toMatch(/const projects =\s*projectsSetting &&\s*startProjects\(/);
     // The tab bar of such a page, to the byte.
@@ -271,6 +272,9 @@ describe("a new chat of a project", () => {
       },
       requestAnimationFrame: (run: () => void) => run(),
       $: (id: string) => document.getElementById(id),
+      // The area book (area tabs, 2026-12-05) files the new chat; it does not touch the tab.
+      activeAreaId: () => "main",
+      fileChatInArea: () => {},
     });
     return { tabs, unusedNewTabKeys, box, openNewTab };
   }

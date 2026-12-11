@@ -35,7 +35,7 @@
  */
 
 import {
-  listSessionAttachments,
+  listSessionAttachmentsAsync,
   type SessionAttachment,
 } from "../../sessions/session-attachments.js";
 import { ErrorCodes, errorShape } from "../protocol/index.js";
@@ -103,7 +103,12 @@ export type ListSessionAttachmentsFn = (input: {
   sessionId?: string;
   sessionKey?: string;
   now?: number;
-}) => SessionAttachment[];
+  /**
+   * FORK 2026-12-08 (offload v2, lane H): a Stop asks for a scan made inside its own call; the
+   * read-only list may share the scanner's table of the last 2 s with other callers.
+   */
+  fresh?: boolean;
+}) => SessionAttachment[] | Promise<SessionAttachment[]>;
 
 export type SessionAttachmentsDeps = {
   listAttachments: ListSessionAttachmentsFn;
@@ -113,7 +118,9 @@ export type SessionAttachmentsDeps = {
 };
 
 const defaultDeps: SessionAttachmentsDeps = {
-  listAttachments: listSessionAttachments,
+  // FORK 2026-12-08 (offload v2, lane H): the /proc scan runs off the event loop (bug-log
+  // `attachments-poll-proc-scan-freeze`).
+  listAttachments: listSessionAttachmentsAsync,
   killer: defaultAttachmentKiller,
   sleep: (ms) =>
     new Promise<void>((resolve) => {
@@ -302,7 +309,7 @@ export function createSessionAttachmentsHandlers(
         return;
       }
       const now = deps.now();
-      const attachments = deps.listAttachments({ ...target, now });
+      const attachments = await deps.listAttachments({ ...target, now });
       respond(true, { attachments, now }, undefined);
     },
 
@@ -333,7 +340,7 @@ export function createSessionAttachmentsHandlers(
       const escalate = params?.escalate !== false;
 
       const now = deps.now();
-      const attachments = deps.listAttachments({ ...target, now });
+      const attachments = await deps.listAttachments({ ...target, now, fresh: true });
       const attachment = attachments.find((candidate) => candidate.id === attachmentId);
       if (!attachment) {
         // Finishing on its own is exactly the outcome Stop was asking for.

@@ -61,10 +61,25 @@ export {
   classifyTaskDomain,
   domainStrengthFor,
   isReservedKey,
+  peerOf,
+  resolvePeerFirst,
   type FrontierRung,
   type RouteSuggestion,
 } from "../shared/thalamus-frontier.js";
+// FORK 2026-12-08 (offload v2): a routed `openai-codex/<id>` runs as `codex/<id>` (the codex app-server unit)
+// when that unit is configured and OPENCLAW_GPT_RUNTIME is not `embedded`.
 export {
+  gptRuntimeTwinKey,
+  isCodexAppServerUnitConfigured,
+  resolveGptRuntime,
+  toGptBoardKey,
+  toGptRuntimeKey,
+  toGptRuntimeProvider,
+  type GptRuntime,
+  type GptRuntimeConfig,
+} from "../shared/gpt-runtime.js";
+export {
+  isPayPerTokenModel,
   isSecondOpinionOnlyKey,
   SECOND_OPINION_ONLY_SUPPLIES,
   supplyOfKey,
@@ -82,3 +97,9 @@ export type { UsageListing, UsageMark } from "../fork/usage-attribution.js";
 // FORK 2026-11-13: what is cooling now (a spent supply, or one model's own cap such as Fable's), for the panel and
 // the model picker to strike those models out.
 export { readThalamusCooling } from "../infra/thalamus-cooling.js";
+export {
+  rankRoleRoutes,
+  THALAMUS_ROLE_PAIRS,
+  taskEffort,
+  type ThalamusRole,
+} from "../shared/thalamus-role-routing.js";

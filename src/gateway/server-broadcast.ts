@@ -233,6 +233,29 @@ export function createGatewayBroadcaster(params: { clients: Set<GatewayWsClient>
       }
       logWs("out", "event", logMeta);
     }
+    // FORK 2026-12-08 (R6): the frame is serialized once for every recipient. Only `seq` differs
+    // between clients, so the frame is cut around it: `head` + `,"seq":N` + `tail` is byte for byte
+    // what JSON.stringify({ type, event, payload, seq, stateVersion }) wrote per client before (the
+    // same key order, the same omitted `undefined` fields). Built at the first send, so an event that
+    // reaches nobody is never serialized. A payload that cannot be serialized throws at each send,
+    // as before, and lands in `sendThrew`.
+    let frameHead: string | undefined;
+    let frameTail = "";
+    const frameFor = (seq: number | undefined): string => {
+      if (frameHead === undefined) {
+        const payloadJson = JSON.stringify(payload) as string | undefined;
+        const stateVersionJson =
+          opts?.stateVersion === undefined
+            ? undefined
+            : (JSON.stringify(opts.stateVersion) as string | undefined);
+        frameTail =
+          (stateVersionJson === undefined ? "" : `,"stateVersion":${stateVersionJson}`) + "}";
+        frameHead =
+          `{"type":"event","event":${JSON.stringify(event)}` +
+          (payloadJson === undefined ? "" : `,"payload":${payloadJson}`);
+      }
+      return seq === undefined ? frameHead + frameTail : `${frameHead},"seq":${seq}${frameTail}`;
+    };
     for (const c of params.clients) {
       if (targetConnIds && !targetConnIds.has(c.connId)) {
         continue;
@@ -296,14 +319,7 @@ export function createGatewayBroadcaster(params: { clients: Set<GatewayWsClient>
         if (!isTargeted) {
           clientSeq.set(c, nextSeq);
         }
-        const frame = JSON.stringify({
-          type: "event",
-          event,
-          payload,
-          seq: eventSeq,
-          stateVersion: opts?.stateVersion,
-        });
-        c.socket.send(frame);
+        c.socket.send(frameFor(eventSeq));
         counts.sent += 1;
       } catch {
         // FORK 2026-08-26 (chat-deliver): this was a bare ignore-catch. A send

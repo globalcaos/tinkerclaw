@@ -19,7 +19,33 @@ import fs from "node:fs";
 
 export const CHILD_OOM_SCORE_ADJ_ENV_KEY = "OPENCLAW_CHILD_OOM_SCORE_ADJ";
 const OOM_SCORE_WRAP_SHELL = "/bin/sh";
-const OOM_SCORE_WRAP_SCRIPT = 'echo 1000 > /proc/self/oom_score_adj 2>/dev/null; exec "$0" "$@"';
+const OOM_SCORE_WRAP_PREFIX = "echo 1000 > /proc/self/oom_score_adj 2>/dev/null; ";
+const OOM_SCORE_WRAP_SCRIPT = `${OOM_SCORE_WRAP_PREFIX}exec "$0" "$@"`;
+
+/**
+ * FORK 2026-12-08: the same shim can also lower the child's CPU priority before the `exec`.
+ * Objective: a command a chat runs through the gateway (the exec tool) must never outrank the
+ * gateway's own event loop. Those commands are plain children of the gateway, so they share its
+ * cgroup (and its CPUWeight=1000); inside one cgroup only `nice` orders tasks. Evidence: 2026-12-08
+ * 19:50-20:15, two ffmpeg re-encodes started by GPT chats (embedded harness, exec tool) ran at
+ * nice 0 next to the gateway on the 4-core Pi; the event loop froze up to 22 s and every Tinker
+ * chat waited 5-20 min in `pre:session-init`. Renicing the two to 19 cut the freezes to ~1 s.
+ * Falls back to a plain `exec` when no `nice` binary exists, so the command always runs.
+ * Rides on the OOM shim: off wherever the shim is off (non-Linux, no /bin/sh, the opt-out env).
+ */
+function niceWrapScript(niceness: number): string {
+  return (
+    `${OOM_SCORE_WRAP_PREFIX}command -v nice >/dev/null 2>&1 && exec nice -n ${niceness} "$0" "$@"; ` +
+    'exec "$0" "$@"'
+  );
+}
+
+/** A niceness the shim applies: an integer from 1 to 19. Anything else means "no change". */
+function validNiceness(value: number | undefined): number | undefined {
+  return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 19
+    ? value
+    : undefined;
+}
 
 // Env keys that can cause /bin/sh (especially bash invoked as sh) to source
 // caller-influenced startup files before the final `exec`. Stripped when we
@@ -55,6 +81,8 @@ export type OomWrapOptions = {
   platform?: NodeJS.Platform;
   env?: NodeJS.ProcessEnv;
   shellAvailable?: () => boolean;
+  /** Raise the child's nice value by this much (1-19) before the exec. See niceWrapScript. */
+  niceness?: number;
 };
 
 export type OomScoreAdjustedSpawn = {
@@ -77,7 +105,12 @@ function shouldWrapChildForOomScore(options: OomWrapOptions | undefined): boolea
 }
 
 function isWrapped(command: string, args: readonly string[]): boolean {
-  return command === OOM_SCORE_WRAP_SHELL && args[0] === "-c" && args[1] === OOM_SCORE_WRAP_SCRIPT;
+  return (
+    command === OOM_SCORE_WRAP_SHELL &&
+    args[0] === "-c" &&
+    typeof args[1] === "string" &&
+    args[1].startsWith(OOM_SCORE_WRAP_PREFIX)
+  );
 }
 
 function canUseShellExecCommand(command: string): boolean {
@@ -107,9 +140,15 @@ export function prepareOomScoreAdjustedSpawn(
   if (isWrapped(command, copy)) {
     return { command, args: copy, env: hardenShellEnv(options?.env), wrapped: true };
   }
+  const niceness = validNiceness(options?.niceness);
   return {
     command: OOM_SCORE_WRAP_SHELL,
-    args: ["-c", OOM_SCORE_WRAP_SCRIPT, command, ...copy],
+    args: [
+      "-c",
+      niceness === undefined ? OOM_SCORE_WRAP_SCRIPT : niceWrapScript(niceness),
+      command,
+      ...copy,
+    ],
     env: hardenShellEnv(options?.env),
     wrapped: true,
   };

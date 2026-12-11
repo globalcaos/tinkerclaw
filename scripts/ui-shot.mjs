@@ -79,9 +79,10 @@ try {
   await page.waitForTimeout(2500); // let the app connect to the gateway + render
   if (PULSE) {
     try {
-      await page.click("#tb-exec", { timeout: 5000 });
+      // FORK 2026-12-05: exec mode opens from the handle on the exec panel's rim (was #tb-exec).
+      await page.click("#rim-exec", { timeout: 5000 });
     } catch (e) {
-      logs.push(`[warn] click #tb-exec: ${e.message}`);
+      logs.push(`[warn] click #rim-exec: ${e.message}`);
     }
     await page.waitForTimeout(700);
     try {

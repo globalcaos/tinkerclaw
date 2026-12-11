@@ -27,6 +27,8 @@ export type LookSetting = {
   shortcuts: string[];
   /** The agent's mark, drawn by the name, on an empty chat, in labels and while it thinks. */
   emblem: "none" | "eclipse";
+  /** A tab opens at its latest row, whatever row it was left on. */
+  openAtLatest: boolean;
 };
 
 /** The plugin's `look` setting, or null when the install switched it off. Its values are checked by the plugin's schema. */
@@ -40,6 +42,7 @@ export function readLookSetting(raw: unknown): LookSetting | null {
     yesNo?: boolean;
     lang?: string;
     emblem?: string;
+    openAtLatest?: boolean;
     welcome?: { greeting?: string; shortcuts?: string[] };
   };
   if (set.enabled === false) {
@@ -60,6 +63,7 @@ export function readLookSetting(raw: unknown): LookSetting | null {
     greeting: set.welcome?.greeting?.trim() || lookText(lang, "What are we doing today?"),
     shortcuts: (set.welcome?.shortcuts ?? []).map((s) => s.trim()).filter(Boolean),
     emblem: set.emblem === "eclipse" ? "eclipse" : "none",
+    openAtLatest: set.openAtLatest === true,
   };
 }
 
@@ -133,16 +137,24 @@ const SPANISH: Record<string, string> = {
   "New session": "Conversación nueva",
   "Exec mode — Control Panel HUD": "Panel de control",
   "Fractal reflection": "Repaso automático tras cada respuesta",
+  "Area tabs": "Pestañas por áreas",
   Voice: "Voz",
   Timeline: "Panel de abajo: línea de tiempo",
   "Side panel": "Panel de la derecha",
   Connected: "Conectado",
   Disconnected: "Sin conexión",
   "Connecting…": "Conectando…",
-  // The box. "Queue" also sends at once (its own title says so), so in Spanish it has the same word.
+  // The gateway lamp's hover at the bottom-left corner (status-lights.ts, 2026-12-05).
+  "Gateway: connected": "Gateway: conectado",
+  "Gateway: connected since {time}": "Gateway: conectado desde las {time}",
+  "Gateway: connecting…": "Gateway: conectando…",
+  "Gateway: connecting, try {n}": "Gateway: conectando, intento {n}",
+  "Gateway: reconnecting, try {n}": "Gateway: reconectando, intento {n}",
+  "Gateway: no connection since {time}": "Gateway: sin conexión desde las {time}",
+  "Trying again every 2 s.": "Vuelve a probar cada 2 s.",
+  // The box. The button says "Send" in every state since 2026-12-04 (app.ts updateBtn).
   "Message...": "Escribe un mensaje…",
   Send: "Enviar",
-  Queue: "Enviar",
   "Sends now.": "Se envía ahora.",
   "Sends now. Your message is delivered immediately — only its bubble waits below the reply that is still being written.":
     "Se envía ahora. El mensaje llega al momento; solo su burbuja espera debajo de la respuesta que se está escribiendo.",
@@ -165,6 +177,10 @@ const SPANISH: Record<string, string> = {
   "See all steps": "Ver todos los pasos",
   "Yes/No buttons": "Botones de sí y no",
   "Notify me when it finishes": "Avisarme al terminar",
+  // The ⚙ card's switches and its list of the pages that left the side bar (settings-button.ts, 2026-12-05).
+  on: "sí",
+  off: "no",
+  "More pages": "Más páginas",
   "The browser blocks notices for this page": "El navegador bloquea los avisos de esta página",
   "What are we doing today?": "¿Qué hacemos hoy?",
   "Let's work on": "Vamos con",

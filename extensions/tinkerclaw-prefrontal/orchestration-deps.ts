@@ -1,3 +1,4 @@
+import { isPayPerTokenModel } from "openclaw/plugin-sdk/fork-thalamus";
 /**
  * SS0 / capability-parity A1 (2026-06-04): PRODUCTION deps for the native
  * orchestration runtime.
@@ -17,7 +18,6 @@
  * overseer-runtime.ts / curiosity-interestingness.ts carry the SAME latent bug
  * (bare callGateway spawn with no scopes) — they just haven't been exercised yet.
  */
-
 import { createOrchestrationRuntime, type AgentOpts } from "./orchestration-runtime.js";
 import { classifyError } from "./recipe-types.js";
 
@@ -54,14 +54,20 @@ const ADMIN_SCOPES = ["operator.admin"];
 const DEFAULT_LEAF_MODEL = "claude-code/claude-sonnet-5-5";
 
 /**
- * BILLING GUARD: force a `claude-code/*` leaf model. A claude-code/* request is
+ * BILLING GUARD: force a flat-seat leaf model. A claude-code/* or openai-codex/* request is
  * honoured; ANY other value (or none) falls back to DEFAULT_LEAF_MODEL. This makes
  * subscription billing a STRUCTURAL property of the fan-out rather than a lucky
  * default — a stray metered/raw model id can never reach fork.subagents.spawn from
  * here, so a leaf can't silently spill onto the €/token API.
  */
+// FORK 2026-12-08 18:27 (GPT first): the ChatGPT seat (`openai-codex/*`, Pro 500) is flat-fee like the Claude seat,
+// so a leaf Thalamus moves to Sol or Terra passes too. Every other provider (Kimi, DeepInfra, OpenRouter, Google API)
+// is still pay-per-token and still falls back to the default leaf.
+// OFFLOAD v2 (2026-12-08): `codex/*` is that same ChatGPT seat run by the codex app-server unit (src/shared/gpt-runtime.ts),
+// which is how a Thalamus GPT leaf comes back on the default OPENCLAW_GPT_RUNTIME=codex.
+const FLAT_SEAT_PREFIXES = ["claude-code/", "openai-codex/", "codex/"] as const;
 function coerceClaudeCodeModel(requested: string | undefined): string {
-  return typeof requested === "string" && requested.startsWith("claude-code/")
+  return typeof requested === "string" && FLAT_SEAT_PREFIXES.some((p) => requested.startsWith(p))
     ? requested
     : DEFAULT_LEAF_MODEL;
 }
@@ -80,7 +86,9 @@ function resolveAutoLeaf(
 ): { model: string; thinking?: string } | undefined {
   const slot = (globalThis as Record<symbol, unknown>)[Symbol.for(THALAMUS_LEAF_RESOLVER_SLOT)];
   const resolve = (slot as { resolve?: (r: unknown) => unknown } | undefined)?.resolve;
-  if (typeof resolve !== "function") return undefined;
+  if (typeof resolve !== "function") {
+    return undefined;
+  }
   try {
     const out = resolve.call(slot, {
       prompt,
@@ -89,8 +97,11 @@ function resolveAutoLeaf(
       writes: opts?.writes,
       thinking: opts?.thinking,
       site,
+      role: "slave",
     }) as { model?: unknown; thinking?: unknown } | undefined;
-    if (!out || typeof out.model !== "string" || out.model.trim() === "") return undefined;
+    if (!out || typeof out.model !== "string" || out.model.trim() === "") {
+      return undefined;
+    }
     return {
       model: out.model,
       ...(typeof out.thinking === "string" && out.thinking ? { thinking: out.thinking } : {}),
@@ -118,8 +129,12 @@ export function lastAssistantError(messages: unknown): string {
   const arr = Array.isArray(messages) ? (messages as HistoryMessage[]) : [];
   for (let i = arr.length - 1; i >= 0; i--) {
     const m = arr[i];
-    if (m?.role !== "assistant") continue;
-    if (m.stopReason !== "error" && m.model !== "<synthetic>") return "";
+    if (m?.role !== "assistant") {
+      continue;
+    }
+    if (m.stopReason !== "error" && m.model !== "<synthetic>") {
+      return "";
+    }
     return (m.errorMessage || extractLastAssistantText([m]) || "provider error").trim();
   }
   return "";
@@ -133,7 +148,9 @@ export function lastAssistantError(messages: unknown): string {
 export function extractLastAssistantText(messages: unknown): string {
   const arr = Array.isArray(messages) ? (messages as HistoryMessage[]) : [];
   for (let i = arr.length - 1; i >= 0; i--) {
-    if (arr[i]?.role !== "assistant") continue;
+    if (arr[i]?.role !== "assistant") {
+      continue;
+    }
     const c = arr[i].content;
     const text =
       typeof c === "string"
@@ -147,7 +164,9 @@ export function extractLastAssistantText(messages: unknown): string {
               )
               .join("")
           : "";
-    if (text.trim()) return text.trim();
+    if (text.trim()) {
+      return text.trim();
+    }
     break; // last assistant msg had no text — stop (mirrors reasoning-runtime.ts)
   }
   return "";
@@ -205,9 +224,20 @@ export async function spawnTextVia(
   thinking?: string,
   spawnRetryDelayMs = 15_000,
   chatSessionKey?: string,
+  routedModel?: "orchestrate-auto" | "orchestrate-default",
 ): Promise<string> {
   // Pin a claude-code/* model on EVERY spawn here (the billing guard is centralized
   // so no caller can bypass it). Omitted/non-claude-code → DEFAULT_LEAF_MODEL.
+  if (model) {
+    const slash = model.indexOf("/");
+    const provider = slash < 0 ? undefined : model.slice(0, slash);
+    if (
+      isPayPerTokenModel(provider, slash < 0 ? model : model.slice(slash + 1)) ||
+      /^(qwen|openrouter:auto)$/i.test(model.trim())
+    ) {
+      throw new Error(`refused: ${model} is pay-per-token; automated fan-out is flat-fee only`);
+    }
+  }
   const leafModel = coerceClaudeCodeModel(model);
   // A requester with agents.defaults.subagents.maxChildrenPerAgent active children gets its next spawn
   // REFUSED, not queued (src/agents/subagent-spawn.ts). A sibling unit or another fan-out on the same
@@ -224,6 +254,7 @@ export async function spawnTextVia(
           task,
           label,
           model: leafModel,
+          ...(routedModel ? { routedModel } : {}),
           thinking,
           parentSessionKey,
           ...(chatSessionKey ? { chatSessionKey } : {}),
@@ -257,13 +288,16 @@ export async function spawnTextVia(
     timeoutMs: runTimeoutSeconds * 1000 + 5_000,
     scopes: ADMIN_SCOPES,
   });
-  if (wait?.status === "error") throw new Error(`orchestration run errored: ${wait.error ?? "?"}`);
+  if (wait?.status === "error") {
+    throw new Error(`orchestration run errored: ${wait.error ?? "?"}`);
+  }
   // A timeout must NOT silently return '' — chaining that empty string into a
   // downstream agent(prev) call would spawn a taskless orphan subagent. Throw so
   // parallel/pipeline null-isolation drops this leg to null instead of poisoning
   // the next stage with an empty task.
-  if (wait?.status === "timeout")
+  if (wait?.status === "timeout") {
     throw new Error(`orchestration run timed out after ${runTimeoutSeconds}s`);
+  }
   // SS5b budget arm: a subagent that exhausted its token/dispatch budget must
   // surface as a CLASSIFIED 'budget-exceeded' (a hard, non-recoverable limit —
   // retry has zero expected value), so parallel/pipeline null-isolation drops the
@@ -271,8 +305,9 @@ export async function spawnTextVia(
   // agent.wait carries the reason: the gateway does not yet emit
   // status:'exhausted' / stopReason:'budget-exhausted', so this arm never fires in
   // production today — it is wired ahead of that signal (mirrors recovery-budget.ts).
-  if (wait && (wait.status === "exhausted" || wait.stopReason === "budget-exhausted"))
+  if (wait && (wait.status === "exhausted" || wait.stopReason === "budget-exhausted")) {
     throw classifyError("budget-exceeded", "subagent exhausted its budget");
+  }
   const hist = await callGateway<{ messages?: unknown }>({
     method: "chat.history",
     params: { sessionKey: childSessionKey, limit: 30 },
@@ -301,11 +336,10 @@ export function createProductionOrchestrationRuntime(opts: ProductionRuntimeOpts
   // budget; a unit that still overruns fails cleanly (parallel/pipeline
   // null-isolation drops the leg). Callers may lower it via runTimeoutSeconds.
   const runTimeoutSeconds = opts.runTimeoutSeconds ?? 300;
-  const defaultLeafModel = coerceClaudeCodeModel(opts.leafModel);
+  const defaultLeafModel = opts.leafModel;
   const spawn = async (prompt: string, agentOpts?: AgentOpts): Promise<{ finalText: string }> => {
     const label = agentOpts?.label ?? "orchestration-agent";
-    // Per-unit model override (agent({model})) is coerced; otherwise the (already
-    // coerced) default leaf model. Either way the spawn is claude-code/* = tinker-sp-*.
+    // Carry explicit and routed choices intact to spawnTextVia, which checks billing before coercion.
     // FORK 2026-09-30 (THALAMUS v4 E3): `model: "auto"` asks the registered resolver for this unit's model. With none
     // registered, or one that offers nothing usable, "auto" is exactly an omitted model: the default leaf model. The
     // billing guard still has the last word on whatever comes back.
@@ -319,10 +353,20 @@ export function createProductionOrchestrationRuntime(opts: ProductionRuntimeOpts
       : omitted
         ? resolveAutoLeaf(prompt, agentOpts, "orchestrate-default")
         : undefined;
+    const resolver = (globalThis as Record<symbol, unknown>)[
+      Symbol.for(THALAMUS_LEAF_RESOLVER_SLOT)
+    ] as { owns?: (site: string) => boolean } | undefined;
+    if (
+      !choice &&
+      (auto || omitted) &&
+      resolver?.owns?.(auto ? "orchestrate-auto" : "orchestrate-default")
+    ) {
+      throw new Error("No eligible subscription model for this orchestration leaf.");
+    }
     const model = choice
-      ? coerceClaudeCodeModel(choice.model)
+      ? choice.model
       : agentOpts?.model && !auto
-        ? coerceClaudeCodeModel(agentOpts.model)
+        ? agentOpts.model
         : defaultLeafModel;
     // Per-unit effort override, or the resolver's when the script gave none, or undefined to inherit.
     const thinking = agentOpts?.thinking ?? choice?.thinking;
@@ -336,6 +380,7 @@ export function createProductionOrchestrationRuntime(opts: ProductionRuntimeOpts
       thinking,
       opts.spawnRetryDelayMs,
       opts.chatSessionKey,
+      choice ? (auto ? "orchestrate-auto" : "orchestrate-default") : undefined,
     );
     return { finalText };
   };

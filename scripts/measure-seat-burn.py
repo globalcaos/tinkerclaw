@@ -27,6 +27,11 @@ PRICES = [
     (r"sonnet-5(?![.\d])", (2, 10)),
     (r"sonnet", (3, 15)),
     (r"haiku", (1, 5)),
+    # Dotted ids first: "gpt-6-sol" does not match "gpt-6.2-sol", so these priced at $0 until 2026-12-11.
+    (r"gpt-6\.2-astra", (8, 40)),
+    (r"gpt-6\.2-sol", (2, 10)),
+    (r"gpt-6\.1-sol", (2, 10)),
+    (r"gpt-6\.1-terra", (1, 5)),
     (r"gpt-6-astra", (10, 50)),
     (r"gpt-6-sol", (2, 10)),
     (r"gpt-6-luna", (0.10, 0.50)),
@@ -124,6 +129,33 @@ for f in glob.glob(f"{HOME}/.openclaw/agents/*/sessions/*.jsonl*"):
                     continue
                 seen.add(key)
                 add(gw_anthropic, m.get("model") or "?", u.get("input", 0), u.get("cacheRead", 0), u.get("cacheWrite", 0), u.get("output", 0))
+    except Exception:
+        pass
+
+# 3) Codex CLI sessions (burn lanes' `codex exec`): same ChatGPT seat, never in the gateway
+#    transcripts. One file per session; its last token_count holds the session totals, and
+#    its input_tokens INCLUDES cached_input_tokens. Sessions that started before O0 are skipped.
+for f in glob.glob(f"{HOME}/.codex/sessions/**/*.jsonl", recursive=True):
+    try:
+        if os.path.getmtime(f) < O0:
+            continue
+        model, last, first = "?", None, None
+        for line in open(f, errors="ignore"):
+            try:
+                d = json.loads(line)
+            except Exception:
+                continue
+            p = d.get("payload") or {}
+            if first is None and d.get("timestamp"):
+                first = ts(d["timestamp"])
+            if d.get("type") in ("turn_context", "session_meta") and p.get("model"):
+                model = p["model"]
+            if p.get("type") == "token_count" and (p.get("info") or {}).get("total_token_usage"):
+                last = p["info"]["total_token_usage"]
+        if not last or first is None or first < O0:
+            continue
+        cached = last.get("cached_input_tokens", 0)
+        add(openai, model, last.get("input_tokens", 0) - cached, cached, 0, last.get("output_tokens", 0))
     except Exception:
         pass
 

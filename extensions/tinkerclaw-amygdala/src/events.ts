@@ -5,6 +5,7 @@
 import { goalFingerprint } from "./context.js";
 import { proofGrantCode } from "./grant-code.js";
 import { hookActionText, toHookAction } from "./hook-action.js";
+import { judgeName } from "./judge-name.js";
 import { plainAsk, plainStep } from "./plain.js";
 import type { QuestionBook } from "./question-book.js";
 import type { Decision, Response, Situation, Verdict } from "./types.js";
@@ -40,6 +41,8 @@ export interface DecisionEvent {
    * crowded with pink rows; the reviewer still judges them.
    */
   enforced?: boolean;
+  /** FORK 2026-12-05: who answered in Jev's place ("Sonnet"), when Jev did not answer (stand-in.ts). */
+  standIn?: string;
 }
 
 export interface InterventionEvent {
@@ -65,6 +68,8 @@ export interface InterventionEvent {
   grant?: string;
   /** What the agent was told (2026-11-28): the chat bubble shows it when opened. Absent when nothing reached it. */
   told?: string;
+  /** FORK 2026-12-05: who judged this step in Jev's place ("Sonnet"), when Jev did not answer (stand-in.ts). */
+  standIn?: string;
 }
 
 export function codeDidFor(kind: Response["kind"]): CodeDid {
@@ -151,6 +156,7 @@ export function buildDecisionEvents(c: EventContext): DecisionEvent[] {
       degraded: c.decision.degraded,
       ...(c.toolUseId ? { toolUseId: c.toolUseId } : {}),
       enforced: c.decision.enforced,
+      ...(v.standIn ? { standIn: judgeName(v.standIn) } : {}),
     });
   }
   return out;
@@ -191,7 +197,8 @@ export function buildInterventionEvent(
     cmd: s.command.value ?? undefined,
     ...(waits
       ? {
-          sentence: plainStep(s, c.decision, parseDrivers(c.decision.reasonCode)),
+          sentence:
+            plainStep(s, c.decision, parseDrivers(c.decision.reasonCode)) + judgedBy(c.decision),
           ask: plainAsk(s, c.decision),
         }
       : {}),
@@ -201,7 +208,13 @@ export function buildInterventionEvent(
     // Holds and asks too since 2026-10-31: their wait runs out, the button under the reply does not.
     grant: waits ? proofGrantCode(goalFingerprint(s)) : undefined,
     ...told(c),
+    ...(c.decision.standIn ? { standIn: judgeName(c.decision.standIn) } : {}),
   };
+}
+
+/** FORK 2026-12-05: the owner reads who judged a step Jev did not answer. */
+function judgedBy(d: Decision): string {
+  return d.standIn ? ` ${judgeName(d.standIn)} judged this step in Jev's place.` : "";
 }
 
 function told(c: EventContext): { told?: string } {

@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import v8 from "node:v8";
 import { registerCache } from "../infra/cache-accounting.js";
 import { emitEvent } from "../infra/events/emit.js";
 import { createSubsystemLogger } from "../logging/subsystem.js";
@@ -82,6 +83,8 @@ export type IndexFidelity = {
 
 export class TranscriptIndex {
   readonly stats = { fullBuilds: 0, tailParses: 0, noops: 0 };
+  /** FORK 2026-12-09: tail parses whose branch grew without a whole-chain walk (extendBranch). */
+  branchExtends = 0;
 
   private ino = -1;
   private size = -1;
@@ -118,6 +121,16 @@ export class TranscriptIndex {
   private generation = 0;
   /** Reads of the rows of a demoted index (refresh() or the sliced prewarm). */
   rematerializations = 0;
+  /** FORK 2026-12-09: Date.now() when the registry last handed this index out (its idle clock). */
+  lastUsedMs = 0;
+  /**
+   * FORK 2026-12-09 (gateway RAM, transcript lane): what a reader above derived from this file's
+   * entries, keyed by entry id (session-utils.fs.ts keeps its per-call usage attribution here). It
+   * survives demote(), because the ids and their bytes do not change; a full build clears it, and it
+   * dies with the instance when the registry evicts it. Keyed by id where it used to be keyed by the
+   * parsed object, which a demotion replaced, so every re-read of the rows paid the attribution again.
+   */
+  readonly projectionMemo = new Map<string, unknown>();
 
   constructor(private readonly filePath: string) {}
 
@@ -155,10 +168,14 @@ export class TranscriptIndex {
       if (canTailParse) {
         this.stats.tailParses++;
         const prevLeaf = this.leafId;
+        const prevEntryCount = this.entryLines.length;
+        const prevDuplicates = this.duplicateIds;
         this.ingest(this.readRange(fd, this.offset, st.size), this.offset);
-        this.rebuildBranch();
-        if (prevLeaf && !this.branch.some((e) => e.id === prevLeaf)) {
-          this.bumpEpoch(st.ino);
+        if (!this.extendBranch(prevLeaf, prevEntryCount, prevDuplicates)) {
+          this.rebuildBranch();
+          if (prevLeaf && !this.branch.some((e) => e.id === prevLeaf)) {
+            this.bumpEpoch(st.ino);
+          }
         }
       } else {
         // logging.md §4.4 transcript.index.build. The cause is read BEFORE the state is cleared.
@@ -176,6 +193,7 @@ export class TranscriptIndex {
               : "inode";
         this.stats.fullBuilds++;
         this.materialized = true;
+        this.projectionMemo.clear();
         this.byId.clear();
         this.entryLines = [];
         this.leafId = null;
@@ -238,6 +256,15 @@ export class TranscriptIndex {
   /** Indexed lines (the structure kept while demoted). */
   get entryCount(): number {
     return this.entryLines.length;
+  }
+
+  /** FORK 2026-12-09: heap estimate of what a demoted index still holds (structure + memo). */
+  get structureBytes(): number {
+    return (
+      INDEX_FIXED_BYTES +
+      this.entryLines.length * STRUCTURE_BYTES_PER_ENTRY +
+      this.projectionMemo.size * MEMO_BYTES_PER_ENTRY
+    );
   }
 
   /**
@@ -538,6 +565,48 @@ export class TranscriptIndex {
     this.leafId = obj.id;
   }
 
+  /**
+   * FORK 2026-12-09 (gateway RAM, transcript lane): after a tail parse, the branch is the old one
+   * plus the new rows when the new leaf's parent chain reaches the old leaf through new rows only.
+   * Walks the new rows, never the whole chain again (rebuildBranch walked every entry of a long root
+   * chat on each append). Declines, and the caller walks the whole chain as before, when the old
+   * branch held a loop, when an appended line repeated an id already indexed (last copy wins, so the
+   * old branch may have changed), or when the chain leaves the new rows anywhere but at the old
+   * leaf (a branch switch: the caller then bumps the epoch as before).
+   */
+  private extendBranch(
+    prevLeaf: string | null,
+    prevEntryCount: number,
+    prevDuplicates: number,
+  ): boolean {
+    if (
+      prevLeaf === null ||
+      this.parentCycleAt !== null ||
+      this.duplicateIds !== prevDuplicates ||
+      this.branch.at(-1)?.id !== prevLeaf
+    ) {
+      return false;
+    }
+    const added = this.entryLines.length - prevEntryCount;
+    const firstNewStart =
+      added > 0 ? this.entryLines[prevEntryCount]!.start : Number.POSITIVE_INFINITY;
+    const leafToOld: IndexedEntry[] = [];
+    let id = this.leafId;
+    while (id !== prevLeaf) {
+      const entry = id ? this.byId.get(id) : undefined;
+      if (!entry || entry.start < firstNewStart || leafToOld.length >= added) {
+        return false;
+      }
+      leafToOld.push(entry);
+      id = entry.parentId;
+    }
+    if (leafToOld.length > 0) {
+      this.branch = this.branch.concat(leafToOld.reverse());
+    }
+    this.branchExtends++;
+    return true;
+  }
+
   /** Parent walk from the leaf, root → leaf; cycle-safe (walkParentChain documents what a loop serves). */
   private rebuildBranch() {
     const walked = walkParentChain(this.leafId, (id) => this.byId.get(id));
@@ -631,40 +700,116 @@ export function walkParentChain<E extends { parentId: string | null }>(
 //     heap at 512 + 256 MiB and 525 MB at 256 + 128 MiB, about 1.5x the file bytes they hold, and
 //     a poll round of the 17 tabs took 3.9 s and 5.5 s (9.0 s before this lane). A gateway meant
 //     to stay near 2 GB has no room for the first. The open-tab set R31 measured (~170 MB) fits.
-export const TRANSCRIPT_INDEX_REGISTRY_MAX_ENTRIES = 32;
+//
+// FORK 2026-12-09 (gateway RAM, transcript lane; memory-layout.md "Gateway RAM: transcript reads").
+// The live Pi rebuilt 3,824 indexes from byte 0 in 24 h (1,742 s of main thread, cause "first",
+// i.e. a NEW instance), 166 of them in the first 18 min after a start: every append of every session
+// read its transcript through this registry, so more than 32 files were touched and the count cap
+// evicted the open tabs' indexes, which then rebuilt whole. A demoted index costs its structure
+// only (~STRUCTURE_BYTES_PER_ENTRY a line), so the bounds are now:
+//   - parsed rows: a share of V8's heap limit (TRANSCRIPT_INDEX_ROWS_HEAP_SHARE), at most the old
+//     256 MiB, overridable in bytes by OPENCLAW_TRANSCRIPT_INDEX_MAX_BYTES;
+//   - structure: a smaller share (TRANSCRIPT_INDEX_STRUCTURE_HEAP_SHARE), in BYTES, LRU-evicted
+//     over it; a file count of TRANSCRIPT_INDEX_REGISTRY_MAX_ENTRIES stays only as a ceiling;
+//   - activity: an index nobody read for TRANSCRIPT_CACHE_IDLE_DEMOTE_MS drops its rows, and one
+//     idle for TRANSCRIPT_CACHE_IDLE_EVICT_MS is evicted, so what stays parsed is the set of chats
+//     read in the last minutes (the open tabs poll every few seconds), never every chat touched
+//     since the start.
+/** Safety ceiling on held files; the working bound is structure bytes. */
+export const TRANSCRIPT_INDEX_REGISTRY_MAX_ENTRIES = 1024;
+/** Ceiling of the parsed-rows budget (file bytes); the budget itself is a share of the heap limit. */
 export const TRANSCRIPT_INDEX_REGISTRY_MAX_BYTES = 256 * 1024 * 1024;
+export const TRANSCRIPT_INDEX_ROWS_HEAP_SHARE = 0.03;
+/** Ceiling and share of the structure budget (heap estimate of every held index's structure). */
+export const TRANSCRIPT_INDEX_STRUCTURE_MAX_BYTES = 96 * 1024 * 1024;
+export const TRANSCRIPT_INDEX_STRUCTURE_HEAP_SHARE = 0.01;
+/** Floor of both budgets, so a tiny heap limit still holds the chat being read. */
+export const TRANSCRIPT_CACHE_MIN_BYTES = 16 * 1024 * 1024;
+/** A transcript cache entry nobody read for this long drops its parsed rows. */
+export const TRANSCRIPT_CACHE_IDLE_DEMOTE_MS = 10 * 60_000;
+/** ... and for this long it is dropped whole. */
+export const TRANSCRIPT_CACHE_IDLE_EVICT_MS = 60 * 60_000;
+const IDLE_SWEEP_INTERVAL_MS = 15_000;
 /** Heap estimate of the structure a demoted index keeps, per indexed line. */
 export const STRUCTURE_BYTES_PER_ENTRY = 256;
+/** Heap estimate per projectionMemo entry (key string + value + map slot). */
+const MEMO_BYTES_PER_ENTRY = 128;
+/** Fixed cost of one held index (probes, maps, the instance). */
+const INDEX_FIXED_BYTES = 16 * 1024;
 export const TRANSCRIPT_INDEX_MAX_BYTES_ENV = "OPENCLAW_TRANSCRIPT_INDEX_MAX_BYTES";
 /** Evicting an index refreshed this recently means the working set does not fit the cap. */
 export const TRANSCRIPT_INDEX_THRASH_WINDOW_MS = 60_000;
 const THRASH_WARN_INTERVAL_MS = 60_000;
 
-/** The byte cap from the environment; an unset, non-numeric or non-positive value → the default. */
-export function resolveTranscriptIndexMaxBytes(env: NodeJS.ProcessEnv = process.env): number {
+/** V8's old-space limit for this process (what --max-old-space-size set). */
+export function heapSizeLimitBytes(): number {
+  try {
+    return v8.getHeapStatistics().heap_size_limit;
+  } catch {
+    return 2 * 1024 * 1024 * 1024;
+  }
+}
+
+/** `share` of the heap limit, within [TRANSCRIPT_CACHE_MIN_BYTES, ceiling]. */
+export function deriveHeapShareBytes(
+  share: number,
+  ceiling: number,
+  heapLimit: number = heapSizeLimitBytes(),
+): number {
+  const derived = Math.floor(heapLimit * share);
+  return Math.max(TRANSCRIPT_CACHE_MIN_BYTES, Math.min(ceiling, derived));
+}
+
+/**
+ * The parsed-rows cap: the environment's, in bytes, when set to a positive number; else
+ * TRANSCRIPT_INDEX_ROWS_HEAP_SHARE of the heap limit, at most TRANSCRIPT_INDEX_REGISTRY_MAX_BYTES.
+ */
+export function resolveTranscriptIndexMaxBytes(
+  env: NodeJS.ProcessEnv = process.env,
+  heapLimit: number = heapSizeLimitBytes(),
+): number {
   const raw = env[TRANSCRIPT_INDEX_MAX_BYTES_ENV]?.trim();
   const parsed = raw ? Number(raw) : Number.NaN;
   return Number.isFinite(parsed) && parsed > 0
     ? Math.floor(parsed)
-    : TRANSCRIPT_INDEX_REGISTRY_MAX_BYTES;
+    : deriveHeapShareBytes(
+        TRANSCRIPT_INDEX_ROWS_HEAP_SHARE,
+        TRANSCRIPT_INDEX_REGISTRY_MAX_BYTES,
+        heapLimit,
+      );
 }
 
 const defaultRegistryLimits = () => ({
   maxEntries: TRANSCRIPT_INDEX_REGISTRY_MAX_ENTRIES,
   maxBytes: resolveTranscriptIndexMaxBytes(),
+  maxStructureBytes: deriveHeapShareBytes(
+    TRANSCRIPT_INDEX_STRUCTURE_HEAP_SHARE,
+    TRANSCRIPT_INDEX_STRUCTURE_MAX_BYTES,
+  ),
+  idleDemoteMs: TRANSCRIPT_CACHE_IDLE_DEMOTE_MS,
+  idleEvictMs: TRANSCRIPT_CACHE_IDLE_EVICT_MS,
 });
 let registryLimits = defaultRegistryLimits();
 const registry = new Map<string, TranscriptIndex>();
+let lastIdleSweepMs = 0;
 
 /** FORK 2026-11-29: the registry's current caps (the read cache above it shares them). */
-export function transcriptIndexRegistryLimits(): { maxEntries: number; maxBytes: number } {
+export function transcriptIndexRegistryLimits(): {
+  maxEntries: number;
+  maxBytes: number;
+  maxStructureBytes: number;
+  idleDemoteMs: number;
+  idleEvictMs: number;
+} {
   return { ...registryLimits };
 }
 
 const log = createSubsystemLogger("gateway/transcript-index");
+/** FORK 2026-12-09: why an index let go of what it held. */
+export type TranscriptIndexReleaseKind = "demote" | "evict";
 // FORK 2026-11-29: told the path of every index the registry demotes or evicts, so a cache that
 // holds rows projected from it (session-utils.fs.ts's read cache) lets them go as well.
-const releaseListeners = new Set<(filePath: string) => void>();
+const releaseListeners = new Set<(filePath: string, kind: TranscriptIndexReleaseKind) => void>();
 // FORK 2026-11-29: files whose parsed rows a cache above holds (the read cache), which then owns
 // their byte budget: the registry neither counts nor demotes them, so the two LRUs, which see
 // different accesses, never undo each other's choices.
@@ -676,6 +821,7 @@ export function setTranscriptIndexHeldAbove(predicate: (filePath: string) => boo
 }
 let demotionsTotal = 0;
 let evictionsTotal = 0;
+let idleReleasesTotal = 0;
 let thrashLog: ((message: string) => void) | undefined;
 let lastThrashWarnMs = Number.NEGATIVE_INFINITY;
 let thrashEvictionsSinceWarn = 0;
@@ -751,14 +897,16 @@ export function flushTranscriptIndexRollup(nowMs: number = Date.now()): void {
  * FORK 2026-11-29: `listener` is called with the path of each index the registry demotes or
  * evicts. Returns the unsubscribe.
  */
-export function onTranscriptIndexRelease(listener: (filePath: string) => void): () => void {
+export function onTranscriptIndexRelease(
+  listener: (filePath: string, kind: TranscriptIndexReleaseKind) => void,
+): () => void {
   releaseListeners.add(listener);
   return () => releaseListeners.delete(listener);
 }
 
-function notifyRelease(filePath: string): void {
+function notifyRelease(filePath: string, kind: TranscriptIndexReleaseKind): void {
   for (const listener of releaseListeners) {
-    listener(filePath);
+    listener(filePath, kind);
   }
 }
 
@@ -767,10 +915,13 @@ function notifyRelease(filePath: string): void {
  * place: the next read builds it again under a new epoch. The caches above are told, as on an eviction.
  */
 export function dropTranscriptIndex(filePath: string): boolean {
-  if (!registry.delete(filePath)) {
+  const held = registry.get(filePath);
+  if (!held) {
     return false;
   }
-  notifyRelease(filePath);
+  registry.delete(filePath);
+  retireIndexStats(held);
+  notifyRelease(filePath, "evict");
   return true;
 }
 
@@ -839,30 +990,92 @@ export function getTranscriptIndex(filePath: string): TranscriptIndex {
     flushTranscriptIndexRollup(nowMs);
   }
   const ix = registry.get(filePath) ?? new TranscriptIndex(filePath);
+  ix.lastUsedMs = nowMs;
   registry.delete(filePath);
   registry.set(filePath, ix);
   enforceRegistryLimits(ix);
   return ix;
 }
 
+function evictIndex(key: string, held: TranscriptIndex): void {
+  registry.delete(key);
+  // Fold the evicted index's counters in before the instance is dropped, or the next window's
+  // delta goes negative (logging.md §4.4).
+  retireIndexStats(held);
+  windowEvictions++;
+  evictionsTotal++;
+  noteEviction(held, key);
+  notifyRelease(key, "evict");
+}
+
 /**
- * Over the entry cap, evict least-recently-used indexes; over the byte cap, demote them (fork note
- * above TRANSCRIPT_INDEX_REGISTRY_MAX_ENTRIES). Never `keep` (see getTranscriptIndex).
+ * FORK 2026-12-09: drop the rows of indexes nobody read for idleDemoteMs and the whole index after
+ * idleEvictMs, at most once per IDLE_SWEEP_INTERVAL_MS. Files a cache above holds are its to
+ * release (it runs the same clock). One log line per sweep that released something.
+ */
+function sweepIdleIndexes(keep: TranscriptIndex, nowMs: number): void {
+  if (nowMs - lastIdleSweepMs < IDLE_SWEEP_INTERVAL_MS) {
+    return;
+  }
+  lastIdleSweepMs = nowMs;
+  let demoted = 0;
+  let evicted = 0;
+  let freedRows = 0;
+  let freedStructure = 0;
+  for (const [key, held] of registry) {
+    if (held === keep || heldAbove(key) || held.lastUsedMs <= 0) {
+      continue;
+    }
+    const idleMs = nowMs - held.lastUsedMs;
+    if (idleMs >= registryLimits.idleEvictMs) {
+      freedRows += held.materializedBytes;
+      freedStructure += held.structureBytes;
+      evictIndex(key, held);
+      evicted++;
+    } else if (idleMs >= registryLimits.idleDemoteMs && held.isMaterialized) {
+      freedRows += held.materializedBytes;
+      held.demote();
+      windowEvictions++;
+      demotionsTotal++;
+      notifyRelease(key, "demote");
+      demoted++;
+    }
+  }
+  if (demoted + evicted > 0) {
+    idleReleasesTotal += demoted + evicted;
+    log.info(
+      `transcript index: released ${demoted + evicted} idle index(es) ` +
+        `(${demoted} rows dropped after ${Math.round(registryLimits.idleDemoteMs / 60_000)} min, ` +
+        `${evicted} evicted after ${Math.round(registryLimits.idleEvictMs / 60_000)} min; ` +
+        `~${Math.round(freedRows / (1024 * 1024))} MB of file rows, ` +
+        `~${Math.round(freedStructure / (1024 * 1024))} MB of structure)`,
+    );
+  }
+}
+
+/**
+ * Idle indexes first (sweepIdleIndexes); then over the structure budget or the file ceiling, evict
+ * least-recently-used indexes; over the rows budget, demote them (fork notes above
+ * TRANSCRIPT_INDEX_REGISTRY_MAX_ENTRIES). Never `keep` (see getTranscriptIndex).
  */
 function enforceRegistryLimits(keep: TranscriptIndex): void {
+  sweepIdleIndexes(keep, Date.now());
+  let structure = 0;
+  for (const held of registry.values()) {
+    structure += held.structureBytes;
+  }
   for (const [key, held] of registry) {
-    if (registry.size <= registryLimits.maxEntries) break;
+    if (
+      registry.size <= registryLimits.maxEntries &&
+      structure <= registryLimits.maxStructureBytes
+    ) {
+      break;
+    }
     if (held === keep) {
       continue;
     }
-    registry.delete(key);
-    // Fold the evicted index's counters in before the instance is dropped, or the next window's
-    // delta goes negative (logging.md §4.4).
-    retireIndexStats(held);
-    windowEvictions++;
-    evictionsTotal++;
-    noteEviction(held, key);
-    notifyRelease(key);
+    structure -= held.structureBytes;
+    evictIndex(key, held);
   }
   let bytes = 0;
   for (const [key, held] of registry) {
@@ -879,7 +1092,7 @@ function enforceRegistryLimits(keep: TranscriptIndex): void {
     windowEvictions++;
     demotionsTotal++;
     noteEviction(held, key);
-    notifyRelease(key);
+    notifyRelease(key, "demote");
   }
 }
 
@@ -986,6 +1199,7 @@ export async function prewarmTranscriptIndex(
       retireIndexStats(current);
       registry.delete(filePath);
     }
+    ix.lastUsedMs = Date.now();
     registry.set(filePath, ix);
     enforceRegistryLimits(ix);
   })();
@@ -1082,6 +1296,8 @@ export function __resetTranscriptIndexRegistryForTest(): void {
   heldAbove = () => false;
   demotionsTotal = 0;
   evictionsTotal = 0;
+  idleReleasesTotal = 0;
+  lastIdleSweepMs = 0;
   prewarmsInFlight.clear();
   registryLimits = defaultRegistryLimits();
   thrashLog = undefined;
@@ -1111,8 +1327,12 @@ export function __setTranscriptIndexThrashLogForTest(sink: (message: string) => 
 export function __setTranscriptIndexRegistryLimitsForTest(limits: {
   maxEntries?: number;
   maxBytes?: number;
+  maxStructureBytes?: number;
+  idleDemoteMs?: number;
+  idleEvictMs?: number;
 }): void {
   registryLimits = { ...registryLimits, ...limits };
+  lastIdleSweepMs = 0;
 }
 
 /** Test hook: registry keys, least- to most-recently used, without touching LRU order. */
@@ -1130,10 +1350,14 @@ registerCache("gateway.transcript-index", () => {
   let tailParses = retiredTailParses;
   let fullBuilds = retiredFullBuilds;
   let rereads = 0;
+  let structure = 0;
+  let memo = 0;
   for (const held of registry.values()) {
     parsedBytes += held.materializedBytes;
     parsed += held.isMaterialized ? 1 : 0;
     lines += held.entryCount;
+    structure += held.structureBytes;
+    memo += held.projectionMemo.size;
     noops += held.stats.noops;
     tailParses += held.stats.tailParses;
     fullBuilds += held.stats.fullBuilds;
@@ -1149,8 +1373,10 @@ registerCache("gateway.transcript-index", () => {
     misses: fullBuilds + rereads,
     evictions: evictionsTotal + demotionsTotal,
     note:
-      `${parsed} of ${registry.size} hold parsed rows; structure ${lines} lines ` +
-      `(~${Math.round((lines * STRUCTURE_BYTES_PER_ENTRY) / (1024 * 1024))} MB est.); ` +
-      `${demotionsTotal} demoted, ${evictionsTotal} evicted, ${rereads} row re-reads, ${fullBuilds} full builds`,
+      `${parsed} of ${registry.size} hold parsed rows; structure ${lines} lines + ${memo} memo ` +
+      `(~${Math.round(structure / (1024 * 1024))} of ` +
+      `${Math.round(registryLimits.maxStructureBytes / (1024 * 1024))} MB est.); ` +
+      `${demotionsTotal} demoted, ${evictionsTotal} evicted (${idleReleasesTotal} idle), ` +
+      `${rereads} row re-reads, ${fullBuilds} full builds`,
   };
 });

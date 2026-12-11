@@ -1,5 +1,6 @@
 // The 🥠 button: one fortune on request. Not shown on an install that sets `ui.newChatName` to an empty text: there the
 // fortunes are the names of the chats and need no button.
+// 2026-12-05 (mega-chat v2, bible §5.88): it left the top bar for the foot of the left column, just above the ⚙.
 import { randomFortune } from "../../src/shared/fortune-cookies.js";
 import { toggleTopbarCard } from "./topbar-card.js";
 
@@ -23,13 +24,17 @@ export function fortuneFor(lang: string): string {
     : randomFortune();
 }
 
-export function mountFortuneButton(toolbox: Element, lang: string): void {
-  const button = document.createElement("span");
-  button.id = "tb-fortune";
-  button.className = "topbar-icon-btn";
+/** `column` is the foot of the left column; the button goes first in it, above the ⚙. */
+export function mountFortuneButton(column: Element, lang: string): void {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.id = "nav-fortune";
+  button.className = "nav-btn nav-card-btn nav-emoji";
   button.dataset.hint = lang.toLowerCase().startsWith("es")
     ? "Galleta de la fortuna"
     : "Fortune cookie";
+  button.setAttribute("aria-label", button.dataset.hint);
+  button.setAttribute("aria-expanded", "false");
   button.textContent = "🥠";
   button.addEventListener("click", () => {
     toggleTopbarCard(button, "fortune-card", (card) => {
@@ -37,5 +42,5 @@ export function mountFortuneButton(toolbox: Element, lang: string): void {
       card.textContent = fortuneFor(lang);
     });
   });
-  toolbox.prepend(button);
+  column.prepend(button);
 }

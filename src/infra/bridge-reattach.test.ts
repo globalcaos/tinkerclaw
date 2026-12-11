@@ -1,5 +1,10 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { __testing, awaitBridgeReattachScan, bridgeReattachFor } from "./bridge-reattach.js";
+import {
+  __testing,
+  awaitBridgeReattachScan,
+  bridgeEndedSubagentTurn,
+  bridgeReattachFor,
+} from "./bridge-reattach.js";
 
 afterEach(() => {
   __testing.reset();
@@ -29,6 +34,15 @@ describe("bridge reattach registry", () => {
     const started = Date.now();
     await awaitBridgeReattachScan(50);
     expect(Date.now() - started).toBeGreaterThanOrEqual(45);
+  });
+
+  it("says which sub-agent turns the scan ended rather than adopted", () => {
+    expect(bridgeEndedSubagentTurn("agent:main:subagent:a1")).toBe(false); // no bridge, no set
+    __testing.endSubagentTurn("agent:main:subagent:a1");
+    expect(bridgeEndedSubagentTurn("agent:main:subagent:a1")).toBe(true);
+    expect(bridgeEndedSubagentTurn("agent:main:subagent:b2")).toBe(false);
+    expect(bridgeEndedSubagentTurn(undefined)).toBe(false);
+    expect(bridgeReattachFor("agent:main:subagent:a1")).toBeUndefined(); // never listed for a resume
   });
 
   it("does not wait when no bridge registered a scan", async () => {

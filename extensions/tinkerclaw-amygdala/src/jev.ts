@@ -14,6 +14,7 @@ export {
   jevOn,
   jevToken,
   noteJevBreaker,
+  noteJevStandIn,
   reportJevResult,
   setJevProbe,
   startJevWatch,

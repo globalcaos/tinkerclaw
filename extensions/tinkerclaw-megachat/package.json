@@ -1,0 +1,43 @@
+{
+  "name": "@globalcaos/tinker-megachat",
+  "version": "0.2.0",
+  "private": true,
+  "description": "Mega-chat for TinkerClaw: butler and ticket contracts, the ticket tool, the panel of pending decisions and the per-area Gantt feed.",
+  "homepage": "https://github.com/globalcaos/tinkerclaw",
+  "license": "MIT-0",
+  "files": [
+    "index.ts",
+    "butler-contract.ts",
+    "chain-role.ts",
+    "cli/openclaw-ticket.mjs",
+    "lib/config-ref.mjs",
+    "lib/pending-decisions.mjs",
+    "lib/ticket-coordination.mjs",
+    "gantt/AREA-FEED.md",
+    "gantt/gantt_area_feed.py",
+    "gantt/gantt_area_plans.py",
+    "gantt/gantt_area_update.py",
+    "openclaw.plugin.json",
+    "README.md"
+  ],
+  "type": "module",
+  "main": "./index.ts",
+  "dependencies": {
+    "ws": "^8.20.0"
+  },
+  "openclaw": {
+    "extensions": [
+      "./index.ts"
+    ],
+    "compat": {
+      "pluginApi": ">=2026.4.25"
+    },
+    "build": {
+      "openclawVersion": "2026.4.27"
+    },
+    "release": {
+      "publishToClawHub": false,
+      "publishToNpm": false
+    }
+  }
+}

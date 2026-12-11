@@ -239,6 +239,17 @@ export function replyNamesAllow(rows: readonly unknown[]): boolean {
   });
 }
 
+/**
+ * FORK 2026-12-06 (pending decisions): the words of an Allow, the owner's own prompt that releases a held step (the
+ * hard rules' grant and the proof hold's code both read "allow <code>"). The one place they are built: the Allow button
+ * under a reply and the pending panel's Allow on a guard item (for an intervention's `grant`) both call it. Null
+ * without a code: nothing is ever made up.
+ */
+export function allowWords(code: string | null | undefined): string | null {
+  const c = code?.trim();
+  return c ? `allow ${c}` : null;
+}
+
 export function createAmygdalaUi(deps: AmygdalaUiDeps): AmygdalaUi {
   const now = deps.now ?? Date.now;
   const store = new AmygdalaStore();
@@ -684,6 +695,10 @@ export function createAmygdalaUi(deps: AmygdalaUiDeps): AmygdalaUi {
 
   /** One Jev action as a pink Amygdala bubble: the row `renderAction` draws, wrapped. */
   function jevBubble(a: JevAction): string {
+    // Send-backs are internal. A partial refusal can still offer its separate Rewind control.
+    if (a.did === "sent-back" || a.iv?.kind === "send-back") {
+      return actionExtra(a, store.turn(a.turnId));
+    }
     const id = jevId(a);
     return renderJevBubble(renderAction(a, jevOpts()), {
       id,
@@ -1289,10 +1304,10 @@ export function createAmygdalaUi(deps: AmygdalaUiDeps): AmygdalaUi {
           // FORK 2026-10-29: the owner's one-click OK for a held step: his own prompt "allow <code>", which the hard
           // rules (AEGIS grants) and the safety family (proof holds) both read as his release. One send per code.
           const code = d("data-code");
-          if (!code || sentGrants.has(code)) return true;
+          const words = allowWords(code);
+          if (!words || sentGrants.has(code)) return true;
           sentGrants.add(code);
           deps.repaintChat();
-          const words = `allow ${code}`;
           if (!deps.sendPrompt) {
             deps.setComposerText(words);
             return true;

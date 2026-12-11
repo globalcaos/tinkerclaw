@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  applySpokenPunctuation,
+  formatComposerDictation,
   browserSpeechRecognition,
   prepareComposerDictation,
   prepareLocalDictation,
@@ -164,10 +166,59 @@ describe("startLocalDictation", () => {
     );
     await expect(session.stop()).resolves.toBe("Hello testing");
   });
-  it("returns empty on error so the clip can still be kept as audio", async () => {
+  it("settles on natural end and ignores late recognition results", async () => {
+    const speech = new FakeRecognition();
+    const onUpdate = vi.fn();
+    const session = startLocalDictation(speech, undefined, onUpdate);
+    speech.dispatchEvent(new Event("end"));
+    speech.dispatchEvent(Object.assign(new Event("result"), { results: [] }));
+    await expect(session.result).resolves.toBe("");
+    expect(onUpdate).not.toHaveBeenCalled();
+  });
+
+  it("returns empty on error before any speech", async () => {
     const speech = new FakeRecognition();
     const session = startLocalDictation(speech);
     speech.dispatchEvent(new Event("error"));
     await expect(session.stop()).resolves.toBe("");
   });
+});
+
+describe("applySpokenPunctuation", () => {
+  it.each([
+    [
+      "en-US",
+      "Hello comma, are you there question mark. new line Yes.",
+      "Hello, are you there?\nYes.",
+    ],
+    ["en-US", "A period of time insert period", "A period of time."],
+    ["es-ES", "Hola coma qué tal signo de interrogación", "Hola, qué tal?"],
+    ["ca-ES", "Hola coma com va signe d’interrogació nou paràgraf Bé.", "Hola, com va?\n\nBé."],
+    ["en-US", "Already formatted, right?", "Already formatted, right?"],
+  ])("formats %s dictation", (lang, input, expected) => {
+    expect(applySpokenPunctuation(input, lang)).toBe(expected);
+  });
+});
+
+describe("formatComposerDictation", () => {
+  it("keeps resumed words in place without inventing a sentence break at a pause", () => {
+    expect(formatComposerDictation("I left the", "en-US")).toBe("I left the");
+    expect(formatComposerDictation("I left the blue folder with Maya Chen", "en-US")).toBe(
+      "I left the blue folder with Maya Chen",
+    );
+    expect(
+      formatComposerDictation("I left the blue folder with Maya Chen. did she find it?", "en-US"),
+    ).toBe("I left the blue folder with Maya Chen. Did she find it?");
+  });
+
+  it.each([
+    ["en-US", "hello comma Maya question mark new line yes", "Hello, Maya?\nYes"],
+    ["es-ES", "¿está Ana? sí", "¿Está Ana? Sí"],
+    ["ca-ES", "és aquí coma Anna signe d’interrogació nou paràgraf sí", "És aquí, Anna?\n\nSí"],
+  ])(
+    "capitalizes supported %s dictation without replacing recognizer formatting",
+    (lang, input, expected) => {
+      expect(formatComposerDictation(input, lang)).toBe(expected);
+    },
+  );
 });

@@ -1,0 +1,685 @@
+/* FORK 2026-12-05 (mega-chat phase 2, bible 5.88 decision 1; tinker-ui.md 5.8BF). The tickets rail: a column between
+   the chat and the right panel with the open chats of the area on screen as ticket cards (src/tickets-rail.ts). Ported
+   from the approved mockup (megachat v2, mega.css .mg-rail and .mg-tk*), with this repo's names. Every rule hangs from
+   the rail, its handle or #app.tk-on, which only the area switch sets, so with the switch off the page is as before.
+   The paper, the ink and the wood are the mockup's on the original look and the look's own variables on a themed one;
+   "to review" takes areas.css's colour. */
+
+/* ── the rail's place: on the chat's grid area (column 2, row 2), against its right edge ── */
+.tk-rail {
+  --tk-paper: #efe5cf;
+  --tk-ink: #2a2118;
+  --tk-ink-2: #3a2f22;
+  --tk-ink-soft: #5d5140;
+  --tk-ink-faint: #6f6250;
+  --tk-chip-bg: rgba(0, 0, 0, 0.08);
+  --tk-on-wood: #e2d6bf;
+  --tk-head: #e8dcc8;
+  --tk-sec: #d8c8a8;
+  --tk-sec-line: rgba(232, 220, 200, 0.25);
+  --tk-sel: #c19a6b;
+  --tk-need: var(--area-review, #3fb950);
+  --tk-hold: #c8457f;
+  --tk-work: #4f8fb0;
+  --tk-done: #6b8e23;
+  --tk-amber: #cc7722;
+  --tk-blue: #4f9db5;
+  --tk-red: #b3372f;
+  /* Both lines named: an absolutely placed grid child with an auto end line reaches the grid's own edge. */
+  grid-column: 2 / 3;
+  grid-row: 2 / 3;
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 59; /* over the chat, under the exec panel (60) and the rim handles (61) */
+  display: none;
+  flex-direction: column;
+  gap: 6px;
+  box-sizing: border-box;
+  width: 352px;
+  min-height: 0;
+  padding: 9px 0 0 12px;
+  border-left: 1px solid var(--border);
+  background: url("./wood-panel.jpg") repeat;
+  background-blend-mode: multiply;
+  background-color: #6b5545;
+  color: var(--tk-on-wood);
+  overflow: hidden;
+  /* Closed: moved one width to the right and clipped at its own right edge, so it slides out under the right panel's
+     rim instead of over it (the exec panel's slide, mirrored); hidden once the slide is over. */
+  transform: translateX(100%);
+  clip-path: inset(0 100% 0 0);
+  visibility: hidden;
+  transition:
+    transform 200ms ease-out,
+    clip-path 200ms ease-out,
+    visibility 0s linear 200ms;
+}
+#app.tk-on .tk-rail {
+  display: flex;
+}
+#app.tk-on.tk-open .tk-rail {
+  transform: none;
+  clip-path: inset(0 0 0 -40px); /* leave room for the shadow when it lies over the chat */
+  visibility: visible;
+  transition:
+    transform 200ms ease-out,
+    clip-path 200ms ease-out,
+    visibility 0s;
+}
+/* Its own column: the chat gives up the rail's width, as it gives the exec panel its padding. */
+#app.tk-on .chat-area {
+  transition:
+    padding-left 200ms ease-out,
+    margin-right 200ms ease-out;
+}
+#app.tk-on.tk-open:not(.tk-over) .chat-area {
+  margin-right: 352px;
+}
+/* A chat too narrow to give up 352 px: the rail lies over its right part and takes no room. */
+#app.tk-over .tk-rail {
+  box-shadow: -8px 0 22px rgba(0, 0, 0, 0.55);
+}
+/* A page of the left column covers the chat and its rail. */
+#app:has(.alt-view.alt-active) .tk-rail,
+#app:has(.alt-view.alt-active) #rim-tickets {
+  display: none;
+}
+
+/* ── its handle, on its left rim: at the chat's right edge while closed, one rail width to the left while open ── */
+#rim-tickets {
+  grid-column: 2 / 3;
+  grid-row: 2 / 3;
+  display: none;
+  left: auto;
+  right: 0;
+  /* Below the side panel's handle, which shares this edge while the rail is closed. */
+  top: calc(50% + 40px);
+}
+#app.tk-on #rim-tickets {
+  display: flex;
+}
+#app.tk-on.tk-open #rim-tickets {
+  transform: translateX(-352px);
+}
+.tk-badge {
+  position: absolute;
+  top: -9px;
+  left: -9px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  box-sizing: border-box;
+  border-radius: 8px;
+  background: var(--tk-need, var(--area-review, #3fb950));
+  color: #fff;
+  font:
+    700 10px/16px system-ui,
+    sans-serif;
+  text-align: center;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.6);
+  pointer-events: none;
+}
+.tk-badge--hold {
+  background: #c8457f;
+}
+#app.tk-open .tk-badge,
+.tk-badge[hidden] {
+  display: none;
+}
+
+/* ── head ── */
+.tk-head {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: baseline;
+  gap: 8px;
+  padding-right: 17px;
+}
+.tk-head-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--tk-head);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.tk-count {
+  flex: 0 0 auto;
+  color: #cdbfa6;
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+.tk-add {
+  flex: 0 0 auto;
+  align-self: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 1px solid var(--tk-sec-line);
+  border-radius: 5px;
+  background: rgba(0, 0, 0, 0.25);
+  color: var(--tk-head);
+  font:
+    600 14px/1 system-ui,
+    sans-serif;
+  cursor: pointer;
+}
+.tk-add:hover,
+.tk-add:focus-visible {
+  border-color: var(--tk-sel);
+  color: #fff;
+}
+
+/* ── the list scrolls inside the rail; the page does not ── */
+.tk-list {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 6px;
+  min-height: 0;
+  padding: 0 14px 12px 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+.tk-sec {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 7px;
+  margin-top: 3px;
+  color: var(--tk-sec);
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+.tk-sec::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--tk-sec-line);
+}
+.tk-empty {
+  color: var(--tk-sec);
+  font-size: 11.5px;
+  font-style: italic;
+  opacity: 0.8;
+}
+
+/* ── a ticket: stub, notch, body ── */
+.tk-w {
+  flex: 0 0 auto;
+  border-radius: 5px;
+  filter: drop-shadow(0 2px 3px rgba(0, 0, 0, 0.6));
+  cursor: pointer;
+  outline: none;
+}
+.tk-w:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.tk {
+  display: grid;
+  grid-template-columns: 28px minmax(0, 1fr);
+  border-radius: 5px;
+  background: var(--tk-paper);
+  color: var(--tk-ink);
+  /* The ticket's notch: two half circles cut where the stub meets the body. */
+  -webkit-mask:
+    radial-gradient(circle 5px at 28px 0, #0000 97%, #000) top / 100% 51% no-repeat,
+    radial-gradient(circle 5px at 28px 100%, #0000 97%, #000) bottom / 100% 51% no-repeat;
+  mask:
+    radial-gradient(circle 5px at 28px 0, #0000 97%, #000) top / 100% 51% no-repeat,
+    radial-gradient(circle 5px at 28px 100%, #0000 97%, #000) bottom / 100% 51% no-repeat;
+}
+.tk-w.tk-sel .tk {
+  box-shadow: inset 0 0 0 2px var(--tk-sel);
+}
+.tk-w:hover .tk {
+  box-shadow: inset 0 0 0 1px var(--tk-sel);
+}
+.tk-w.tk-sel:hover .tk {
+  box-shadow: inset 0 0 0 2px var(--tk-sel);
+}
+.tk-stub {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  padding: 7px 0;
+  border-right: 1.5px dashed rgba(0, 0, 0, 0.32);
+  background: var(--tk-st, var(--tk-work));
+  color: #fff;
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1;
+}
+.tk-st-need {
+  --tk-st: var(--tk-need);
+}
+.tk-st-hold {
+  --tk-st: var(--tk-hold);
+}
+.tk-st-work {
+  --tk-st: var(--tk-work);
+}
+.tk-st-done {
+  --tk-st: var(--tk-done);
+}
+/* FORK 2026-12-07 (mega-chat only): an unread result the butler has not reported yet. Quiet on purpose: a muted
+   blue-grey stripe, not the green of "needs you", not the pink of a hold, not the work blue. */
+.tk-st-butler {
+  --tk-st: #7d8b97;
+}
+/* The glyph is a box of its own (one em wide, line-height 1) so the rotation turns about its centre; a transform
+   never changes layout, so the stub and the card keep their size. */
+.tk-ico {
+  display: inline-block;
+  width: 1em;
+  line-height: 1;
+  text-align: center;
+  transform-origin: 50% 50%;
+}
+@keyframes tk-ico-turn {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+/* Only a ticket (or a job) that is working turns, and only when the visitor allows motion; otherwise it is still. */
+/* The class sits on a WRAPPER span around .tk-ico (tickets-rail.ts icoHtml). An inline box ignores transforms, so the
+   wrapper is an inline-block of its own, else the arrow never moves (review, 2026-12-07). */
+.tk-ico--spin {
+  display: inline-block;
+  line-height: 1;
+  transform-origin: 50% 50%;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .tk-ico--spin {
+    animation: tk-ico-turn 1.2s linear infinite;
+  }
+}
+.tk-ctx {
+  display: flex;
+  align-items: flex-end;
+  width: 5px;
+  height: 20px;
+  margin-top: 6px;
+  overflow: hidden;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.35);
+}
+.tk-ctx i {
+  display: block;
+  width: 100%;
+  border-radius: 3px;
+  background: #fff;
+}
+.tk-body {
+  min-width: 0;
+  padding: 5px 9px 6px 10px;
+}
+.tk-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+.tk-title {
+  min-width: 0;
+  overflow: hidden;
+  font-size: 12.5px;
+  font-weight: 700;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.tk-icon {
+  font-weight: 400;
+}
+.tk-age {
+  flex: 0 0 auto;
+  color: var(--tk-ink-faint);
+  font-size: 10px;
+}
+.tk-task {
+  display: -webkit-box;
+  margin: 1px 0 3px;
+  overflow: hidden;
+  color: var(--tk-ink-2);
+  font-size: 11.5px;
+  line-height: 1.3;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow-wrap: anywhere;
+}
+.tk-task--wait {
+  color: var(--tk-ink-faint);
+}
+.tk-lead {
+  font-weight: 700;
+}
+.tk-live {
+  margin: 0 0 4px;
+  overflow: hidden;
+  color: #44606e;
+  font:
+    italic 10.5px/1.3 ui-monospace,
+    Menlo,
+    monospace;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.tk-live::before {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-right: 5px;
+  border-radius: 50%;
+  background: var(--tk-live, var(--tk-blue));
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--tk-live, var(--tk-blue)) 25%, transparent);
+  vertical-align: 0.5px;
+  animation: area-breathe 1.8s ease-in-out infinite;
+}
+.tk-foot {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  color: var(--tk-ink-soft);
+  font-size: 10px;
+}
+.tk-chip {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  padding: 1px 6px;
+  border-radius: 8px;
+  background: var(--tk-chip-bg);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+/* The model's name with a dot in its colour; the pair's chips edged in the pair's metal. */
+.tk-chip--model::before {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-right: 4px;
+  border-radius: 50%;
+  background: var(--tk-chip, currentColor);
+  vertical-align: 0.5px;
+}
+.tk-chip--slave,
+.tk-chip--slave-of {
+  box-shadow: inset 0 0 0 1.5px var(--tk-chip, currentColor);
+}
+.tk-chip--held {
+  background: #f7c7df;
+  color: #7a1e4d;
+  font-weight: 700;
+}
+/* "on the panel": the card is waiting at the top of the mega-chat; quiet, with the need colour as a thin edge. */
+.tk-chip--cards {
+  box-shadow: inset 0 0 0 1px var(--tk-st, var(--tk-need));
+  font-weight: 600;
+}
+/* FORK 2026-12-08 (ticket controls): the ticket's tokens, today and this Claude week; quiet, tabular digits. */
+.tk-chip--tokens {
+  font-variant-numeric: tabular-nums;
+}
+.tk-bar {
+  display: flex;
+  flex: 1 1 auto;
+  gap: 3px;
+  min-width: 30px;
+  height: 4px;
+}
+.tk-seg {
+  flex: var(--w, 1);
+  border-radius: 2px;
+  background: rgba(0, 0, 0, 0.16);
+}
+.tk-seg--done {
+  background: var(--tk-done);
+}
+.tk-seg--doing {
+  background: var(--tk-amber);
+}
+.tk-seg--error {
+  background: var(--tk-red);
+}
+.tk-seg--job {
+  background: var(--tk-blue);
+}
+/* Sleep: always on an idle card, on hover or focus on the others. */
+.tk-sleep {
+  flex: 0 0 auto;
+  margin-left: auto;
+  padding: 1px 6px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--tk-ink-soft);
+  font: inherit;
+  text-decoration: underline dotted;
+  cursor: pointer;
+  visibility: hidden;
+}
+.tk-bar + .tk-sleep {
+  margin-left: 0;
+}
+.tk-st-done .tk-sleep,
+.tk-w:hover .tk-sleep,
+.tk-w:focus-within .tk-sleep {
+  visibility: visible;
+}
+.tk-sleep:hover,
+.tk-sleep:focus-visible {
+  background: var(--tk-chip-bg);
+  color: var(--tk-ink);
+}
+
+/* ── a job ticket (tinker-ui.md 5.8BH): work a chat set running, set in under the chats with a rule in the job's
+   colour (--tk-job, set on the card), so the eye tells a chat from its work. No gauge, no Sleep. ── */
+.tk-w.tk-job {
+  position: relative;
+  margin-left: 8px;
+}
+.tk-w.tk-job::before {
+  content: "";
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  left: -6px;
+  width: 2px;
+  border-radius: 1px;
+  background: var(--tk-job, var(--tk-work));
+}
+.tk-jst-work {
+  --tk-st: var(--tk-job, var(--tk-work));
+}
+.tk-jst-work.tk-stall {
+  --tk-st: var(--tk-amber);
+}
+.tk-stall .tk-live {
+  --tk-live: var(--tk-amber);
+}
+.tk-jst-done {
+  --tk-st: var(--tk-done);
+}
+.tk-jst-fail {
+  --tk-st: var(--tk-red);
+}
+.tk-chip--more {
+  flex: 0 0 auto;
+}
+.tk-chip--parent {
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--tk-chip-bg);
+}
+/* × on an ended job: forget the card (the work stays in the chat). Always there, quiet until pointed at. */
+.tk-rm {
+  flex: 0 0 auto;
+  margin-left: auto;
+  padding: 0 5px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--tk-ink-soft);
+  font:
+    700 12px/1.2 system-ui,
+    sans-serif;
+  cursor: pointer;
+}
+.tk-bar + .tk-rm {
+  margin-left: 0;
+}
+.tk-rm:hover,
+.tk-rm:focus-visible {
+  background: var(--tk-chip-bg);
+  color: var(--tk-ink);
+}
+/* "Done" and its "clear" at the right of the group's line. */
+.tk-sec--done::after {
+  order: 1;
+}
+.tk-clear {
+  order: 2;
+  padding: 0 4px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--tk-sec);
+  font:
+    600 9.5px/1.4 system-ui,
+    sans-serif;
+  letter-spacing: 0.04em;
+  text-transform: lowercase;
+  text-decoration: underline dotted;
+  cursor: pointer;
+}
+.tk-clear:hover,
+.tk-clear:focus-visible {
+  color: var(--tk-head);
+  background: var(--tk-chip-bg);
+}
+
+/* ── asleep: name chips; a click wakes the chat ── */
+.tk-asleep {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.tk-nap {
+  max-width: 100%;
+  overflow: hidden;
+  padding: 2px 8px;
+  border: 1px solid rgba(232, 220, 200, 0.3);
+  border-radius: 4px;
+  background: rgba(0, 0, 0, 0.25);
+  color: var(--tk-on-wood);
+  font:
+    10.5px/1.4 system-ui,
+    sans-serif;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+.tk-nap:hover,
+.tk-nap:focus-visible {
+  border-color: var(--tk-sel);
+  color: #fff;
+}
+
+/* ── a themed look: the look's own surfaces and inks instead of the wood and the cream ── */
+body.look-themed .tk-rail {
+  --tk-paper: var(--surface);
+  --tk-ink: var(--text);
+  --tk-ink-2: var(--text);
+  --tk-ink-soft: var(--muted);
+  --tk-ink-faint: var(--muted);
+  --tk-chip-bg: color-mix(in srgb, var(--text) 9%, transparent);
+  --tk-on-wood: var(--text);
+  --tk-head: var(--text);
+  --tk-sec: var(--muted);
+  --tk-sec-line: var(--border);
+  --tk-sel: var(--accent);
+  background: var(--surface2);
+}
+body.look-themed .tk-count {
+  color: var(--muted);
+}
+body.look-themed .tk-live {
+  color: var(--muted);
+}
+body.look-themed .tk-nap,
+body.look-themed .tk-add {
+  border-color: var(--border);
+  background: var(--surface);
+}
+
+/* ── phone (2026-12-06): a drawer of its own on the right edge, behind the Tickets rim tab (phone-mode.ts), built as
+   .right-panels is in phone.css. The head stays on top and the list takes the rest of the height and scrolls. ── */
+body.phone .tk-rail {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: auto;
+  z-index: 1200;
+  width: var(--phone-right-w);
+  height: var(--phone-vh, 100dvh);
+  padding: calc(env(safe-area-inset-top, 0px) + 10px) 0 calc(env(safe-area-inset-bottom, 0px) + 8px)
+    12px;
+  border-left: 1px solid var(--border);
+  transform: translateX(105%);
+  clip-path: none;
+  visibility: visible;
+  transition: transform 0.26s var(--phone-ease);
+  will-change: transform;
+  box-shadow: 0 0 24px rgba(0, 0, 0, 0.55);
+}
+body.phone.phone-tickets-open .tk-rail {
+  transform: none;
+}
+body.phone.phone-dragging .tk-rail {
+  transition: none;
+}
+/* The drawer works from any page, as the right drawer does. */
+body.phone #app.tk-on:has(.alt-view.alt-active) .tk-rail {
+  display: flex;
+}
+body.phone .tk-head-slot {
+  flex: 0 0 auto;
+}
+body.phone .tk-list {
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  touch-action: pan-y pinch-zoom;
+}
+body.phone #rim-tickets {
+  display: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tk-rail,
+  #app.tk-on .chat-area {
+    transition: none !important;
+  }
+  .tk-live::before {
+    animation: none;
+  }
+}

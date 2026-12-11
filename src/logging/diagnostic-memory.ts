@@ -1,5 +1,9 @@
 // FORK 2026-10-29: areDiagnosticsEnabledForProcess, emitEvent and the diagnostic logger serve the
 // heap sample at the end of this file.
+// FORK 2026-12-09: fs, v8, the cache table and the worker registry serve the memory breakdown.
+import { readFileSync } from "node:fs";
+import v8 from "node:v8";
+import { listCaches, type CacheReportRow } from "../infra/cache-accounting.js";
 import {
   areDiagnosticsEnabledForProcess,
   emitDiagnosticEvent,
@@ -7,6 +11,7 @@ import {
   type DiagnosticMemoryUsage,
 } from "../infra/diagnostic-events.js";
 import { emitEvent, MAX_FIELDS_JSON_CHARS } from "../infra/events/emit.js";
+import { readWorkerHeaps, type WorkerHeapRow } from "../infra/worker-registry.js";
 import { diagnosticLogger as diag } from "./diagnostic-runtime.js";
 
 const MB = 1024 * 1024;
@@ -169,6 +174,8 @@ export function emitDiagnosticMemorySample(options?: {
   emitSample?: boolean;
   /** FORK 2026-10-29: test seam for the heap sample a critical event starts (end of file). */
   heapSample?: DiagnosticHeapSampleOptions;
+  /** FORK 2026-12-09: test seam for the 10-minute memory breakdown (below); false skips it. */
+  breakdown?: MemoryBreakdownOptions | false;
 }): DiagnosticMemoryUsage {
   const now = options?.now ?? Date.now();
   const memory = normalizeMemoryUsage(options?.memoryUsage ?? process.memoryUsage());
@@ -198,6 +205,10 @@ export function emitDiagnosticMemorySample(options?: {
       maybeStartHeapSample(pressure, now, options?.heapSample);
     }
   }
+  // FORK 2026-12-09: every MEMORY_BREAKDOWN_INTERVAL_MS, where the RSS is (below).
+  if (options?.breakdown !== false) {
+    maybeStartMemoryBreakdown(now, memory, options?.breakdown, options?.heapSample);
+  }
   return memory;
 }
 
@@ -205,6 +216,319 @@ export function resetDiagnosticMemoryForTest(): void {
   state.lastSample = null;
   state.lastPressureAtByKey.clear();
   resetHeapSampleState(); // FORK 2026-10-29: the heap sample's throttle (below).
+  resetMemoryBreakdownState(); // FORK 2026-12-09: the breakdown's cadence (below).
+}
+
+// ─── FORK 2026-12-09: the memory breakdown (owner principle P9) ──────────────────────────────
+//
+// WHY. On 2026-12-09 nobody could say who owned about 250 MB of V8 pages, 600 MB of malloc or the
+// main heap's growth: process.memoryUsage() sees one isolate, the heap sample below ran only under
+// pressure and counted churn, and diag.caches lists only what registered. The owner's rule P9
+// (J1 §7.3): memory no owner claims is a reported error, never an assumed zero. So every
+// MEMORY_BREAKDOWN_INTERVAL_MS one journal line and one `gw.memory.breakdown` row split the RSS
+// into parts that add up:
+//
+//   rss = file-backed + shmem              /proc/self/status RssFile, RssShmem
+//       + main V8 heap pages               v8 total_physical_size
+//       + each worker's V8 heap pages      worker.getHeapStatistics() (src/infra/worker-registry.ts)
+//       + native bytes an owner reports    external and V8 malloced (main and workers), and
+//                                          registerCache rows with space "native"
+//       + UNATTRIBUTED                     the rest: glibc arenas and fragmentation, addons that
+//                                          report nothing, thread stacks
+//
+// Inside the main heap, used = registered heap caches + UNOWNED (used bytes no cache claims). A
+// breakdown whose unowned heap grew by HEAP_GROWTH_SAMPLE_FRACTION of the used heap since the
+// previous one starts the retained heap sample below, so growth is named and not only pressure.
+//
+// COST. One /proc/self/status read, v8.getHeapStatistics(), one getHeapStatistics() per worker
+// (an interrupt on its isolate, bounded by WORKER_HEAP_TIMEOUT_MS), and each cache reporter, cheap
+// by contract. Never a heap walk. Fire-and-forget from the heartbeat; a failure is one warn line.
+
+/**
+ * Objective: see a growth of a few hundred MB an hour while it happens, not only its end. The
+ * owner asked for 10 minutes; at that cadence the 300-750 MB/h main-heap growth measured on
+ * 2026-12-09 moves the row by 50-125 MB, well above the reporters' own noise. 144 rows a day.
+ */
+export const MEMORY_BREAKDOWN_INTERVAL_MS = 10 * 60 * 1000;
+
+/**
+ * Unowned main-heap growth between two breakdowns, as a share of the used heap, that starts a
+ * retained heap sample (still at most one an hour, HEAP_SAMPLE_MIN_INTERVAL_MS). 1/32 is about
+ * 40 MB at the 1.3 GB used heap of 2026-12-09, under that night's 50-125 MB per 10 minutes and
+ * above a quiet heap's drift between two GCs. Derived from the live heap, so it scales with it.
+ */
+export const HEAP_GROWTH_SAMPLE_FRACTION = 1 / 32;
+
+/** Workers kept in a row, largest heap first; the rest sum into workers_heap all the same. */
+const BREAKDOWN_MAX_WORKERS = 16;
+
+const MEMORY_BREAKDOWN_EVENT = "gw.memory.breakdown";
+
+/** The last breakdown, on globalThis so the diag plugin's diag.heap can show it without core. */
+export const MEMORY_BREAKDOWN_KEY = Symbol.for("openclaw.memoryBreakdown");
+
+export type MemoryBreakdown = {
+  tsMs: number;
+  rssBytes: number;
+  /** /proc/self/status; null where the kernel gives none (not Linux). */
+  rssAnonBytes: number | null;
+  rssFileBytes: number | null;
+  rssShmemBytes: number | null;
+  heapUsedBytes: number;
+  heapTotalBytes: number;
+  heapPhysicalBytes: number;
+  heapLimitBytes: number;
+  externalBytes: number;
+  arrayBuffersBytes: number;
+  v8MallocedBytes: number;
+  workers: WorkerHeapRow[];
+  workersHeapBytes: number;
+  workersExternalBytes: number;
+  workersMallocedBytes: number;
+  cachesHeapBytes: number;
+  cachesNativeBytes: number;
+  /** Main heap used that no registered cache claims. Negative means caches over-claim. */
+  heapUnownedBytes: number;
+  /** Anonymous RSS outside every V8 heap: malloc, arenas, stacks, addons. */
+  mallocEstimateBytes: number | null;
+  nativeKnownBytes: number;
+  /** RSS no part explains. Negative means two parts counted the same bytes. */
+  unattributedBytes: number | null;
+};
+
+export type MemoryBreakdownInputs = {
+  tsMs: number;
+  memory: DiagnosticMemoryUsage;
+  heap: Pick<v8.HeapInfo, "total_physical_size" | "heap_size_limit" | "malloced_memory">;
+  procStatus: string | null;
+  workers: readonly WorkerHeapRow[];
+  caches: readonly CacheReportRow[];
+};
+
+export type MemoryBreakdownOptions = {
+  readWorkers?: () => Promise<WorkerHeapRow[]>;
+  readProcStatus?: () => string | null;
+  readHeap?: () => MemoryBreakdownInputs["heap"];
+  readCaches?: () => CacheReportRow[];
+};
+
+type MemoryBreakdownState = { lastStartAtMs: number | null; inFlight: boolean };
+
+const breakdownState: MemoryBreakdownState = { lastStartAtMs: null, inFlight: false };
+
+function resetMemoryBreakdownState(): void {
+  breakdownState.lastStartAtMs = null;
+  breakdownState.inFlight = false;
+  (globalThis as Record<symbol, unknown>)[MEMORY_BREAKDOWN_KEY] = undefined;
+}
+
+/** A `Key:   1234 kB` line of /proc/self/status, in bytes; null when absent. */
+function procStatusBytes(text: string | null, key: string): number | null {
+  const match = text === null ? null : new RegExp(`^${key}:\\s+(\\d+) kB$`, "m").exec(text);
+  return match ? Number(match[1]) * 1024 : null;
+}
+
+function finiteBytes(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
+/** Pure: the parts of the RSS from one set of readings (formula above). */
+export function computeMemoryBreakdown(inputs: MemoryBreakdownInputs): MemoryBreakdown {
+  const { memory, heap, procStatus } = inputs;
+  const workers = [...inputs.workers].toSorted((a, b) => b.physicalBytes - a.physicalBytes);
+  const sum = (pick: (row: WorkerHeapRow) => number) =>
+    workers.reduce((total, row) => total + finiteBytes(pick(row)), 0);
+  const workersHeapBytes = sum((row) => row.physicalBytes);
+  const workersExternalBytes = sum((row) => row.externalBytes);
+  const workersMallocedBytes = sum((row) => row.mallocedBytes);
+  let cachesHeapBytes = 0;
+  let cachesNativeBytes = 0;
+  for (const row of inputs.caches) {
+    if (row.space === "native") {
+      cachesNativeBytes += finiteBytes(row.bytes);
+    } else {
+      cachesHeapBytes += finiteBytes(row.bytes);
+    }
+  }
+  const rssAnonBytes = procStatusBytes(procStatus, "RssAnon");
+  const rssFileBytes = procStatusBytes(procStatus, "RssFile");
+  const rssShmemBytes = procStatusBytes(procStatus, "RssShmem");
+  const heapPhysicalBytes = finiteBytes(heap.total_physical_size);
+  const v8MallocedBytes = finiteBytes(heap.malloced_memory);
+  const nativeKnownBytes =
+    memory.externalBytes +
+    v8MallocedBytes +
+    workersExternalBytes +
+    workersMallocedBytes +
+    cachesNativeBytes;
+  const haveProc = rssAnonBytes !== null && rssFileBytes !== null;
+  return {
+    tsMs: inputs.tsMs,
+    rssBytes: memory.rssBytes,
+    rssAnonBytes,
+    rssFileBytes,
+    rssShmemBytes,
+    heapUsedBytes: memory.heapUsedBytes,
+    heapTotalBytes: memory.heapTotalBytes,
+    heapPhysicalBytes,
+    heapLimitBytes: finiteBytes(heap.heap_size_limit),
+    externalBytes: memory.externalBytes,
+    arrayBuffersBytes: memory.arrayBuffersBytes,
+    v8MallocedBytes,
+    workers,
+    workersHeapBytes,
+    workersExternalBytes,
+    workersMallocedBytes,
+    cachesHeapBytes,
+    cachesNativeBytes,
+    heapUnownedBytes: memory.heapUsedBytes - cachesHeapBytes,
+    mallocEstimateBytes: haveProc ? rssAnonBytes - heapPhysicalBytes - workersHeapBytes : null,
+    nativeKnownBytes,
+    unattributedBytes: haveProc
+      ? memory.rssBytes -
+        rssFileBytes -
+        (rssShmemBytes ?? 0) -
+        heapPhysicalBytes -
+        workersHeapBytes -
+        nativeKnownBytes
+      : null,
+  };
+}
+
+const mbText = (bytes: number) => `${Math.round(bytes / MB)}`;
+
+/** One journal line, MB, no host path (worker names are file:line from worker-registry.ts). */
+export function formatMemoryBreakdown(b: MemoryBreakdown): string {
+  const workers = b.workers
+    .slice(0, BREAKDOWN_MAX_WORKERS)
+    .map(
+      (w) =>
+        `${w.name} ${mbText(w.physicalBytes)}/${mbText(w.limitBytes)}${w.error ? ` (${w.error})` : ""}`,
+    )
+    .join(", ");
+  const unattributed =
+    b.unattributedBytes === null
+      ? "UNATTRIBUTED=unknown (no /proc/self/status)"
+      : `UNATTRIBUTED=${mbText(b.unattributedBytes)}MB (${Math.round((100 * b.unattributedBytes) / Math.max(1, b.rssBytes))}% of rss${b.unattributedBytes < 0 ? ", negative: a part is double counted" : ""})`;
+  return (
+    `memory breakdown: rss=${mbText(b.rssBytes)}MB` +
+    ` file=${b.rssFileBytes === null ? "?" : mbText(b.rssFileBytes)}` +
+    ` shmem=${b.rssShmemBytes === null ? "?" : mbText(b.rssShmemBytes)}` +
+    ` | main heap pages=${mbText(b.heapPhysicalBytes)} used=${mbText(b.heapUsedBytes)}` +
+    ` (caches ${mbText(b.cachesHeapBytes)}, UNOWNED ${mbText(b.heapUnownedBytes)}) limit=${mbText(b.heapLimitBytes)}` +
+    ` | workers=${mbText(b.workersHeapBytes)} [${workers || "none"}]` +
+    ` | native known=${mbText(b.nativeKnownBytes)} (external ${mbText(b.externalBytes)},` +
+    ` v8 malloc ${mbText(b.v8MallocedBytes)}, workers ${mbText(b.workersExternalBytes + b.workersMallocedBytes)},` +
+    ` native caches ${mbText(b.cachesNativeBytes)})` +
+    ` malloc~${b.mallocEstimateBytes === null ? "?" : mbText(b.mallocEstimateBytes)}` +
+    ` | ${unattributed}`
+  );
+}
+
+function readProcStatus(): string | null {
+  try {
+    return readFileSync("/proc/self/status", "utf8");
+  } catch {
+    return null;
+  }
+}
+
+function maybeStartMemoryBreakdown(
+  now: number,
+  memory: DiagnosticMemoryUsage,
+  options: MemoryBreakdownOptions | undefined,
+  heapSample: DiagnosticHeapSampleOptions | undefined,
+): void {
+  try {
+    const last = breakdownState.lastStartAtMs;
+    if (
+      breakdownState.inFlight ||
+      (last !== null && now >= last && now - last < MEMORY_BREAKDOWN_INTERVAL_MS)
+    ) {
+      return;
+    }
+    breakdownState.lastStartAtMs = now;
+    breakdownState.inFlight = true;
+    void runMemoryBreakdown(now, memory, options ?? {}, heapSample).catch(() => {
+      // runMemoryBreakdown logs its own failures; nothing may reach the heartbeat.
+    });
+  } catch {
+    // The breakdown must never disturb the pressure check that called it.
+  }
+}
+
+async function runMemoryBreakdown(
+  now: number,
+  memory: DiagnosticMemoryUsage,
+  options: MemoryBreakdownOptions,
+  heapSample: DiagnosticHeapSampleOptions | undefined,
+): Promise<void> {
+  try {
+    const workers = await (options.readWorkers ?? readWorkerHeaps)();
+    const breakdown = computeMemoryBreakdown({
+      tsMs: now,
+      memory,
+      heap: (options.readHeap ?? v8.getHeapStatistics)(),
+      procStatus: (options.readProcStatus ?? readProcStatus)(),
+      workers,
+      caches: (options.readCaches ?? listCaches)(),
+    });
+    const g = globalThis as Record<symbol, MemoryBreakdown | undefined>;
+    const previous = g[MEMORY_BREAKDOWN_KEY];
+    g[MEMORY_BREAKDOWN_KEY] = breakdown;
+    diag.info(formatMemoryBreakdown(breakdown));
+    emitEvent(MEMORY_BREAKDOWN_EVENT, {
+      tsMs: now,
+      n1: breakdown.rssBytes,
+      n2: breakdown.heapUsedBytes,
+      n3: breakdown.workersHeapBytes,
+      n4: breakdown.unattributedBytes,
+      fields: {
+        rss_anon: breakdown.rssAnonBytes,
+        rss_file: breakdown.rssFileBytes,
+        rss_shmem: breakdown.rssShmemBytes,
+        heap_total: breakdown.heapTotalBytes,
+        heap_physical: breakdown.heapPhysicalBytes,
+        heap_limit: breakdown.heapLimitBytes,
+        external: breakdown.externalBytes,
+        array_buffers: breakdown.arrayBuffersBytes,
+        v8_malloced: breakdown.v8MallocedBytes,
+        workers_external: breakdown.workersExternalBytes,
+        workers_malloced: breakdown.workersMallocedBytes,
+        caches_heap: breakdown.cachesHeapBytes,
+        caches_native: breakdown.cachesNativeBytes,
+        heap_unowned: breakdown.heapUnownedBytes,
+        malloc_estimate: breakdown.mallocEstimateBytes,
+        workers: breakdown.workers.slice(0, BREAKDOWN_MAX_WORKERS).map((w) => ({
+          name: w.name.slice(-HEAP_SAMPLE_TEXT_MAX_CHARS),
+          heap: w.physicalBytes,
+          used: w.usedBytes,
+          limit: w.limitBytes,
+          ...(w.error ? { error: w.error.slice(0, HEAP_SAMPLE_TEXT_MAX_CHARS) } : {}),
+        })),
+      },
+    });
+    // Growth no cache claims gets a retained heap sample (end of file), still hourly at most.
+    if (
+      previous &&
+      breakdown.heapUnownedBytes - previous.heapUnownedBytes >=
+        HEAP_GROWTH_SAMPLE_FRACTION * previous.heapUsedBytes
+    ) {
+      maybeStartHeapSample(
+        {
+          level: "growth",
+          reason: "heap_unowned",
+          memory: { heapUsedBytes: memory.heapUsedBytes },
+        },
+        now,
+        heapSample,
+      );
+    }
+  } catch (err) {
+    diag.warn(`memory breakdown failed: ${String(err)}`);
+  } finally {
+    breakdownState.inFlight = false;
+  }
 }
 
 // ─── FORK 2026-10-29: allocation sites behind a critical memory pressure event ────────────────
@@ -216,12 +540,19 @@ export function resetDiagnosticMemoryForTest(): void {
 // events row (logging.md §4.1), stamped with the time and level:reason of the pressure event.
 //
 // HOW. A same-thread node:inspector session: HeapProfiler.startSampling at V8's default interval
-// (one sample per ~32 KiB allocated), then HeapProfiler.stopSampling when the window ends. Both
-// includeObjectsCollected* flags are set. Without them the profile keeps only what is still alive
-// at the stop: a probe on node 22.23 lost a 100 MB transient allocation entirely and showed only
-// the 10 MB still held. With them a site's self size is what it allocated in the window, freed or
-// not, which is the question here. Never a heap snapshot: it serializes the whole heap and stops
-// the main thread for seconds.
+// (one sample per ~32 KiB allocated), then HeapProfiler.stopSampling when the window ends. Never a
+// heap snapshot: it serializes the whole heap and stops the main thread for seconds.
+//
+// RETAINED, NOT CHURN (FORK 2026-12-09). Until then both includeObjectsCollected* flags were set,
+// so a site's size was everything it allocated in the window, freed or not. On 2026-12-09 that
+// answered the wrong question: the main heap grew 300-750 MB an hour while the samples named
+// ~96 MB/s of garbage (registry rereads, transcript entries, shell splitting), and nobody could say
+// what was KEPT. With both flags off V8 drops a sample when its object is collected, and the stop
+// forces a full GC, so a site's size is what it allocated in the window and still holds: the
+// accumulation. Run by hand that night (diag.heapSample, includeCollected false, 300 s), it named
+// the holders at once (forensic run loads 89 MB, transcript cache refresh 77 MB, ...). Churn stays
+// one call away: diag.heapSample {includeCollected: true}. The sample now also starts when a
+// memory breakdown sees the unowned heap grow (above), not only on critical pressure.
 //
 // COST. Each sampled allocation records a stack (its CPU share is not measured here). The stop
 // forces one full GC (V8's inspector always asks for it) and parses the profile on the main
@@ -234,15 +565,15 @@ export function resetDiagnosticMemoryForTest(): void {
 // Session) the sampler logs one line and stays off for the life of the process.
 
 /**
- * One sample's window. Objective: profile the burst while it still allocates. Derived from the
- * pressure check's own cadence (the 30 s diagnostic heartbeat) and the measured burst width: the
- * jumps above 600 MB happen within one 30 s worker.sample interval (96 h of rows to 2026-10-29).
- * Break-even: a longer window grows V8's sample list and the profile parsed at the stop (about
- * 0.55 KB per MB allocated) and dilutes the burst with background allocation; a shorter one misses
- * the rest of a burst that has just crossed the line. What moves it: the burst widths these rows
- * show (n1 against the heap change).
+ * One sample's window. Objective: catch enough retained growth to name its holders. FORK
+ * 2026-12-09: 300 s, the window that named them by hand that night; the main heap then grew
+ * 300-750 MB/h, so 25-60 MB of new retained bytes land in a window, hundreds of samples at V8's
+ * 32 KiB interval. The 30 s it replaced (sized for a churn burst) would hold 2.5-6 MB of growth,
+ * mostly in-flight state. Break-even: with collected objects dropped the profile holds only what
+ * survives, so a longer window costs the sampler's stack captures, not a bigger profile; a much
+ * longer one blurs which hour grew. What moves it: rows whose n1 stays too small to name a site.
  */
-export const HEAP_SAMPLE_WINDOW_MS = 30_000;
+export const HEAP_SAMPLE_WINDOW_MS = 300_000;
 
 /**
  * At most one sample starts per interval, and never while one runs. Objective: cap the sampler's
@@ -308,8 +639,15 @@ function resetHeapSampleState(): void {
   heapSampleState.unavailable = false;
 }
 
+/** What starts a sample: a critical pressure event, or unowned heap growth ("growth"). */
+type HeapSampleCause = {
+  level: DiagnosticMemoryPressureEvent["level"] | "growth";
+  reason: string;
+  memory: Pick<DiagnosticMemoryUsage, "heapUsedBytes">;
+};
+
 function maybeStartHeapSample(
-  pressure: Pick<DiagnosticMemoryPressureEvent, "level" | "reason" | "memory">,
+  pressure: HeapSampleCause,
   now: number,
   options: DiagnosticHeapSampleOptions | undefined,
 ): void {
@@ -349,10 +687,10 @@ async function runHeapSample(
       return;
     }
     const startedAtMs = Date.now();
-    // No samplingInterval, so V8's default; the two flags keep freed objects (HOW, above).
+    // No samplingInterval, so V8's default; both flags off: retained objects only (above).
     await session.post("HeapProfiler.startSampling", {
-      includeObjectsCollectedByMajorGC: true,
-      includeObjectsCollectedByMinorGC: true,
+      includeObjectsCollectedByMajorGC: false,
+      includeObjectsCollectedByMinorGC: false,
     });
     await new Promise<void>((resolve) => {
       setTimeout(resolve, HEAP_SAMPLE_WINDOW_MS).unref?.();

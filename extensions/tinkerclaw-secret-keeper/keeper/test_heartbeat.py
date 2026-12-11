@@ -300,10 +300,11 @@ class TestWatch(Base):
         self.assertEqual(st["last_status"], "complete")
         self.assertEqual(st["unit"], "keeper-scrubber.service")
         live = self.liveness()
-        self.assertEqual(sorted(live), ["active", "alarm", "backlog_files", "canaries_overdue", "databases_enforce", "due", "foreign", "hot_lag",
-                                        "last_heartbeat", "last_status", "modes", "never", "open", "plumber_last_ok",
-                                        "plumber_status", "poisoned", "quota_blocked", "roots", "sweep_age", "sweep_ok", "unconfirmed"])  # plumber: turn 13; coverage: turn 16
-        for k in ("canaries_overdue", "due", "hot_lag", "poisoned", "sweep_age"):
+        self.assertEqual(sorted(live), ["active", "alarm", "backlog_files", "canaries_live", "canaries_overdue", "databases_enforce", "due",
+                                        "foreign", "hot_lag", "last_heartbeat", "last_status", "modes", "never", "open",
+                                        "plumber_canaries_live", "plumber_last_ok", "plumber_status", "poisoned", "quota_blocked",
+                                        "roots", "sweep_age", "sweep_ok", "unconfirmed"])  # plumber: turn 13; coverage: turn 16; live: turn 29
+        for k in ("canaries_live", "canaries_overdue", "due", "hot_lag", "poisoned", "sweep_age"):
             self.assertTrue(live[k] is None or (isinstance(live[k], int) and not isinstance(live[k], bool)), k)
         self.assertEqual(oct(os.stat(self.kcfg["liveness_file"]).st_mode & 0o777), "0o644")
 
@@ -405,6 +406,30 @@ class TestCoverage(Base):
         self.assertFalse(self.alarm("spool_check")["active"])
         self.send(advance=heartbeat.SPOOL_CHECK_STALE + 1)
         self.assertTrue(self.alarm("spool_check")["active"])
+
+    def test_turn29_the_live_count_is_kept_and_shown(self):
+        self.send(canaries_live=4)
+        self.assertEqual(self.liveness()["canaries_live"], 4)
+        self.send(canaries_live="absent")  # a scrubber from before turn 29
+        self.assertIsNone(self.liveness()["canaries_live"], "absent = unknown")
+        self.assertIsNotNone(self.liveness()["sweep_ok"], "still a good pass")
+
+    def test_turn29_no_live_canary_opens_no_alarm(self):
+        self.send(canaries_live=0)
+        live = self.liveness()
+        self.assertEqual(live["canaries_live"], 0)
+        self.assertEqual(live["open"], [], "the count is shown only: the alarm rules are unchanged")
+
+    def test_turn29_a_real_pass_sends_the_live_count(self):
+        self.scrub()
+        self.assertEqual(self.liveness()["canaries_live"], 0, "no registry: no canary is live")
+
+    def test_turn29_bad_live_counts_are_refused_like_the_other_cover_keys(self):
+        for bad in (-1, True, "3", 2.0, heartbeat.COVER_MAX + 1):
+            self.clock.t += 60
+            with self.assertRaises(keeper_client.KeeperError, msg=repr(bad)):
+                self.send(canaries_live=bad)
+        self.assertIsNone(self.hb.status()["last"])
 
     def test_bad_coverage_values_are_refused(self):
         for bad in (-1, True, "12", 1.5, 10**12):

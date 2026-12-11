@@ -31,7 +31,8 @@ while True:
     for x, y in ((c, u), (u, c)): threading.Thread(target=pipe, args=(x, y), daemon=True).start()
 EOF
 ssh "$SPARK" "(setsid google-chrome --headless=new --remote-debugging-port=9333 --user-data-dir=$T/prof --no-first-run about:blank >$T/chrome.log 2>&1 &); (setsid python3 -I $T/fwd.py >$T/fwd.log 2>&1 &); sleep 3"
-ssh -N -o ExitOnForwardFailure=yes -L 9333:127.0.0.1:9333 -R 18821:127.0.0.1:18820 "$SPARK" & tun=$!
+# PROBE_TARGET_PORT: another reader than the Pi's own :18820, e.g. an ssh -L to a hosted agent's door (2026-12-07).
+ssh -N -o ExitOnForwardFailure=yes -L 9333:127.0.0.1:9333 -R 18821:127.0.0.1:"${PROBE_TARGET_PORT:-18820}" "$SPARK" & tun=$!
 cleanup() {
   kill "$tun" 2>/dev/null || true
   # bracketed patterns: an unbracketed pkill -f matches the ssh shell that carries it

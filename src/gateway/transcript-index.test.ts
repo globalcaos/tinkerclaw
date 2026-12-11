@@ -8,9 +8,13 @@ import {
   __setTranscriptIndexThrashLogForTest,
   __setTranscriptParentCycleLogForTest,
   __transcriptIndexRegistryKeysForTest,
+  deriveHeapShareBytes,
   getTranscriptIndex,
   noteTranscriptParentCycle,
+  onTranscriptIndexRelease,
   resolveTranscriptIndexMaxBytes,
+  TRANSCRIPT_CACHE_IDLE_DEMOTE_MS,
+  TRANSCRIPT_CACHE_IDLE_EVICT_MS,
   TRANSCRIPT_INDEX_REGISTRY_MAX_BYTES,
   TRANSCRIPT_INDEX_REGISTRY_MAX_ENTRIES,
   TranscriptIndex,
@@ -458,9 +462,15 @@ describe("getTranscriptIndex registry byte bound (R20)", () => {
   const files = (count: number) =>
     Array.from({ length: count }, (_, i) => tmp([H, m(`x${i}`, null)]));
 
-  it("exports the limits (count 32, 256 MiB since 2026-11-29)", () => {
-    expect(TRANSCRIPT_INDEX_REGISTRY_MAX_ENTRIES).toBe(32);
+  it("exports the ceilings (1024 files, 256 MiB of rows) and derives the budgets from the heap limit", () => {
+    expect(TRANSCRIPT_INDEX_REGISTRY_MAX_ENTRIES).toBe(1024);
     expect(TRANSCRIPT_INDEX_REGISTRY_MAX_BYTES).toBe(256 * 1024 * 1024);
+    const GiB = 1024 * 1024 * 1024;
+    // 3 % of the heap limit, within [16 MiB, 256 MiB]
+    expect(resolveTranscriptIndexMaxBytes({}, 4 * GiB)).toBe(Math.floor(4 * GiB * 0.03));
+    expect(resolveTranscriptIndexMaxBytes({}, 16 * GiB)).toBe(TRANSCRIPT_INDEX_REGISTRY_MAX_BYTES);
+    expect(resolveTranscriptIndexMaxBytes({}, 128 * 1024 * 1024)).toBe(16 * 1024 * 1024);
+    expect(deriveHeapShareBytes(0.01, 96 * 1024 * 1024, 8 * GiB)).toBe(Math.floor(8 * GiB * 0.01));
   });
 
   it("indexedBytes is the file size as of the last refresh", () => {
@@ -556,7 +566,7 @@ describe("getTranscriptIndex registry byte cap override and thrash warning (R31)
     expect(resolveTranscriptIndexMaxBytes({ [ENV]: " 2048.9 " })).toBe(2048);
     for (const bad of [undefined, "", "abc", "0", "-5", "Infinity"]) {
       expect(resolveTranscriptIndexMaxBytes({ [ENV]: bad })).toBe(
-        TRANSCRIPT_INDEX_REGISTRY_MAX_BYTES,
+        resolveTranscriptIndexMaxBytes({}),
       );
     }
   });
@@ -613,5 +623,136 @@ describe("getTranscriptIndex registry byte cap override and thrash warning (R31)
     getTranscriptIndex(pb).refresh(); // demotes pa, idle exactly 60 s
     expect(a.isMaterialized).toBe(false);
     expect(warnings).toEqual([]);
+  });
+});
+
+// FORK 2026-12-09 (gateway RAM, transcript lane): the registry is bounded by bytes and by activity,
+// not by a count of 32 files. On the live Pi the count cap evicted the open tabs' indexes whenever
+// more than 32 transcripts were read, and each came back as a rebuild from byte 0 (3,824 in 24 h).
+describe("getTranscriptIndex registry: structure bytes and idle release (2026-12-09)", () => {
+  const keys = () => __transcriptIndexRegistryKeysForTest();
+  afterEach(() => {
+    vi.useRealTimers();
+    __resetTranscriptIndexRegistryForTest();
+  });
+
+  it("forty transcripts stay indexed; re-reading the first after the others is a noop, not a build", () => {
+    const paths = Array.from({ length: 40 }, (_, i) => tmp([H, m(`k${i}`, null)]));
+    const first = getTranscriptIndex(paths[0]!);
+    first.refresh();
+    for (const p of paths.slice(1)) {
+      getTranscriptIndex(p).refresh();
+    }
+    expect(keys()).toHaveLength(40);
+    expect(getTranscriptIndex(paths[0]!)).toBe(first);
+    first.refresh();
+    expect(first.stats).toMatchObject({ fullBuilds: 1, noops: 1 });
+  });
+
+  it("over the structure budget the least recently used index is evicted", () => {
+    const [pa, pb, pc] = Array.from({ length: 3 }, (_, i) => tmp([H, m(`s${i}`, null)]));
+    const a = getTranscriptIndex(pa);
+    a.refresh();
+    __setTranscriptIndexRegistryLimitsForTest({
+      maxStructureBytes: Math.floor(2.5 * a.structureBytes),
+    });
+    getTranscriptIndex(pb).refresh();
+    getTranscriptIndex(pc).refresh();
+    expect(keys()).toEqual([pb, pc]);
+  });
+
+  it("an idle index drops its rows after the demote window and is evicted after the evict window", () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(10_000_000);
+    const released: string[] = [];
+    const off = onTranscriptIndexRelease((_p, kind) => {
+      released.push(kind);
+    });
+    try {
+      const [pa, pb] = Array.from({ length: 2 }, (_, i) => tmp([H, m(`i${i}`, null)]));
+      const a = getTranscriptIndex(pa);
+      a.refresh();
+      a.projectionMemo.set("usage\0i0#0", "kept");
+      vi.setSystemTime(10_000_000 + TRANSCRIPT_CACHE_IDLE_DEMOTE_MS);
+      getTranscriptIndex(pb).refresh();
+      expect(a.isMaterialized).toBe(false); // rows dropped, structure and memo kept
+      expect(a.projectionMemo.get("usage\0i0#0")).toBe("kept");
+      expect(keys()).toEqual([pa, pb]);
+      expect(released).toEqual(["demote"]);
+      vi.setSystemTime(10_000_000 + TRANSCRIPT_CACHE_IDLE_EVICT_MS);
+      getTranscriptIndex(pb).refresh();
+      expect(keys()).toEqual([pb]);
+      expect(released).toEqual(["demote", "evict"]);
+    } finally {
+      off();
+    }
+  });
+
+  it("a demoted index reads its rows back under the same epoch and keeps its memo; a rewrite clears it", () => {
+    const p = tmp([H, m("a", null), m("b", "a")]);
+    const ix = getTranscriptIndex(p);
+    const v1 = ix.refresh();
+    ix.projectionMemo.set("k", 1);
+    ix.demote();
+    fs.appendFileSync(p, line(m("c", "b")));
+    const v2 = ix.refresh();
+    expect(v2.epoch).toBe(v1.epoch);
+    expect(ids(v2)).toEqual(["a", "b", "c"]);
+    expect(ix.stats.fullBuilds).toBe(1);
+    expect(ix.projectionMemo.get("k")).toBe(1);
+    fs.writeFileSync(p, [H, m("x", null)].map(line).join(""));
+    ix.refresh();
+    expect(ix.stats.fullBuilds).toBe(2);
+    expect(ix.projectionMemo.size).toBe(0);
+  });
+});
+
+// FORK 2026-12-09: a tail parse extends the branch from the old leaf instead of walking the whole
+// parent chain again; anything that could change the old branch walks it whole, as before.
+describe("TranscriptIndex branch extension on append (2026-12-09)", () => {
+  const walked = (p: string) => ids(new TranscriptIndex(p).refresh());
+
+  it("appended rows that chain onto the old leaf extend the branch, same epoch", () => {
+    const p = tmp([H, m("a", null), m("b", "a")]);
+    const ix = new TranscriptIndex(p);
+    const v1 = ix.refresh();
+    fs.appendFileSync(p, line(m("c", "b")) + line(m("d", "c")));
+    const v2 = ix.refresh();
+    expect(ids(v2)).toEqual(["a", "b", "c", "d"]);
+    expect(v2.epoch).toBe(v1.epoch);
+    expect(ix.branchExtends).toBe(1);
+    expect(ids(v2)).toEqual(walked(p));
+  });
+
+  it("a branch switch walks the whole chain and bumps the epoch", () => {
+    const p = tmp([H, m("a", null), m("b", "a"), m("c", "b")]);
+    const ix = new TranscriptIndex(p);
+    const v1 = ix.refresh();
+    fs.appendFileSync(p, line(m("x", "a")));
+    const v2 = ix.refresh();
+    expect(ids(v2)).toEqual(["a", "x"]);
+    expect(v2.epoch).not.toBe(v1.epoch);
+    expect(ix.branchExtends).toBe(0);
+  });
+
+  it("an appended line repeating an old id walks the whole chain (last copy wins)", () => {
+    const p = tmp([H, m("a", null), m("b", "a"), m("c", "b")]);
+    const ix = new TranscriptIndex(p);
+    ix.refresh();
+    fs.appendFileSync(p, line(m("b", null)) + line(m("d", "c")));
+    const v2 = ix.refresh();
+    expect(ix.branchExtends).toBe(0);
+    expect(ids(v2)).toEqual(walked(p));
+    expect(ids(v2)).toEqual(["b", "c", "d"]);
+  });
+
+  it("a loop among the new rows is left to the cycle-safe walk", () => {
+    const p = tmp([H, m("a", null)]);
+    const ix = new TranscriptIndex(p);
+    ix.refresh();
+    fs.appendFileSync(p, line(m("y", "z")) + line(m("z", "y")));
+    const v2 = ix.refresh();
+    expect(ix.branchExtends).toBe(0);
+    expect(ids(v2)).toEqual(walked(p));
   });
 });

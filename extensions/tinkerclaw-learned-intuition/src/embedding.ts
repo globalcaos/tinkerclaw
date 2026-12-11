@@ -6,7 +6,7 @@
  * ONNX is loaded lazily -- EmbeddingWindow works without the native addon.
  */
 
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { loadOrtForInference, type OrtLike } from "./ort-worker.js";
 import type { AmygdalaConfig } from "./types.js";
@@ -247,6 +247,8 @@ export class EmbeddingPipeline {
   private _available = false;
   /** Real WordPiece vocab (null → char-level fallback). FORK 2026-05-30. */
   private vocab: Map<string, number> | null = null;
+  /** FORK 2026-12-09: removes this pipeline's row from the gateway's memory accounting. */
+  private unregisterNative: (() => void) | null = null;
 
   /** Temporal window of last K embeddings (K = config.window_size, default 32). */
   readonly window: EmbeddingWindow;
@@ -279,7 +281,12 @@ export class EmbeddingPipeline {
       // and avoids the noisy GPU-device probing + the cuda-EP unavailability path.
       executionProviders: ["cpu" as const],
       graphOptimizationLevel: "all" as const,
-      enableCpuMemArena: true,
+      // FORK 2026-12-09: no CPU arena. Measured with these two models, 300 embeds of 20-119
+      // tokens, 4 intra-op threads (the Pi's cores): RSS growth after load 17 MB without the
+      // arena against 23-26 MB with it, p50 9.0-10.0 ms against 8.6-9.1 ms (run to run noise of
+      // the same size). The arena keeps its high-water mark for the process life; without it
+      // freed buffers go back to malloc.
+      enableCpuMemArena: false,
     };
 
     try {
@@ -298,6 +305,10 @@ export class EmbeddingPipeline {
         options,
       );
       this._available = true;
+      this.unregisterNative = registerOnnxNativeBytes([
+        this.config.encoder_model_path,
+        this.config.projection_model_path,
+      ]);
     } catch {
       // Projection model not found -- release encoder, stay in stub mode
       await this.encoderSession?.release();
@@ -354,6 +365,8 @@ export class EmbeddingPipeline {
   }
 
   async dispose(): Promise<void> {
+    this.unregisterNative?.();
+    this.unregisterNative = null;
     await this.encoderSession?.release();
     await this.projectionSession?.release();
     this.encoderSession = null;
@@ -363,6 +376,50 @@ export class EmbeddingPipeline {
 }
 
 // -- Helpers --
+
+/**
+ * FORK 2026-12-09: the ONNX sessions' native memory as a row of the gateway's cache accounting
+ * (core src/infra/cache-accounting.ts, reached through globalThis like the diag plugin does), so
+ * the memory breakdown counts it instead of leaving it in the unattributed remainder (owner
+ * principle P9). Basis "file": the model files' sizes. Measured with these two models on
+ * 2026-12-09: about 92 MB of files took about 147 MB of RSS once loaded (4 intra-op threads),
+ * so the row is a floor; the rest stays visible as unattributed. Returns the remover.
+ */
+const ONNX_NATIVE_ROW = "learned-intuition.onnx-sessions";
+
+export function registerOnnxNativeBytes(modelPaths: readonly string[]): () => void {
+  const state = (
+    globalThis as Record<symbol, { reporters?: Map<string, () => unknown> } | undefined>
+  )[Symbol.for("openclaw.cacheAccounting")];
+  const reporters = state?.reporters;
+  if (!(reporters instanceof Map)) {
+    return () => {};
+  }
+  let bytes = 0;
+  for (const path of modelPaths) {
+    for (const file of [path, `${path}.data`]) {
+      try {
+        bytes += statSync(file).size;
+      } catch {
+        // No external-data file beside this model: nothing to count.
+      }
+    }
+  }
+  const report = () => ({
+    entries: modelPaths.length,
+    bytes,
+    limitBytes: null,
+    bytesBasis: "file" as const,
+    space: "native" as const,
+    note: "ONNX sessions in the learned-intuition worker; RSS is about 1.6x the files",
+  });
+  reporters.set(ONNX_NATIVE_ROW, report);
+  return () => {
+    if (reporters.get(ONNX_NATIVE_ROW) === report) {
+      reporters.delete(ONNX_NATIVE_ROW);
+    }
+  };
+}
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function meanPool(lastHidden: any, attentionMask: any): Float32Array {

@@ -184,7 +184,9 @@ describe("stopBubbles places a send-back no judge answer drove (2026-11-13)", ()
     expect(got).toEqual([
       { key: "iv-sb", ts: 13_000, seam: "stop", turnId: `${TAB}#2`, opens: true },
     ]);
-    // Placed by the run, so the closing block does not draw it a second time.
+    expect(ui.stopBubbles(userRow(9_000), userRow(20_000))[0]?.html).toBe("");
+    expect(ui.afterRun(userRow(9_000), userRow(20_000))).not.toContain("Reply sent back");
+    // The run still uses the send-back boundary to place the corrected answer.
     const placed = new Set(ui.stopBubbles(userRow(9_000), userRow(20_000)).map((b) => b.key));
     expect(ui.afterRun(userRow(9_000), userRow(20_000), false, placed)).not.toContain("amy-inline");
   });

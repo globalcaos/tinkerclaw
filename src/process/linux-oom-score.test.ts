@@ -1,3 +1,6 @@
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
 import { describe, expect, it } from "vitest";
 import {
   hardenedEnvForChildOomWrap,
@@ -84,6 +87,71 @@ describe("prepareOomScoreAdjustedSpawn", () => {
       wrapped: false,
     });
   });
+});
+
+describe("prepareOomScoreAdjustedSpawn niceness (FORK 2026-12-08)", () => {
+  const niceScript = (n: number) =>
+    `echo 1000 > /proc/self/oom_score_adj 2>/dev/null; command -v nice >/dev/null 2>&1 && exec nice -n ${n} "$0" "$@"; exec "$0" "$@"`;
+
+  it("adds nice to the shim when a valid niceness is given", () => {
+    const result = prepareOomScoreAdjustedSpawn("/usr/bin/ffmpeg", ["-i", "a.mp4"], {
+      ...linux,
+      niceness: 10,
+    });
+    expect(result.command).toBe("/bin/sh");
+    expect(result.args).toEqual(["-c", niceScript(10), "/usr/bin/ffmpeg", "-i", "a.mp4"]);
+    expect(result.wrapped).toBe(true);
+  });
+
+  it("keeps the plain shim for a missing or invalid niceness", () => {
+    for (const niceness of [undefined, 0, -5, 20, 3.5, Number.NaN]) {
+      const result = prepareOomScoreAdjustedSpawn("/usr/bin/node", ["run.js"], {
+        ...linux,
+        niceness,
+      });
+      expect(result.args).toEqual(["-c", wrapScript, "/usr/bin/node", "run.js"]);
+    }
+  });
+
+  it("does not wrap a niced argv a second time", () => {
+    const once = wrapArgvForChildOomScoreRaise(argv, { ...linux, niceness: 10 });
+    expect(wrapArgvForChildOomScoreRaise(once, linux)).toEqual(once);
+    expect(wrapArgvForChildOomScoreRaise(once, { ...linux, niceness: 5 })).toEqual(once);
+  });
+
+  it("ignores niceness where the shim is off", () => {
+    expect(
+      wrapArgvForChildOomScoreRaise(argv, {
+        platform: "darwin",
+        env: {},
+        shellAvailable: () => true,
+        niceness: 10,
+      }),
+    ).toEqual(argv);
+    expect(
+      wrapArgvForChildOomScoreRaise(argv, {
+        ...linux,
+        env: { OPENCLAW_CHILD_OOM_SCORE_ADJ: "0" },
+        niceness: 10,
+      }),
+    ).toEqual(argv);
+  });
+
+  it.runIf(process.platform === "linux" && fs.existsSync("/bin/sh"))(
+    "really runs the child 10 steps nicer than its parent",
+    () => {
+      // `nice` with no arguments prints its own niceness: the shim's `exec nice -n 10 nice`
+      // therefore prints the parent's niceness plus 10 (capped at 19 by the kernel).
+      const spawn = prepareOomScoreAdjustedSpawn("nice", [], {
+        platform: "linux",
+        env: process.env,
+        niceness: 10,
+      });
+      const out = spawnSync(spawn.command, spawn.args, { env: spawn.env, encoding: "utf8" });
+      expect(out.status).toBe(0);
+      expect(Number(out.stdout.trim())).toBe(Math.min(19, os.getPriority() + 10));
+    },
+  );
 });
 
 describe("hardenedEnvForChildOomWrap", () => {

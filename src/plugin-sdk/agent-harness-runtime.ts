@@ -91,6 +91,7 @@ export { normalizeUsage } from "../agents/usage.js";
 export { resolveOpenClawAgentDir } from "../agents/agent-paths.js";
 export { resolveSessionAgentIds } from "../agents/agent-scope.js";
 export { resolveModelAuthMode } from "../agents/model-auth.js";
+export { currentPaidModelAdmission, paidModelKey } from "../agents/paid-model-admission.js";
 export { supportsModelTools } from "../agents/model-tool-support.js";
 export { resolveAttemptSpawnWorkspaceDir } from "../agents/embedded-agent-runner/run/attempt.thread-helpers.js";
 export { buildEmbeddedAttemptToolRunContext } from "../agents/embedded-agent-runner/run/attempt.tool-run-context.js";
@@ -110,6 +111,15 @@ export { resolveSandboxContext } from "../agents/sandbox.js";
 export { isSubagentSessionKey } from "../routing/session-key.js";
 export { acquireSessionWriteLock } from "../agents/session-write-lock.js";
 export { emitSessionTranscriptUpdate } from "../sessions/transcript-events.js";
+// FORK 2026-12-09 (gateway RAM, megachat root lane): transcript appends and lookups that read the
+// ends of a long transcript, not the whole file; pi's open with one parse instead of two.
+export {
+  appendTranscriptEntriesAtTail,
+  jsonStringBody,
+  scanTranscriptLinesContaining,
+  type TranscriptTailDraft,
+} from "../sessions/transcript-tail.js";
+export { openSessionManagerOnce } from "../sessions/transcript-open-once.js";
 export {
   isToolWrappedWithBeforeToolCallHook,
   wrapToolWithBeforeToolCallHook,
@@ -145,6 +155,12 @@ export {
   __testing as nativeHookRelayTesting,
   registerNativeHookRelay,
 } from "../agents/harness/native-hook-relay.js";
+export { buildHarnessProjectContextPrompt } from "../agents/harness/project-context.js";
+export {
+  HARNESS_REPLAY_RESERVE_TOKENS,
+  selectHarnessReplayHistory,
+  type HarnessReplayHistory,
+} from "../agents/harness/replay-history.js";
 
 /**
  * Derive the same compact user-facing tool detail that Pi uses for progress logs.

@@ -37,7 +37,6 @@ export function freshState(over: Partial<TurnState> = {}): TurnState {
     sendBackAttempts: 0,
     outputEvidence: [],
     precedentFloor: 0,
-    stopTask: false,
     scheduledJobs: [],
     misreadingRisk: "low",
     readings: [],

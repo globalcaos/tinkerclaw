@@ -1,0 +1,1 @@
+../extensions/tinkerclaw-megachat/cli/openclaw-ticket.mjs

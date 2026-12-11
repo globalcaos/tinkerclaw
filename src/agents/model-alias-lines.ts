@@ -1,5 +1,6 @@
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { normalizeOptionalString } from "../shared/string-coerce.js";
+import { isPayPerTokenModel } from "../shared/thalamus-supply.js";
 
 export function buildModelAliasLines(cfg?: OpenClawConfig) {
   const models = cfg?.agents?.defaults?.models ?? {};
@@ -11,7 +12,9 @@ export function buildModelAliasLines(cfg?: OpenClawConfig) {
     }
     const alias =
       normalizeOptionalString((entryRaw as { alias?: string } | undefined)?.alias) ?? "";
-    if (!alias) {
+    const separator = model.indexOf("/");
+    const provider = separator < 0 ? undefined : model.slice(0, separator);
+    if (!alias || isPayPerTokenModel(provider, model)) {
       continue;
     }
     entries.push({ alias, model });

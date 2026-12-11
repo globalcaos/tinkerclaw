@@ -10,6 +10,7 @@ import { runEmbeddedPiAgent } from "../../agents/embedded-agent.js";
 import { describeFailoverError, isFailoverError } from "../../agents/failover-error.js";
 import { runWithModelFallback } from "../../agents/model-fallback.js";
 import { isCliProvider } from "../../agents/model-selection.js";
+import { approvedSessionPaidModel } from "../../agents/paid-model-admission.js";
 import type { SessionEntry } from "../../config/sessions.js";
 import type { TypingMode } from "../../config/types.js";
 import { logVerbose } from "../../globals.js";
@@ -263,6 +264,7 @@ export function createFollowupRunner(params: {
       try {
         const fallbackResult = await runWithModelFallback({
           ...resolveModelFallbackOptions(run, runtimeConfig),
+          approvedPaidModel: approvedSessionPaidModel(activeSessionEntry),
           runId,
           // FORK: Emit per-model fallback-error lifecycle events for Tinker UI
           onError: async ({ provider: fp, model: fm, error: err, attempt, total, nextModel }) => {

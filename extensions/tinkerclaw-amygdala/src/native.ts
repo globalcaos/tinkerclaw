@@ -112,7 +112,11 @@ export function registerNativeHandlers(api: OpenClawPluginApi, runtime: NativeRu
       return undefined;
     }
     try {
-      const r = await runtime.decide("pre-tool", input);
+      // FORK 2026-12-05: the gateway's own runner awaits the whole decision, a stand-in judge's seconds included
+      // (stand-in.ts), as it already awaits a hold.
+      const r = await runtime.decide("pre-tool", input, undefined, undefined, {
+        standIn: "inline",
+      });
       return await toBlock(runtime, r.hook);
     } catch (err) {
       console.error("[amygdala] native handler failed", err);

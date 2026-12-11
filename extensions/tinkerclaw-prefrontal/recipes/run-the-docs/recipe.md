@@ -162,6 +162,13 @@ A slip counts. If you made it while following the page, the next reader will too
 
 For every `value` line, first ask whether the value should differ between units at all. Per-unit values are few: the hostname, the uplink address, a serial number. Anything every installation can share (an internal device network, ports, paths, user names) is a standard: it goes into the procedure itself, and the same value on every unit is what lets a spare unit or a disk image fit any site. When an instruction makes a standard value per-unit, say so before applying it, even when the owner gave the value.
 
+If a VM, container or test harness fails before the documented command runs, log the harness
+failure and continue toward the named target. When testing the native installation is authorized,
+inspect the installer and the target's current state, then run the native test if its effects are
+within scope. If it would affect shared services or the installed OS, use a disposable environment
+with the target's OS release or state the specific blocker. Record which environment ran the
+installer and which end-state checks passed in that environment.
+
 Don't work around a failure without logging it. An unlogged workaround leaves the target right and
 the doc wrong, in a place nobody will check again.
 
@@ -245,6 +252,11 @@ This threshold is a starting guess; change it when the table says otherwise.
   network.
 
 ## Failures Overcome
+
+- **2026-12-09.** A container stopped during cgroup setup before the product installer ran. The
+  run ended with native compatibility on the named workstation untested. Step 1 now checks the
+  authorized native route or a disposable environment using the workstation's OS release before
+  closing a run blocked by its harness.
 
 - **2026-10-07, the run this recipe comes from.** A setup guide written that morning from recorded
   commands was run on a freshly restored unit. The owner's go asked for the guide to be tested

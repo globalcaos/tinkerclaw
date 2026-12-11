@@ -141,12 +141,14 @@ export function createProcessSupervisor(): ProcessSupervisor {
                 args: [...shellArgs, ptyCommand],
                 cwd: input.cwd,
                 env: input.env,
+                niceness: input.niceness,
               });
             })()
           : await createChildAdapter({
               argv: input.argv,
               cwd: input.cwd,
               env: input.env,
+              niceness: input.niceness,
               windowsVerbatimArguments: input.windowsVerbatimArguments,
               input: input.input,
               stdinMode: input.stdinMode,

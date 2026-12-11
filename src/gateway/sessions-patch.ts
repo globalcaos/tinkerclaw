@@ -6,6 +6,7 @@ import {
   resolveDefaultModelForAgent,
   resolveSubagentConfiguredModelSelection,
 } from "../agents/model-selection.js";
+import { paidModelKey } from "../agents/paid-model-admission.js";
 import { normalizeGroupActivation } from "../auto-reply/group-activation.js";
 import {
   formatThinkingLevels,
@@ -39,6 +40,7 @@ import {
   normalizeOptionalLowercaseString,
   normalizeOptionalString,
 } from "../shared/string-coerce.js";
+import { isPayPerTokenModel } from "../shared/thalamus-supply.js";
 import {
   ErrorCodes,
   type ErrorShape,
@@ -475,7 +477,19 @@ export async function applySessionsPatchToStore(params: {
       if ("error" in resolved) {
         return invalid(resolved.error);
       }
+      // Pay-per-token models cost the owner money per token (2026-12-08: eight tickets ran on Kimi for
+      // hours while Claude was out). Only his own pick, marked paidModelOk, may pin one.
+      if (
+        isPayPerTokenModel(resolved.ref.provider, resolved.ref.model) &&
+        patch.paidModelOk !== true
+      ) {
+        return invalid(
+          `refused: ${resolved.ref.provider}/${resolved.ref.model} is pay-per-token; only the owner may pin it (paidModelOk)`,
+        );
+      }
+      const isPaid = isPayPerTokenModel(resolved.ref.provider, resolved.ref.model);
       const isDefault =
+        !isPaid &&
         resolved.ref.provider === resolvedDefault.provider &&
         resolved.ref.model === resolvedDefault.model;
       applyModelOverrideToSessionEntry({
@@ -487,6 +501,9 @@ export async function applySessionsPatchToStore(params: {
         },
         markLiveSwitchPending: true,
       });
+      if (isPaid) {
+        next.approvedPaidModel = paidModelKey(resolved.ref.provider, resolved.ref.model);
+      }
     }
   }
 

@@ -15,6 +15,13 @@ export type CodexAppServerThreadBinding = {
   sandbox?: CodexAppServerSandboxMode;
   serviceTier?: CodexServiceTier;
   dynamicToolsFingerprint?: string;
+  /**
+   * FORK 2026-12-08 (offload v2 review): the last session-transcript entry this thread has seen,
+   * by entry id. Rows after it that the thread did not write itself (turns run by another model or
+   * runtime) are replayed into the thread before the next turn (history-sync.ts). Absent = the
+   * thread has seen no transcript row it did not write.
+   */
+  historyEntryId?: string;
   createdAt: string;
   updatedAt: string;
 };
@@ -57,6 +64,10 @@ export async function readCodexAppServerBinding(
         typeof parsed.dynamicToolsFingerprint === "string"
           ? parsed.dynamicToolsFingerprint
           : undefined,
+      historyEntryId:
+        typeof parsed.historyEntryId === "string" && parsed.historyEntryId
+          ? parsed.historyEntryId
+          : undefined,
       createdAt: typeof parsed.createdAt === "string" ? parsed.createdAt : new Date().toISOString(),
       updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : new Date().toISOString(),
     };
@@ -88,6 +99,7 @@ export async function writeCodexAppServerBinding(
     sandbox: binding.sandbox,
     serviceTier: binding.serviceTier,
     dynamicToolsFingerprint: binding.dynamicToolsFingerprint,
+    ...(binding.historyEntryId ? { historyEntryId: binding.historyEntryId } : {}),
     createdAt: binding.createdAt ?? now,
     updatedAt: now,
   };
@@ -95,6 +107,21 @@ export async function writeCodexAppServerBinding(
     resolveCodexAppServerBindingPath(sessionFile),
     `${JSON.stringify(payload, null, 2)}\n`,
   );
+}
+
+/** Record that the thread has now seen the transcript up to `historyEntryId` (history-sync.ts). */
+export async function writeCodexAppServerHistoryCursor(
+  sessionFile: string,
+  binding: CodexAppServerThreadBinding,
+  historyEntryId: string,
+): Promise<void> {
+  const {
+    schemaVersion: _schemaVersion,
+    sessionFile: _sessionFile,
+    updatedAt: _updatedAt,
+    ...rest
+  } = binding;
+  await writeCodexAppServerBinding(sessionFile, { ...rest, historyEntryId });
 }
 
 export async function clearCodexAppServerBinding(sessionFile: string): Promise<void> {

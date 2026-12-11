@@ -1,6 +1,7 @@
 import { resolveAgentModelPrimaryValue } from "../config/model-input.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { createSubsystemLogger } from "../logging/subsystem.js";
+import { toGptRuntimeKey } from "../shared/gpt-runtime.js";
 import {
   normalizeLowercaseStringOrEmpty,
   normalizeOptionalString,
@@ -316,7 +317,23 @@ export function buildConfiguredAllowlistKeys(params: {
       keys.add(key);
     }
   }
+  addGptRuntimeTwinKeys(keys);
   return keys.size > 0 ? keys : null;
+}
+
+/**
+ * FORK 2026-12-08 (offload v2): `codex/<id>` is the same ChatGPT-seat model as `openai-codex/<id>`, run by the
+ * codex app-server harness instead of the embedded runner (src/shared/gpt-runtime.ts). An allowlist that admits
+ * one admits the other, so the owner lists each model once and Auto may run it on either runtime. Keys only: the
+ * picker keeps one row per model. Not written into the config on purpose: `openclaw doctor` migrates a configured
+ * `codex/*` ref to `openai/*` (model-runtime-aliases.ts), which would drop the seat.
+ */
+function addGptRuntimeTwinKeys(keys: Set<string>): void {
+  for (const key of [...keys]) {
+    if (key.startsWith("openai-codex/")) {
+      keys.add(toGptRuntimeKey(key, "codex"));
+    }
+  }
 }
 
 export function buildModelAliasIndex(params: {
@@ -649,6 +666,7 @@ export function buildAllowedModelSetWithFallbacks(params: {
       addAllowedCatalogRef(defaultRef);
     }
   }
+  addGptRuntimeTwinKeys(allowedKeys);
 
   const allowedCatalog = [
     ...catalog.filter((entry) =>

@@ -26,6 +26,15 @@ import { MIN_CODEX_APP_SERVER_VERSION } from "./version.js";
 export { MIN_CODEX_APP_SERVER_VERSION } from "./version.js";
 const CODEX_APP_SERVER_PARSE_LOG_MAX = 500;
 
+type CodexRequestOptions = {
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  // Set only by the harness after matching the run-scoped owner approval.
+  paidModelApproved?: boolean;
+};
+
+export class CodexBillingRefusal extends Error {}
+
 type PendingRequest = {
   method: string;
   resolve: (value: unknown) => void;
@@ -137,17 +146,89 @@ export class CodexAppServerClient {
   request<M extends CodexAppServerRequestMethod>(
     method: M,
     params: CodexAppServerRequestParams<M>,
-    options?: { timeoutMs?: number; signal?: AbortSignal },
+    options?: CodexRequestOptions,
   ): Promise<CodexAppServerRequestResult<M>>;
   request<T = JsonValue | undefined>(
     method: string,
     params?: unknown,
-    options?: { timeoutMs?: number; signal?: AbortSignal },
+    options?: CodexRequestOptions,
   ): Promise<T>;
   request<T = JsonValue | undefined>(
     method: string,
     params?: unknown,
-    options?: { timeoutMs?: number; signal?: AbortSignal },
+    options?: CodexRequestOptions,
+  ): Promise<T> {
+    if (method === "turn/start" || method === "thread/compact/start" || method === "review/start") {
+      return this.requestModelDispatch<T>(method, params, options);
+    }
+    return this.sendRequest<T>(method, params, options);
+  }
+
+  private async requestModelDispatch<T>(
+    method: string,
+    params: unknown,
+    options?: CodexRequestOptions,
+  ): Promise<T> {
+    // Never cache this: an app-server may already be logged in with a persisted
+    // API key, or change auth between runs on a reused connection.
+    const result = await this.request(
+      "account/read",
+      { refreshToken: false },
+      { timeoutMs: Math.min(options?.timeoutMs || 5_000, 5_000), signal: options?.signal },
+    );
+    const accountType = result?.account?.type;
+    if (accountType === "apiKey" || accountType === "amazonBedrock") {
+      if (!options?.paidModelApproved) {
+        throw new CodexBillingRefusal(
+          "refused: Codex app-server is using a metered account; explicit owner approval is required (--paid)",
+        );
+      }
+    } else if (accountType !== "chatgpt") {
+      throw new CodexBillingRefusal("refused: Codex app-server account billing is unverified");
+    }
+    if (accountType === "chatgpt" && !options?.paidModelApproved) {
+      const limits = await this.request("account/rateLimits/read", undefined, {
+        timeoutMs: Math.min(options?.timeoutMs || 5_000, 5_000),
+        signal: options?.signal,
+      });
+      const main = limits?.rateLimits;
+      const buckets = Object.values(limits?.rateLimitsByLimitId ?? {}).filter(Boolean);
+      if (
+        !main?.credits ||
+        main.credits.hasCredits !== false ||
+        main.credits.unlimited !== false ||
+        typeof main.credits.balance !== "string" ||
+        !/^0(?:\.0+)?$/.test(main.credits.balance)
+      ) {
+        throw new CodexBillingRefusal("refused: Codex included-only billing is unverified");
+      }
+      const now = Date.now() / 1000;
+      for (const bucket of [main, ...buckets]) {
+        const windows = [bucket?.primary, bucket?.secondary].filter((w) => w != null);
+        if (bucket?.rateLimitReachedType || windows.some((w) => w.usedPercent >= 100)) {
+          throw new CodexBillingRefusal("refused: Codex included quota is exhausted");
+        }
+        if (
+          !windows.length ||
+          windows.some(
+            (w) =>
+              !Number.isFinite(w.usedPercent) ||
+              w.usedPercent < 0 ||
+              !Number.isFinite(w.resetsAt) ||
+              (w.resetsAt ?? 0) <= now,
+          )
+        ) {
+          throw new CodexBillingRefusal("refused: Codex included quota is unverified");
+        }
+      }
+    }
+    return this.sendRequest<T>(method, params, options);
+  }
+
+  private sendRequest<T>(
+    method: string,
+    params: unknown,
+    options?: CodexRequestOptions,
   ): Promise<T> {
     options ??= {};
     if (this.closed) {

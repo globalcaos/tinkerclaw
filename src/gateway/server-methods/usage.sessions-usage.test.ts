@@ -80,7 +80,7 @@ import {
   loadSessionUsageTimeSeries,
 } from "../../infra/session-cost-usage.js";
 import { loadCombinedSessionStoreForGateway } from "../session-utils.js";
-import { usageHandlers } from "./usage.js";
+import { resetSessionsUsageAnswerCacheForTest, usageHandlers } from "./usage.js";
 
 const TEST_RUNTIME_CONFIG = {
   agents: {
@@ -140,6 +140,7 @@ describe("sessions.usage", () => {
   beforeEach(() => {
     vi.useRealTimers();
     vi.clearAllMocks();
+    resetSessionsUsageAnswerCacheForTest();
   });
 
   it("discovers sessions across configured agents and keeps agentId in key", async () => {
@@ -307,7 +308,49 @@ describe("sessions.usage", () => {
 
     // A different question is not joined.
     vi.mocked(loadSessionCostSummary).mockClear();
+    resetSessionsUsageAnswerCacheForTest();
     await Promise.all([runSessionsUsage(params), runSessionsUsage({ ...params, limit: 1 })]);
     expect(vi.mocked(loadSessionCostSummary)).toHaveBeenCalledTimes(3);
+  });
+
+  it("serves a finished answer again within 60 s, recomputes after it, and never keeps a failure (FORK 2026-12-08)", async () => {
+    const params = { ...BASE_USAGE_RANGE, startDate: "2026-04-01", endDate: "2026-04-07" };
+    const first = await runSessionsUsage(params);
+    expect(vi.mocked(loadSessionCostSummary)).toHaveBeenCalledTimes(2);
+
+    // Asked again after the first call finished (not overlapping it): no per-session work.
+    const again = await runSessionsUsage({
+      endDate: "2026-04-07",
+      limit: 10,
+      startDate: "2026-04-01",
+    });
+    expect(vi.mocked(loadSessionCostSummary)).toHaveBeenCalledTimes(2);
+    expect(again.mock.calls[0]).toStrictEqual(first.mock.calls[0]);
+
+    // 61 s later the answer is stale: computed again.
+    const realNow = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(realNow + 61_000);
+    try {
+      await runSessionsUsage(params);
+      expect(vi.mocked(loadSessionCostSummary)).toHaveBeenCalledTimes(4);
+    } finally {
+      clock.mockRestore();
+    }
+
+    // A call that failed is not served to the next caller.
+    const failing = { ...params, startDate: "2026-04-02" };
+    vi.mocked(loadSessionCostSummary).mockRejectedValueOnce(new Error("disk"));
+    await expect(runSessionsUsage(failing)).rejects.toThrow("disk");
+    const retry = await runSessionsUsage(failing);
+    expect(retry.mock.calls[0]?.[0]).toBe(true);
+  });
+
+  it("asks discovery not to open transcripts for a first user message (FORK 2026-12-08)", async () => {
+    await runSessionsUsage({ ...BASE_USAGE_RANGE, startDate: "2026-05-01", endDate: "2026-05-02" });
+    const calls = vi.mocked(discoverAllSessions).mock.calls;
+    expect(calls.length).toBeGreaterThan(0);
+    for (const call of calls) {
+      expect(call[0]?.readFirstUserMessage).toBe(false);
+    }
   });
 });

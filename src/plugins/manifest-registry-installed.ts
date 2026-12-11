@@ -4,6 +4,7 @@ import type { OpenClawConfig } from "../config/types.openclaw.js";
 import type { PluginCandidate } from "./discovery.js";
 import { hashJson } from "./installed-plugin-index-hash.js";
 import { resolveInstalledPluginIndexPolicyHash } from "./installed-plugin-index-policy.js";
+import { getPersistedInstalledPluginIndexWriteGeneration } from "./installed-plugin-index-store.js";
 import type { InstalledPluginIndex, InstalledPluginIndexRecord } from "./installed-plugin-index.js";
 import { extractPluginInstallRecordsFromInstalledPluginIndex } from "./installed-plugin-index.js";
 import { loadPluginManifestRegistry, type PluginManifestRegistry } from "./manifest-registry.js";
@@ -113,10 +114,49 @@ function buildInstalledManifestRegistryIndexKey(index: InstalledPluginIndex) {
   };
 }
 
+// FORK 2026-12-08 (bug-log `plugin-registry-key-stat-storm`, turn-latency.md §14-R1): the key above stats each
+// plugin's manifest and package.json and hashes the whole index (~146 plugins) on every lookup: 6.5 % of the
+// gateway's main thread in a 47.7 s profile (838 ms of stat, 811 ms of hashJson), reached from the auth-profile
+// overlay, provider discovery and plugin auto-enable. The index part of the key is now computed once per index
+// object and reused for INSTALLED_MANIFEST_FILE_RECHECK_MS. The stats exist so an edit of a plugin's manifest or
+// package.json, made outside an install and without an index refresh (a developer editing a checkout), reloads
+// the manifest registry; that edit is now seen within the window instead of on the next call. Plugin code was
+// never part of this key. Seen by the NEXT call, unchanged: an install, uninstall or refresh (a new persisted
+// index object, and the store's write generation for callers holding an old object); a config change (its policy
+// hash is in the per-call request part below); `clearInstalledManifestRegistryCache()`.
+const INSTALLED_MANIFEST_FILE_RECHECK_MS = 5_000;
+
+type InstalledManifestRegistryIndexKeyMemo = {
+  hash: string;
+  expiresAt: number;
+  writeGeneration: number;
+};
+
+let installedManifestRegistryIndexKeyMemo = new WeakMap<
+  InstalledPluginIndex,
+  InstalledManifestRegistryIndexKeyMemo
+>();
+
+function resolveInstalledManifestRegistryIndexKeyHash(index: InstalledPluginIndex): string {
+  const now = Date.now();
+  const writeGeneration = getPersistedInstalledPluginIndexWriteGeneration();
+  const memo = installedManifestRegistryIndexKeyMemo.get(index);
+  if (memo && memo.expiresAt > now && memo.writeGeneration === writeGeneration) {
+    return memo.hash;
+  }
+  const hash = hashJson(buildInstalledManifestRegistryIndexKey(index));
+  installedManifestRegistryIndexKeyMemo.set(index, {
+    hash,
+    expiresAt: now + INSTALLED_MANIFEST_FILE_RECHECK_MS,
+    writeGeneration,
+  });
+  return hash;
+}
+
 export function resolveInstalledManifestRegistryIndexFingerprint(
   index: InstalledPluginIndex,
 ): string {
-  return hashJson(buildInstalledManifestRegistryIndexKey(index));
+  return resolveInstalledManifestRegistryIndexKeyHash(index);
 }
 
 function buildInstalledManifestRegistryCacheKey(params: {
@@ -128,7 +168,7 @@ function buildInstalledManifestRegistryCacheKey(params: {
   includeDisabled?: boolean;
 }): string {
   return hashJson({
-    index: buildInstalledManifestRegistryIndexKey(params.index),
+    index: resolveInstalledManifestRegistryIndexKeyHash(params.index),
     request: {
       workspaceDir: params.workspaceDir,
       pluginIds: normalizePluginIdFilter(params.pluginIds),
@@ -182,6 +222,7 @@ function setCachedInstalledManifestRegistry(
 export function clearInstalledManifestRegistryCache(): void {
   installedManifestRegistryFallbackCache.clear();
   installedManifestRegistryFallbackCacheTick = 0;
+  installedManifestRegistryIndexKeyMemo = new WeakMap();
 }
 
 function resolveInstalledPluginRootDir(record: InstalledPluginIndexRecord): string {

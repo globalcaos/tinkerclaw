@@ -27,6 +27,7 @@ export async function createChildAdapter(params: {
   argv: string[];
   cwd?: string;
   env?: NodeJS.ProcessEnv;
+  niceness?: number;
   windowsVerbatimArguments?: boolean;
   input?: string;
   stdinMode?: "inherit" | "pipe-open" | "pipe-closed";
@@ -36,6 +37,7 @@ export async function createChildAdapter(params: {
   const baseEnv = params.env ? toStringEnv(params.env) : undefined;
   const preparedSpawn = prepareOomScoreAdjustedSpawn(resolvedArgv[0] ?? "", resolvedArgv.slice(1), {
     env: baseEnv,
+    niceness: params.niceness,
   });
 
   const stdinMode = params.stdinMode ?? (params.input !== undefined ? "pipe-closed" : "inherit");

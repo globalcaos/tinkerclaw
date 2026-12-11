@@ -38,13 +38,17 @@ function mockGateway(
   const methods: string[] = [];
   const call = (async (args: { method: string }) => {
     methods.push(args.method);
-    if (args.method === "fork.subagents.spawn")
+    if (args.method === "fork.subagents.spawn") {
       return opts?.spawnOk === false
         ? { ok: false, note: "boom" }
         : { ok: true, childSessionKey: "cs", runId: "r1" };
-    if (args.method === "agent.wait")
+    }
+    if (args.method === "agent.wait") {
       return { status: opts?.waitStatus ?? "ok", stopReason: opts?.waitStopReason };
-    if (args.method === "chat.history") return { messages: history };
+    }
+    if (args.method === "chat.history") {
+      return { messages: history };
+    }
     return {};
   }) as unknown as CallGateway;
   return { call, methods };
@@ -78,6 +82,16 @@ describe("createProductionOrchestrationRuntime", () => {
     await expect(rt.agent("q")).rejects.toThrow(/timed out/);
     expect(methods).toEqual(["fork.subagents.spawn", "agent.wait"]); // never reached chat.history
   });
+
+  it.each(["deepinfra/vendor/model", "openrouter/vendor/model", "qwen", "kimi"])(
+    "refuses automated paid fan-out: %s",
+    async (model) => {
+      const { call, methods } = mockGateway([]);
+      const rt = createProductionOrchestrationRuntime({ callGateway: call });
+      await expect(rt.agent("q", { model })).rejects.toThrow(/pay-per-token/);
+      expect(methods).toEqual([]);
+    },
+  );
 
   it("drives parallel() over the real spawn path", async () => {
     const { call } = mockGateway([{ role: "assistant", content: "ok" }]);
@@ -142,12 +156,17 @@ describe("spawn refused for max active children", () => {
       methods.push(args.method);
       if (args.method === "fork.subagents.spawn") {
         spawns++;
-        if (spawns <= refusals) throw new Error(message);
+        if (spawns <= refusals) {
+          throw new Error(message);
+        }
         return { ok: true, childSessionKey: "cs", runId: `r${spawns}` };
       }
-      if (args.method === "agent.wait") return { status: "ok" };
-      if (args.method === "chat.history")
+      if (args.method === "agent.wait") {
+        return { status: "ok" };
+      }
+      if (args.method === "chat.history") {
         return { messages: [{ role: "assistant", content: "the answer" }] };
+      }
       return {};
     }) as unknown as CallGateway;
     return { call, methods, spawns: () => spawns };
@@ -193,8 +212,9 @@ describe("spawn refused for max active children", () => {
         now--;
         return { status: "ok" };
       }
-      if (args.method === "chat.history")
+      if (args.method === "chat.history") {
         return { messages: [{ role: "assistant", content: "x" }] };
+      }
       return {};
     }) as unknown as CallGateway;
     const rt = createProductionOrchestrationRuntime({ callGateway: call, maxInFlight: 2 });

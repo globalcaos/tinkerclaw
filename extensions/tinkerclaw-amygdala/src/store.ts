@@ -183,6 +183,14 @@ export class AmygdalaStore {
     // 2.6 ms on a copy of the live columns. Built once, on the first open after the upgrade.
     this.db.exec("CREATE INDEX IF NOT EXISTS v_sit ON verdicts(situation_id, ts)");
     this.db.exec("CREATE INDEX IF NOT EXISTS v_ts ON verdicts(ts)");
+    // FORK 2026-12-05: the model that answered in Jev's place (stand-in.ts), NULL on Jev's own rows. Added in place like
+    // `reviews.kind`; adding a column with no default rewrites nothing.
+    for (const table of ["verdicts", "decisions"]) {
+      const cols = (this.db.prepare(`PRAGMA table_info(${table})`).all() as Row[]).map(
+        (r) => r.name as string,
+      );
+      if (!cols.includes("stand_in")) this.db.exec(`ALTER TABLE ${table} ADD COLUMN stand_in TEXT`);
+    }
     // FORK 2026-10-29: the stop seam's turn queries (flaggedDecisionsForTurn, unjudgedPassesForTurn, turnStartTs)
     // run on the gateway's main thread before the hook gets its answer, and they were full-history scans: no index
     // led with situations.turn_id and decisions had none on situation_id, so each walked every stored decision
@@ -531,7 +539,7 @@ export class AmygdalaStore {
   saveVerdicts(vs: Verdict[]): void {
     const stmt = this.db.prepare(
       `INSERT INTO verdicts(id, situation_id, question_id, question_version, type, answer_json, prob, confidence, cache_hit,
-         latency_ms, tokens_in, tokens_out, cost_usd, skipped, ts) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+         latency_ms, tokens_in, tokens_out, cost_usd, skipped, ts, stand_in) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
     );
     this.db.transaction(() => {
       for (const v of vs) {
@@ -552,6 +560,7 @@ export class AmygdalaStore {
           v.costUsd,
           v.skipped ?? null,
           v.ts,
+          v.standIn ?? null,
         );
       }
     })();
@@ -565,8 +574,8 @@ export class AmygdalaStore {
   saveDecision(d: Decision, meta: { id: string; seam: Seam; ts: number }): void {
     this.db
       .prepare(
-        `INSERT INTO decisions(id, situation_id, seam, family, kind, reason_code, verdict_ids, mode, enforced, degraded, response_json, ts)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+        `INSERT INTO decisions(id, situation_id, seam, family, kind, reason_code, verdict_ids, mode, enforced, degraded, response_json, ts, stand_in)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       )
       .run(
         meta.id,
@@ -581,6 +590,7 @@ export class AmygdalaStore {
         d.degraded ? 1 : 0,
         json(d.response),
         meta.ts,
+        d.standIn ?? null,
       );
   }
 
@@ -597,6 +607,7 @@ export class AmygdalaStore {
       mode: r.mode as Decision["mode"],
       enforced: r.enforced === 1,
       degraded: r.degraded === 1,
+      ...(typeof r.stand_in === "string" ? { standIn: r.stand_in } : {}),
     };
   }
 
@@ -1005,11 +1016,22 @@ export class AmygdalaStore {
 
   // ---- queries ---------------------------------------------------------------
 
+  /**
+   * Jev's verdicts. FORK 2026-12-05: a stand-in's answers (stand-in.ts) are left out unless `withStandIn`, so the
+   * learning loop and the cut-offs only ever read Jev; the feed and the reviews ask for them, marked.
+   */
   queryVerdicts(
-    o: { questionId?: string; version?: number; sinceTs?: number; situationId?: string } = {},
+    o: {
+      questionId?: string;
+      version?: number;
+      sinceTs?: number;
+      situationId?: string;
+      withStandIn?: boolean;
+    } = {},
   ): Verdict[] {
     const where: string[] = [];
     const args: unknown[] = [];
+    if (!o.withStandIn) where.push("stand_in IS NULL");
     if (o.questionId !== undefined) {
       where.push("question_id = ?");
       args.push(o.questionId);
@@ -1051,6 +1073,7 @@ export class AmygdalaStore {
       };
       if (stored.probs) v.probs = stored.probs;
       if (r.skipped !== null) v.skipped = r.skipped as NonNullable<Verdict["skipped"]>;
+      if (typeof r.stand_in === "string") v.standIn = r.stand_in;
       return v;
     });
   }
@@ -1064,20 +1087,23 @@ export class AmygdalaStore {
   verdictCountsByQuestionSince(sinceTs: number): Map<string, number> {
     const rows = this.db
       .prepare(
-        "SELECT question_id AS q, COUNT(*) AS n FROM verdicts WHERE ts >= ? AND skipped IS NULL GROUP BY question_id",
+        "SELECT question_id AS q, COUNT(*) AS n FROM verdicts WHERE ts >= ? AND skipped IS NULL AND stand_in IS NULL GROUP BY question_id",
       )
       .all(sinceTs) as Row[];
     return new Map(rows.map((r): [string, number] => [String(r.q), r.n as number]));
   }
 
-  /** Sums over verdicts with ts in [fromTs, toTs). `calls` = reached Jev (not skipped, not a cache hit). */
+  /**
+   * Sums over verdicts with ts in [fromTs, toTs). `calls` = reached Jev (not skipped, not a cache hit, not a stand-in's
+   * answer: those cost Jev nothing and carry no tokens or cost).
+   */
   verdictSpend(fromTs: number, toTs: number): VerdictSpend {
     const r = this.db
       .prepare(
         `SELECT COALESCE(SUM(cost_usd), 0) AS usd,
                 COALESCE(SUM(tokens_in), 0) AS tin,
                 COALESCE(SUM(tokens_out), 0) AS tout,
-                COALESCE(SUM(CASE WHEN skipped IS NULL AND cache_hit = 0 THEN 1 ELSE 0 END), 0) AS calls,
+                COALESCE(SUM(CASE WHEN skipped IS NULL AND cache_hit = 0 AND stand_in IS NULL THEN 1 ELSE 0 END), 0) AS calls,
                 COALESCE(SUM(CASE WHEN skipped IS NOT NULL THEN 1 ELSE 0 END), 0) AS skipped
          FROM verdicts WHERE ts >= ? AND ts < ?`,
       )

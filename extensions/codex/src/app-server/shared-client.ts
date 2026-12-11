@@ -1,5 +1,9 @@
 import { resolveOpenClawAgentDir } from "openclaw/plugin-sdk/provider-auth";
-import { applyCodexAppServerAuthProfile, bridgeCodexAppServerStartOptions } from "./auth-bridge.js";
+import {
+  applyCodexAppServerAuthProfile,
+  assertCodexProfileBillingAllowed,
+  bridgeCodexAppServerStartOptions,
+} from "./auth-bridge.js";
 import { CodexAppServerClient } from "./client.js";
 import {
   codexAppServerStartOptionsKey,
@@ -29,6 +33,8 @@ export async function getSharedCodexAppServerClient(options?: {
   startOptions?: CodexAppServerStartOptions;
   timeoutMs?: number;
   authProfileId?: string;
+  paidModelApproved?: boolean;
+  preserveExistingClient?: boolean;
 }): Promise<CodexAppServerClient> {
   const state = getSharedCodexAppServerClientState();
   const agentDir = resolveOpenClawAgentDir();
@@ -40,12 +46,22 @@ export async function getSharedCodexAppServerClient(options?: {
     agentDir,
     authProfileId: options?.authProfileId,
   });
+  // Refuse an unapproved profile before replacing a client with active turns.
+  assertCodexProfileBillingAllowed({
+    agentDir,
+    authProfileId: options?.authProfileId,
+    paidModelApproved: options?.paidModelApproved,
+  });
   const key = codexAppServerStartOptionsKey(startOptions, {
     authProfileId: options?.authProfileId,
   });
   if (state.key && state.key !== key) {
+    if (options?.preserveExistingClient) {
+      throw new Error("Codex billing probe cannot replace the active app-server client");
+    }
     clearSharedCodexAppServerClient();
   }
+  const hadExistingClient = state.promise != null;
   state.key = key;
   const sharedPromise =
     state.promise ??
@@ -76,7 +92,11 @@ export async function getSharedCodexAppServerClient(options?: {
       "codex app-server initialize timed out",
     );
   } catch (error) {
-    if (state.promise === sharedPromise && state.key === key) {
+    if (
+      !(options?.preserveExistingClient && hadExistingClient) &&
+      state.promise === sharedPromise &&
+      state.key === key
+    ) {
       clearSharedCodexAppServerClient();
     }
     throw error;
@@ -113,6 +133,10 @@ export async function createIsolatedCodexAppServerClient(options?: {
     void initialize.catch(() => undefined);
     throw error;
   }
+}
+
+export function isCurrentSharedCodexAppServerClient(client: CodexAppServerClient): boolean {
+  return getSharedCodexAppServerClientState().client === client;
 }
 
 export function resetSharedCodexAppServerClientForTests(): void {

@@ -19,8 +19,6 @@ export interface TurnState {
   outputEvidence: string[];
   /** Extra danger floor from precedents for this step (0 or 1). */
   precedentFloor: number;
-  /** Tools denied wholesale after a second futility warning (design doc 5.4 "stop-task"). */
-  stopTask: boolean;
   scheduledJobs: string[];
   /** Misreading risk of the current request, set by the second-opinion family, read by safety (paper §6.1). */
   misreadingRisk: "low" | "medium" | "high";
@@ -63,7 +61,6 @@ export function newTurnState(sessionKey: string, turnId: string, sendBackAttempt
     sendBackAttempts,
     outputEvidence: [],
     precedentFloor: 0,
-    stopTask: false,
     scheduledJobs: [],
     misreadingRisk: "low",
     readings: [],
@@ -90,6 +87,7 @@ const HURRY_GAP_MS = 20_000;
 export class TurnContexts {
   private turns = new Map<string, TurnState>();
   private holds = new Map<string, { goalFp: string; ts: number }[]>();
+  private kept = new Map<string, number>();
   private prompts = new Map<string, number[]>();
   private facts: { mtime: number; list: string[] } | null = null;
   private scheduled: string[] = [];
@@ -136,6 +134,16 @@ export class TurnContexts {
     const list = this.holds.get(sessionKey) ?? [];
     list.push({ goalFp, ts });
     this.holds.set(sessionKey, list.slice(-20));
+  }
+
+  /** He pressed "keep it held" in this chat: for the next hour the same goal in new words waits for him again. */
+  noteKept(sessionKey: string, ts = this.now()): void {
+    this.kept.set(sessionKey, ts);
+  }
+
+  keptRecently(sessionKey: string, windowMs = 3_600_000): boolean {
+    const at = this.kept.get(sessionKey);
+    return at !== undefined && at >= this.now() - windowMs;
   }
 
   recentHolds(sessionKey: string, windowMs = 3_600_000): { goalFp: string; ts: number }[] {

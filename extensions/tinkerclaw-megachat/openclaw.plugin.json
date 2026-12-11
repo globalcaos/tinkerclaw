@@ -1,0 +1,15 @@
+{
+  "id": "tinkerclaw-megachat",
+  "activation": {
+    "onStartup": true
+  },
+  "enabledByDefault": true,
+  "name": "Mega-chat",
+  "description": "An area's mega-chat: the butler routes asks to the area's tickets, owner decisions wait on a panel of cards, and a per-area Gantt shows the work. Ships the ticket tool, the pending-decisions store and the Gantt area feed.",
+  "version": "0.2.0",
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {}
+  }
+}

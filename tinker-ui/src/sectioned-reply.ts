@@ -26,6 +26,8 @@ export type SectionedReply = {
   answer?: string;
   /** FORK 2026-10-01 — the curiosity sense's extra: discoveries, a teaching step, a deep question (✨ DEEPER). */
   deeper?: string;
+  /** FORK 2026-12-05 — ideas from the owner's liked videos (📡 RADAR), after ✨ DEEPER, in a bubble of their own. */
+  radar?: string;
   fractal?: string;
   other?: string;
 };
@@ -45,6 +47,9 @@ const ANS_MARKER_RE =
 // yellow border, after the answer and before the reflection. Same tolerance as the markers around it.
 const DEE_MARKER_RE =
   /(^|\n|[.!?])\s*#{0,4}\s*(?:\*\*|__)?\s*✨\s*(?:\*\*|__)?\s*DEEPER:?(?:\*\*|__)?:?\s*/i;
+// FORK 2026-12-05 — the same tolerance for 📡 RADAR, the section that brings ideas from liked videos.
+const RAD_MARKER_RE =
+  /(^|\n|[.!?])\s*#{0,4}\s*(?:\*\*|__)?\s*📡\s*(?:\*\*|__)?\s*RADAR:?(?:\*\*|__)?:?\s*/i;
 const FRA_MARKER_RE =
   /(^|\n|[.!?])\s*#{0,4}\s*(?:\*\*|__)?\s*🌿\s*(?:\*\*|__)?\s*FRACTAL(?:\s+ACTION)?:?(?:\*\*|__)?:?\s*/i;
 
@@ -66,7 +71,7 @@ export function isFractalSectionText(text: string): boolean {
 
 /** True when a reply must take the sectioned layout. Both render paths in app.ts ask this one question. */
 export function isSectionedBubble(sec: SectionedReply | null): sec is SectionedReply {
-  return !!sec && !!(sec.answer || sec.deeper || sec.fractal);
+  return !!sec && !!(sec.answer || sec.deeper || sec.radar || sec.fractal);
 }
 
 export function splitSectionedReply(text: string): SectionedReply | null {
@@ -75,13 +80,15 @@ export function splitSectionedReply(text: string): SectionedReply | null {
   }
   const ansIdx = text.search(ANS_MARKER_RE);
   const deeIdx = text.search(DEE_MARKER_RE);
+  const radIdx = text.search(RAD_MARKER_RE);
   const fraIdx = text.search(FRA_MARKER_RE);
-  if (ansIdx < 0 && deeIdx < 0 && fraIdx < 0) {
+  if (ansIdx < 0 && deeIdx < 0 && radIdx < 0 && fraIdx < 0) {
     return null;
   }
   // Split by whichever markers exist, in order of appearance.
-  const markers: { key: "answer" | "deeper" | "fractal"; start: number; hdrLen: number }[] = [];
-  const pushMarker = (idx: number, key: "answer" | "deeper" | "fractal", re: RegExp) => {
+  type Key = "answer" | "deeper" | "radar" | "fractal";
+  const markers: { key: Key; start: number; hdrLen: number }[] = [];
+  const pushMarker = (idx: number, key: Key, re: RegExp) => {
     if (idx < 0) {
       return;
     }
@@ -99,6 +106,7 @@ export function splitSectionedReply(text: string): SectionedReply | null {
   };
   pushMarker(ansIdx, "answer", ANS_MARKER_RE);
   pushMarker(deeIdx, "deeper", DEE_MARKER_RE);
+  pushMarker(radIdx, "radar", RAD_MARKER_RE);
   pushMarker(fraIdx, "fractal", FRA_MARKER_RE);
   markers.sort((a, b) => a.start - b.start);
   const result: SectionedReply = {};
@@ -135,7 +143,7 @@ export function splitSectionedReply(text: string): SectionedReply | null {
 // (the emoji MUST precede the label) so ordinary prose like "the answer is 42" is
 // NEVER matched. The replace callback below preserves the surrounding text shape.
 const RESIDUAL_MARKER_RE =
-  /(^|\n|\s)\s*#{0,4}\s*(?:\*\*|__)?\s*(?:💬\s*(?:\*\*|__)?\s*ANSWER|✨\s*(?:\*\*|__)?\s*DEEPER|🧠\s*(?:\*\*|__)?\s*AMYGDALA|🫀\s*(?:\*\*|__)?\s*AMYGDALA|🌿\s*(?:\*\*|__)?\s*FRACTAL(?:\s+ACTION)?)\s*:?\s*(?:\*\*|__)?\s*:?/gi;
+  /(^|\n|\s)\s*#{0,4}\s*(?:\*\*|__)?\s*(?:💬\s*(?:\*\*|__)?\s*ANSWER|✨\s*(?:\*\*|__)?\s*DEEPER|📡\s*(?:\*\*|__)?\s*RADAR|🧠\s*(?:\*\*|__)?\s*AMYGDALA|🫀\s*(?:\*\*|__)?\s*AMYGDALA|🌿\s*(?:\*\*|__)?\s*FRACTAL(?:\s+ACTION)?)\s*:?\s*(?:\*\*|__)?\s*:?/gi;
 export function scrubResidualSectionMarkers(text: string): string {
   // Preserve the captured leading boundary so surrounding words/lines don't fuse:
   // a newline stays a newline (standalone-line marker), any other whitespace
@@ -365,10 +373,10 @@ export function splitReasoningFromAnswer(text: string): { reasoning: string; ans
 const TRAILING_CARD_RE = /(```html-render[ \t]*\r?\n[\s\S]*```)\s*$/;
 
 /**
- * The closing card at the end of a ✨ DEEPER body: where it starts, and its fenced source. A body
- * that ends INSIDE an open card (still streaming, or cut across bubbles by a writer, cut-card.ts)
- * gets its fence closed here, so the card draws as a card after the yellow bubble instead of as
- * escaped source inside it.
+ * The closing card at the end of a ✨ DEEPER or 📡 RADAR body: where it starts, and its fenced source.
+ * A body that ends INSIDE an open card (still streaming, or cut across bubbles by a writer,
+ * cut-card.ts) gets its fence closed here, so the card draws as a card after the bubble instead of
+ * as escaped source inside it.
  */
 export function trailingCard(body: string): { at: number; fence: string } | null {
   const m = body.match(TRAILING_CARD_RE);
@@ -395,7 +403,7 @@ export function renderSectionedReply(
   // ` data-oc-id="…" data-oc-part="<part>"`, or "" for a client-written bubble. A served sectioned
   // answer used to carry none, so every census that tells a served row from a client-written one by
   // that attribute counted it as client-written. Only the parts drawn as bubbles carry it (the answer,
-  // the deeper bubble): the Commentary and 🌿 bodies sit in folds that are usually closed, and
+  // the deeper and radar bubbles): the Commentary and 🌿 bodies sit in folds that are usually closed, and
   // Chromium reports a box for a closed fold's content, so a stamped fold body could become the row
   // the reload anchor names (review round 1).
   idAttrs: (part: string) => string = () => "",
@@ -425,7 +433,7 @@ export function renderSectionedReply(
   // in practice, but it is a safety net against blanking the answer).
   const answerBody = sec.answer
     ? peel.answer
-    : sec.other && (sec.fractal || sec.deeper)
+    : sec.other && (sec.fractal || sec.deeper || sec.radar)
       ? peel.answer || sec.other
       : undefined;
   if (leadingNarration) {
@@ -439,7 +447,7 @@ export function renderSectionedReply(
   }
   if (answerBody) {
     h += `<div class="msg assistant"${idAttrs("main")}>${md(scrubResidualSectionMarkers(answerBody))}${elapsed}</div>`;
-  } else if (sec.other && !sec.fractal && !sec.deeper && !leadingNarration) {
+  } else if (sec.other && !sec.fractal && !sec.deeper && !sec.radar && !leadingNarration) {
     // No markers at all and nothing peeled — fall back to raw.
     h += `<div class="msg assistant"${idAttrs("main")}>${md(sec.other)}${elapsed}</div>`;
   }
@@ -480,20 +488,32 @@ export function renderSectionedReply(
     const ln = firstLine(t);
     return { html: ln ? esc(ln) : fallback, cls: "" };
   };
+  // FORK 2026-10-31 — the closing card follows the last section, so the split leaves it in that body. It is
+  // the whole reply's summary, not part of the extra: it goes after the bubbles, once.
+  // FORK 2026-12-05 — 📡 RADAR comes after ✨ DEEPER, so its body is asked first; a reply that wrote the
+  // two the other way round still ends its deeper body on the card.
+  const radarCard = sec.radar ? trailingCard(sec.radar) : null;
+  const deeperCard = !radarCard && sec.deeper ? trailingCard(sec.deeper) : null;
   if (sec.deeper) {
-    // FORK 2026-10-31 — the closing card follows ✨ DEEPER, so the split leaves it in this body. It is the
-    // whole reply's summary, not part of the extra: it goes after the yellow bubble.
-    const card = trailingCard(sec.deeper);
-    const deeperBody = card ? sec.deeper.slice(0, card.at).trim() : sec.deeper;
+    const deeperBody = deeperCard ? sec.deeper.slice(0, deeperCard.at).trim() : sec.deeper;
     // Expanded, not folded: this is the part the architect asked to SEE (2026-10-01).
     if (deeperBody) {
       h +=
         `<div class="msg assistant msg-deeper"${idAttrs("deeper")}>` +
         `<div class="deeper-label">✨ Deeper</div>${md(scrubResidualSectionMarkers(deeperBody))}</div>`;
     }
-    if (card) {
-      h += `<div class="msg assistant"${idAttrs("card")}>${md(card.fence)}</div>`;
+  }
+  if (sec.radar) {
+    const radarBody = radarCard ? sec.radar.slice(0, radarCard.at).trim() : sec.radar;
+    if (radarBody) {
+      h +=
+        `<div class="msg assistant msg-radar"${idAttrs("radar")}>` +
+        `<div class="radar-label">📡 Radar</div>${md(scrubResidualSectionMarkers(radarBody))}</div>`;
     }
+  }
+  const card = radarCard ?? deeperCard;
+  if (card) {
+    h += `<div class="msg assistant"${idAttrs("card")}>${md(card.fence)}</div>`;
   }
   if (sec.fractal) {
     const s = artifactSummary(sec.fractal, "<em>Fractal</em> — reflection");

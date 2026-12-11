@@ -66,7 +66,7 @@ import {
   isAdaptiveEffortModel,
   thinkLevelToMaxThinkingTokens,
 } from "./thinking-budget.js";
-import { recordToolEvent } from "./tool-buffer.js";
+import { expireToolEventsForRunLater, recordToolEvent } from "./tool-buffer.js";
 import { resolveTranscriptPath } from "./transcript-path.js";
 import { formatTurnContext, splitWorkerSystemPrompt } from "./turn-context.js";
 import { parseUnpromptedWakeMarker, UNPROMPTED_TURN_GONE_TEXT } from "./unprompted-turn.js";
@@ -1004,6 +1004,8 @@ export function createClaudeCodeStreamFn(opts: CreateStreamFnInput = {}): Stream
         // FORK 2026-10-10 (turn-context.ts): where the system prompt's stable prefix ends; core counts it before the
         // transport strips the cache-boundary marker.
         __openclawStablePromptChars?: number;
+        // FORK 2026-12-05: the run asked for a worker with no tools at all (the guard's stand-in judge).
+        __openclawToolsOff?: boolean;
       };
       const runId = pipedOptions.__openclawRunId;
       const continuation = pipedOptions.__openclawContinuation;
@@ -1311,6 +1313,7 @@ export function createClaudeCodeStreamFn(opts: CreateStreamFnInput = {}): Stream
         systemPromptAppend: workerPrompt.stable,
         disallowedTools,
         model: model.id,
+        ...(pipedOptions.__openclawToolsOff === true ? { toolsOff: true } : {}),
         // FORK 2026-06-11: thread the per-run think level into the worker so
         // the spawned Claude Code worker can apply the requested reasoning
         // budget for this run (WorkerSpawnParams now accepts thinkLevel).
@@ -2606,6 +2609,15 @@ export function createClaudeCodeStreamFn(opts: CreateStreamFnInput = {}): Stream
         // FORK 2026-09-24 (A8): end a call still open here (an abort, a thrown send, a stream with
         // no message_delta) so no timeline block is left growing. A no-op after a `result` line.
         callTelemetry.close();
+        // FORK 2026-12-09 (gateway RAM, lane CHURN): the turn-end drain normally takes this run's
+        // buffered tool events within seconds; if it never comes, drop them after the grace instead
+        // of keeping them for the life of the process (tool-buffer.ts).
+        expireToolEventsForRunLater(runId, {
+          onDrop: (id, events) =>
+            log.warn(
+              `[tinker-bridge-tool] dropped ${events} buffered tool events of run ${id}: no turn-end drain came`,
+            ),
+        });
         // FORK 2026-05-11: matching lifecycle:end so the TUI's activeRuns
         // entry is evicted (sessions / model / prefrontal panels go idle).
         if (runId) {

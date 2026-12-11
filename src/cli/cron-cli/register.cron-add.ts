@@ -98,6 +98,7 @@ export function registerCronAddCommand(cron: Command) {
         "--thinking <level>",
         "Thinking level for agent jobs (off|minimal|low|medium|high|xhigh)",
       )
+      .option("--paid", "Owner explicitly approves the named pay-per-token model")
       .option("--model <model>", "Model override for agent jobs (provider/model or alias)")
       .option("--timeout-seconds <n>", "Timeout seconds for agent jobs")
       .option("--light-context", "Use lightweight bootstrap context for agent jobs", false)
@@ -155,6 +156,7 @@ export function registerCronAddCommand(cron: Command) {
               kind: "agentTurn" as const,
               message,
               model: normalizeOptionalString(opts.model),
+              ...(opts.paid ? { paidModelOk: true } : {}),
               thinking: normalizeOptionalString(opts.thinking),
               timeoutSeconds:
                 timeoutSeconds && Number.isFinite(timeoutSeconds) ? timeoutSeconds : undefined,

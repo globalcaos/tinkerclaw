@@ -342,6 +342,12 @@ export interface Verdict {
   costUsd: number;
   skipped?: "not-allowed" | "breaker-open" | "timeout" | "error";
   ts: number;
+  /**
+   * FORK 2026-12-05: the model that answered in Jev's place when Jev did not answer (stand-in.ts), e.g.
+   * `claude-code/claude-sonnet-5-5`. Absent on Jev's own verdicts. The learning loop, the cut-offs and Jev's cache never
+   * read a verdict that carries it.
+   */
+  standIn?: string;
 }
 
 /**
@@ -395,6 +401,8 @@ export interface Decision {
   mode: "shadow" | "enforce";
   enforced: boolean;
   degraded: boolean;
+  /** FORK 2026-12-05: the model that judged this step in Jev's place (stand-in.ts); absent when it did not. */
+  standIn?: string;
 }
 
 export interface Intervention {

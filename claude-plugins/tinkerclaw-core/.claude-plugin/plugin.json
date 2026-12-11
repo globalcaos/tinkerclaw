@@ -1,7 +1,9 @@
 {
   "name": "tinkerclaw-core",
-  "description": "The TinkerClaw moral code (ethical rules, objectives, starter kit) at session start and after compaction; a harness card telling plain Claude Code and the TinkerClaw chat worker which side they are on and what they share, plus the workspace persona files on the Claude Code side; saved-recipe hints per prompt in plain Claude Code; and a PreToolUse guard that turns a background Fractal reflection's sends, deletes, publishes, spends and restarts into proposals (armed only on the workers the Tinker bridge starts for Fractal sessions); session guards for a tree several sessions share: refuse a blanket stage, hard reset or clean over another session's files (from a per-edit ownership ledger), a stash pop that does not check whose stash it is, update-ref on a checked-out branch, a self-matching pkill/pgrep -f, an AI signature on commits and PRs, and a plan call through an unset TC_RPC; plus a one-time ORCA nudge after two edited files and a Stop check that sends back a turn ending on a bare sign-off",
-  "version": "0.5.0",
-  "author": { "name": "TinkerClaw" },
+  "description": "The TinkerClaw moral code (ethical rules, objectives, starter kit) at session start and after compaction; a harness card telling plain Claude Code and the TinkerClaw chat worker which side they are on and what they share, plus the workspace persona files on the Claude Code side; saved-recipe hints per prompt in plain Claude Code; and a PreToolUse guard that turns a background Fractal reflection's sends, deletes, publishes, spends and restarts into proposals (armed only on the workers the Tinker bridge starts for Fractal sessions); session guards for a tree several sessions share: refuse a blanket stage, hard reset or clean over another session's files (from a per-edit ownership ledger), a stash pop that does not check whose stash it is, update-ref on a checked-out branch, a self-matching pkill/pgrep -f, an AI signature on commits and PRs, and a plan call through an unset TC_RPC; a heavy command on the gateway's machine (offload v2: refused with the exact command that runs it on a bigger machine, rules from one classifier shared with the gateway); plus a one-time ORCA nudge after two edited files and a Stop check that sends back a turn ending on a bare sign-off",
+  "version": "0.6.0",
+  "author": {
+    "name": "TinkerClaw"
+  },
   "license": "MIT"
 }

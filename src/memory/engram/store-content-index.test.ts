@@ -1,10 +1,22 @@
-import { appendFileSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { listCaches } from "../../infra/cache-accounting.js";
 import { createEventStore } from "./event-store.js";
 import type { MemoryEvent } from "./event-types.js";
-import { eventContentKey, storeContentIndex } from "./store-content-index.js";
+import {
+  CONTENT_INDEX_IDLE_MS,
+  eventContentKey,
+  storeContentIndex,
+} from "./store-content-index.js";
 
 function line(id: string, kind: string, content: string, metadata: object = {}): string {
   const e = {
@@ -109,6 +121,76 @@ describe("storeContentIndex", () => {
     renameSync(tmp, file);
     const index = storeContentIndex(file);
     expect([...index.values()].map((e: MemoryEvent) => e.id)).toEqual(["C"]);
+  });
+
+  it("holds offsets, not events: every get reads its line from the file", () => {
+    const store = createEventStore({ baseDir: dir, sessionKey: "s" });
+    const a = store.append({
+      turnId: 0,
+      sessionKey: "s",
+      kind: "user_message",
+      content: "a",
+      tokens: 1,
+      metadata: {},
+    });
+    const index = storeContentIndex(file);
+    const key = eventContentKey("user_message", "a");
+    expect(index.get(key)).toEqual(a);
+    expect(index.get(key)).not.toBe(index.get(key)); // parsed per read, nothing kept
+    expect(index.has(key)).toBe(true);
+  });
+
+  it("serves an event the caller appended and set before the next catch-up reads its line", () => {
+    const store = createEventStore({ baseDir: dir, sessionKey: "s" });
+    const index = storeContentIndex(file);
+    const ev = store.append({
+      turnId: 0,
+      sessionKey: "s",
+      kind: "user_message",
+      content: "fresh",
+      tokens: 1,
+      metadata: {},
+    });
+    const key = eventContentKey("user_message", "fresh");
+    expect(index.get(key)).toBeUndefined();
+    index.set(key, ev);
+    expect(index.get(key)).toBe(ev);
+    expect(index.size).toBe(1);
+    // The next call reads the line: the entry is now an offset, the same event read back.
+    const caught = storeContentIndex(file);
+    expect(caught.size).toBe(1);
+    expect(caught.get(key)).toEqual(ev);
+    expect(caught.get(key)).not.toBe(ev);
+  });
+
+  it("re-reads a line rewritten in place (same inode, same size) instead of serving a stale offset", () => {
+    createEventStore({ baseDir: dir, sessionKey: "s" });
+    writeFileSync(file, line("A", "user_message", "a") + line("B", "user_message", "b"));
+    const index = storeContentIndex(file);
+    const before = readFileSync(file, "utf8");
+    writeFileSync(file, before.replace('"content":"a"', '"content":"z"'));
+    expect(index.get(eventContentKey("user_message", "a"))).toBeUndefined();
+    expect(index.get(eventContentKey("user_message", "z"))?.id).toBe("A");
+  });
+
+  it("drops an index idle past the window and rebuilds it from the file on the next call", () => {
+    const other = join(dir, "events", "other.jsonl");
+    createEventStore({ baseDir: dir, sessionKey: "s" });
+    writeFileSync(file, line("A", "user_message", "a"));
+    writeFileSync(other, line("O", "user_message", "o"));
+    const t0 = 1_000_000;
+    expect(storeContentIndex(file, t0).size).toBe(1);
+    expect(storeContentIndex(other, t0 + 1).size).toBe(1);
+    // `other` is used again after the idle window; `file` is not, so it is dropped.
+    storeContentIndex(other, t0 + CONTENT_INDEX_IDLE_MS + 10);
+    const row = listCaches().find((r) => r.name === "engram.store-content-index")!;
+    expect(row.evictions).toBeGreaterThanOrEqual(1);
+    // Rebuilt from the file on its next call: same answer.
+    expect(
+      storeContentIndex(file, t0 + CONTENT_INDEX_IDLE_MS + 20).get(
+        eventContentKey("user_message", "a"),
+      )?.id,
+    ).toBe("A");
   });
 
   it("keys an externalised tool result on its raw output, and skips a malformed line", () => {

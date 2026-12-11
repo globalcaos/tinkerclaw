@@ -16,6 +16,9 @@ import {
 
 const log = createSubsystemLogger("agents/sessions-send");
 
+// A provider failure is a terminal result, not a reply for another agent to answer.
+const isProviderFailure = (text: string): boolean => text.trimStart().startsWith("__ERR_ENV__:");
+
 type GatewayCaller = <T = unknown>(opts: CallGatewayOptions) => Promise<T>;
 
 const defaultSessionsSendA2ADeps = {
@@ -57,7 +60,7 @@ export async function runSessionsSendA2AFlow(params: {
         latestReply = primaryReply;
       }
     }
-    if (!latestReply) {
+    if (!latestReply || isProviderFailure(latestReply)) {
       return;
     }
 
@@ -98,6 +101,9 @@ export async function runSessionsSendA2AFlow(params: {
             nextSessionKey === params.requesterSessionKey ? params.requesterChannel : targetChannel,
           sourceTool: "sessions_send",
         });
+        if (replyText && isProviderFailure(replyText)) {
+          return;
+        }
         if (!replyText || isReplySkip(replyText)) {
           break;
         }
@@ -128,7 +134,13 @@ export async function runSessionsSendA2AFlow(params: {
       sourceChannel: params.requesterChannel,
       sourceTool: "sessions_send",
     });
-    if (announceTarget && announceReply && announceReply.trim() && !isAnnounceSkip(announceReply)) {
+    if (
+      announceTarget &&
+      announceReply &&
+      announceReply.trim() &&
+      !isProviderFailure(announceReply) &&
+      !isAnnounceSkip(announceReply)
+    ) {
       try {
         await sessionsSendA2ADeps.callGateway({
           method: "send",

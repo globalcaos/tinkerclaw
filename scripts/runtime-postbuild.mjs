@@ -36,6 +36,13 @@ function listAssetTree(src) {
  * Each entry: { src: repo-root-relative source, dest: dist-relative dest }
  */
 export const STATIC_EXTENSION_ASSETS = [
+  // FORK 2026-12-11: the mega-chat plugin runs its ticket tool, pending-decisions store and Gantt area feed from
+  // its own folder (an installed copy has no repo around it). Tests stay out of dist.
+  ...["cli", "lib", "gantt"].flatMap((dir) =>
+    listAssetTree(`extensions/tinkerclaw-megachat/${dir}`).filter(
+      ({ src }) => !/\.test\.mjs$|\/test_[^/]*\.py$/.test(src),
+    ),
+  ),
   // FORK 2026-09-22: tinkerclaw-moral-code reads its bundled defaults (ethical rules,
   // objectives, starter kit) from prompts/ at run time; undeclared = absent from dist.
   ...[

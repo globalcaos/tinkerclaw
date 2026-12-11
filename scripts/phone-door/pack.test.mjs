@@ -135,7 +135,8 @@ describe("pack scripts (prelude + factory main.js, as JarvisScript.kt runs them)
     assert.deepEqual(r.calls, [
       // Since 6cfc3e21ea1f the pattern is the owner's choice, kept on the phone: the pack names none.
       { verb: "buzz", args: {} },
-      { verb: "say", args: { text: "Sir, your answer is ready.", voice: {} } },
+      // Since 9f3775f43889 the answer is said plain: the pack asks for no voice effects.
+      { verb: "say", args: { text: "Sir, your answer is ready.", voice: { fx: false } } },
     ]);
   });
 

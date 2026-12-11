@@ -135,11 +135,12 @@ beforeEach(() => {
   };
 });
 
-async function spawnArgs(): Promise<string[]> {
+async function spawnArgs(extra: { toolsOff?: boolean } = {}): Promise<string[]> {
   const worker = new ClaudeCodeWorker({
     sessionKey: "tinker-sp-fixture",
     openclawSessionKey: "agent:main:main",
     cwd: os.tmpdir(),
+    ...extra,
   });
   await worker.start();
   return harness.spawns[0]?.args ?? [];
@@ -195,5 +196,27 @@ describe("a chat worker's MCP wiring", () => {
     expect(args).not.toContain("--mcp-config");
     expect(setenv(args, "TC_RPC")).toBe(SCRIPT);
     expect(harness.info.some((l) => l.includes("worker starts the stdio helper"))).toBe(true);
+  });
+});
+
+// FORK 2026-12-05: the guard's stand-in judge runs on a worker that can only answer in text.
+describe("a toolless one-shot worker", () => {
+  it("starts with no built-in tool and no MCP server, even when the jarvis route is ready", async () => {
+    mcp.configureWorkerEndpoint({ port, authMode: "token", token: SHARED });
+    const args = await spawnArgs({ toolsOff: true });
+    const at = args.indexOf("--tools");
+    expect(at).toBeGreaterThan(-1);
+    expect(args[at + 1]).toBe("");
+    expect(args).toContain("--strict-mcp-config");
+    expect(args).not.toContain("--mcp-config");
+    expect(setenv(args, "TC_MCP_TOKEN")).toBeUndefined();
+    expect(harness.info.some((l) => l.includes("worker starts the stdio helper"))).toBe(false);
+  });
+
+  it("a chat worker keeps its tools", async () => {
+    mcp.configureWorkerEndpoint({ port, authMode: "token", token: SHARED });
+    const args = await spawnArgs();
+    expect(args).not.toContain("--tools");
+    expect(args).not.toContain("--strict-mcp-config");
   });
 });

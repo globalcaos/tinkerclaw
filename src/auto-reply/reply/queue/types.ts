@@ -94,6 +94,8 @@ export type FollowupRun = {
      * dial move that produced it and would later be indistinguishable from configuration.
      */
     thalamusChain?: readonly string[];
+    /** Role-routed Auto may only retry on the exact subscription peer, if any. */
+    thalamusStrictFallback?: boolean;
     authProfileId?: string;
     authProfileIdSource?: "auto" | "user";
     thinkLevel?: ThinkLevel;

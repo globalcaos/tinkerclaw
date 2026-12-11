@@ -77,6 +77,7 @@ import {
   WORKER_TOKEN_ENV,
   workerMcpForSpawn,
   type WorkerMcpMode,
+  type WorkerMcpSpawn,
 } from "./worker-mcp.js";
 import {
   FileChannel,
@@ -91,6 +92,7 @@ import {
   workerOutSize,
   type WorkerTurnMeta,
   writeWorkerMeta,
+  writeWorkerSecretFiles,
 } from "./worker-transport.js";
 import {
   isOneShotWorker,
@@ -663,6 +665,13 @@ export type WorkerSpawnParams = {
    * (`agent:<id>:fractal:<P>`) acts on it; undefined = the default ("enforce").
    */
   fractalGuard?: FractalGuardMode;
+  /**
+   * FORK 2026-12-05: a one-shot judge that must not act (the guard's stand-in for Jev). The CLI starts with no built-in
+   * tool (`--tools ""`) and no MCP server (`--strict-mcp-config`, and the gateway's `jarvis` route is not named), so the
+   * model can only answer in text. The runner's `disableTools` empties only OpenClaw's own tool list, which this CLI
+   * never reads.
+   */
+  toolsOff?: boolean;
 };
 
 export type WorkerTurnParams = {
@@ -767,6 +776,8 @@ export class ClaudeCodeWorker extends EventEmitter {
    * worker for a level change.
    */
   readonly thinkLevel?: string;
+  /** FORK 2026-12-05: started with no tools at all (WorkerSpawnParams.toolsOff); the pool never hands it to a chat. */
+  readonly toolsOff: boolean;
   private readonly params: WorkerSpawnParams;
   /** The seat this process really runs on, set in start(); its rate-limit lines are filed under it. */
   private seat: string = PRIMARY_SEAT;
@@ -878,6 +889,7 @@ export class ClaudeCodeWorker extends EventEmitter {
     this.params = params;
     this.sessionKey = params.sessionKey;
     this.thinkLevel = params.thinkLevel;
+    this.toolsOff = params.toolsOff === true;
     this.adaptiveEffort = isAdaptiveEffortModel(params.model);
   }
 
@@ -898,9 +910,16 @@ export class ClaudeCodeWorker extends EventEmitter {
     // helper as before, and the log says why. The flag goes before --permission-mode: the CLI
     // reads --mcp-config as a list and stops at the next flag.
     const chatKey = this.params.openclawSessionKey ?? this.sessionKey;
-    const mcp = await workerMcpForSpawn(chatKey, workerMcpMode);
-    if (!mcp.ok) {
+    const toolsOff = this.params.toolsOff === true;
+    const mcp: WorkerMcpSpawn = toolsOff
+      ? { ok: false, reason: "tools off" }
+      : await workerMcpForSpawn(chatKey, workerMcpMode);
+    if (!mcp.ok && !toolsOff) {
       log.info(`[jarvis-mcp] ${this.sessionKey}: worker starts the stdio helper: ${mcp.reason}`);
+    } else if (mcp.ok) {
+      // FORK 2026-12-08: the line that shows a worker took the gateway's route (bug-log
+      // `worker-mcp-never-armed`); no stdio helper process starts under its unit.
+      log.info(`[jarvis-mcp] ${this.sessionKey}: worker uses the gateway's jarvis route over HTTP`);
     }
     const args: string[] = [
       "--input-format",
@@ -924,6 +943,8 @@ export class ClaudeCodeWorker extends EventEmitter {
       ...(mcp.ok ? mcp.args : []),
       "--permission-mode",
       DEFAULT_PERMISSION_MODE,
+      // FORK 2026-12-05 (toolsOff): no built-in tool and no MCP server, the user-scope stdio helper included.
+      ...(toolsOff ? ["--tools", "", "--strict-mcp-config"] : []),
     ];
     // FORK 2026-06-11 (AMYGDALA v3.1): when the learned-intuition extension has
     // hook enforcement on it writes this claude-cli settings file (and deletes it
@@ -1478,8 +1499,28 @@ export class ClaudeCodeWorker extends EventEmitter {
     // layout into a log that gets read, tailed and pasted into bug reports.
     // The allowlist above is the thing worth auditing, and the key names alone
     // prove which vars survived it.
+    // FORK 2026-12-08 (bug-log `worker-tc-rpc-never-armed`): on the file transport the credentials
+    // (the worker's own TC_MCP_TOKEN, a seat's CLAUDE_CODE_OAUTH_TOKEN, a forwarded gateway token)
+    // go to 0600 files in the worker's private dir, which the unit's shell exports and deletes
+    // (WORKER_SHELL). As `--setenv` they stayed readable in the unit's properties
+    // (`systemctl --user show -p Environment`) and its transient unit file for the worker's life. The
+    // pipe transport has no worker dir and keeps them on `--setenv`; a direct child gets its env
+    // from spawn(), never from an argv.
+    const secretFiles = workerDir
+      ? writeWorkerSecretFiles(workerDir, cleanEnv)
+      : { moved: [], failed: [] };
+    if (secretFiles.failed.length > 0) {
+      log.warn(
+        `[worker-secrets] ${this.sessionKey}: could not write ${secretFiles.failed.join(", ")} to the worker dir; passed with --setenv`,
+      );
+    }
     const envKeys = Object.keys(cleanEnv).toSorted().join(", ");
-    log.info(`env for claude spawn (${Object.keys(cleanEnv).length} vars, names only): ${envKeys}`);
+    const byFile = secretFiles.moved.length
+      ? `; by 0600 file in the worker dir: ${secretFiles.moved.toSorted().join(", ")}`
+      : "";
+    log.info(
+      `env for claude spawn (${Object.keys(cleanEnv).length} vars, names only): ${envKeys}${byFile}`,
+    );
 
     // Build --setenv=K=V args for every cleanEnv entry. systemd-run --pipe
     // does NOT inherit the caller's env (only --scope does), so the child
@@ -1497,9 +1538,12 @@ export class ClaudeCodeWorker extends EventEmitter {
       ? [
           ...wrapperBaseArgs,
           ...setenvArgs,
-          ...(workerDir ? ["/bin/sh", "-c", WORKER_SHELL, "tc-worker"] : []),
-          binary,
-          ...args,
+          // systemd performs its own variable expansion on ExecStart arguments.
+          // Preserve literal dollars for the worker shell and CLI payloads.
+          ...(workerDir
+            ? ["/bin/sh", "-c", WORKER_SHELL, "tc-worker", binary, ...args]
+            : [binary, ...args]
+          ).map((arg) => arg.replaceAll("$", () => "$$")),
         ]
       : [binary, ...args];
 
@@ -2526,6 +2570,32 @@ export class ClaudeCodeWorker extends EventEmitter {
     return [...this.bgTasks]
       .map(([id, t]) => ({ id, description: t.description, startedAt: t.startedAt }))
       .toSorted((a, b) => a.startedAt - b.startedAt);
+  }
+
+  /**
+   * FORK 2026-12-08 (ticket Stop): ask the CLI to stop each live background task (control request
+   * `stop_task`). A ticket whose turn ended can still run a background shell; chat.abort does not
+   * reach it. Counts the tasks the CLI accepted; a refusal or timeout is logged and not counted.
+   */
+  async stopBackgroundTasks(): Promise<{ asked: number; stopped: number }> {
+    const ids = [...this.bgTasks.keys()];
+    let stopped = 0;
+    for (const id of ids) {
+      const res = await this.controlRequest({ subtype: "stop_task", task_id: id });
+      if (res && res.subtype !== "error") {
+        stopped += 1;
+      } else {
+        log.warn(
+          `[bg-tasks] stop_task ${id} [${this.sessionKey}]: ${res ? String(res.error) : "no answer"}`,
+        );
+      }
+    }
+    if (ids.length) {
+      log.info(
+        `[bg-tasks] stop ${this.params.openclawSessionKey ?? this.sessionKey}: ${stopped}/${ids.length} [${this.sessionKey}]`,
+      );
+    }
+    return { asked: ids.length, stopped };
   }
 
   isFileTransport(): boolean {

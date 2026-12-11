@@ -93,6 +93,7 @@ export function registerCronEditCommand(cron: Command) {
         "--thinking <level>",
         "Thinking level for agent jobs (off|minimal|low|medium|high|xhigh)",
       )
+      .option("--paid", "Owner explicitly approves the named pay-per-token model")
       .option("--model <model>", "Model override for agent jobs")
       .option("--timeout-seconds <n>", "Timeout seconds for agent jobs")
       .option("--light-context", "Enable lightweight bootstrap context for agent jobs")
@@ -240,6 +241,7 @@ export function registerCronEditCommand(cron: Command) {
           const hasAgentTurnPatch =
             typeof opts.message === "string" ||
             Boolean(model) ||
+            Boolean(opts.paid) ||
             Boolean(thinking) ||
             hasTimeoutSeconds ||
             typeof opts.lightContext === "boolean" ||
@@ -262,6 +264,7 @@ export function registerCronEditCommand(cron: Command) {
             const payload: Record<string, unknown> = { kind: "agentTurn" };
             assignIf(payload, "message", String(opts.message), typeof opts.message === "string");
             assignIf(payload, "model", model, Boolean(model));
+            assignIf(payload, "paidModelOk", true, Boolean(opts.paid));
             assignIf(payload, "thinking", thinking, Boolean(thinking));
             assignIf(payload, "timeoutSeconds", timeoutSeconds, hasTimeoutSeconds);
             assignIf(

@@ -47,6 +47,7 @@ export async function createPtyAdapter(params: {
   args: string[];
   cwd?: string;
   env?: NodeJS.ProcessEnv;
+  niceness?: number;
   cols?: number;
   rows?: number;
   name?: string;
@@ -57,7 +58,10 @@ export async function createPtyAdapter(params: {
     throw new Error("PTY support is unavailable (node-pty spawn not found).");
   }
   const baseEnv = params.env ? toStringEnv(params.env) : undefined;
-  const preparedSpawn = prepareOomScoreAdjustedSpawn(params.shell, params.args, { env: baseEnv });
+  const preparedSpawn = prepareOomScoreAdjustedSpawn(params.shell, params.args, {
+    env: baseEnv,
+    niceness: params.niceness,
+  });
   const pty = spawn(preparedSpawn.command, preparedSpawn.args, {
     cwd: params.cwd,
     env: preparedSpawn.env ? toStringEnv(preparedSpawn.env) : undefined,

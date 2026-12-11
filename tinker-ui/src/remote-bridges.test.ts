@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { pageIsRemote, viewerBlob } from "./file-in-browser.js";
 import {
   nudgeVoice,
@@ -118,7 +118,8 @@ describe("Jarvis voice waits for its own chat tab (2026-11-21)", () => {
         await new Promise((r) => setTimeout(r, 5));
       },
     });
-    await new Promise((r) => setTimeout(r, 60));
+    // Wait for the reading to end (the null line), not a fixed 60 ms: a loaded Pi missed it (2026-12-07).
+    await vi.waitFor(() => expect(shown.at(-1)).toBeNull(), { timeout: 5_000 });
     stop();
     expect(prefetched).toHaveLength(3);
     expect(played).toEqual([1, 2].map((i) => `/tinker/api/jarvis-voice/${t0 + i}.wav`));

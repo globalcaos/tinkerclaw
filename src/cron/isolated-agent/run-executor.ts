@@ -117,6 +117,10 @@ export function createCronPromptExecutor(params: {
       runId: params.cronSession.sessionEntry.sessionId,
       agentDir: params.agentDir,
       fallbacksOverride: cronFallbacksOverride,
+      approvedPaidModel:
+        params.job.payload.kind === "agentTurn" && params.job.payload.model
+          ? params.job.payload.approvedPaidModel
+          : undefined,
       run: async (providerOverride, modelOverride, runOptions) => {
         if (params.abortSignal?.aborted) {
           throw new Error(params.abortReason());

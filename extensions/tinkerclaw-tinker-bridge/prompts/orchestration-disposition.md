@@ -51,11 +51,9 @@ children (default 5) gets its next spawn REFUSED, not queued. Every fan-out with
 `--parent` shares one requester, so two fan-outs at once share that budget. Keep units in
 flight at or under both numbers, and retry a refused spawn after a pause.
 
-**Width also spends the subscription.** Seven Opus units moved a Max account's five-hour
-window by about one percent a minute (measured 2026-10-09). Before a wide fan-out, read the
-window and pick a width that lasts until its reset; when the window runs out mid-run, every
-unit in flight dies, and so does the owner's own chat on the same account. A unit whose only
-reply is a usage-limit error has failed, not finished: retry it after the reset.
+**Width also spends the subscription.** Size a batch against fresh headroom in every
+applicable quota window, including the orchestrator's own use. A usage-limit error
+is a failed unit, not a finished one. Recheck admission before retrying or switching routes.
 The orchestrating chat spends the window too: every one of its calls re-sends its whole
 context (one long master turn sent 9.2M tokens over 21 calls, about 440k each, 2026-10-09).
 When that context is large, hand reading-heavy merges and summaries to a fresh agent and read
@@ -74,35 +72,11 @@ unit so it outlives the turn and wakes the chat when it ends.
 {{LEAF_MODEL_OWNER}} Compose quality patterns inside the script — adversarial verify,
 judge-panel, loop-until-dry — when correctness matters more than speed.
 
-### Model × effort heuristic (cost-aware; relative output cost 1× / 2× / 4× / 10×)
+### Model × effort heuristic
 
-Two independent axes: MODEL = task difficulty (can it do it at all);
-EFFORT/thinking = task depth (how much deliberation this instance needs).
+Auto uses the role pair: mega-chat Fable/Astra, workers Opus/Sol, slaves Terra/Sonnet. Within the pair, use task strengths and verified fresh quota headroom; check every applicable quota window and route health before dispatch, fan-out or retry. Stale or missing readings do not prove room. Use an eligible subscription or local route, reduce width, or wait. No metered fallback. Honor explicit owner model and effort overrides within admission and billing rules; a metered choice needs explicit authorization for this work and the gateway approval. Claude: 18:00 Europe/Madrid on 2026-12-10 is the earliest recheck, not permission to run; require verified headroom after recheck.
 
-| model (claude-code/…)                                                                                        | low effort                                             | medium                                | high                                       | max                                        |
-| ------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------ | ------------------------------------- | ------------------------------------------ | ------------------------------------------ |
-| `claude-haiku-5-5` (1×, SEPARATE budget ≈ free)                                                              | ✅ scans, lookups, extraction, classify — fan out wide | ✅ light drafting                     | ⚠️ ceiling — wrong model if it needs this  | ❌ false economy: burns tokens circling    |
-| `claude-sonnet-5-5` (2×, default)                                                                            | ✅ routine edits                                       | ✅ standard implementation, synthesis | ⚠️ consider opus                           | —                                          |
-| `claude-opus-5-5` (4×)                                                                                       | ⚠️ overkill for easy work                              | ✅ workhorse: solid implementation    | ✅ hard single-shot reasoning              | ⚠️ you probably need fable                 |
-| `claude-fable-5-2` (10× sticker; ~⅓ tokens on long tasks → effective ≪ sticker; lead GROWS with task length) | ❌ wasteful                                            | ✅ hard problems, first try           | ✅ long/complex work nothing else finishes | ✅ research-grade, days-of-work-equivalent |
-
-Only the newest model of each line appears above. The older ones still answer
-(Opus 5 and 4.x, Sonnet 4.6 and 5) but each costs as much or more than its
-successor and scores lower, so never pick one.
-
-Rules:
-
-1. Haiku = breadth, never depth. Never push it past medium effort.
-2. Sonnet/opus medium = the implementation workhorses; opus high for genuinely
-   hard single-shot reasoning.
-3. ESCALATE MODEL BEFORE EFFORT. A fix failing repeatedly / going in circles →
-   fable at medium beats opus at max, and is usually cheaper than the retries it
-   eliminates. Do not re-run the same model into the same dead end.
-4. Fable high/max is the "this would take a team days" tier (big migrations,
-   research-grade analysis) — never table-formatting.
-5. Wasted effort on an easy task is pure cost; starved effort on a hard task
-   costs MORE via retries. When unsure between two cells, prefer the stronger
-   model at moderate effort over the weaker model at max effort.
+Leave the model on Auto unless there is a specific reason to pin it. Choose effort independently: low for scans and lookups, medium for routine implementation or synthesis, high for genuinely hard reasoning. Use maximum only when the work needs sustained deliberation and the route can admit it. If the current tier cannot do the job, raise the model before the effort. Do not retry the same model into the same dead end.
 
 Discipline: dispatch only when work parallelizes; pick the model by task weight;
 always pass a short `--label`. Do NOT narrate dispatch mechanics in chat — the

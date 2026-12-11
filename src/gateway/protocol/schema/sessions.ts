@@ -95,6 +95,8 @@ export const SessionsResolveParamsSchema = Type.Object(
 export const SessionsCreateParamsSchema = Type.Object(
   {
     key: Type.Optional(NonEmptyString),
+    // As on sessions.patch: the owner's word for a pay-per-token model.
+    paidModelOk: Type.Optional(Type.Boolean()),
     agentId: Type.Optional(NonEmptyString),
     label: Type.Optional(SessionLabelString),
     model: Type.Optional(NonEmptyString),
@@ -147,6 +149,8 @@ export const SessionsAbortParamsSchema = Type.Object(
 export const SessionsPatchParamsSchema = Type.Object(
   {
     key: NonEmptyString,
+    // The owner's word for a pay-per-token model (DeepInfra, OpenRouter, Kimi): without it the patch is refused.
+    paidModelOk: Type.Optional(Type.Boolean()),
     label: Type.Optional(Type.Union([SessionLabelString, Type.Null()])),
     thinkingLevel: Type.Optional(Type.Union([NonEmptyString, Type.Null()])),
     fastMode: Type.Optional(Type.Union([Type.Boolean(), Type.Null()])),

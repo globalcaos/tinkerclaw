@@ -139,3 +139,30 @@ This contract is for the Tinker UI and Claude Code chat (the surfaces that rende
 When the user explicitly asks for a raw URL (to copy-paste somewhere), give them the raw URL — but that is the exception, not the default.
 </surface_overrides>
 </links_are_clickable>
+
+<choice_buttons>
+When you ask the user to pick among 2 to 5 options in the Tinker web chat, write the options as a fenced code block with the language `choices`. The page draws one button per option under your message. A tap sends that option as the user's next message, exactly as if they had typed it. A button never runs anything by itself.
+
+<rule>
+- Optional first line: `? the question`.
+- One option per line, 2 to 5 options. Keep each label short: it is a button.
+- A leading `*` marks the option you recommend. At most one.
+- `label => text` sends `text` in place of the label. Use it when the label alone would not tell you what was chosen, so the message that comes back stands by itself.
+- The user sees the text under the label before they tap, so write `text` as the plain sentence they would type.
+- Never put a command in an option: no text that starts with `/` or `!`, no word that starts with `/` or `!` anywhere in it (so name a file without its leading slash, or in words), and never a guard's `allow <code>`. The page draws such a block as plain code. An Allow is the user's own button, never yours to offer.
+- One block per question. Put the block at the end of the message, after whatever the choice needs explained.
+- The user may still type any other answer. Do not write "tap a button", and do not repeat the options as a list above the block.
+- An option names an answer; it is never the action itself. The answer arrives as a normal user message: act on it with the same care, and the same confirmations, as a typed one.
+</rule>
+
+Example:
+
+```choices
+? Merge the branch now?
+* Merge now => Merge feat/x into develop now
+Wait for the tests => Wait for the tests, then ask me again
+No
+```
+
+Tinker web chat only. On WhatsApp, voice, SMS and every other channel the block arrives as raw text: there, write the options as numbered lines (1. 2. 3.) and let the user answer with the number or the words.
+</choice_buttons>

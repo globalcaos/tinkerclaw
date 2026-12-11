@@ -182,6 +182,38 @@ function buildProjectContextSection(params: {
   return lines;
 }
 
+/**
+ * The bootstrap files (AGENTS.md, SOUL.md, TOOLS.md, IDENTITY.md, USER.md, MEMORY.md, …) as prompt
+ * lines, split where the system prompt puts its cache boundary: `stable` above it, `dynamic` below.
+ * FORK 2026-12-08 (offload v2, lane G): one owner for both runtimes. The embedded system prompt
+ * places the two halves around its boundary; the codex app-server harness joins them into the
+ * thread's developer instructions (src/agents/harness/project-context.ts), so a GPT turn on either
+ * runtime carries the same files in the same order with the same caps.
+ */
+export function buildProjectContextPromptSections(contextFiles: EmbeddedContextFile[]): {
+  stable: string[];
+  dynamic: string[];
+} {
+  const validContextFiles = contextFiles.filter(
+    (file) => typeof file.path === "string" && file.path.trim().length > 0,
+  );
+  const orderedContextFiles = sortContextFilesForPrompt(validContextFiles);
+  const stableContextFiles = orderedContextFiles.filter((file) => !isDynamicContextFile(file.path));
+  const dynamicContextFiles = orderedContextFiles.filter((file) => isDynamicContextFile(file.path));
+  return {
+    stable: buildProjectContextSection({
+      files: stableContextFiles,
+      heading: "# Project Context",
+      dynamic: false,
+    }),
+    dynamic: buildProjectContextSection({
+      files: dynamicContextFiles,
+      heading: stableContextFiles.length > 0 ? "# Dynamic Project Context" : "# Project Context",
+      dynamic: true,
+    }),
+  };
+}
+
 function buildHeartbeatSection(params: { isMinimal: boolean; heartbeatPrompt?: string }) {
   if (params.isMinimal || !params.heartbeatPrompt) {
     return [];
@@ -1040,20 +1072,8 @@ export function buildAgentSystemPrompt(params: {
     lines.push("## Reasoning Format", reasoningHint, "");
   }
 
-  const contextFiles = params.contextFiles ?? [];
-  const validContextFiles = contextFiles.filter(
-    (file) => typeof file.path === "string" && file.path.trim().length > 0,
-  );
-  const orderedContextFiles = sortContextFilesForPrompt(validContextFiles);
-  const stableContextFiles = orderedContextFiles.filter((file) => !isDynamicContextFile(file.path));
-  const dynamicContextFiles = orderedContextFiles.filter((file) => isDynamicContextFile(file.path));
-  lines.push(
-    ...buildProjectContextSection({
-      files: stableContextFiles,
-      heading: "# Project Context",
-      dynamic: false,
-    }),
-  );
+  const projectContext = buildProjectContextPromptSections(params.contextFiles ?? []);
+  lines.push(...projectContext.stable);
 
   // Skip silent replies for subagent/none modes
   if (!isMinimal && silentReplyPromptMode !== "none") {
@@ -1078,13 +1098,7 @@ export function buildAgentSystemPrompt(params: {
   // additions and volatile project context below it are the primary cache invalidators.
   lines.push(SYSTEM_PROMPT_CACHE_BOUNDARY);
 
-  lines.push(
-    ...buildProjectContextSection({
-      files: dynamicContextFiles,
-      heading: stableContextFiles.length > 0 ? "# Dynamic Project Context" : "# Project Context",
-      dynamic: true,
-    }),
-  );
+  lines.push(...projectContext.dynamic);
 
   if (extraSystemPrompt) {
     // Use "Subagent Context" header for minimal mode (subagents), otherwise "Group Chat Context"

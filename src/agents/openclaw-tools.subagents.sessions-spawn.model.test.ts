@@ -158,6 +158,25 @@ describe("subagent spawn model + thinking plan", () => {
       seen.length = 0;
     });
 
+    it("marks an automatic worker placement without treating Auto as an explicit model pin", () => {
+      own({ model: "openai-codex/gpt-6.2-sol", thinking: "high" });
+      const plan = resolveSubagentModelAndThinkingPlan({
+        cfg: createConfig({}),
+        targetAgentId: "research",
+        task: "Debug the regression",
+        modelOverride: "auto",
+        role: "worker",
+      });
+      expect(seen).toEqual([{ prompt: "Debug the regression", role: "worker", site: "subagent" }]);
+      expect(plan).toMatchObject({
+        initialSessionPatch: {
+          model: "openai-codex/gpt-6.2-sol",
+          modelOverrideSource: "auto",
+          thalamusSpawnSite: "subagent",
+        },
+      });
+    });
+
     it("prices a spawn that names no model and takes the pick and its effort, not as a hand pick", () => {
       own({ model: "claude-code/claude-haiku-4-5", thinking: "low" });
       const plan = resolveSubagentModelAndThinkingPlan({

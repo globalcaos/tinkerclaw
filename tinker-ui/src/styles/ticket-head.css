@@ -1,0 +1,355 @@
+/* FORK 2026-12-05 (mega-chat phase 2, bible 5.88; tinker-ui.md 5.8BG). The opened ticket's head: the line of facts
+   under the chat's title, the bar with its two switches and two buttons, and the plan block (src/ticket-head.ts).
+   Ported from the approved mockup (megachat v2, mega.css .mg-ohead .sub, .mg-otools, .mg-sw, .mg-btn, .mg-gantt) with
+   the prefix th-; where the mockup has a fixed colour, a themed look takes its own variable, so Night and Linen follow.
+   Every rule hangs from an element only area mode draws (#chat-head-sub, #ticket-head, .chat-head--sub), so with the
+   switch off the page is exactly as before. */
+
+:root {
+  /* The line of facts the head grows by, and the bar's height: the Gantt chart's cover starts below both. */
+  --th-sub-h: 13px;
+  --th-bar-h: 38px;
+  /* One plan row; eight show, a longer plan scrolls inside the block. */
+  --th-row-h: 20px;
+}
+
+/* ── the line of facts: the head grows by one line; its row (area › chat, slave strip, 📊 ⋯ ✕) keeps its 36px ── */
+body:not(.phone) .chat-area > .chat-head.chat-head--sub {
+  flex-basis: calc(var(--chat-head-h) + var(--th-sub-h));
+  height: calc(var(--chat-head-h) + var(--th-sub-h));
+  padding-bottom: var(--th-sub-h);
+}
+.chat-head > .th-sub {
+  position: absolute;
+  left: 14px;
+  right: 8px;
+  bottom: 5px;
+  font-size: 11.5px;
+  line-height: 13px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+}
+body.phone .chat-head > .th-sub {
+  display: none;
+}
+
+/* ── the head, then the bar and the plan, then whatever else opens at the top of the chat (Watch) ── */
+body.areas-on .chat-area > .chat-head {
+  order: -2;
+}
+body.areas-on .chat-area > .th-host {
+  order: -1;
+}
+.chat-area > .th-host {
+  --th-plan-bg: rgba(26, 21, 16, 0.74);
+  --th-plan-ink: #f3e3c8;
+  --th-step-ink: #cbbd9f;
+  --th-sw-bg: rgba(0, 0, 0, 0.28);
+  --th-sw-off: #6d6354;
+  --th-todo: #8b7f6c;
+  display: flex;
+  flex: 0 0 auto;
+  flex-direction: column;
+  min-height: 0;
+}
+body:not(.areas-on) .th-host {
+  display: none;
+}
+/* The Gantt chart covers the chat below the bar, so its switch stays in reach. */
+body.areas-on:not(.phone) .chat-area:has(> .th-host:not([hidden])) > .gantt-view {
+  top: calc(var(--chat-head-h) + var(--th-sub-h) + var(--th-bar-h));
+}
+
+/* ── the bar ── */
+.th-bar {
+  display: flex;
+  flex: 0 0 var(--th-bar-h);
+  align-items: center;
+  gap: 9px;
+  height: var(--th-bar-h);
+  padding: 0 8px 0 14px;
+  border-bottom: 1px solid rgba(193, 154, 107, 0.16);
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+}
+.th-left {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+.th-right {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 7px;
+  margin-left: auto;
+}
+.th-sw {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px 3px 4px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--th-sw-bg);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  line-height: 16px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.th-sw i {
+  position: relative;
+  display: block;
+  flex: none;
+  width: 26px;
+  height: 14px;
+  border-radius: 7px;
+  background: var(--th-sw-off);
+  transition: background 0.15s;
+}
+.th-sw i::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: #fff;
+  transition: left 0.15s;
+}
+.th-sw--on i {
+  background: var(--green);
+}
+.th-sw--on i::after {
+  left: 14px;
+}
+.th-btn {
+  flex: none;
+  padding: 6px 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface2);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+}
+.th-sw:hover:not([aria-disabled="true"]),
+.th-btn:hover:not([aria-disabled="true"]) {
+  border-color: var(--accent);
+}
+.th-sw:focus-visible,
+.th-btn:focus-visible,
+.th-plan-head:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.th-sw[aria-disabled="true"],
+.th-btn[aria-disabled="true"] {
+  opacity: 0.45;
+  cursor: default;
+}
+.th-slave-of {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 12px;
+  color: var(--muted);
+}
+.th-slave-of b {
+  font-weight: 600;
+  color: var(--text);
+}
+
+/* ── the plan block ── */
+.th-plan {
+  flex: 0 0 auto;
+  margin: 7px 14px 0;
+  padding: 6px 12px 7px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--th-plan-bg);
+}
+.th-plan-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--th-plan-ink);
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.th-plan-head b {
+  font-weight: 700;
+}
+.th-caret {
+  width: 10px;
+  font-size: 10px;
+  color: var(--muted);
+}
+.th-count {
+  margin-left: auto;
+  font-size: 10.5px;
+  color: var(--muted);
+}
+.th-steps {
+  position: relative;
+  max-height: calc(var(--th-row-h) * 8);
+  margin: 5px 0 0;
+  padding: 0;
+  list-style: none;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+/* A longer plan: a thin scrollbar says there is more above or below. */
+.th-steps--scroll {
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--muted) 70%, transparent) transparent;
+}
+.th-step {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: var(--th-row-h);
+  min-width: 0;
+  font-size: 11.5px;
+  color: var(--th-step-ink);
+}
+.th-step-title {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* With a note after it, the title keeps its whole width up to 62 % and the note gives way first (a title that shrank
+   by a fraction of a pixel would already show its ellipsis). */
+.th-step-title:not(:last-child) {
+  flex-shrink: 0;
+  max-width: 62%;
+}
+.th-step--doing .th-step-title {
+  font-weight: 600;
+  color: var(--th-plan-ink);
+}
+.th-step-note {
+  flex: 0 1000 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--muted);
+}
+/* The marks: done a green check, in progress an amber dot that breathes, to do a grey ring, failed a red "!". */
+.th-mk {
+  position: relative;
+  flex: none;
+  box-sizing: border-box;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+}
+.th-step--done .th-mk {
+  background: var(--green);
+}
+.th-step--done .th-mk::after {
+  content: "";
+  position: absolute;
+  left: 4px;
+  top: 2px;
+  width: 3px;
+  height: 6px;
+  border: solid #fff;
+  border-width: 0 1.6px 1.6px 0;
+  transform: rotate(45deg);
+}
+.th-step--doing .th-mk {
+  background: var(--orange);
+  animation: th-breathe 1.6s ease-in-out infinite;
+}
+.th-step--todo .th-mk {
+  border: 1.5px solid var(--th-todo);
+}
+.th-step--error .th-mk {
+  background: var(--red);
+}
+.th-step--error .th-mk::after {
+  content: "!";
+  position: absolute;
+  inset: 0;
+  color: #fff;
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 12px;
+  text-align: center;
+}
+@keyframes th-breathe {
+  0%,
+  100% {
+    opacity: 1;
+    box-shadow: 0 0 0 0 rgba(204, 119, 34, 0.45);
+  }
+  50% {
+    opacity: 0.6;
+    box-shadow: 0 0 0 3px rgba(204, 119, 34, 0);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .th-step--doing .th-mk {
+    animation: none;
+  }
+}
+
+/* ── a themed look: its own surfaces and inks instead of the mockup's dark glass and cream ── */
+body.look-themed .chat-area > .th-host {
+  --th-plan-bg: var(--surface);
+  --th-plan-ink: var(--text);
+  --th-step-ink: var(--text);
+  --th-sw-bg: var(--surface);
+  --th-sw-off: color-mix(in srgb, var(--muted) 55%, transparent);
+  --th-todo: var(--muted);
+}
+body.look-themed .th-bar {
+  border-bottom-color: var(--border);
+}
+
+/* ── the tickets rail lying over a narrow chat: the bar and the plan stop at its edge ── */
+#app.tk-over.tk-open .th-bar {
+  padding-right: calc(352px + 8px);
+}
+#app.tk-over.tk-open .th-plan {
+  margin-right: calc(352px + 14px);
+}
+#app.tk-over.tk-open .chat-head > .th-sub {
+  right: calc(352px + 8px);
+}
+
+/* ── phone: no head row there, so no line of facts and no bar; the plan stays, shorter ── */
+body.phone .th-bar {
+  display: none;
+}
+body.phone .th-plan {
+  margin: 6px 10px 0;
+}
+body.phone .th-steps {
+  max-height: min(calc(var(--th-row-h) * 8), 22vh);
+}

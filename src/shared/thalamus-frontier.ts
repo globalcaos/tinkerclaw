@@ -182,10 +182,52 @@ export function biasPick(
 export const THALAMUS_ANCHOR_KEY = "claude-code/claude-opus-5";
 
 /** Never reached by drifting. Opened only by the top stop, ballistic, or feasibility. */
-export const THALAMUS_RESERVED_RE = /fable/i;
+// FORK 2026-12-08: Sol takes Opus's tier and Astra takes Fable's, now that the ChatGPT seat is Pro 500
+// (flat fee, 25x Plus), so Astra sits in the reserved set beside Fable: reached by the same named reasons, never by
+// drifting up the dial.
+export const THALAMUS_RESERVED_RE = /fable|astra/i;
 
 export function isReservedKey(key: string): boolean {
   return THALAMUS_RESERVED_RE.test(key);
+}
+
+/**
+ * PEERS (2026-12-08): two models of the same tier on two flat-fee seats. When the stop suggests one, the plan may run
+ * the other instead (`thalamus-plan.ts` choosePeer): the seat with more room against its pace takes a new chat, a
+ * running chat stays on its seat, and a suggestion its own seat cannot run goes to the peer. Measured at medium on the
+ * AA index the day it was written: Opus 5.5 48.3 / Sol 6.2 52.4; Fable 5.2 vs Astra 6.2 57.0. Newest of each line only.
+ */
+export const THALAMUS_PEERS: readonly (readonly [string, string])[] = [
+  ["claude-code/claude-opus-5-5", "openai-codex/gpt-6.2-sol"],
+  ["claude-code/claude-fable-5-2", "openai-codex/gpt-6.2-astra"],
+  // FORK 2026-12-08 18:27 (GPT first): Terra stands in for Sonnet (catalog AA 51.4 vs 54.7). Haiku has NO peer:
+  // the newest Luna scores 27.9 against Haiku's 36.5, too far below to call it the same tier.
+  ["claude-code/claude-sonnet-5-5", "openai-codex/gpt-6.1-terra"],
+];
+
+/**
+ * GPT FIRST (2026-12-08 18:27, the owner asked Thalamus to prefer GPT over Claude). The seat named
+ * here runs every turn that one of its peers could run: a peer pair goes to this side whenever its rung survived the
+ * vetoes, and the other side is only the fallback (its seat at the limit, cooling or failing). A chat that last ran
+ * on the other side moves at its next turn; nothing running is cut. A model named on a send or a pin still wins,
+ * because the plan only runs on Auto. The reply path reads `OPENCLAW_THALAMUS_PEER_FIRST`: `room` gives back the 16:00
+ * rule (the seat with more room against its pace), `anthropic` puts Claude first.
+ */
+export const THALAMUS_PEER_FIRST = "openai";
+
+/** The first seat from the `OPENCLAW_THALAMUS_PEER_FIRST` value: `room` = none (the 16:00 rule), else the default. */
+export function resolvePeerFirst(env: string | undefined): "openai" | "anthropic" | undefined {
+  if (env === "room") return undefined;
+  return env === "anthropic" || env === "openai" ? env : THALAMUS_PEER_FIRST;
+}
+
+/** The peer of a route key, or undefined. */
+export function peerOf(key: string): string | undefined {
+  for (const [a, b] of THALAMUS_PEERS) {
+    if (key === a) return b;
+    if (key === b) return a;
+  }
+  return undefined;
 }
 
 /** AA points below the ANCHOR each stop at or below balanced accepts. Index 3 is the anchor. */

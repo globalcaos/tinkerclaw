@@ -148,6 +148,7 @@ export const AA_EFFORT_INDEX: Record<string, Partial<Record<AaEffort, number>>> 
   // parenthetical — while the page's own payload tags it `effort.slug: "max"`. Read
   // the structured field, not the name; see the retrieval note at the top.
   "glm-5-3-flash": { max: 27.743 },
+  "glm-5-4": { max: 41.6819 },
   "gpt-5": { minimal: 11.4482, low: 20.7856, medium: 22.8693, high: 22.9828 },
   "gpt-5-1": { high: 24.7358 },
   "gpt-5-1-codex": { high: 23.6973 },
@@ -199,6 +200,8 @@ export const AA_EFFORT_INDEX: Record<string, Partial<Record<AaEffort, number>>> 
   "muse-glimmer": { high: 6.3102 },
   // 2026-11-11: Muse Ember. AA tags xhigh; the untagged headline row is its max, as for Muse Spark 1.3.
   "muse-ember": { xhigh: 34.1655, max: 36.092 },
+  // 2026-12-09: AA added muse-ember-1-1-max (40.7613); no other rung is scored yet.
+  "muse-ember-1-1": { max: 40.7613 },
   "muse-spark-1-1": { xhigh: 33.7298 },
   "muse-spark-1-2": { xhigh: 39.5759 },
   "muse-spark-1-3": { xhigh: 45.0733, max: 48.0923 },
@@ -208,6 +211,7 @@ export const AA_EFFORT_INDEX: Record<string, Partial<Record<AaEffort, number>>> 
   "o3-mini": { high: 10.9644 },
   "o4-mini": { high: 16.6531 },
   "qwen3-8-27b": { low: 15.6851, medium: 17.5023, xhigh: 20.1069 },
+  "qwen4-35b-a3b": { xhigh: 24.7146 },
   "quasar-438b": { max: 26.7373 }, // AA-only 2026-09-19; not on OpenRouter
   "ring-2-6-1t": { xhigh: 16.6172 },
   "sarvam-105b": { high: 8.7906 },

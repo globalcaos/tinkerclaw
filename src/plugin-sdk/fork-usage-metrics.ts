@@ -13,5 +13,11 @@
  * surrounding stores are NOT exported: an extension gets the snapshot, not the store.
  */
 
-export { setUsageSnapshot } from "../infra/usage-snapshot-store.js";
+export {
+  getBillingRouteView,
+  getGrokSeatAvailability,
+  setBillingSeatReader,
+  setUsageSnapshot,
+} from "../infra/usage-snapshot-store.js";
 export { getRateLimitSnapshot } from "../agents/anthropic-ratelimit-store.js";
+export { thalamusBillingForKey } from "../infra/thalamus-billing.js";

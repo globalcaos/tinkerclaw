@@ -1,6 +1,7 @@
 import { SessionManager } from "@mariozechner/pi-coding-agent";
 import { formatErrorMessage } from "../../infra/errors.js";
 import { emitSessionTranscriptUpdate } from "../../sessions/transcript-events.js";
+import { appendTranscriptEntriesAtTail } from "../../sessions/transcript-tail.js";
 
 type AppendMessageArg = Parameters<SessionManager["appendMessage"]>[0];
 
@@ -100,10 +101,16 @@ export function appendInjectedAssistantMessageToTranscript(params: {
   };
 
   try {
-    // IMPORTANT: Use SessionManager so the entry is attached to the current leaf via parentId.
-    // Raw jsonl appends break the parent chain and can hide compaction summaries from context.
-    const sessionManager = SessionManager.open(params.transcriptPath);
-    const messageId = sessionManager.appendMessage(messageBody);
+    // IMPORTANT: the entry is attached to the current leaf via parentId. Raw jsonl appends break
+    // the parent chain and can hide compaction summaries from context.
+    // FORK 2026-12-09 (gateway RAM, megachat root lane): the leaf comes from the end of the file
+    // (appendTranscriptEntriesAtTail); pi's whole-file open runs only when the ends cannot prove it.
+    const atTail = appendTranscriptEntriesAtTail(params.transcriptPath, [
+      { kind: "message", message: messageBody },
+    ]);
+    const messageId = atTail.ok
+      ? (atTail.ids[0] as string)
+      : SessionManager.open(params.transcriptPath).appendMessage(messageBody);
     emitSessionTranscriptUpdate({
       sessionFile: params.transcriptPath,
       message: messageBody,

@@ -1,12 +1,14 @@
 import fs from "node:fs/promises";
-import { SessionManager } from "@mariozechner/pi-coding-agent";
+import type { SessionManager } from "@mariozechner/pi-coding-agent";
 import {
   assembleHarnessContextEngine,
   bootstrapHarnessContextEngine,
   buildHarnessContextEngineRuntimeContext,
   buildHarnessContextEngineRuntimeContextFromUsage,
   buildEmbeddedAttemptToolRunContext,
+  buildHarnessProjectContextPrompt,
   clearActiveEmbeddedRun,
+  currentPaidModelAdmission,
   embeddedAgentLog,
   emitAgentEvent as emitGlobalAgentEvent,
   finalizeHarnessContextEngineTurn,
@@ -14,9 +16,11 @@ import {
   isActiveHarnessContextEngine,
   isSubagentSessionKey,
   normalizeAgentRuntimeTools,
+  paidModelKey,
   resolveAttemptSpawnWorkspaceDir,
   resolveAgentHarnessBeforePromptBuildResult,
   resolveModelAuthMode,
+  openSessionManagerOnce,
   resolveOpenClawAgentDir,
   resolveSandboxContext,
   resolveSessionAgentIds,
@@ -40,16 +44,23 @@ import {
   createCodexAppServerClientFactoryTestHooks,
   defaultCodexAppServerClientFactory,
 } from "./client-factory.js";
-import { isCodexAppServerApprovalRequest, type CodexAppServerClient } from "./client.js";
+import {
+  CodexAppServerRpcError,
+  CodexBillingRefusal,
+  isCodexAppServerApprovalRequest,
+  type CodexAppServerClient,
+} from "./client.js";
 import { ensureCodexComputerUse } from "./computer-use.js";
 import { resolveCodexAppServerRuntimeOptions } from "./config.js";
 import { projectContextEngineAssemblyForCodex } from "./context-engine-projection.js";
 import { createCodexDynamicToolBridge } from "./dynamic-tools.js";
 import { handleCodexAppServerElicitationRequest } from "./elicitation-bridge.js";
 import { CodexAppServerEventProjector } from "./event-projector.js";
+import { syncCodexThreadHistory } from "./history-sync.js";
 import {
   buildCodexNativeHookRelayDisabledConfig,
   buildCodexNativeHookRelayConfig,
+  CODEX_NATIVE_HOOK_RELAY_DEADLINE_MS,
   CODEX_NATIVE_HOOK_RELAY_EVENTS,
 } from "./native-hook-relay.js";
 import {
@@ -132,6 +143,8 @@ export async function runCodexAppServerAttempt(
   } = {},
 ): Promise<EmbeddedRunAttemptResult> {
   const attemptStartedAt = Date.now();
+  const paidModelApproved =
+    currentPaidModelAdmission(params.runId) === paidModelKey(params.provider, params.modelId);
   const appServer = resolveCodexAppServerRuntimeOptions({ pluginConfig: options.pluginConfig });
   const resolvedWorkspace = resolveUserPath(params.workspaceDir);
   await fs.mkdir(resolvedWorkspace, { recursive: true });
@@ -197,7 +210,8 @@ export async function runCodexAppServerAttempt(
     },
   });
   const hadSessionFile = await fileExists(params.sessionFile);
-  const sessionManager = SessionManager.open(params.sessionFile);
+  // FORK 2026-12-09 (gateway RAM, megachat root lane): one whole-file parse, not pi's two.
+  const sessionManager = openSessionManagerOnce(params.sessionFile);
   let historyMessages =
     readMirroredSessionHistoryMessages(params.sessionFile, sessionManager) ?? [];
   const hookContext = {
@@ -229,7 +243,24 @@ export async function runCodexAppServerAttempt(
     });
     historyMessages = readMirroredSessionHistoryMessages(params.sessionFile) ?? historyMessages;
   }
-  const baseDeveloperInstructions = buildDeveloperInstructions(params);
+  // Persona parity (FORK 2026-12-08, offload v2): the bootstrap files the embedded system prompt
+  // carries, through the same core owner. A failure only costs the block, never the turn.
+  const projectContext = await buildHarnessProjectContextPrompt({
+    workspaceDir: resolvedWorkspace,
+    config: params.config,
+    sessionKey: params.sessionKey,
+    sessionId: params.sessionId,
+    contextMode: params.bootstrapContextMode,
+    runKind: params.bootstrapContextRunKind,
+    rawModelRun: params.modelRun === true || params.promptMode === "none",
+    warn: (message) => embeddedAgentLog.warn(message),
+  }).catch((error: unknown) => {
+    embeddedAgentLog.warn("codex app-server project context failed; continuing without it", {
+      error: formatErrorMessage(error),
+    });
+    return undefined;
+  });
+  const baseDeveloperInstructions = buildDeveloperInstructions(params, { projectContext });
   let promptText = params.prompt;
   let developerInstructions = baseDeveloperInstructions;
   let prePromptMessageCount = historyMessages.length;
@@ -311,7 +342,9 @@ export async function runCodexAppServerAttempt(
       timeoutFloorMs: options.startupTimeoutFloorMs,
       signal: runAbortController.signal,
       operation: async () => {
-        const startupClient = await clientFactory(appServer.start, startupAuthProfileId);
+        const startupClient = paidModelApproved
+          ? await clientFactory(appServer.start, startupAuthProfileId, true)
+          : await clientFactory(appServer.start, startupAuthProfileId);
         await ensureCodexComputerUse({
           client: startupClient,
           pluginConfig: options.pluginConfig,
@@ -336,7 +369,19 @@ export async function runCodexAppServerAttempt(
     });
   } catch (error) {
     nativeHookRelay?.unregister();
-    clearSharedCodexAppServerClient();
+    // FORK 2026-12-08 (offload v2): over the websocket every chat shares one connection to the
+    // app-server unit, so one chat's failed thread start must not cut the turns of the others when
+    // the server ANSWERED (an RPC error: a bad model, a refused thread). A connection that did not
+    // answer (startup timeout, closed socket) is dropped, so the next turn dials again instead of
+    // waiting on a hung server; a closed one also clears itself (shared-client.ts close handler). A
+    // stdio child is restarted as before, since it serves this gateway alone.
+    if (
+      !(error instanceof CodexBillingRefusal) &&
+      (appServer.start.transport !== "websocket" ||
+        shouldResetCodexWebsocketClientAfterStartupFailure(error, runAbortController.signal))
+    ) {
+      clearSharedCodexAppServerClient();
+    }
     params.abortSignal?.removeEventListener("abort", abortFromUpstream);
     throw error;
   }
@@ -361,6 +406,7 @@ export async function runCodexAppServerAttempt(
   let userInputBridge: ReturnType<typeof createCodexUserInputBridge> | undefined;
   let completed = false;
   let timedOut = false;
+  let transportClosed = false;
   let lifecycleStarted = false;
   let lifecycleTerminalEmitted = false;
   let resolveCompletion: (() => void) | undefined;
@@ -427,6 +473,17 @@ export async function runCodexAppServerAttempt(
   };
 
   const notificationCleanup = client.addNotificationHandler(enqueueNotification);
+  // FORK 2026-12-08 (offload v2): a connection that drops mid-turn (the app-server unit restarted
+  // or crashed) can never deliver `turn/completed`, so without this the turn waited for its whole
+  // timeout. It now ends at once with an error; the thread lives on in codex's rollout files and
+  // the next turn resumes it on a new connection.
+  const closeCleanup = onClientClose(client, () => {
+    if (completed) {
+      return;
+    }
+    transportClosed = true;
+    resolveCompletion?.();
+  });
   const requestCleanup = client.addRequestHandler(async (request) => {
     if (request.method === "account/chatgptAuthTokens/refresh") {
       return refreshCodexAppServerAuthTokens({
@@ -506,6 +563,43 @@ export async function runCodexAppServerAttempt(
     },
   ];
 
+  // FORK 2026-12-08 (offload v2 review): replay the transcript rows this thread has not seen (a new
+  // thread, or turns that ran on another model in between). The context-engine path already puts
+  // its assembled context in the prompt, so it is left alone.
+  let turnPromptText = promptBuild.prompt;
+  let commitHistorySync: () => Promise<void> = async () => undefined;
+  if (!activeContextEngine) {
+    try {
+      const historySync = await syncCodexThreadHistory({
+        client,
+        sessionFile: params.sessionFile,
+        binding: thread,
+        sessionManager,
+        attempt: params,
+        agentId: sessionAgentId,
+        prompt: promptBuild.prompt,
+        fixedTokens: Math.ceil(
+          ((promptBuild.developerInstructions?.length ?? 0) + promptBuild.prompt.length) / 4,
+        ),
+        timeoutMs: appServer.requestTimeoutMs,
+        signal: runAbortController.signal,
+        warn: (message, meta) => embeddedAgentLog.warn(message, meta),
+      });
+      turnPromptText = historySync.promptText ?? turnPromptText;
+      commitHistorySync = historySync.commit;
+      if (historySync.replayed > 0) {
+        embeddedAgentLog.info(
+          `codex thread history replayed: rows=${historySync.replayed} via=${historySync.via} thread=${thread.threadId}`,
+        );
+      }
+    } catch (error) {
+      // An abort here reaches turn/start below, which owns the cleanup.
+      embeddedAgentLog.warn("codex thread history replay failed; the turn runs without it", {
+        error: formatErrorMessage(error),
+      });
+    }
+  }
+
   let turn: CodexTurnStartResponse;
   try {
     runAgentHarnessLlmInputHook({
@@ -523,11 +617,20 @@ export async function runCodexAppServerAttempt(
           threadId: thread.threadId,
           cwd: effectiveWorkspace,
           appServer,
-          promptText: promptBuild.prompt,
+          promptText: turnPromptText,
         }),
-        { timeoutMs: params.timeoutMs, signal: runAbortController.signal },
+        {
+          timeoutMs: params.timeoutMs,
+          signal: runAbortController.signal,
+          ...(paidModelApproved ? { paidModelApproved } : {}),
+        },
       ),
     );
+    await commitHistorySync().catch((error: unknown) => {
+      embeddedAgentLog.warn("codex thread history cursor write failed", {
+        error: formatErrorMessage(error),
+      });
+    });
   } catch (error) {
     emitCodexAppServerEvent(params, {
       stream: "codex_app_server.lifecycle",
@@ -566,6 +669,7 @@ export async function runCodexAppServerAttempt(
       ctx: hookContext,
     });
     notificationCleanup();
+    closeCleanup();
     requestCleanup();
     nativeHookRelay?.unregister();
     await trajectoryRecorder?.flush();
@@ -647,8 +751,13 @@ export async function runCodexAppServerAttempt(
     await completion;
     const result = activeProjector.buildResult(toolBridge.telemetry, { yieldDetected });
     const finalAborted = result.aborted || runAbortController.signal.aborted;
-    const finalPromptError = timedOut ? "codex app-server attempt timed out" : result.promptError;
-    const finalPromptErrorSource = timedOut ? "prompt" : result.promptErrorSource;
+    const closedMidTurn = transportClosed && !completed && !timedOut && !finalAborted;
+    const finalPromptError = timedOut
+      ? "codex app-server attempt timed out"
+      : closedMidTurn
+        ? (result.promptError ?? "codex app-server connection closed during the turn")
+        : result.promptError;
+    const finalPromptErrorSource = timedOut || closedMidTurn ? "prompt" : result.promptErrorSource;
     recordCodexTrajectoryCompletion(trajectoryRecorder, {
       attempt: params,
       result,
@@ -771,6 +880,7 @@ export async function runCodexAppServerAttempt(
     userInputBridge?.cancelPending();
     clearTimeout(timeout);
     notificationCleanup();
+    closeCleanup();
     requestCleanup();
     nativeHookRelay?.unregister();
     runAbortController.signal.removeEventListener("abort", abortListener);
@@ -806,10 +916,27 @@ function createCodexNativeHookRelay(params: {
     allowedEvents: params.options?.events ?? CODEX_NATIVE_HOOK_RELAY_EVENTS,
     ttlMs: params.options?.ttlMs,
     signal: params.signal,
+    // FORK 2026-12-08 (offload v2, G2): one relay id per session. A loaded codex thread keeps the
+    // hook commands of its first turn on a connection (codex 0.172: a thread/resume with new hooks
+    // on the same connection is not applied), so every later run of the session must answer to
+    // the id that turn baked in.
+    relayIdKey: `${params.agentId ?? ""}\0${params.sessionId}`,
     command: {
-      timeoutMs: params.options?.gatewayTimeoutMs,
+      timeoutMs: params.options?.gatewayTimeoutMs ?? CODEX_NATIVE_HOOK_RELAY_DEADLINE_MS,
     },
   });
+}
+
+/** A close handler when the client offers one (test doubles and older factories may not). */
+function onClientClose(client: CodexAppServerClient, handler: () => void): () => void {
+  const add = (client as Partial<Pick<CodexAppServerClient, "addCloseHandler">>).addCloseHandler;
+  if (typeof add !== "function") {
+    return () => undefined;
+  }
+  const remove = add.call(client, handler);
+  return () => {
+    remove();
+  };
 }
 
 function interruptCodexTurnBestEffort(
@@ -926,6 +1053,21 @@ async function buildDynamicTools(input: DynamicToolBuildParams) {
   });
 }
 
+/**
+ * A websocket startup failure that says nothing about the server's health keeps the shared client:
+ * the server answered with an RPC error, or this run was aborted. Anything else (a startup timeout,
+ * a closed or refused connection) means the connection may be dead or hung.
+ */
+export function shouldResetCodexWebsocketClientAfterStartupFailure(
+  error: unknown,
+  signal?: AbortSignal,
+): boolean {
+  if (signal?.aborted) {
+    return false;
+  }
+  return !(error instanceof CodexAppServerRpcError);
+}
+
 async function withCodexStartupTimeout<T>(params: {
   timeoutMs: number;
   timeoutFloorMs?: number;
@@ -1005,7 +1147,7 @@ function readMirroredSessionHistoryMessages(
   sessionManager?: SessionManager,
 ): AgentMessage[] | undefined {
   try {
-    return (sessionManager ?? SessionManager.open(sessionFile)).buildSessionContext().messages;
+    return (sessionManager ?? openSessionManagerOnce(sessionFile)).buildSessionContext().messages;
   } catch (error) {
     embeddedAgentLog.warn("failed to read mirrored session history for codex harness hooks", {
       error,

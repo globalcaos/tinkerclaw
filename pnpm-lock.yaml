@@ -1609,6 +1609,12 @@ importers:
         specifier: '>=2026.4.25'
         version: 2026.4.27
 
+  extensions/tinkerclaw-megachat:
+    dependencies:
+      ws:
+        specifier: ^8.20.0
+        version: 8.20.0
+
   extensions/tinkerclaw-memory-enhancements:
     dependencies:
       openclaw:

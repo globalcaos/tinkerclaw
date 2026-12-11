@@ -1,0 +1,450 @@
+/* FORK 2026-12-06 (pending decisions, tinker-ui.md 5.8BK). The panel at the top of an area's mega-chat: every decision
+   waiting for the owner as a small tray of paper cards on the rail's wood, under the chat head (src/pending-panel.ts).
+   Not a banner: the tray is low, the cards are the rail's paper and ink, and only the recommended option is filled.
+   The original look takes the rail's cream and wood; a themed look (Night, Linen, ...) its own surfaces, as the rail
+   does. Every rule hangs from #pending-panel, which only renderPendingPanel shows (area switch on, a mega view, an item
+   to draw); hidden, it takes no height, and the feed is only ever made shorter, never covered. */
+
+#pending-panel {
+  --pd-paper: #efe5cf;
+  --pd-ink: #2a2118;
+  --pd-ink-soft: #5d5140;
+  --pd-line: rgba(42, 33, 24, 0.18);
+  --pd-chip: rgba(42, 33, 24, 0.07);
+  --pd-on-wood: #e8dcc8;
+  --pd-on-wood-soft: #cbbd9f;
+  --pd-edge: var(--accent);
+  --pd-hold: #c8457f;
+  --pd-soon: #b8650f;
+  --pd-late: #b3372f;
+  --pd-fill: var(--accent);
+  --pd-fill-ink: var(--bg);
+  --pd-fill-hover: var(--accent2);
+  display: flex;
+  flex: 0 1 auto;
+  flex-direction: column;
+  min-height: 0;
+  max-height: 45%;
+  border-bottom: 1px solid rgba(0, 0, 0, 0.45);
+  background: url("./wood-panel.jpg") repeat;
+  background-blend-mode: multiply;
+  background-color: #5e4a3b;
+  box-shadow: inset 0 -6px 8px -6px rgba(0, 0, 0, 0.55);
+  color: var(--pd-on-wood);
+  z-index: 3;
+}
+#pending-panel[hidden] {
+  display: none;
+}
+/* Under the head and the ticket bar (order -2 and -1, ticket-head.css), above the messages and whatever opens there. */
+body.areas-on .chat-area > #pending-panel {
+  order: -1;
+}
+
+/* ── the head: the fold; the count and the soonest closing time stay on it folded ── */
+#pending-panel .pd-head {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  min-height: 34px;
+  padding: 0 12px 0 10px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+#pending-panel .pd-head:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+#pending-panel .pd-caret::before {
+  content: "▾";
+  display: inline-block;
+  width: 10px;
+  color: var(--pd-on-wood-soft);
+}
+#pending-panel.pd--folded .pd-caret::before {
+  content: "▸";
+}
+#pending-panel .pd-title {
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+#pending-panel .pd-count {
+  min-width: 20px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--pd-paper);
+  color: var(--pd-ink);
+  font-size: 11.5px;
+  font-weight: 700;
+  line-height: 16px;
+  text-align: center;
+}
+#pending-panel .pd-next {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--pd-on-wood-soft);
+}
+#pending-panel .pd-next--soon {
+  color: #f0b45c;
+}
+#pending-panel .pd-next--late {
+  color: #f08a7e;
+}
+#pending-panel .pd-sent {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--pd-on-wood);
+  font-style: italic;
+  text-align: right;
+}
+#pending-panel .pd-sent:empty {
+  display: none;
+}
+
+/* ── the list: scrolls inside itself; one card fully readable on a 412 x 915 phone ── */
+#pending-panel .pd-list {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 0;
+  padding: 0 12px 10px 10px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+#pending-panel.pd--folded .pd-list {
+  display: none;
+}
+
+/* ── a card: the rail's paper, a 4 px edge in its kind's colour ── */
+#pending-panel .pd-item {
+  flex: 0 0 auto;
+  padding: 9px 12px 10px 13px;
+  border-left: 4px solid var(--pd-edge);
+  border-radius: 5px;
+  background: var(--pd-paper);
+  color: var(--pd-ink);
+  box-shadow: 0 2px 4px rgba(0, 0, 0, 0.45);
+}
+#pending-panel .pd-item--guard {
+  --pd-edge: var(--pd-hold);
+}
+#pending-panel .pd-item--late {
+  --pd-edge: var(--pd-late);
+}
+/* FORK 2026-12-07 (mega-chat only): a click on a Needs-you ticket scrolls to its card and flashes it for 1.6 s
+   (outline and background pulse). With reduced motion it is a static highlight for the same time (app.ts removes
+   the class). */
+@keyframes pd-flash {
+  0%,
+  100% {
+    background-color: var(--pd-paper);
+    outline-color: transparent;
+  }
+  30%,
+  70% {
+    background-color: color-mix(in srgb, var(--pd-edge) 22%, var(--pd-paper));
+    outline-color: var(--pd-edge);
+  }
+}
+#pending-panel .pd-item--flash {
+  outline: 2px solid var(--pd-edge);
+  outline-offset: 1px;
+  background-color: color-mix(in srgb, var(--pd-edge) 22%, var(--pd-paper));
+}
+@media (prefers-reduced-motion: no-preference) {
+  #pending-panel .pd-item--flash {
+    animation: pd-flash 1.6s ease-in-out 1;
+  }
+}
+#pending-panel .pd-item-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+}
+#pending-panel .pd-mark {
+  font-size: 13px;
+}
+#pending-panel .pd-item-title {
+  flex: 1 1 12em;
+  min-width: 0;
+  font-size: 14px;
+  font-weight: 650;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+#pending-panel .pd-ticket {
+  display: inline-flex;
+  flex: 0 1 auto;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  min-height: 28px;
+  padding: 2px 9px;
+  border: 1px solid var(--pd-line);
+  border-radius: 999px;
+  background: var(--pd-chip);
+  color: var(--pd-ink-soft);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+#pending-panel .pd-ticket:hover {
+  border-color: var(--pd-ink-soft);
+  color: var(--pd-ink);
+}
+#pending-panel .pd-ticket:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+#pending-panel .pd-ticket-icon {
+  flex: 0 0 auto;
+  line-height: 1;
+}
+#pending-panel .pd-ticket-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#pending-panel .pd-before {
+  flex: 0 0 auto;
+  color: var(--pd-ink-soft);
+  font-size: 12px;
+  white-space: nowrap;
+}
+#pending-panel .pd-before--soon {
+  color: var(--pd-soon);
+  font-weight: 600;
+}
+#pending-panel .pd-before--late {
+  color: var(--pd-late);
+  font-weight: 600;
+}
+#pending-panel .pd-why {
+  margin: 5px 0 0;
+  color: var(--pd-ink-soft);
+  font-size: 13px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  white-space: pre-line;
+}
+#pending-panel .pd-err {
+  margin: 6px 0 0;
+  color: var(--pd-late);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+/* An item with a command-shaped option: its options as text only, never buttons. */
+#pending-panel .pd-plain {
+  margin: 8px 0 0;
+  padding-left: 18px;
+  color: var(--pd-ink-soft);
+  font-size: 12.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+/* ── the acts: the choice buttons of 5.8BJ on paper, then Discuss, quieter, at the row's end ── */
+#pending-panel .pd-acts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 9px;
+}
+#pending-panel .choice-btn.pd-opt {
+  border-color: var(--pd-fill);
+  color: var(--pd-ink);
+  font-size: 13px;
+  opacity: 1;
+}
+#pending-panel .choice-btn.pd-opt.choice-btn--rec {
+  background: var(--pd-fill);
+  color: var(--pd-fill-ink);
+}
+#pending-panel .choice-btn.pd-opt:enabled {
+  cursor: pointer;
+}
+#pending-panel .choice-btn.pd-opt:enabled:hover {
+  background: var(--pd-chip);
+}
+#pending-panel .choice-btn.pd-opt.choice-btn--rec:enabled:hover {
+  border-color: var(--pd-fill-hover);
+  background: var(--pd-fill-hover);
+}
+#pending-panel .choice-btn.pd-opt:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+/* FORK 2026-12-06 (need dismiss): Dismiss, the card's last button, looks and sizes as Discuss. */
+#pending-panel :is(.pd-discuss, .pd-dismiss) {
+  min-height: 40px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--pd-ink-soft);
+  font: inherit;
+  font-size: 13px;
+  text-decoration: underline;
+  text-decoration-color: var(--pd-line);
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+#pending-panel .pd-discuss {
+  margin-left: auto;
+}
+#pending-panel :is(.pd-discuss, .pd-dismiss):hover {
+  background: var(--pd-chip);
+  color: var(--pd-ink);
+  text-decoration-color: currentColor;
+}
+#pending-panel :is(.pd-discuss, .pd-dismiss, .pd-undo):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* ── need dismiss (FORK 2026-12-06): a card that is back says why ── */
+#pending-panel .pd-again {
+  margin: 5px 0 0;
+  color: var(--pd-ink-soft);
+  font-size: 12.5px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+/* ── needs undo (FORK 2026-12-08): one small Undo for his last Dismiss or accepted answer, under the head ── */
+#pending-panel .pd-undo-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 0 10px 4px;
+  color: var(--pd-on-wood-soft);
+  font-size: 12px;
+}
+#pending-panel .pd-undo-what {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#pending-panel .pd-undo {
+  flex: 0 0 auto;
+  min-height: 28px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+#pending-panel .pd-undo:hover {
+  background: color-mix(in srgb, var(--pd-paper) 30%, transparent);
+}
+
+/* ── the last card answered: the confirmation alone, lying over the top of the feed until it goes, so the feed moves
+   once (when the card leaves) and not again when the line does ── */
+#pending-panel.pd--note {
+  position: absolute;
+  top: var(--chat-head-h, 36px);
+  left: 0;
+  right: 0;
+  max-height: none;
+  box-shadow: 0 4px 10px rgba(0, 0, 0, 0.45);
+}
+#pending-panel.pd--note .pd-caret,
+#pending-panel.pd--note .pd-title,
+#pending-panel.pd--note .pd-count,
+#pending-panel.pd--note .pd-next,
+#pending-panel.pd--note .pd-list {
+  display: none;
+}
+#pending-panel.pd--note .pd-head {
+  cursor: default;
+}
+#pending-panel.pd--note .pd-sent {
+  text-align: left;
+}
+/* needs undo (2026-12-09): with no sent line the note's head has nothing to say; the Undo row stands alone (an empty
+   36 px bar lay over the top of the feed for the two minutes of the Undo, seen in pending-gone.png). */
+#pending-panel.pd--note .pd-head:has(.pd-sent:empty) {
+  display: none;
+}
+#pending-panel.pd--note .pd-undo-row {
+  padding-top: 4px;
+}
+
+/* ── a themed look: its own surfaces and inks instead of the cream and the wood (the rail's rule) ── */
+body.look-themed #pending-panel {
+  --pd-paper: var(--surface);
+  --pd-ink: var(--text);
+  --pd-ink-soft: var(--muted);
+  --pd-line: var(--border);
+  --pd-chip: color-mix(in srgb, var(--text) 8%, transparent);
+  --pd-on-wood: var(--text);
+  --pd-on-wood-soft: var(--muted);
+  background: var(--surface2);
+  border-bottom-color: var(--border);
+  box-shadow: inset 0 -6px 8px -6px rgba(0, 0, 0, 0.25);
+}
+body.look-themed #pending-panel .pd-count {
+  background: color-mix(in srgb, var(--accent) 22%, var(--surface));
+}
+body.look-themed #pending-panel .pd-item {
+  border-top: 1px solid var(--border);
+  border-right: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.18);
+}
+body.look-themed #pending-panel .pd-next--soon,
+body.look-themed #pending-panel .pd-next--late {
+  color: var(--text);
+  font-weight: 600;
+}
+
+/* ── phone: the mega view has no head row, so the panel opens the column; at most half the screen ── */
+body.phone #pending-panel {
+  max-height: calc(var(--phone-vh, 100dvh) * 0.5);
+}
+body.phone #pending-panel.pd--note {
+  top: 0;
+}
+body.phone #pending-panel .pd-head {
+  min-height: 40px;
+}
+body.phone #pending-panel .pd-list {
+  padding: 0 8px 8px;
+}
+body.phone #pending-panel .pd-item {
+  padding: 9px 10px 10px 11px;
+}
+body.phone #pending-panel .choice-btn.pd-opt {
+  flex: 1 1 auto;
+}
+/* FORK 2026-12-06 (need dismiss, the pictures lane): the options grow to fill their row, so this moves only a row
+   without one: a Dismiss that wraps alone goes to the right, under Discuss, not under an option. */
+body.phone #pending-panel .pd-acts {
+  justify-content: flex-end;
+}
+/* needs undo: Undo is a 40 px touch target on a phone. */
+body.phone #pending-panel .pd-undo {
+  min-height: 40px;
+}

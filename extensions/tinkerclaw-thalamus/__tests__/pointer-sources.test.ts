@@ -154,6 +154,43 @@ describe("the pointer sources", () => {
     expect(got).toEqual({ notes: [], chats: [] });
   });
 
+  // FORK 2026-12-09 (gateway RAM, lane CHURN): the 10-minute refresh rebuilt the chat index every
+  // time; now only when the catalogue's mtime moved.
+  it("rebuilds the chat index on a refresh only when the catalogue changed", async () => {
+    let clock = now;
+    let mtime = 1_000;
+    let reads = 0;
+    const src = createPointerSources({
+      noteDirs: () => [],
+      chatCatalog: () => "/catalog.sqlite",
+      now: () => clock,
+      readCatalog: () => {
+        reads += 1;
+        return [
+          {
+            id: "c1",
+            title: "olive oil cooperative signup",
+            summary: null,
+            prompts: "olive oil cooperative signup form",
+            last_work_ts: "2026-03-10T10:00:00Z",
+          },
+        ];
+      },
+      catalogMtime: async () => mtime,
+    });
+    await src.warm();
+    expect(reads).toBe(1);
+    clock += 11 * 60_000;
+    await src.warm();
+    expect(reads).toBe(1);
+    expect(src.stats()).toMatchObject({ chats: 1, chatBuilds: 1 });
+    mtime = 2_000;
+    clock += 11 * 60_000;
+    await src.warm();
+    expect(reads).toBe(2);
+    expect(src.stats()).toMatchObject({ chats: 1, chatBuilds: 2 });
+  });
+
   it("with no folder and no catalogue there is nothing to point at", async () => {
     const src = createPointerSources({ noteDirs: () => [], chatCatalog: () => "", now: () => now });
     await src.warm();

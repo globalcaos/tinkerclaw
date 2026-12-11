@@ -4,9 +4,11 @@
  */
 import { existsSync } from "node:fs";
 import path from "node:path";
+import type { Worker } from "node:worker_threads";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   loadOrtForInference,
+  ORT_WORKER_MAX_OLD_GENERATION_MB,
   ortWorkerActive,
   resetOrtForInferenceForTest,
 } from "../src/ort-worker.js";
@@ -79,6 +81,38 @@ describe.skipIf(!haveModel)("loadOrtForInference", () => {
     const out = await session.run({ input: new inThread!.Tensor("float32", input(1), [1, 384]) });
     expect((out.output.data as Float32Array).length).toBe(512);
     await session.release();
+  });
+
+  it("names its worker in the gateway's worker registry and asks a V8 heap cap (FORK 2026-12-09)", async () => {
+    const key = Symbol.for("openclaw.workerRegistry");
+    const g = globalThis as Record<symbol, unknown>;
+    const saved = g[key];
+    const seen: Array<{ name: string; worker: Worker }> = [];
+    g[key] = { register: (name: string, worker: Worker) => seen.push({ name, worker }) };
+    try {
+      const viaWorker = await loadOrtForInference();
+      const session = await viaWorker!.InferenceSession.create(MODEL, {
+        executionProviders: ["cpu"],
+      });
+      const out = await session.run({
+        input: new viaWorker!.Tensor("float32", input(1), [1, 384]),
+      });
+      expect((out.output.data as Float32Array).length).toBe(512);
+      expect(seen.map((s) => s.name)).toEqual(["learned-intuition-onnx"]);
+      const heap = await seen[0].worker.getHeapStatistics();
+      // The cap binds only without a process-wide --max-old-space-size (worker-registry.ts).
+      const globalFlag = /--max-old-space-size/.test(
+        `${process.execArgv.join(" ")} ${process.env.NODE_OPTIONS ?? ""}`,
+      );
+      if (!globalFlag) {
+        expect(heap.heap_size_limit).toBeLessThan(
+          (ORT_WORKER_MAX_OLD_GENERATION_MB + 64) * 1024 * 1024,
+        );
+      }
+      await session.release();
+    } finally {
+      g[key] = saved;
+    }
   });
 
   it("returns null when the runtime cannot be imported", async () => {

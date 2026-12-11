@@ -3,6 +3,10 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import {
+  __setSubagentRunsReadScopeEnabledForTest,
+  __subagentRunsDiskReadsForTest,
+} from "../agents/subagent-registry-state.js";
+import {
   addSubagentRunForTests,
   resetSubagentRegistryForTests,
 } from "../agents/subagent-registry.js";
@@ -783,6 +787,100 @@ describe("listSessionsFromStore subagent metadata", () => {
       expect(row?.endedAt).toBe(now - 1_800);
       expect(row?.runtimeMs).toBe(100);
     } finally {
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  // FORK 2026-12-08 (offload v2, lane H hotfix; bug-log `sessions-list-rereads-subagent-runs`).
+  test("reads subagents/runs.json once per call and serves the same rows as a read per lookup", () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-session-utils-runs-once-"));
+    const stateDir = path.join(tempRoot, "state");
+    const registryPath = path.join(stateDir, "subagents", "runs.json");
+    fs.mkdirSync(path.dirname(registryPath), { recursive: true });
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-08T21:30:00.000Z"));
+    try {
+      const now = Date.now();
+      const run = (id: string, child: string, requester: string, ended?: number) => ({
+        runId: id,
+        childSessionKey: child,
+        requesterSessionKey: requester,
+        requesterDisplayKey: "main",
+        task: id,
+        cleanup: "keep",
+        createdAt: now - 60_000,
+        startedAt: now - 59_000,
+        ...(ended === undefined ? {} : { endedAt: ended, outcome: { status: "ok" } }),
+      });
+      fs.writeFileSync(
+        registryPath,
+        JSON.stringify({
+          version: 2,
+          runs: {
+            r1: run("r1", "agent:main:subagent:live", "agent:main:main"),
+            r2: run("r2", "agent:main:subagent:done", "agent:main:main", now - 5_000),
+            r3: run("r3", "agent:main:subagent:old", "agent:main:main", now - 86_400_000),
+            r4: run("r4", "agent:main:subagent:nested", "agent:main:subagent:live"),
+          },
+        }),
+        "utf-8",
+      );
+      const store: Record<string, SessionEntry> = {
+        "agent:main:main": { sessionId: "s-main", updatedAt: now } as SessionEntry,
+        "agent:main:subagent:live": {
+          sessionId: "s-live",
+          updatedAt: now,
+          spawnedBy: "agent:main:main",
+        } as SessionEntry,
+        "agent:main:subagent:done": {
+          sessionId: "s-done",
+          updatedAt: now - 5_000,
+          spawnedBy: "agent:main:main",
+          status: "done",
+          endedAt: now - 5_000,
+        } as SessionEntry,
+        "agent:main:subagent:nested": {
+          sessionId: "s-nested",
+          updatedAt: now,
+          spawnedBy: "agent:main:subagent:live",
+        } as SessionEntry,
+      };
+      for (let i = 0; i < 40; i++) {
+        store[`agent:main:tinker:t${i}`] = {
+          sessionId: `s-t${i}`,
+          updatedAt: now - i * 1_000,
+          ...(i % 4 === 0 ? { spawnedBy: "agent:main:main" } : {}),
+          ...(i % 5 === 0
+            ? { modelOverride: "gpt-6.2-sol", providerOverride: "openai-codex" }
+            : {}),
+        } as SessionEntry;
+      }
+      const list = () =>
+        listSessionsFromStore({ cfg, storePath: "/tmp/sessions.json", store, opts: {} });
+      const measured = withEnv(
+        { OPENCLAW_STATE_DIR: stateDir, OPENCLAW_TEST_READ_SUBAGENT_RUNS_FROM_DISK: "1" },
+        () => {
+          __setSubagentRunsReadScopeEnabledForTest(false);
+          let before = __subagentRunsDiskReadsForTest();
+          const reference = list();
+          const readsPerLookup = __subagentRunsDiskReadsForTest() - before;
+          __setSubagentRunsReadScopeEnabledForTest(true);
+          before = __subagentRunsDiskReadsForTest();
+          const scoped = list();
+          const readsScoped = __subagentRunsDiskReadsForTest() - before;
+          return { reference, scoped, readsPerLookup, readsScoped };
+        },
+      );
+      expect(measured.readsScoped).toBe(1);
+      expect(measured.readsPerLookup).toBeGreaterThan(Object.keys(store).length);
+      expect(JSON.stringify(measured.scoped)).toBe(JSON.stringify(measured.reference));
+      const main = measured.scoped.sessions.find((s) => s.key === "agent:main:main");
+      expect(main?.childSessions).toEqual(
+        expect.arrayContaining(["agent:main:subagent:live", "agent:main:subagent:done"]),
+      );
+    } finally {
+      __setSubagentRunsReadScopeEnabledForTest(true);
+      vi.useRealTimers();
       fs.rmSync(tempRoot, { recursive: true, force: true });
     }
   });

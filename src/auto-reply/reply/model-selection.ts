@@ -16,8 +16,16 @@ import {
 import { resolveQuotaAwareAutoModel } from "../../agents/quota-aware-auto-model.js";
 import type { SessionEntry } from "../../config/sessions/types.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
+import {
+  canonKey,
+  isTicketOf,
+  loadAreaView,
+  loadChains,
+  rootAreaOf,
+} from "../../gateway/tab-chain-contract.js";
 import { emitJRouteDecisionFromPlan } from "../../infra/events/j-rows.js";
 import { readOrcaBias } from "../../infra/orca-bias-store.js";
+import { thalamusBillingForKey, thalamusRouteUnavailable } from "../../infra/thalamus-billing.js";
 import {
   buildThalamusBoardParts,
   buildThalamusCatalog,
@@ -28,15 +36,24 @@ import {
   buildThalamusTurnDecision,
   emitThalamusTurnDecision,
 } from "../../infra/thalamus-turn-telemetry.js";
-import { getUsageSnapshot } from "../../infra/usage-snapshot-store.js";
+import { getUsageSnapshot, isIncludedAutoRoute } from "../../infra/usage-snapshot-store.js";
 import { applyModelOverrideToSessionEntry } from "../../sessions/model-overrides.js";
+import {
+  resolveGptRuntime,
+  toGptBoardKey,
+  toGptRuntimeKey,
+  toGptRuntimeProvider,
+} from "../../shared/gpt-runtime.js";
+import { relCostLookup } from "../../shared/rel-cost-table.js";
 import { normalizeOptionalString } from "../../shared/string-coerce.js";
 import { stopEffortStands, taskEffort } from "../../shared/thalamus-effort.js";
 import {
   classifyTaskDomain,
+  frontierRungsFor,
   type TaskDomain,
   THALAMUS_BIAS_GAP,
   THALAMUS_DEFAULT_BIAS_IDX,
+  resolvePeerFirst,
 } from "../../shared/thalamus-frontier.js";
 import {
   thalamusPlan,
@@ -45,8 +62,14 @@ import {
   type RungVeto,
 } from "../../shared/thalamus-plan.js";
 import {
+  rankRoleRoutes,
+  THALAMUS_ROLE_PAIRS,
+  type ThalamusRole,
+} from "../../shared/thalamus-role-routing.js";
+import {
   SECOND_OPINION_ONLY_SUPPLIES,
   supplyOf,
+  supplyStates,
   supplyOfKey,
   UNFUNDED_BY_DEFAULT_SUPPLIES,
   type SupplyId,
@@ -219,6 +242,8 @@ type ModelSelectionState = {
    *  SHOULD run at — the task's choice under the stop's suggestion (2026-10-09) —
    *  see the rung argument in get-reply-directives.ts. */
   thalamusRoute?: ThalamusAutoRoute;
+  thalamusStrictFallback?: boolean;
+  thalamusNoCapacity?: ThalamusRole;
 };
 
 export function createFastTestModelSelectionState(params: {
@@ -258,6 +283,20 @@ function loadModelCatalogRuntime() {
 function loadSessionStoreRuntime() {
   sessionStoreRuntimePromise ??= import("../../config/sessions/store.runtime.js");
   return sessionStoreRuntimePromise;
+}
+
+function resolveChatRole(sessionKey: string): ThalamusRole | undefined {
+  const key = canonKey(sessionKey);
+  const areas = loadAreaView();
+  if (areas && rootAreaOf(areas, key)) return "megachat";
+  const chains = loadChains();
+  if (chains.some((chain) => chain.slave.sessionKey === key)) return "slave";
+  if (
+    chains.some((chain) => chain.master.sessionKey === key) ||
+    (areas && [...areas.roots.values()].some((root) => isTicketOf(areas, key, root)))
+  ) {
+    return "worker";
+  }
 }
 
 export async function createModelSelectionState(params: {
@@ -504,7 +543,51 @@ export async function createModelSelectionState(params: {
     params.hasModelDirective === true ||
     params.hasResolvedHeartbeatModelOverride === true ||
     (Boolean(storedOverride?.model) && !storedOverrideIsAuto);
-  if (!hasExplicitModelSelection) {
+  const routingEnabled = process.env.OPENCLAW_THALAMUS_ROUTING !== "off";
+  const chatRole =
+    !hasExplicitModelSelection && routingEnabled && sessionKey
+      ? resolveChatRole(sessionKey)
+      : undefined;
+  // The role pair is a preference, never a dead end (2026-12-08: GPT first, Claude the
+  // fallback, Grok after both). When no model of the pair can serve right now, the chat takes
+  // the ordinary Auto path below, which walks every eligible supply; only that path may say
+  // that nothing has capacity.
+  const roleCandidates = (role: ThalamusRole, nowMs: number) => {
+    const billingForKey = thalamusBillingForKey(cfg, nowMs);
+    const catalog = buildThalamusCatalog(cfg.agents?.defaults?.models);
+    const runtime = resolveGptRuntime(cfg);
+    // The pair is the boundary, not the global price frontier: an unrelated
+    // model must not change which verified seats can serve this role.
+    return Object.entries(catalog).flatMap(([key, entry]) => {
+      const boardKey = toGptBoardKey(key);
+      if (!THALAMUS_ROLE_PAIRS[role].includes(boardKey)) return [];
+      const runtimeKey = toGptRuntimeKey(boardKey, runtime);
+      if (hasAllowlist && ![boardKey, runtimeKey].some((ref) => allowedModelKeys.has(ref)))
+        return [];
+      if (thalamusRouteUnavailable(cfg, runtimeKey, true, nowMs)) return [];
+      const cost = relCostLookup(boardKey);
+      if (cost === undefined) return [];
+      const headroom = billingForKey(boardKey).headroom;
+      return frontierRungsFor(boardKey, entry.intelligenceIndex, cost).map((rung) => ({
+        ...rung,
+        runtimeKey,
+        headroom,
+      }));
+    });
+  };
+  const rolePickedAt = Date.now();
+  const roleRanked = chatRole
+    ? rankRoleRoutes({
+        role: chatRole,
+        promptText: params.promptText ?? "",
+        candidates: roleCandidates(chatRole, rolePickedAt),
+      })
+    : [];
+  const role = chatRole && roleRanked.length > 0 ? chatRole : undefined;
+  if (chatRole && !role) {
+    logStage("role-pair-no-capacity", `role=${chatRole} falling-through-to-auto`);
+  }
+  if (!hasExplicitModelSelection && !role) {
     const unfundedAuto =
       process.env.OPENCLAW_THALAMUS_ALLOW_OPENROUTER === "on"
         ? undefined
@@ -513,9 +596,13 @@ export async function createModelSelectionState(params: {
       process.env.OPENCLAW_THALAMUS_ALLOW_GOOGLE === "on"
         ? undefined
         : SECOND_OPINION_ONLY_SUPPLIES;
+    const billingForKey = thalamusBillingForKey(cfg, Date.now());
     const isAutoBlockedKey = (key: string): boolean => {
       const s = supplyOfKey(key);
-      return Boolean(unfundedAuto?.has(s) || secondOpinionAuto?.has(s));
+      return (
+        Boolean(unfundedAuto?.has(s) || secondOpinionAuto?.has(s)) ||
+        !isIncludedAutoRoute(billingForKey(key))
+      );
     };
     const quotaAllowedKeys = ((): ReadonlySet<string> => {
       if (allowedModelKeys.size > 0) {
@@ -558,6 +645,7 @@ export async function createModelSelectionState(params: {
       const subSupply = supplyOf(normalizedSubstitute.provider);
       // An agent model allowlist is a hard boundary, and pay-per-call / unfunded supplies never take Auto turns.
       if (
+        !isAutoBlockedKey(substituteKey) &&
         !unfundedAuto?.has(subSupply) &&
         !secondOpinionAuto?.has(subSupply) &&
         (allowedModelKeys.size === 0 || allowedModelKeys.has(substituteKey))
@@ -627,7 +715,45 @@ export async function createModelSelectionState(params: {
   // evaluate that re-export in every one of them and break files this change does
   // not own. The `priced` guard means those fixtures never reach the import.
   let thalamusRoute: ThalamusAutoRoute | undefined;
-  if (!hasExplicitModelSelection && process.env.OPENCLAW_THALAMUS_ROUTING !== "off") {
+  if (role) {
+    const nowMs = rolePickedAt;
+    const promptText = params.promptText ?? "";
+    const [pick, peer] = roleRanked;
+    if (pick) {
+      const slash = pick.runtimeKey.indexOf("/");
+      provider = pick.runtimeKey.slice(0, slash);
+      model = pick.runtimeKey.slice(slash + 1);
+      const domain = classifyTaskDomain(promptText);
+      const biasIdx = readOrcaBias() ?? THALAMUS_DEFAULT_BIAS_IDX;
+      const reason = `${role} subscription pair`;
+      thalamusRoute = {
+        provider,
+        model,
+        effort: pick.effort,
+        effortWhy: "task effort",
+        ultracode: false,
+        domain,
+        smart: pick.smart ?? 0,
+        cost: pick.cost ?? 0,
+        biasIdx,
+        reason,
+        notice: formatThalamusRouteNotice({
+          biasIdx,
+          domain,
+          provider,
+          model,
+          effort: pick.effort,
+          reason,
+        }),
+        chain: peer ? [peer.runtimeKey] : [],
+        mode: "solo",
+        panel: [],
+        ballistic: false,
+        vetoes: [],
+        supplies: [...supplyStates(getUsageSnapshot()?.windows, nowMs).values()],
+      };
+    }
+  } else if (!hasExplicitModelSelection && routingEnabled) {
     // The board (catalog, reachable rungs, supplies, windows) is built by `infra/thalamus-board-build.ts`, the
     // same function the v4 per-call router calls, so the two cannot drift. `thalamusCandidates` is still loaded
     // by the dynamic import below and handed in, for the partial-mock reason above.
@@ -652,6 +778,7 @@ export async function createModelSelectionState(params: {
             nowMs,
             allowedModelKeys,
             suggestedModelKey: suggestion?.key,
+            billingForKey: thalamusBillingForKey(cfg, nowMs),
             windowRows: allowedModelCatalog,
           });
         const domain = classifyTaskDomain(params.promptText ?? "");
@@ -672,6 +799,19 @@ export async function createModelSelectionState(params: {
           cooling: cooled.set.size > 0 ? cooled.set : undefined,
           coolingUntil: cooled.until,
           suggestion,
+          // PEERS (2026-12-08): the model this chat's last turn ran on, so a running chat stays on its seat
+          // (thalamus-plan.ts choosePeer). Normalised like the board's keys.
+          incumbentKey:
+            sessionEntry?.modelProvider && sessionEntry?.model
+              ? (() => {
+                  const n = normalizeModelRef(sessionEntry.modelProvider, sessionEntry.model);
+                  // OFFLOAD v2: a turn that ran as codex/<id> sat on the board's openai-codex/<id>.
+                  return toGptBoardKey(modelKey(n.provider, n.model));
+                })()
+              : undefined,
+          // GPT FIRST (2026-12-08 18:27): the OpenAI side of a peer pair runs whenever it can; Claude is the fallback.
+          // OPENCLAW_THALAMUS_PEER_FIRST=room restores the seat-with-more-room rule, =anthropic puts Claude first.
+          peerFirst: resolvePeerFirst(process.env.OPENCLAW_THALAMUS_PEER_FIRST),
           contextWindowFor,
           excluded: reachable.excluded,
           // OPENROUTER IS UNFUNDED BY POLICY (2026-09-03: OpenRouter stays without
@@ -765,9 +905,16 @@ export async function createModelSelectionState(params: {
             routedKey.slice(slash + 1),
           );
           const routeKey = modelKey(normalized.provider, normalized.model);
+          // OFFLOAD v2 (2026-12-08): the board names a ChatGPT-seat model openai-codex/<id>; it RUNS as codex/<id>
+          // (the codex app-server unit, out of the gateway) when that unit is configured and
+          // OPENCLAW_GPT_RUNTIME is not `embedded`. Only Auto's output is renamed: this block never sees a model the
+          // user named or pinned. Telemetry keeps the board's key.
+          const gptRuntime = resolveGptRuntime(cfg);
+          const runProvider = toGptRuntimeProvider(normalized.provider, gptRuntime);
+          const runChainKeys = chainKeys.map((key) => toGptRuntimeKey(key, gptRuntime));
           // An agent model allowlist is a hard boundary: Auto never routes outside it.
           if (allowedModelKeys.size === 0 || allowedModelKeys.has(routeKey)) {
-            const movesModel = normalized.provider !== provider || normalized.model !== model;
+            const movesModel = runProvider !== provider || normalized.model !== model;
             // A route that keeps the model but names an EFFORT is still a decision —
             // the rung, not the model, is what was picked off the frontier.
             // A PLAN IS A DECISION EVEN WHEN IT KEEPS THE MODEL. The old guard published a
@@ -776,7 +923,7 @@ export async function createModelSelectionState(params: {
             // chain is published whenever there is one.
             if (movesModel || rungEffort || chainKeys.length > 0) {
               thalamusRoute = {
-                provider: normalized.provider,
+                provider: runProvider,
                 model: normalized.model,
                 effort: turnEffort,
                 ultracode: chosenEffort?.ultracode ?? false,
@@ -794,7 +941,7 @@ export async function createModelSelectionState(params: {
                   effort: turnEffort,
                   reason: routeReason,
                 }),
-                chain: chainKeys,
+                chain: runChainKeys,
                 mode: plan?.mode ?? "solo",
                 panel: plan?.panel ?? [],
                 chair: plan?.chair,
@@ -828,11 +975,11 @@ export async function createModelSelectionState(params: {
                   reason: routeReason,
                 }),
               );
-              provider = normalized.provider;
+              provider = runProvider;
               model = normalized.model;
               logStage(
                 "thalamus-routed",
-                `to=${routeKey} effort=${turnEffort || "(none)"} bias=${routeBias} domain=${routeDomain}` +
+                `to=${routeKey}${runProvider !== normalized.provider ? ` runtime=${runProvider}` : ""} effort=${turnEffort || "(none)"} bias=${routeBias} domain=${routeDomain}` +
                   (chosenEffort ? ` task-effort="${chosenEffort.why}" ceiling=${rungEffort}` : "") +
                   (plan?.suggestion ? ` suggestion=${plan.suggestion.state}` : "") +
                   (plan?.coolingShift ? ` cooling=${plan.coolingShift.supply}` : ""),
@@ -931,6 +1078,7 @@ export async function createModelSelectionState(params: {
     needsModelCatalog,
     quotaSubstitution,
     thalamusRoute,
+    ...(role && (thalamusRoute ? { thalamusStrictFallback: true } : { thalamusNoCapacity: role })),
   };
 }
 

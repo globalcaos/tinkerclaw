@@ -1,11 +1,12 @@
 /**
  * Drives the built tinker-ui against mock-gateway.mjs (same folder) through the JEV CHIP contract (Jev ships dormant, phase C,
- * FORK 2026-10-06): a compact chip beside the composer that says whether Jev is off (no token), checking, on or refused, and
- * follows the gateway's `jev.status` event without a reload.
+ * FORK 2026-10-06): a light that says whether Jev is off (no token), checking, on or refused, and follows the gateway's
+ * `jev.status` event without a reload. 2026-12-05: the chip is a ring at the window's bottom-left corner (status-lights.ts);
+ * its words are its accessible name and its hover (data-hint).
  *
- *   J1  at load, with no token, the chip reads "Jev: off — no token" and its hint carries what is off and where the token goes
+ *   J1  at load, with no token, the ring is named "Jev: off — no token" and its hint carries what is off and where the token goes
  *   J2  an arming event turns it to "Jev: on" with no reload; a refused token reads "Jev: off — token refused"; and back
- *   J3  the chip sits in the composer row, on one line, inside the viewport, not over the Send button or the text box
+ *   J3  the ring sits in the bottom-left corner, inside the left column's 48 px and the viewport, beside the gateway lamp
  *   J4  after a reload the state comes back from the gateway, not from the page
  *   J5  the page asked `jev.status` and sent no chat.send, abort or inject; no page errors
  *   J6  the status text never carries a token
@@ -52,26 +53,21 @@ page.on("pageerror", (e) => pageErrors.push(String(e)));
 
 const chip = () =>
   page.evaluate(() => {
-    const el = document.querySelector("#amy-dot-host .jev-chip");
+    const el = document.querySelector("#status-lights .jev-ring");
     if (!el) return null;
-    const r = el.getBoundingClientRect();
-    const cs = getComputedStyle(el);
-    const send = document.getElementById("action-btn")?.getBoundingClientRect();
-    const box = document.getElementById("chat-textarea")?.getBoundingClientRect();
-    const lh = parseFloat(cs.lineHeight);
-    const over = (a, b) =>
-      b && a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+    const r = el.querySelector("svg").getBoundingClientRect();
+    const lamp = document.getElementById("gw-lamp")?.getBoundingClientRect();
     return {
-      text: el.textContent.trim(),
+      text: el.getAttribute("aria-label") ?? "",
       cls: el.className,
-      title: el.getAttribute("title") ?? "",
+      title: el.getAttribute("data-hint") ?? "",
       state: el.getAttribute("data-jev-state"),
-      lines: Math.round(r.height / lh),
       inViewport: r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight,
-      overSend: over(r, send),
-      overBox: over(r, box),
-      inComposerRow: !!el.closest(".chat-input"),
-      color: cs.color,
+      inCorner: r.right <= 48 && innerHeight - r.bottom < 24,
+      besideLamp:
+        !!lamp &&
+        r.left >= lamp.right &&
+        Math.abs((r.top + r.bottom) / 2 - (lamp.top + lamp.bottom) / 2) <= 1,
       box: {
         x: Math.round(r.left),
         y: Math.round(r.top),
@@ -80,7 +76,11 @@ const chip = () =>
       },
     };
   });
-const shoot = (name) => page.locator(".chat-input").screenshot({ path: `${OUT}/${name}.png` });
+const shoot = (name) =>
+  page.screenshot({
+    path: `${OUT}/${name}.png`,
+    clip: { x: 0, y: page.viewportSize().height - 60, width: 120, height: 60 },
+  });
 const settle = () => page.waitForTimeout(900);
 
 await page.goto(`${URL_}/tinker/`, { waitUntil: "load" });
@@ -143,7 +143,7 @@ check(
   "J1b. the hint names what is off, where the token goes, and that env needs a restart",
   JSON.stringify(c?.title),
 );
-check(!!c && /jev-chip--off/.test(c.cls), "J1c. drawn in the muted 'off' style", c?.cls);
+check(!!c && /jev-ring--off/.test(c.cls), "J1c. drawn in the muted 'off' style", c?.cls);
 check(
   !!c && !/http/.test(c.title),
   "J1d. no token pointer unless the owner configured one",
@@ -152,18 +152,9 @@ check(
 
 // J3 ── placement.
 check(
-  !!c && c.inComposerRow && c.lines === 1 && c.inViewport && !c.overSend && !c.overBox,
-  "J3. in the composer row, one line, inside the viewport, not over Send or the text box",
-  JSON.stringify(
-    c && {
-      row: c.inComposerRow,
-      lines: c.lines,
-      vp: c.inViewport,
-      overSend: c.overSend,
-      overBox: c.overBox,
-      box: c.box,
-    },
-  ),
+  !!c && c.inCorner && c.inViewport && c.besideLamp,
+  "J3. in the bottom-left corner, inside the left column and the viewport, beside the gateway lamp",
+  JSON.stringify(c && { corner: c.inCorner, vp: c.inViewport, lamp: c.besideLamp, box: c.box }),
 );
 
 // J2 ── live changes.
@@ -182,7 +173,7 @@ await settle();
 c = await chip();
 await shoot("new-3-armed");
 check(
-  !!c && c.state === "armed" && c.text === "Jev: on" && /jev-chip--on/.test(c.cls),
+  !!c && c.state === "armed" && c.text === "Jev: on" && /jev-ring--on/.test(c.cls),
   "J2b. armed reads 'Jev: on', no reload",
   JSON.stringify(c?.text),
 );
@@ -204,7 +195,7 @@ check(
   !!c &&
     c.state === "rejected" &&
     c.text === "Jev: off — token refused" &&
-    /jev-chip--refused/.test(c.cls),
+    /jev-ring--refused/.test(c.cls),
   "J2d. a refused token reads 'Jev: off — token refused'",
   JSON.stringify(c?.text),
 );
@@ -249,7 +240,7 @@ check(
 check(pageErrors.length === 0, "J5b. no page errors", pageErrors.slice(0, 3).join(" | "));
 
 // J6 ── never a token in the page.
-const html = await page.evaluate(() => document.getElementById("amy-dot-host")?.outerHTML ?? "");
+const html = await page.evaluate(() => document.getElementById("status-lights")?.outerHTML ?? "");
 check(!/tok-|apiKey|Bearer/.test(html), "J6. the chip carries no token", html.slice(0, 160));
 
 await browser.close();

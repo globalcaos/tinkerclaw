@@ -347,6 +347,9 @@ async function discoverAllSessionsUncached(params: {
         agentId: agent.id,
         startMs: params.startMs,
         endMs: params.endMs,
+        // FORK 2026-12-08: this RPC never reads a discovered session's first user message, and
+        // looking for it opened every transcript in the window (876 files on the Pi for 7 days).
+        readFirstUserMessage: false,
       });
       return sessions.map((session) => Object.assign({}, session, { agentId: agent.id }));
     }),
@@ -713,7 +716,14 @@ export const usageHandlers: GatewayRequestHandlers = {
       target.missingCostEntries += source.missingCostEntries;
     };
 
+    let lastYieldAt = performance.now();
     for (const merged of limitedEntries) {
+      // FORK 2026-12-08: a memo hit resolves in a microtask, so 876 cached sessions in a row
+      // never gave the event loop back. Yield once this call has held it for a slice.
+      if (performance.now() - lastYieldAt >= SESSIONS_USAGE_YIELD_EVERY_MS) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        lastYieldAt = performance.now();
+      }
       const agentId = parseAgentSessionKey(merged.key)?.agentId;
       const usage = await loadSessionCostSummary(
         {
@@ -1009,11 +1019,42 @@ export const usageHandlers: GatewayRequestHandlers = {
 // side by side for 80-100 s on 2026-11-28. A call whose parameters equal a running call's joins it
 // and gets the same answer (or the same failure). Each session's fold slice is timed for the stall
 // watchdog under this RPC's name.
+//
+// FORK 2026-12-08 — the gateway froze (main thread 100 %, loop blocked 51-74 %, every chat stuck
+// minutes in pre:session-init) with 3-5 sessions.usage calls of 444-1,422 s each in flight. Three
+// changes keep one call from holding the loop and keep repeat calls from redoing the work:
+// - an ANSWER from the last 60 s is served again to the same question (the in-flight join only
+//   covered calls that overlapped; a tab asking again right after got a full recompute);
+// - the transcript fold reads 256 KiB slices, not 1 MiB (one slice of JSON.parse stays near the
+//   50 ms the loop can spare on the loaded Pi), and the per-session loop yields every 20 ms;
+// - the per-file fold memo is large enough for the window it serves (session-cost-usage.ts).
 const SESSIONS_USAGE_FOLD_SLICES = {
+  sliceBytes: 256 * 1024,
   runSlice: <T>(fn: () => T): T => runSyncSection("rpc", "sessions.usage (fold)", fn),
 };
+const SESSIONS_USAGE_YIELD_EVERY_MS = 20;
+const SESSIONS_USAGE_ANSWER_TTL_MS = 60_000;
+const SESSIONS_USAGE_ANSWER_MAX = 16;
 type RespondArgs = Parameters<RespondFn>;
 const sessionsUsageInFlight = new Map<string, Promise<RespondArgs>>();
+const sessionsUsageAnswers = new Map<string, { at: number; args: RespondArgs }>();
+
+/** Test seam: forget the answers served within the TTL. */
+export function resetSessionsUsageAnswerCacheForTest(): void {
+  sessionsUsageAnswers.clear();
+}
+
+function rememberSessionsUsageAnswer(key: string, args: RespondArgs): void {
+  sessionsUsageAnswers.delete(key);
+  sessionsUsageAnswers.set(key, { at: Date.now(), args });
+  while (sessionsUsageAnswers.size > SESSIONS_USAGE_ANSWER_MAX) {
+    const oldest = sessionsUsageAnswers.keys().next().value;
+    if (oldest === undefined) {
+      break;
+    }
+    sessionsUsageAnswers.delete(oldest);
+  }
+}
 
 function stableKey(value: unknown): string {
   if (Array.isArray(value)) {
@@ -1029,6 +1070,11 @@ function stableKey(value: unknown): string {
 const serveSessionsUsage = usageHandlers["sessions.usage"];
 usageHandlers["sessions.usage"] = async (opts) => {
   const key = stableKey(opts.params ?? null);
+  const recent = sessionsUsageAnswers.get(key);
+  if (recent && Date.now() - recent.at < SESSIONS_USAGE_ANSWER_TTL_MS) {
+    opts.respond(...recent.args);
+    return;
+  }
   const running = sessionsUsageInFlight.get(key);
   if (running) {
     opts.respond(...(await running));
@@ -1049,6 +1095,9 @@ usageHandlers["sessions.usage"] = async (opts) => {
       respond: (...args: RespondArgs) => {
         if (!answered) {
           answered = true;
+          if (args[0] === true) {
+            rememberSessionsUsageAnswer(key, args); // a failure is never served again
+          }
           settle(args);
         }
         opts.respond(...args);

@@ -340,6 +340,23 @@ def write_json(path, obj):
     os.replace(tmp, path)
 
 
+def shown_name(pdf):
+    """The name the lists show: a book chapter's file name plus its title, read from the first lines of its .md
+    ("## Chapter 3: The Bridge" -> "ch03 The Bridge.pdf"). Since 2026-12-05 every chapter's PDF name carries its
+    title. Display only: links, locks and builds keep the plain file name."""
+    pdf = Path(pdf)
+    try:
+        with open(pdf.with_suffix(".md"), encoding="utf-8") as f:
+            head = [next(f, "") for _ in range(6)]
+    except OSError:
+        return pdf.name
+    for line in head:
+        m = re.match(r"#+\s*Chapter\s+\d+\s*[:.\u2014-]\s*(.+?)\s*$", line)
+        if m:
+            return f"{pdf.stem} {m.group(1)}{pdf.suffix}"
+    return pdf.name
+
+
 def load_history():
     try:
         return json.loads(HISTORY.read_text())
@@ -415,7 +432,7 @@ def history_list():
             continue
         prev = seen.get(target)
         if prev is None or at > prev["at"]:
-            seen[target] = {"path": where, "name": target.name, "dir": str(target.parent), "at": at}
+            seen[target] = {"path": where, "name": shown_name(target), "dir": str(target.parent), "at": at}
     hidden = load_hidden()  # taken off the list by a long press, unless opened again since
     return sorted((e for t, e in seen.items() if hidden.get(str(t), 0) < e["at"]), key=lambda e: -e["at"])
 
@@ -492,7 +509,7 @@ def book_list():
                 # Only a real open counts: the phone's fetch-ahead (/api/folder) links every PDF of a book's folder,
                 # so a link's own date says nothing about his reading it.
                 opened = h.get(where, {}).get("at") if where else None
-                out.append({"kind": book_kind(rel), "name": name, "file": str(pdf),
+                out.append({"kind": book_kind(rel), "name": shown_name(pdf), "file": str(pdf),
                             "dir": (Path(root.name) / rel.parent).as_posix(),
                             "path": where, "at": at, "opened": opened})
     out.sort(key=lambda f: f["dir"], reverse=True)  # backup folders start with their date: the newest first
@@ -1558,7 +1575,7 @@ class Handler(SimpleHTTPRequestHandler):
             except RuntimeError:
                 continue
             # sig: the version, as a HEAD would say it, so keeping a folder asks once instead of once per file.
-            files.append({"path": path, "name": pdf.name, "source": pdf.with_suffix(".md").is_file(),
+            files.append({"path": path, "name": shown_name(pdf), "source": pdf.with_suffix(".md").is_file(),
                           "sig": signature(pdf, self.date_time_string)})
         self._json({"dir": str(folder), "files": files})
 

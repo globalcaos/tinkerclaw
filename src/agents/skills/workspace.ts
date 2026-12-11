@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { isAcpRuntimeSpawnAvailable } from "../../acp/runtime/availability.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import { resolveOsHomeDir } from "../../infra/home-dir.js";
 import { isPathInside } from "../../infra/path-guards.js";
@@ -18,6 +19,7 @@ import { normalizeSkillFilter } from "./filter.js";
 import { resolveOpenClawMetadata, resolveSkillInvocationPolicy } from "./frontmatter.js";
 import { loadSkillsFromDirSafe, readSkillFrontmatterSafe } from "./local-loader.js";
 import { resolvePluginSkillDirs } from "./plugin-skills.js";
+import { getSkillsSnapshotVersion } from "./refresh-state.js";
 import { serializeByKey } from "./serialize.js";
 import { formatSkillsForPrompt, type Skill } from "./skill-contract.js";
 import type {
@@ -365,17 +367,74 @@ function unwrapLoadedSkillRecords(loaded: unknown): LoadedSkillRecord[] {
   return [];
 }
 
-function loadSkillEntries(
-  workspaceDir: string,
-  opts?: {
-    config?: OpenClawConfig;
-    agentId?: string;
-    managedSkillsDir?: string;
-    bundledSkillsDir?: string;
-  },
-): SkillEntry[] {
-  const limits = resolveSkillsLimits(opts?.config, opts?.agentId);
+type SkillEntriesLoadOptions = {
+  config?: OpenClawConfig;
+  agentId?: string;
+  managedSkillsDir?: string;
+  bundledSkillsDir?: string;
+};
 
+type SkillRootSource =
+  | "openclaw-extra"
+  | "openclaw-bundled"
+  | "openclaw-managed"
+  | "agents-skills-personal"
+  | "agents-skills-project"
+  | "openclaw-workspace";
+
+type SkillRoot = { dir: string; source: SkillRootSource };
+
+// Later sources override earlier ones when two skills share a name.
+const SKILL_ROOT_PRECEDENCE: readonly SkillRootSource[] = [
+  "openclaw-extra",
+  "openclaw-bundled",
+  "openclaw-managed",
+  "agents-skills-personal",
+  "agents-skills-project",
+  "openclaw-workspace",
+];
+
+/** Every directory a skills load walks, in load order. */
+function resolveSkillRoots(workspaceDir: string, opts?: SkillEntriesLoadOptions): SkillRoot[] {
+  const managedSkillsDir = opts?.managedSkillsDir ?? path.join(CONFIG_DIR, "skills");
+  const workspaceSkillsDir = path.resolve(workspaceDir, "skills");
+  const bundledSkillsDir = opts?.bundledSkillsDir ?? resolveBundledSkillsDir();
+  const extraDirsRaw = opts?.config?.skills?.load?.extraDirs ?? [];
+  const extraDirs = extraDirsRaw.map((d) => normalizeOptionalString(d) ?? "").filter(Boolean);
+  const pluginSkillDirs = resolvePluginSkillDirs({
+    workspaceDir,
+    config: opts?.config,
+  });
+  const mergedExtraDirs = [...extraDirs, ...pluginSkillDirs];
+  const osHomeDir = resolveUserHomeDir();
+  const personalAgentsSkillsDir = osHomeDir
+    ? path.resolve(osHomeDir, ".agents", "skills")
+    : path.resolve(".agents", "skills");
+  const projectAgentsSkillsDir = path.resolve(workspaceDir, ".agents", "skills");
+  return [
+    ...(bundledSkillsDir ? [{ dir: bundledSkillsDir, source: "openclaw-bundled" as const }] : []),
+    ...mergedExtraDirs.map((dir) => ({
+      dir: resolveUserPath(dir),
+      source: "openclaw-extra" as const,
+    })),
+    { dir: managedSkillsDir, source: "openclaw-managed" },
+    { dir: personalAgentsSkillsDir, source: "agents-skills-personal" },
+    { dir: projectAgentsSkillsDir, source: "agents-skills-project" },
+    { dir: workspaceSkillsDir, source: "openclaw-workspace" },
+  ];
+}
+
+function loadSkillEntries(workspaceDir: string, opts?: SkillEntriesLoadOptions): SkillEntry[] {
+  return loadSkillEntriesFromRoots(
+    resolveSkillRoots(workspaceDir, opts),
+    resolveSkillsLimits(opts?.config, opts?.agentId),
+  );
+}
+
+function loadSkillEntriesFromRoots(
+  roots: readonly SkillRoot[],
+  limits: ResolvedSkillsLimits,
+): SkillEntry[] {
   const loadSkills = (params: { dir: string; source: string }): LoadedSkillRecord[] => {
     const rootDir = path.resolve(params.dir);
     if (!fs.existsSync(rootDir)) {
@@ -530,71 +589,19 @@ function loadSkillEntries(
     return loadedSkills;
   };
 
-  const managedSkillsDir = opts?.managedSkillsDir ?? path.join(CONFIG_DIR, "skills");
-  const workspaceSkillsDir = path.resolve(workspaceDir, "skills");
-  const bundledSkillsDir = opts?.bundledSkillsDir ?? resolveBundledSkillsDir();
-  const extraDirsRaw = opts?.config?.skills?.load?.extraDirs ?? [];
-  const extraDirs = extraDirsRaw.map((d) => normalizeOptionalString(d) ?? "").filter(Boolean);
-  const pluginSkillDirs = resolvePluginSkillDirs({
-    workspaceDir,
-    config: opts?.config,
-  });
-  const mergedExtraDirs = [...extraDirs, ...pluginSkillDirs];
-
-  const bundledSkills = bundledSkillsDir
-    ? loadSkills({
-        dir: bundledSkillsDir,
-        source: "openclaw-bundled",
-      })
-    : [];
-  const extraSkills = mergedExtraDirs.flatMap((dir) => {
-    const resolved = resolveUserPath(dir);
-    return loadSkills({
-      dir: resolved,
-      source: "openclaw-extra",
-    });
-  });
-  const managedSkills = loadSkills({
-    dir: managedSkillsDir,
-    source: "openclaw-managed",
-  });
-  const osHomeDir = resolveUserHomeDir();
-  const personalAgentsSkillsDir = osHomeDir
-    ? path.resolve(osHomeDir, ".agents", "skills")
-    : path.resolve(".agents", "skills");
-  const personalAgentsSkills = loadSkills({
-    dir: personalAgentsSkillsDir,
-    source: "agents-skills-personal",
-  });
-  const projectAgentsSkillsDir = path.resolve(workspaceDir, ".agents", "skills");
-  const projectAgentsSkills = loadSkills({
-    dir: projectAgentsSkillsDir,
-    source: "agents-skills-project",
-  });
-  const workspaceSkills = loadSkills({
-    dir: workspaceSkillsDir,
-    source: "openclaw-workspace",
-  });
+  const loadedByRoot = roots.map((root) => ({ source: root.source, records: loadSkills(root) }));
 
   const merged = new Map<string, LoadedSkillRecord>();
   // Precedence: extra < bundled < managed < agents-skills-personal < agents-skills-project < workspace
-  for (const record of extraSkills) {
-    merged.set(record.skill.name, record);
-  }
-  for (const record of bundledSkills) {
-    merged.set(record.skill.name, record);
-  }
-  for (const record of managedSkills) {
-    merged.set(record.skill.name, record);
-  }
-  for (const record of personalAgentsSkills) {
-    merged.set(record.skill.name, record);
-  }
-  for (const record of projectAgentsSkills) {
-    merged.set(record.skill.name, record);
-  }
-  for (const record of workspaceSkills) {
-    merged.set(record.skill.name, record);
+  for (const source of SKILL_ROOT_PRECEDENCE) {
+    for (const loaded of loadedByRoot) {
+      if (loaded.source !== source) {
+        continue;
+      }
+      for (const record of loaded.records) {
+        merged.set(record.skill.name, record);
+      }
+    }
   }
 
   const skillEntries: SkillEntry[] = Array.from(merged.values())
@@ -842,14 +849,230 @@ export function loadWorkspaceSkillEntries(
     skillFilter?: string[];
     agentId?: string;
     eligibility?: SkillEligibilityContext;
+    /** Serve the last load again while its tree, config and snapshot version are unchanged. */
+    reuseUnchanged?: boolean;
   },
 ): SkillEntry[] {
-  const entries = loadSkillEntries(workspaceDir, opts);
+  const entries = opts?.reuseUnchanged
+    ? [...loadSkillEntriesReusingUnchanged(workspaceDir, opts)]
+    : loadSkillEntries(workspaceDir, opts);
   const effectiveSkillFilter = resolveEffectiveWorkspaceSkillFilter(opts);
   if (effectiveSkillFilter === undefined) {
     return entries;
   }
   return filterSkillEntries(entries, opts?.config, effectiveSkillFilter, opts?.eligibility);
+}
+
+/**
+ * FORK 2026-12-08 (ov2 R2): the skill entries an embedded run loads (`reuseUnchanged`) are kept
+ * between runs and served again while nothing they were read from has changed.
+ *
+ * Every embedded run without a resolved skills snapshot called `loadWorkspaceSkillEntries`, which
+ * walks every skill root, realpaths each skill dir and SKILL.md four times, opens, reads and parses
+ * every SKILL.md, synchronously on the gateway's one thread: 2.0 s of a 47.7 s CPU profile on the
+ * reference Pi (bible turn-latency.md, bug-log `embedded-run-rereads-every-skill`).
+ *
+ * A kept load is served only when ALL of these still hold:
+ * - the same config object (a reload swaps it; the roots, limits and plugin skill dirs come from it),
+ *   the same ACP spawn availability (it gates the acpx plugin's skill dir at runtime), and the same
+ *   skills snapshot version (bumped by the skills watcher, a `skills.*` config change, a remote
+ *   node and the skill workshop);
+ * - the same tree signature: for each root and its nested `skills/` dir, the lstat identity of the
+ *   dir and its SKILL.md, the name and type (dir or symlink) of every child the loader would list,
+ *   and the lstat identity (mode, dev, ino, size, mtime, ctime) of every child's SKILL.md, plus one
+ *   more level for a child whose SKILL.md exists but gave no skill (the loader then lists that
+ *   child's own children).
+ *
+ * The signature is taken BEFORE the load, so a change during the load makes the next call miss.
+ * A load is not kept while any path it described changed less than SKILL_TREE_RACY_MS ago (git's
+ * "racily clean" rule): the kernel stamps mtimes from a coarse clock (a few ms; a second on some
+ * filesystems), so a same-size rewrite in the same tick as the previous write keeps its identity.
+ * A skill dir swapped for a symlink changes its child type (dir to symlink), the root's mtime and
+ * the SKILL.md identity, so the next call misses and the full load runs `resolveContainedSkillPath`
+ * on it again, which drops an escaping link with its `symlink-escape` warning. A hit therefore
+ * serves only verdicts taken on a tree whose every examined path still has the same identity.
+ * The agent skill filter and eligibility are applied per call, outside the cache: they read PATH
+ * and env, which the signature does not cover.
+ */
+type SkillEntriesCacheRecord = {
+  config: OpenClawConfig | undefined;
+  version: number;
+  acpSpawnAvailable: boolean;
+  roots: SkillRoot[];
+  descendInto: ReadonlySet<string>;
+  signature: string;
+  entries: SkillEntry[];
+};
+
+const SKILL_ENTRIES_CACHE_MAX = 16;
+const SKILL_TREE_RACY_MS = 2_000;
+const skillEntriesCache = new Map<string, SkillEntriesCacheRecord>();
+
+type SkillTreeLine = { owner?: string; text: string };
+
+type SkillTreeDescription = { lines: SkillTreeLine[]; newestMtimeMs: number };
+
+function lstatIdentity(filePath: string, tree: SkillTreeDescription): string {
+  try {
+    const st = fs.lstatSync(filePath);
+    if (st.mtimeMs > tree.newestMtimeMs) {
+      tree.newestMtimeMs = st.mtimeMs;
+    }
+    return `${st.mode}:${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
+  } catch {
+    return "-";
+  }
+}
+
+function describeSkillDir(params: {
+  dir: string;
+  tree: SkillTreeDescription;
+  nested: boolean;
+  descendInto: (childDir: string) => boolean;
+}): void {
+  const { dir, tree } = params;
+  const lines = tree.lines;
+  const skillMd = lstatIdentity(path.join(dir, "SKILL.md"), tree);
+  lines.push({ text: `D\u0000${dir}\u0000${lstatIdentity(dir, tree)}\u0000${skillMd}` });
+  let dirents: fs.Dirent[];
+  try {
+    dirents = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  const children = dirents
+    .filter(
+      (dirent) =>
+        !dirent.name.startsWith(".") &&
+        dirent.name !== "node_modules" &&
+        (dirent.isDirectory() || dirent.isSymbolicLink()),
+    )
+    .map((dirent) => ({ name: dirent.name, link: dirent.isSymbolicLink() }))
+    .toSorted((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  for (const child of children) {
+    const childDir = path.join(dir, child.name);
+    const skillMdIdentity = lstatIdentity(path.join(childDir, "SKILL.md"), tree);
+    lines.push({
+      text: `C\u0000${child.name}\u0000${child.link ? "l" : "d"}\u0000${skillMdIdentity}`,
+    });
+    if (skillMdIdentity === "-" || !params.descendInto(childDir)) {
+      continue;
+    }
+    // A marker per descended child, so a child with no children yet still keeps its level.
+    lines.push({ owner: childDir, text: `E\u0000${child.name}` });
+    let grandDirents: fs.Dirent[];
+    try {
+      grandDirents = fs.readdirSync(childDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    const grandchildren = grandDirents
+      .filter(
+        (dirent) =>
+          !dirent.name.startsWith(".") &&
+          dirent.name !== "node_modules" &&
+          (dirent.isDirectory() || dirent.isSymbolicLink()),
+      )
+      .map((dirent) => `${dirent.name}\u0000${dirent.isSymbolicLink() ? "l" : "d"}`)
+      .toSorted();
+    for (const grandchild of grandchildren) {
+      const name = grandchild.slice(0, grandchild.indexOf("\u0000"));
+      const grandSkillMd = lstatIdentity(path.join(childDir, name, "SKILL.md"), tree);
+      lines.push({
+        owner: childDir,
+        text: `G\u0000${child.name}/${grandchild}\u0000${grandSkillMd}`,
+      });
+    }
+  }
+  if (params.nested && children.some((child) => child.name === "skills")) {
+    describeSkillDir({ ...params, dir: path.join(dir, "skills"), nested: false });
+  }
+}
+
+function describeSkillTree(
+  roots: readonly SkillRoot[],
+  descendInto: (childDir: string) => boolean,
+): SkillTreeDescription {
+  const tree: SkillTreeDescription = { lines: [], newestMtimeMs: 0 };
+  for (const root of roots) {
+    describeSkillDir({ dir: path.resolve(root.dir), tree, nested: true, descendInto });
+  }
+  return tree;
+}
+
+function joinSkillTreeLines(lines: readonly SkillTreeLine[]): string {
+  return lines.map((line) => line.text).join("\n");
+}
+
+/** The unfiltered load, served from the cache while it is valid. Callers copy the array. */
+function loadSkillEntriesReusingUnchanged(
+  workspaceDir: string,
+  opts?: SkillEntriesLoadOptions,
+): readonly SkillEntry[] {
+  const key = JSON.stringify([
+    path.resolve(workspaceDir),
+    opts?.agentId ?? null,
+    opts?.managedSkillsDir ?? null,
+    opts?.bundledSkillsDir ?? null,
+    resolveUserHomeDir() ?? null,
+    process.env.OPENCLAW_BUNDLED_SKILLS_DIR ?? null,
+  ]);
+  const version = getSkillsSnapshotVersion(workspaceDir.trim());
+  const acpSpawnAvailable = isAcpRuntimeSpawnAvailable({ config: opts?.config });
+  const kept = skillEntriesCache.get(key);
+  let entries: SkillEntry[];
+  if (
+    kept &&
+    kept.config === opts?.config &&
+    kept.version === version &&
+    kept.acpSpawnAvailable === acpSpawnAvailable &&
+    joinSkillTreeLines(describeSkillTree(kept.roots, (dir) => kept.descendInto.has(dir)).lines) ===
+      kept.signature
+  ) {
+    entries = kept.entries;
+  } else {
+    skillEntriesCache.delete(key);
+    const roots = resolveSkillRoots(workspaceDir, opts);
+    // Taken before the load (every candidate described), so a change during the load misses next.
+    const before = describeSkillTree(roots, () => true);
+    entries = loadSkillEntriesFromRoots(roots, resolveSkillsLimits(opts?.config, opts?.agentId));
+    if (Date.now() - before.newestMtimeMs < SKILL_TREE_RACY_MS) {
+      // Racily clean: a rewrite in the same clock tick could keep the identity. Load again next time.
+      return entries;
+    }
+    // Keep the extra level only for children whose own SKILL.md gave no skill; a child whose skill
+    // lost to a same-named one elsewhere is described too, which only costs a few stats.
+    const skillDirs = new Set(entries.map((entry) => path.resolve(entry.skill.baseDir)));
+    const descendInto = new Set(
+      before.lines
+        .map((line) => line.owner)
+        .filter((owner): owner is string => owner !== undefined && !skillDirs.has(owner)),
+    );
+    const signature = joinSkillTreeLines(
+      before.lines.filter((line) => line.owner === undefined || descendInto.has(line.owner)),
+    );
+    skillEntriesCache.set(key, {
+      config: opts?.config,
+      version,
+      acpSpawnAvailable,
+      roots,
+      descendInto,
+      signature,
+      entries,
+    });
+    if (skillEntriesCache.size > SKILL_ENTRIES_CACHE_MAX) {
+      const oldest = skillEntriesCache.keys().next().value;
+      if (oldest !== undefined) {
+        skillEntriesCache.delete(oldest);
+      }
+    }
+  }
+  return entries;
+}
+
+/** Test-only: forget every kept skills load. */
+export function resetWorkspaceSkillEntriesCacheForTest(): void {
+  skillEntriesCache.clear();
 }
 
 export function loadVisibleWorkspaceSkillEntries(

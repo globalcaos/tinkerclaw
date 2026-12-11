@@ -31,6 +31,7 @@ const DuckDuckGoSearchSchema = {
     },
   },
   additionalProperties: false,
+  required: ["query"],
 } satisfies Record<string, unknown>;
 
 export function createDuckDuckGoWebSearchProvider(): WebSearchProviderPlugin {

@@ -1,6 +1,5 @@
 import fx from "../../apps/android/app/src/thirdParty/assets/pack/voice-fx.json";
 import { encodeWav16, jarvisChain, parseWav16, SCRIPT_FX } from "./voice-chain.js";
-import { exaggerateIntonation, singingFork } from "./voice-intonation.js";
 import {
   type BrowserVoiceSetting,
   lineLang,
@@ -42,6 +41,7 @@ export function stopVoiceNow(): void {
   stopEpoch++;
   if (paused && audioCtx?.state === "suspended") void audioCtx.resume();
   paused = false;
+  holdNext = false;
   const c = current;
   current = null;
   c?.stop();
@@ -69,13 +69,11 @@ if (typeof window !== "undefined") {
     gbdName = gbd?.name ?? null;
   });
 }
-// 2026-10-22: speak 30% faster with the old metallic voice. The app renders GBD to a wav and this chain copies the Pi's (jarvis-voice/bin/jarvis):
-// pitch x0.92, 4/9 ms comb, flanger, 10 ms echo, high-pass 300 Hz, treble +8 dB, chorus, 60 Hz tremolo.
-// 2026-10-23 (plan "phone app self-update", step 4): the numbers live in voice-fx.json, which the app
-// reads from its content pack for the closed-app voice (JarvisVoiceFx.kt). Tune there, not here.
-const INTONATION = fx.intonation.k; // pitch contour widened around the line's mean (widened further on review)
+// 2026-10-22: speak 30% faster. The speed lives in voice-fx.json, which the app also reads from its content pack.
+// 2026-12-07 (the phone voice was too slow to start and too slow to listen to): the phone plays the app's GBD wav
+// plain, at its own pitch (playback rate 1.0). The intonation, fork and metallic chain cost ~1.4 s of work per
+// 8 s line before the first sound (measured on the Spark; a phone is slower), and the 0.92 pitch drop slowed it.
 const SPEED = fx.speech.speed; // 30% faster
-const PHONE_RATE = SPEED / fx.speech.playbackRate; // ... after the pitch drop slows it down
 const pending = new Map<string, (b64: string | null) => void>();
 if (typeof window !== "undefined") {
   window.addEventListener("jarvis-native", (ev) => {
@@ -88,30 +86,7 @@ if (typeof window !== "undefined") {
 let audioCtx: AudioContext | null = null;
 const LEAD_IN_S = 0.25;
 
-function delayTap(ctx: AudioContext, input: AudioNode, out: AudioNode, ms: number, gain: number) {
-  const d = ctx.createDelay(0.1);
-  d.delayTime.value = ms / 1000;
-  const g = ctx.createGain();
-  g.gain.value = gain;
-  input.connect(d).connect(g).connect(out);
-}
-
-function lfo(ctx: AudioContext, hz: number, depth: number, target: AudioParam) {
-  const o = ctx.createOscillator();
-  o.frequency.value = hz;
-  const g = ctx.createGain();
-  g.gain.value = depth;
-  o.connect(g).connect(target);
-  o.start();
-  return o;
-}
-
-// 13:37/13:48: tuning forks that resonate with the voice, one fork active at a time, with a
-// metallic sound -> singingFork() in voice-intonation.ts.
-const RESONANCE = fx.fork.level; // the fork's loudness relative to the voice (0 = off)
-const CHAIN = fx.chain;
-
-async function playMetallic(b64: string): Promise<void> {
+async function playPhoneWav(b64: string): Promise<void> {
   audioCtx ??= new AudioContext();
   const ctx = audioCtx;
   const epoch = stopEpoch;
@@ -119,80 +94,20 @@ async function playMetallic(b64: string): Promise<void> {
   // never settles resume(), and no stop could reach it. Three seconds, then the line is given up.
   if (ctx.state === "suspended") {
     if ((await within(ctx.resume(), 3000)) === LATE) {
+      notePath("none", "phone audio context did not resume");
       console.error("[voice-in-browser] the audio output did not wake within 3 s; line skipped");
       return;
     }
   }
   if (epoch !== stopEpoch) return; // stopped while the output woke
   const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
-  const raw = await ctx.decodeAudioData(bytes.buffer);
-  // 13:17 the architect: highs higher, lows lower, linearly (voice-intonation.ts)
-  const buf = ctx.createBuffer(1, raw.length, raw.sampleRate);
-  const sung = exaggerateIntonation(raw.getChannelData(0), raw.sampleRate, INTONATION);
-  const fork = singingFork(sung, raw.sampleRate, RESONANCE);
-  const mixed = new Float32Array(sung.length);
-  for (let i = 0; i < mixed.length; i++) mixed[i] = sung[i] + fork[i];
-  buf.copyToChannel(mixed, 0);
   const src = ctx.createBufferSource();
-  src.buffer = buf;
-  src.playbackRate.value = fx.speech.playbackRate;
-  // comb: [ms, gain] taps. 15:39, for clearer articulation: less rasp (dry 0.8,
-  // 4 ms tap 0.4 -> 0.2, 9 ms tap off)
-  const comb = ctx.createGain();
-  for (const [ms, gain] of CHAIN.comb) delayTap(ctx, src, comb, ms, gain);
-  // flanger: 0-4 ms sweep at 0.5 Hz with feedback
-  const flang = ctx.createGain();
-  comb.connect(flang);
-  const fl = CHAIN.flanger;
-  const fd = ctx.createDelay(0.02);
-  fd.delayTime.value = fl.delayMs / 1000;
-  const fb = ctx.createGain();
-  fb.gain.value = fl.feedback; // 15:39 0.45 -> 0.25; 13:09 less reverberation (was 0.6)
-  const fwet = ctx.createGain();
-  fwet.gain.value = fl.wet; // 15:39 (was 0.5)
-  comb.connect(fd);
-  fd.connect(fb).connect(fd);
-  fd.connect(fwet).connect(flang);
-  const lfos = [lfo(ctx, fl.rateHz, fl.depthMs / 1000, fd.delayTime)];
-  // echo taps; 13:11 reverb cut further (the 10 ms tap is off)
-  const echo = ctx.createGain();
-  for (const [ms, gain] of CHAIN.echo) delayTap(ctx, flang, echo, ms, gain);
-  const hp = ctx.createBiquadFilter();
-  hp.type = "highpass";
-  hp.frequency.value = CHAIN.highpass.hz;
-  hp.Q.value = CHAIN.highpass.q;
-  const treble = ctx.createBiquadFilter();
-  treble.type = "highshelf";
-  treble.frequency.value = CHAIN.treble.hz;
-  treble.gain.value = CHAIN.treble.gainDb; // 15:39 (was 10)
-  echo.connect(hp).connect(treble);
-  // chorus: a swept delay over the dry signal (its wet is off: a 50 ms one read as a room echo)
-  const ch = CHAIN.chorus;
-  const chorus = ctx.createGain();
-  delayTap(ctx, treble, chorus, 0, ch.dry);
-  const cd = ctx.createDelay(0.1);
-  cd.delayTime.value = ch.delayMs / 1000;
-  const cw = ctx.createGain();
-  cw.gain.value = ch.wet;
-  treble.connect(cd).connect(cw).connect(chorus);
-  lfos.push(lfo(ctx, ch.rateHz, ch.depthMs / 1000, cd.delayTime));
-  // tremolo; 15:39 halved (was 0.89 / 0.11)
-  const trem = ctx.createGain();
-  trem.gain.value = CHAIN.tremolo.base;
-  lfos.push(lfo(ctx, CHAIN.tremolo.rateHz, CHAIN.tremolo.depth, trem.gain));
-  const limiter = ctx.createDynamicsCompressor();
-  limiter.threshold.value = CHAIN.limiter.thresholdDb;
-  limiter.ratio.value = CHAIN.limiter.ratio;
-  limiter.knee.value = CHAIN.limiter.kneeDb;
-  limiter.attack.value = CHAIN.limiter.attackS;
-  limiter.release.value = CHAIN.limiter.releaseS;
-  const out = ctx.createGain();
-  out.gain.value = CHAIN.gain;
-  // 2026-11-22: the device's volume setting, after the limiter so it scales the finished voice.
+  src.buffer = await ctx.decodeAudioData(bytes.buffer);
+  // 2026-11-22: the device's volume setting.
   const level = ctx.createGain();
   level.gain.value = getVoiceVolume();
   const unfollow = onVoiceVolume((v) => (level.gain.value = v));
-  chorus.connect(trem).connect(out).connect(limiter).connect(level).connect(ctx.destination);
+  src.connect(level).connect(ctx.destination);
   await new Promise<void>((resolve) => {
     const h = holdStop(() => {
       try {
@@ -204,12 +119,12 @@ async function playMetallic(b64: string): Promise<void> {
     src.onended = () => {
       dropStop(h);
       unfollow();
-      lfos.forEach((o) => o.stop());
       resolve();
     };
     // 2026-11-28 (the first syllable was lost): a waking output eats the first
     // ~100-300 ms, so the voice starts a quarter second after the context runs.
     src.start(ctx.currentTime + LEAD_IN_S);
+    notePath("phone");
   });
 }
 
@@ -233,6 +148,29 @@ try {
 let playing: HTMLAudioElement | null = null;
 let playingFollows = false; // the line playing now follows the speed (a selection read aloud)
 let paused = false;
+/**
+ * FORK 2026-12-07 (need: ⏸ on a purple line acts at once): ⏸ pressed while the line is still being made. The line
+ * then starts held, and ▶ plays it. Cleared by ▶ and by every stop.
+ */
+let holdNext = false;
+/** Lines asked for that have no sound yet (being made in this browser, or waiting for the Pi's wav). */
+let making = 0;
+async function whileMaking<T>(p: Promise<T>): Promise<T> {
+  making++;
+  try {
+    return await p;
+  } finally {
+    making--;
+  }
+}
+/** How the last line was voiced, for the page snapshot: "page" (an <audio> here), "speech", "phone", "none". */
+let lastPath: { at: string; via: string; why?: string } | null = null;
+export function lastVoicePath(): { at: string; via: string; why?: string } | null {
+  return lastPath;
+}
+function notePath(via: string, why?: string): void {
+  lastPath = { at: new Date().toISOString(), via, ...(why ? { why } : {}) };
+}
 export function getVoiceRate(): number {
   return voiceRate;
 }
@@ -270,12 +208,21 @@ export function pauseVoiceNow(): boolean {
     paused = true;
     return true;
   }
+  if (!paused && making > 0) {
+    holdNext = true; // the line is still being made: it will start held
+    paused = true;
+    return true;
+  }
   return false;
 }
 /** Go on with a held line, `backSec` earlier so the last word or two is heard again. False when none is held. */
 export function resumeVoiceNow(backSec = 0.7): boolean {
   if (!paused) return false;
   paused = false;
+  if (holdNext) {
+    holdNext = false; // nothing had started yet: the line plays as soon as it is ready
+    return true;
+  }
   if (speech) {
     speech.resume();
     return true;
@@ -303,8 +250,11 @@ export function playAudioToEnd(url: string, followRate = false): Promise<void> {
     a.playbackRate = followRate ? voiceRate : 1;
     playing = a;
     playingFollows = followRate;
-    paused = false;
+    const held = holdNext;
+    holdNext = false;
+    paused = held;
     a.volume = getVoiceVolume();
+    notePath("page");
     const unfollow = onVoiceVolume((v) => (a.volume = v));
     const h = holdStop(() => {
       a.pause();
@@ -318,7 +268,14 @@ export function playAudioToEnd(url: string, followRate = false): Promise<void> {
     };
     a.onended = done;
     a.onerror = done;
-    a.play().catch(done);
+    // When held, the Resume button starts playback.
+    if (!held) {
+      void a.play().catch((err) => {
+        if (playing === a) notePath("none", err instanceof Error ? err.name : "audio play failed");
+        console.error("[voice-in-browser] audio play failed", err);
+        done();
+      });
+    }
   });
 }
 
@@ -417,15 +374,17 @@ export function speakOnPhone(text: string | null): Promise<void> | false {
       }
     });
   const fallback = () => {
+    notePath("phone", "native speech requested");
     n.speak?.(`jarvis-${Date.now()}`, text, String(SPEED), `voice:${gbdName}`); // no synth: plain GBD, faster
     return wait(speechMs(text));
   };
   const audio = renderOnPhone(text);
   if (!audio) return fallback();
+  notePath("phone", "waiting for native synthesis");
   return audio.then((b64) =>
     b64
-      ? playMetallic(b64).catch((err) => {
-          console.error("[voice-in-browser] metallic playback failed", err);
+      ? playPhoneWav(b64).catch((err) => {
+          console.error("[voice-in-browser] phone wav playback failed", err);
           return fallback();
         })
       : fallback(),
@@ -447,7 +406,7 @@ function renderOnPhone(text: string): Promise<string | null> | null {
         if (!b64) rendered.delete(text); // a failed render is tried again next time
         resolve(b64);
       });
-      n.synth?.(id, text, PHONE_RATE.toFixed(2), `voice:${gbdName}`);
+      n.synth?.(id, text, SPEED.toFixed(2), `voice:${gbdName}`);
     });
     rendered.set(text, p);
     if (rendered.size > 30) rendered.delete(rendered.keys().next().value as string);
@@ -545,7 +504,7 @@ async function jarvisChainOnPi(raw: ArrayBuffer | null): Promise<string | null> 
   if (!r.ok) throw new Error(`voicefx HTTP ${r.status}`);
   return URL.createObjectURL(await r.blob());
 }
-// 2026-12-01: the phone app makes its own voice (Google GBD + the chain in voice-fx.json, tuned to copy the
+// 2026-12-01: the phone app makes its own voice (Google GBD; plain since 2026-12-07, the chain in voice-fx.json was tuned to copy the
 // Pi's), so the browser-made voice is for PCs only.
 function renderInBrowser(text: string): Promise<string | null> | null {
   if (nativeTts()) return null; // the phone app has its own voice
@@ -601,10 +560,12 @@ export function speakInBrowser(
   waitMs = 8000,
 ): Promise<unknown> {
   const audio = text ? renderInBrowser(text) : null;
-  if (!audio) return fallback();
+  if (!audio) return whileMaking(fallback());
   const epoch = stopEpoch;
-  return within(audio, waitMs).then((url) =>
-    epoch !== stopEpoch ? undefined : url && url !== LATE ? playAudioToEnd(url) : fallback(),
+  return whileMaking(
+    within(audio, waitMs).then((url) =>
+      epoch !== stopEpoch ? undefined : url && url !== LATE ? playAudioToEnd(url) : fallback(),
+    ),
   );
 }
 
@@ -618,26 +579,45 @@ export function speakableText(text: string): string {
 
 /**
  * Speak any text from the chat (a selected paragraph): the phone app's own voice, or the browser-made voice on a
- * PC. Resolves when it has been said or stopped.
+ * PC. Resolves when it has been said or stopped. False when nothing could voice it (FORK 2026-12-07: the reader
+ * used to run through every paragraph in silence then, and his ▶ seemed to do nothing).
  */
-export async function speakText(text: string, live: () => boolean = () => true): Promise<void> {
+export async function speakText(text: string, live: () => boolean = () => true): Promise<boolean> {
   const t = speakableText(text);
-  if (!t) return;
-  if (browserVoice) return speakWithBrowserVoice(t, true);
+  if (!t) return true; // nothing to say is not a failure
+  if (browserVoice) {
+    notePath("speech");
+    await speakWithBrowserVoice(t, true);
+    return true;
+  }
   const audio = renderInBrowser(t);
-  const url = audio ? await within(audio, 30_000) : null;
-  if (!live()) return; // stopped or moved on while the voice was being made
+  const url = audio ? await whileMaking(within(audio, 30_000)) : null;
+  if (!live()) return true; // stopped or moved on while the voice was being made
   if (url && url !== LATE) {
     await playAudioToEnd(url, true);
-    return;
+    return true;
   }
-  await (speakOnPhone(t) || undefined);
+  const phone = speakOnPhone(t);
+  if (phone) {
+    await phone;
+    return true;
+  }
+  const why = !audio
+    ? "no voice maker in this browser"
+    : url === LATE
+      ? "not made within 30 s"
+      : "the voice maker failed";
+  console.error("[voice-in-browser] a selected paragraph could not be voiced:", why);
+  notePath("none", why);
+  return false;
 }
 
 // FORK 2026-11-21: the voice speaks only where the owner is looking. Each line names its chat (`jarvis`
 // writes lines.jsonl, the plugin serves /api/jarvis-voice/recent). A line plays only on a page that is
 // on screen and focused, with that chat open; until then it waits. The page that speaks it marks it
 // heard on the Pi, so the phone and the laptop never both say it. The locked phone only buzzes now.
+// FORK 2026-12-06: a QUIET chat (the page's `quietOpen`: a butler ticket) does not wait for him. When it is
+// opened, every line it had waiting is marked heard unread, and only what arrives while it stays open is read.
 
 export type VoiceLine = { id: string; session: string; text: string; heard: boolean };
 
@@ -653,6 +633,8 @@ export const VOICE_MAX_AGE_MS = 6 * 3600_000;
  * Which waiting lines to speak now, oldest first. Since 2026-11-28 (a chat left with several
  * answers) every missed line of the open chat is read in order, not only the newest.
  * A line with no chat (a terminal session) belongs to whichever chat is open.
+ * The lines of a quiet chat written before it was opened never get here: startVoicePolling marks
+ * them heard at the opening (`quietOpen`, 2026-12-06).
  */
 export function pickVoiceLines(
   lines: VoiceLine[],
@@ -725,6 +707,8 @@ export function startVoicePolling(opts: {
   openDelayMs?: number;
   /** 2026-12-01: silence between two lines read one after the other. */
   gapMs?: number;
+  /** 2026-12-06: true = this chat's waiting lines are not read when it is opened (marked heard, as ⏹ does). */
+  quietOpen?: (session: string) => boolean;
 }): () => void {
   const fetchImpl =
     opts.fetchImpl ??
@@ -765,7 +749,8 @@ export function startVoicePolling(opts: {
   let readingSession = "";
   let nowLine: VoiceLine | null = null;
   const cut = new Map<string, VoiceLine>();
-  // ⏹ time per chat: a line of that chat written before it is dropped, even one this page has not seen yet.
+  // ⏹ time per chat: a line of that chat written before it is dropped, even one this page has not seen yet. Opening
+  // a quiet chat sets it too (watch).
   const droppedUntil = new Map<string, number>();
   const urlOf = (l: VoiceLine) => `${opts.base}/api/jarvis-voice/${l.id}`;
   /** End the pass in progress now; the line on the air is kept to be read again from its start. */
@@ -794,6 +779,13 @@ export function startVoicePolling(opts: {
     const session = opts.activeSession();
     const f = focused();
     if (session !== seenSession || (f && !seenFocused)) openedAt = Date.now();
+    // FORK 2026-12-06: a quiet chat opened (a change of chat, or the page's first look; never a focus coming back):
+    // what it had waiting, the line cut when he left it included, is dropped. The `late` block of tick() marks it
+    // heard; a line written after this moment is read. Once per opening: seenSession is the chat from here on.
+    if (session !== seenSession && session && opts.quietOpen?.(session)) {
+      droppedUntil.set(chatTail(session), openedAt);
+      cut.delete(chatTail(session));
+    }
     seenSession = session;
     seenFocused = f;
   };

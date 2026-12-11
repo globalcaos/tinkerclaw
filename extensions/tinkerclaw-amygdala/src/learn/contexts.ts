@@ -13,16 +13,22 @@ export function createCutoffResolver(
   return (q, s) => store.getContextOverride(q.id, contextKey(s, q.id));
 }
 
-/** Every driver question of a decision that acted (not proceed, not refusal) counts one alarm in its own context. */
+/**
+ * Every driver question of a decision that acted (not proceed, not refusal) counts one alarm in its own context.
+ * FORK 2026-12-05: a question a stand-in answered in Jev's place (`standIn`, stand-in.ts) counts nothing: the per-context
+ * cut-offs learn from Jev's alarms only.
+ */
 export function recordAlarms(
   store: AmygdalaStore,
   situation: Situation,
   decision: Decision,
   now: number,
+  standIn: ReadonlySet<string> = new Set(),
 ): void {
   const kind = decision.response.kind;
   if (kind === "proceed" || kind === "refusal") return;
   for (const q of parseDrivers(decision.reasonCode)) {
+    if (standIn.has(q)) continue;
     store.bumpContext(contextKey(situation, q), q, { alarms: 1 }, now);
   }
 }

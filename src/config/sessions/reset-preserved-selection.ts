@@ -5,6 +5,7 @@ export type ResetPreservedSelectionState = Pick<
   | "providerOverride"
   | "modelOverride"
   | "modelOverrideSource"
+  | "approvedPaidModel"
   | "authProfileOverride"
   | "authProfileOverrideSource"
   | "authProfileOverrideCompactionCount"
@@ -37,6 +38,9 @@ export function resolveResetPreservedSelection(params: {
     preserved.providerOverride = entry.providerOverride;
     preserved.modelOverride = entry.modelOverride;
     preserved.modelOverrideSource = "user";
+    if (entry.approvedPaidModel) {
+      preserved.approvedPaidModel = entry.approvedPaidModel;
+    }
   }
 
   if (entry.authProfileOverrideSource === "user" && entry.authProfileOverride) {

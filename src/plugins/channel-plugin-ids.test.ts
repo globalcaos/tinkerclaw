@@ -968,6 +968,23 @@ describe("resolveGatewayStartupPluginIds", () => {
     });
   });
 
+  it.each([undefined, "embedded"])(
+    "plans the configured Codex route with runtime override %s",
+    (override) => {
+      const config = createStartupConfig({ agentRuntimeId: "auto", enabledPluginIds: ["codex"] });
+      config.plugins!.entries!.codex!.config = {
+        appServer: { transport: "websocket", url: "ws://127.0.0.1:4731" },
+      };
+      expectStartupPluginIdsCase({
+        config,
+        env: override ? { OPENCLAW_GPT_RUNTIME: override } : {},
+        expected: override
+          ? ["demo-channel", "browser", "memory-core"]
+          : ["demo-channel", "browser", "codex", "memory-core"],
+      });
+    },
+  );
+
   it("includes required agent harness owner plugins when the default runtime is forced", () => {
     expectStartupPluginIdsCase({
       config: createStartupConfig({

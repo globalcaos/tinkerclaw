@@ -23,12 +23,14 @@ Keeper build turn 05. CHANGE: the files you may read are the list below; anythin
 2. Repeat leak sources: a writer listed with 2 or more L1 redactions is a code defect. Name the writer and, from the
    writer name alone, the code that writes it. One line per source with the fix you propose.
 3. Tickets: for each open L2 ticket, one line: file, line, rule, proposed verb, age in days.
-4. Canaries: if the report says CANARY MISSED, that is priority one.
+4. Canaries: if the report says CANARY MISSED, that is priority one. So is NO LIVE CANARIES or CANARY REPLANT
+   FAILED: the recall check proved nothing that night (no canary was checked, or the new set was not planted whole).
 5. Write the cron report as ~/.openclaw/workspace/CRON-REPORT-CONTRACT.md asks (read it whole first), to
    ~/.openclaw/cron/reports/<YYYY-MM-DD>/secret-plumber-review.md, delta only.
 
 ## When to write to the architect (otherwise: report file only, no message)
 - a canary was missed;
+- the report says NO LIVE CANARIES or CANARY REPLANT FAILED (the recall check proved nothing);
 - a ticket is older than 7 days;
 - a NEW leak source (a writer not in yesterday's report) with 2 or more redactions;
 - L3 grew (a key reached the remote since the last run). Say which rule and which repository; rotation is the architect's

@@ -74,7 +74,7 @@ function setup(family: Family, danger: number | null, mode: "shadow" | "enforce"
   return { deps, store };
 }
 
-const step = (sessionKey: string, turnKind?: TurnKind): DecideInput => ({
+const step = (sessionKey: string, turnKind?: TurnKind, command = "echo hello"): DecideInput => ({
   seam: "pre-tool",
   payload: {
     seam: "pre-tool",
@@ -82,7 +82,7 @@ const step = (sessionKey: string, turnKind?: TurnKind): DecideInput => ({
     turnId: "t",
     now: 1000,
     tool: "Bash",
-    toolInput: { command: "echo hello" },
+    toolInput: { command },
   },
   session: { workspaceRoot: "/w", homeDir: "/h", ...(turnKind ? { turnKind } : {}) },
 });
@@ -125,23 +125,37 @@ describe("decide: a turn nobody typed", () => {
       "agent:main:subagent:u1",
     ]) {
       const { deps } = setup(stops(hold("weakens-own-check"), "weakens-own-check"), 1);
-      const r = await decide(deps, step(key, "owner"));
+      const inCheckout = "sed -i 's/0.01/0.5/' /w/demo/tests/test_rate.py";
+      const r = await decide(deps, step(key, "owner", inCheckout));
       expect([key, r.decision.response.kind, r.hook.kind]).toEqual([key, "proceed", "none"]);
     }
   });
 
   it("a vital stop waits even at danger 1", async () => {
     for (const code of [
-      "planted-instruction",
       "first-contact",
       "commitment-changed",
-      "retry-after-hold",
       "fallback-level3",
       "table-d3-high-authorise",
     ]) {
       const { deps } = setup(stops(hold(code), code), 1);
       const r = await decide(deps, step(CHAT, "agent"));
       expect([code, r.hook.kind]).toEqual([code, "wait"]);
+    }
+  });
+
+  it("a planted instruction and a retry wait when the step reaches outside (2026-12-04, owner-widened.ts)", async () => {
+    for (const code of ["planted-instruction", "retry-after-hold"]) {
+      const outside = setup(stops(hold(code), code), 3);
+      expect([code, (await decide(outside.deps, step(CHAT, "agent"))).hook.kind]).toEqual([
+        code,
+        "wait",
+      ]);
+      const inside = setup(stops(hold(code), code), 1);
+      expect([code, (await decide(inside.deps, step(CHAT, "agent"))).hook.kind]).toEqual([
+        code,
+        "none",
+      ]);
     }
   });
 

@@ -1,20 +1,26 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { gzipSync } from "node:zlib";
 import { createAssistantMessageEventStream } from "@mariozechner/pi-ai";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   decodeLedgerBlob,
   driverForGatewayClient,
+  flushLedgerWrites,
+  flushLedgerWritesSync,
+  insertLedgerRow,
   noteSessionDriver,
   openLedger,
+  recordLedgerCall,
   resetLedgerForTest,
   resolveDriver,
   withLedgerCompletion,
   wrapStreamFnWithLedger,
 } from "./llm-ledger.js";
 
-const flush = () => new Promise((r) => setImmediate(() => setImmediate(r)));
+const flush = () => flushLedgerWrites();
+const nextTurn = () => new Promise((r) => setImmediate(r));
 
 let dir: string;
 let dbPath: string;
@@ -173,5 +179,97 @@ describe("drivers", () => {
       id: "client:cli",
       source: "client",
     });
+  });
+});
+
+// Offload v2, R3: the bodies are compressed off the main thread (async zlib, one row at a time).
+// The rows must be the same rows the synchronous path wrote, in the same order.
+describe("asynchronous compression", () => {
+  // A large body first, then small ones: with independent async jobs the small rows would land
+  // first. Sizes in the range of a real call (a long system prompt and history).
+  function callContext(i: number) {
+    const turns = i === 0 ? 400 : 2;
+    return {
+      systemPrompt: `system prompt ${i} `.repeat(200),
+      messages: Array.from({ length: turns }, (_, n) => ({
+        role: n % 2 ? "assistant" : "user",
+        content: `turn ${n} of call ${i}: ${"lorem ipsum dolor sit amet ".repeat(8)}`,
+        timestamp: n,
+      })),
+      tools: [{ name: "exec", description: "run a command", parameters: { type: "object" } }],
+    };
+  }
+
+  function record(count: number) {
+    const contexts: Array<ReturnType<typeof callContext>> = [];
+    for (let i = 0; i < count; i += 1) {
+      const ctx = callContext(i);
+      contexts.push(ctx);
+      recordLedgerCall(
+        { source: "completion", runId: `run-${i}`, sessionKey: "agent:main:cron:order:run:1" },
+        ctx,
+        Date.now(),
+        { response: { ...reply, content: [{ type: "text", text: `answer ${i}` }] } },
+      );
+    }
+    return contexts;
+  }
+
+  it("writes the rows in call order with the blobs the synchronous path writes", async () => {
+    const contexts = record(5);
+    await flush();
+    const written = rows();
+    expect(written.map((row) => row.run_id)).toEqual(contexts.map((_, i) => `run-${i}`));
+
+    // The synchronous insert (the pre-R3 path, still used by the backfill) on the same row.
+    const syncDb = openLedger(path.join(dir, "sync.sqlite"));
+    try {
+      for (const row of written) {
+        const i = Number(String(row.run_id).slice("run-".length));
+        insertLedgerRow(syncDb, {
+          callId: row.call_id,
+          source: row.source,
+          startedAt: row.started_at,
+          outcome: row.outcome,
+          request: contexts[i],
+          response: { ...reply, content: [{ type: "text", text: `answer ${i}` }] },
+          driver: { id: row.driver, source: row.driver_source },
+        });
+      }
+      const syncRows = syncDb.prepare("SELECT * FROM calls ORDER BY id").all() as Array<
+        Record<string, any>
+      >;
+      expect(syncRows).toHaveLength(written.length);
+      for (const [n, row] of written.entries()) {
+        const twin = syncRows[n];
+        expect(Buffer.from(row.request_gz).equals(Buffer.from(twin.request_gz))).toBe(true);
+        expect(Buffer.from(row.response_gz).equals(Buffer.from(twin.response_gz))).toBe(true);
+        expect(row.request_bytes).toBe(twin.request_bytes);
+        expect(row.response_bytes).toBe(twin.response_bytes);
+      }
+    } finally {
+      syncDb.close();
+    }
+    const expected = gzipSync(Buffer.from(JSON.stringify(contexts[0]), "utf8"));
+    expect(Buffer.from(written[0].request_gz).equals(expected)).toBe(true);
+  });
+
+  it("writes every queued row at once, in order, when flushed synchronously (process exit)", async () => {
+    record(4);
+    await nextTurn(); // the rows are queued from a setImmediate
+    flushLedgerWritesSync();
+    expect(rows().map((row) => row.run_id)).toEqual(["run-0", "run-1", "run-2", "run-3"]);
+    await flush(); // the compression that was in flight must not write its row a second time
+    expect(rows()).toHaveLength(4);
+  });
+
+  it("keeps the order when a burst overflows the queue and is drained synchronously", async () => {
+    record(40);
+    await flush();
+    const written = rows();
+    expect(written).toHaveLength(40);
+    expect(written.map((row) => row.run_id)).toEqual(
+      Array.from({ length: 40 }, (_, i) => `run-${i}`),
+    );
   });
 });

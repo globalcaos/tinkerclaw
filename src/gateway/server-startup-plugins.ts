@@ -142,7 +142,9 @@ export async function prepareGatewayPluginBootstrap(params: {
     await Promise.all(startupTasks);
   }
 
-  initSubagentRegistry();
+  // FORK 2026-12-05 (bug-log `restart-frozen-subagent-turn`): restored announces wait for the
+  // startup gate to lift (server-startup-post-attach.ts releases them); a minimal test gateway has none.
+  initSubagentRegistry({ holdRestoredAnnounces: !params.minimalTestGateway });
 
   const gatewayPluginConfig = params.minimalTestGateway
     ? params.cfgAtStart

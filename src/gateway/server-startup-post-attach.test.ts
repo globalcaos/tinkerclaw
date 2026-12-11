@@ -19,6 +19,7 @@ const hoisted = vi.hoisted(() => {
   const startGatewayTailscaleExposure = vi.fn(async () => null);
   const logGatewayStartup = vi.fn();
   const scheduleSubagentOrphanRecovery = vi.fn();
+  const releaseRestoredSubagentAnnounces = vi.fn(async () => 0);
   const shouldWakeFromRestartSentinel = vi.fn(() => false);
   const scheduleRestartSentinelWake = vi.fn();
   const refreshLatestUpdateRestartSentinel = vi.fn(async () => null);
@@ -52,6 +53,7 @@ const hoisted = vi.hoisted(() => {
     startGatewayTailscaleExposure,
     logGatewayStartup,
     scheduleSubagentOrphanRecovery,
+    releaseRestoredSubagentAnnounces,
     shouldWakeFromRestartSentinel,
     scheduleRestartSentinelWake,
     refreshLatestUpdateRestartSentinel,
@@ -77,6 +79,7 @@ vi.mock("../agents/session-write-lock.js", () => ({
 
 vi.mock("../agents/subagent-registry.js", () => ({
   scheduleSubagentOrphanRecovery: hoisted.scheduleSubagentOrphanRecovery,
+  releaseRestoredSubagentAnnounces: hoisted.releaseRestoredSubagentAnnounces,
 }));
 
 vi.mock("../config/paths.js", async () => {
@@ -200,6 +203,7 @@ describe("startGatewayPostAttachRuntime", () => {
     hoisted.startGatewayTailscaleExposure.mockClear();
     hoisted.logGatewayStartup.mockClear();
     hoisted.scheduleSubagentOrphanRecovery.mockClear();
+    hoisted.releaseRestoredSubagentAnnounces.mockClear();
     hoisted.shouldWakeFromRestartSentinel.mockReturnValue(false);
     hoisted.scheduleRestartSentinelWake.mockClear();
     hoisted.getAcpRuntimeBackend.mockReset();
@@ -397,6 +401,8 @@ describe("startGatewayPostAttachRuntime", () => {
 
     expect([...unavailableGatewayMethods]).toEqual([...STARTUP_UNAVAILABLE_GATEWAY_METHODS]);
     expect(hoisted.startPluginServices).not.toHaveBeenCalled();
+    // the sub-agent announces the boot restored wait for the gate (bug-log restart-frozen-subagent-turn)
+    expect(hoisted.releaseRestoredSubagentAnnounces).not.toHaveBeenCalled();
 
     resumeSidecars();
     await vi.waitFor(() => {
@@ -404,6 +410,10 @@ describe("startGatewayPostAttachRuntime", () => {
     });
     expect([...unavailableGatewayMethods]).toEqual([]);
     expect(startGatewaySidecars).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => {
+      expect(hoisted.releaseRestoredSubagentAnnounces).toHaveBeenCalledTimes(1);
+    });
+    expect(hoisted.releaseRestoredSubagentAnnounces).toHaveBeenCalledWith("gateway-ready");
   });
 
   it("dispatches registered gateway startup internal hooks without configured hook packs", async () => {

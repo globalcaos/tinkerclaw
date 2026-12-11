@@ -8,15 +8,25 @@ import type { MemoryEvent } from "./event-types.js";
 import { fingerprintEvents } from "./fts-worker-core.js";
 import { extendFingerprintParts, FNV_OFFSET_BASIS } from "./fts-worker-core.js";
 
-// FORK 2026-11-29 (gateway-memory lane): a store whose file is at least maxCachedBytes keeps a
-// line index instead of the parsed events and reads them from the file when asked. Every read of
-// such a store must equal the same read of a store that holds the file parsed, through appends of
-// its own and of another process, a line still being written, a file edited in place and a file
-// rotated under the same name.
+// FORK 2026-11-29 (gateway-memory lane): a store keeps a line index instead of the parsed events
+// and reads them from the file when asked (FORK 2026-12-09: every store, whatever its size). Every
+// read must equal the same read of the file parsed whole, through appends of its own and of
+// another process, a line still being written, a file edited in place and a file rotated under
+// the same name.
 
 const SESSION = "cc-experience";
 let dir = "";
 let n = 0;
+
+/** The file parsed whole, as the store parsed it before it kept only an index. */
+function wholeFile(): MemoryEvent[] {
+  return fs
+    .readFileSync(file(), "utf8")
+    .trim()
+    .split("\n")
+    .filter(Boolean)
+    .map((l) => JSON.parse(l) as MemoryEvent);
+}
 
 const event = (content: string, kind = "system_event"): MemoryEvent =>
   ({
@@ -32,26 +42,23 @@ const event = (content: string, kind = "system_event"): MemoryEvent =>
 
 const line = (e: MemoryEvent) => JSON.stringify(e) + "\n";
 const file = () => join(dir, "events", `${SESSION}.jsonl`);
-const indexed = () => createEventStore({ baseDir: dir, sessionKey: SESSION, maxCachedBytes: 1 });
-const parsed = () =>
-  createEventStore({ baseDir: dir, sessionKey: SESSION, maxCachedBytes: Number.MAX_SAFE_INTEGER });
+const indexed = () => createEventStore({ baseDir: dir, sessionKey: SESSION });
 
 function snapshotEvents(store: EventStore): MemoryEvent[] {
   const snap = store.snapshot!();
   return Array.from({ length: snap.length }, (_, i) => snap.at(i)!);
 }
 
-/** Every read of `store` equals the same read of a fresh store that parses the file whole. */
+/** Every read of `store` equals the same read of the file parsed whole. */
 function expectParity(store: EventStore): void {
-  const truth = parsed();
-  const all = truth.readAll();
+  const all = wholeFile();
   expect(store.count()).toBe(all.length);
   expect(store.readAll()).toEqual(all);
-  expect(store.readByKind("tool_call")).toEqual(truth.readByKind("tool_call"));
-  expect(store.readRange(2, 5)).toEqual(truth.readRange(2, 5));
+  expect(store.readByKind("tool_call")).toEqual(all.filter((e) => e.kind === "tool_call"));
+  expect(store.readRange(2, 5)).toEqual(all.filter((e) => e.turnId >= 2 && e.turnId <= 5));
   for (const probe of [all[0], all.at(-1), all[Math.floor(all.length / 2)]]) {
     if (probe) {
-      expect(store.readById(probe.id)).toEqual(truth.readById(probe.id));
+      expect(store.readById(probe.id)).toEqual(all.find((e) => e.id === probe.id));
     }
   }
   expect(store.readById("missing")).toBeUndefined();
@@ -76,10 +83,8 @@ describe("indexed event store parity", () => {
     store.append({ ...event("first"), kind: "tool_call" } as never);
     store.appendRaw(event("second"));
     expectParity(store);
-    // Indexed: nothing held parsed, each read parses its own objects (the parsed store shares them).
+    // Nothing held parsed: each read parses its own objects.
     expect(store.readAll()[0]).not.toBe(store.readAll()[0]);
-    const held = parsed();
-    expect(held.readAll()[0]).toBe(held.readAll()[0]);
 
     fs.appendFileSync(
       file(),
@@ -110,7 +115,7 @@ describe("indexed event store parity", () => {
         "  \n" +
         JSON.stringify(event("no newline")),
     );
-    expect(() => parsed().readAll()).toThrow(); // "  " between two events: both reject it
+    expect(() => wholeFile()).toThrow(); // "  " between two events: both reject it
     expect(() => indexed().readAll()).toThrow();
 
     fs.writeFileSync(
@@ -163,18 +168,24 @@ describe("indexed event store parity", () => {
     expectParity(store);
   });
 
-  it("a parsed store that grows past the cap is indexed from its next read", () => {
-    const first = line(event("x".repeat(100)));
-    const store = createEventStore({
-      baseDir: dir,
-      sessionKey: SESSION,
-      maxCachedBytes: first.length * 3,
-    });
+  it("holds an index, not the events: heldBytes grows with lines, never with content", () => {
+    const store = indexed();
+    expect(store.heldBytes!()).toBe(0); // nothing read yet
     store.appendRaw(event("x".repeat(100)));
-    expect(store.count()).toBe(1); // loaded parsed (one line, under the cap)
-    store.appendRaw(event("y".repeat(100)));
-    store.appendRaw(event("z".repeat(100)));
-    store.appendRaw(event("w".repeat(100)));
+    expect(store.count()).toBe(1);
+    const one = store.heldBytes!();
+    expect(one).toBeGreaterThan(0);
+    store.appendRaw(event("y".repeat(100_000))); // a thousand times the content, one more line
+    expect(store.heldBytes!()).toBeLessThan(one * 3);
+    expectParity(store);
+  });
+
+  it("a store that has not read its file yet starts from the file, and an absent file is empty", () => {
+    expect(indexed().count()).toBe(0);
+    fs.mkdirSync(join(dir, "events"), { recursive: true });
+    fs.writeFileSync(file(), line(event("a")) + line(event("b", "tool_call")));
+    const store = indexed();
+    store.appendRaw(event("c"));
     expectParity(store);
   });
 

@@ -74,6 +74,7 @@ export async function startOrResumeThread(params: {
           model: params.params.modelId,
           modelProvider: response.modelProvider ?? fallbackModelProvider,
           dynamicToolsFingerprint,
+          historyEntryId: binding.historyEntryId,
           createdAt: binding.createdAt,
         });
         return {
@@ -219,12 +220,21 @@ function stabilizeJsonValue(value: JsonValue): JsonValue {
   return stable;
 }
 
-export function buildDeveloperInstructions(params: EmbeddedRunAttemptParams): string {
+/**
+ * The thread's developer instructions. `projectContext` is the workspace bootstrap block
+ * (AGENTS.md, SOUL.md, TOOLS.md, …) rendered by core's `buildHarnessProjectContextPrompt`, the same
+ * files and caps the embedded system prompt carries (FORK 2026-12-08, offload v2 persona parity).
+ */
+export function buildDeveloperInstructions(
+  params: EmbeddedRunAttemptParams,
+  extras: { projectContext?: string } = {},
+): string {
   const promptOverlay = renderCodexRuntimePromptOverlay(params);
   const sections = [
     "You are running inside TinkerClaw. Use TinkerClaw dynamic tools for messaging, cron, sessions, and host actions when available.",
     "Preserve the user's existing channel/session context. If sending a channel reply, use the TinkerClaw messaging tool instead of describing that you would reply.",
     promptOverlay,
+    extras.projectContext,
     params.extraSystemPrompt,
     params.skillsSnapshot?.prompt,
   ];

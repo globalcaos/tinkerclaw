@@ -375,6 +375,20 @@ describe("getModelUsage", () => {
     expect(usage).toMatchObject({ topPct: 2, bottomPct: 0 });
   });
 
+  it("heads the ChatGPT hover with the plan the meter read (2026-12-08, Pro 500)", () => {
+    const at = (plan: string) =>
+      getModelUsage(
+        "openai-codex",
+        "openai-codex/gpt-6.2-sol",
+        undefined,
+        { chatgpt: { models: { Weekly: { utilization_pct: 0 } }, plus_limits: { plan } } },
+        null,
+        NOW,
+      )?.tooltip ?? "";
+    expect(at("promax").split("\n")[0]).toBe("ChatGPT Pro 500 (25× Plus)");
+    expect(at("newtier").split("\n")[0]).toBe("ChatGPT newtier");
+  });
+
   it("keeps regular OpenAI on API spend rather than ChatGPT subscription usage", () => {
     const usage = getModelUsage(
       "openai",
@@ -421,9 +435,12 @@ describe("getModelUsage", () => {
     );
 
     expect(usage).toMatchObject({ topPct: 79, bottomPct: 79 });
-    // Two lines, not three: the absent 5h window must not render as "5h: 0%".
+    // Three lines since b6c6eb959e46 (2026-12-09): the weekly row, the reset row and the
+    // on-demand cap row ("unverified" here, the fixture reports no cap). Still no 5h row:
+    // the absent 5h window must not render as "5h: 0%".
     // The wall-clock half is locale-formatted, so match its shape, not its digits.
-    expect(usage?.tooltip.split("\n")).toHaveLength(2);
+    expect(usage?.tooltip.split("\n")).toHaveLength(3);
+    expect(usage?.tooltip).toContain("On-demand cap: unverified");
     expect(usage?.tooltip).toContain("7d: 79%");
     expect(usage?.tooltip).toMatch(/reset: 3d 6h 0m \(.+\)/);
     expect(usage?.tooltip).not.toContain("5h");

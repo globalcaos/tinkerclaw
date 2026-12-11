@@ -59,32 +59,49 @@ describe("forensic dump-writer redacts a dump as it enters memory", () => {
       { role: "assistant", content: [{ type: "text", text: "you sent " + KEY }] },
     ]);
     expect(fs.readFileSync(sessionFile(), "utf8")).not.toContain(KEY);
-    expect(JSON.stringify(mod.getRunForSession("agent:main:tinker:t"))).not.toContain(KEY);
+    expect(JSON.stringify(mod.getDumpForSession("agent:main:tinker:t"))).not.toContain(KEY);
+    expect(JSON.stringify(mod.getResponseForSession("agent:main:tinker:t"))).not.toContain(KEY);
     expect(msgs[0].content).toContain(KEY); // the live context is not touched
   });
 
-  it("a message seen before is not redacted again (one copy per message object)", async () => {
+  it("a message seen before is not redacted or stored again (one copy per message object)", async () => {
     const mod = await import("./dump-writer.js");
     const msgs: unknown[] = [{ role: "user", content: "a " + KEY }];
     await mod.captureForensicDump(input(msgs));
     msgs.push({ role: "assistant", content: "ok" });
     await mod.captureForensicDump(input(msgs));
-    const run = mod.getRunForSession("agent:main:tinker:t") as { dumps: any[] };
-    expect(run.dumps[1].conversation_history.messages[0]).toBe(
-      run.dumps[0].conversation_history.messages[0],
-    );
+    const lines = fs.readFileSync(sessionFile(), "utf8").split("\n");
+    expect(lines.filter((l) => l.startsWith('{"p":{"role":"user"'))).toHaveLength(1);
+    expect(lines.filter((l) => l.startsWith('{"d":'))).toHaveLength(2);
+    expect(
+      mod.getDumpByIndexForSession("agent:main:tinker:t", 1).conversation_history.messages,
+    ).toEqual([
+      mod.getDumpByIndexForSession("agent:main:tinker:t", 0).conversation_history.messages[0],
+      { role: "assistant", content: "ok" },
+    ]);
   });
 
   it("a session file the scrubber rewrote is read back from disk, not written over from memory", async () => {
     const mod = await import("./dump-writer.js");
     await mod.captureForensicDump(input([{ role: "user", content: "first" }]));
     const file = sessionFile();
-    const onDisk = JSON.parse(fs.readFileSync(file, "utf8"));
-    onDisk.dumps[0].current_prompt.text = "[[SECRET:abcd1234]]";
-    fs.writeFileSync(file, JSON.stringify(onDisk), "utf8");
+    const onDisk = fs.readFileSync(file, "utf8");
+    expect(onDisk).toContain('"current_prompt":{"text":"hello"');
+    fs.writeFileSync(
+      file,
+      onDisk.replace(
+        '"current_prompt":{"text":"hello"',
+        '"current_prompt":{"text":"[[SECRET:abcd1234]]"',
+      ),
+      "utf8",
+    );
     expect(mod.forgetForensicSessionFile(file)).toBe(true);
     await mod.captureForensicDump(input([{ role: "user", content: "second" }]));
     expect(fs.readFileSync(file, "utf8")).toContain("[[SECRET:abcd1234]]");
+    expect(mod.getDumpByIndexForSession("agent:main:tinker:t", 0).current_prompt.text).toBe(
+      "[[SECRET:abcd1234]]",
+    );
+    expect(mod.getRunForSession("agent:main:tinker:t")?.calls).toHaveLength(2);
     expect(mod.forgetForensicSessionFile(path.join(stateDir, "elsewhere.json"))).toBe(false);
   });
 });

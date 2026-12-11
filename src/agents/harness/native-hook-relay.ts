@@ -8,6 +8,10 @@ import { normalizeToolName } from "../tool-policy.js";
 import { callGatewayTool } from "../tools/gateway.js";
 import { runAgentHarnessAfterToolCallHook } from "./hook-helpers.js";
 import { runAgentHarnessBeforeAgentFinalizeHook } from "./lifecycle-hook-helpers.js";
+import {
+  ensureNativeHookRelaySocket,
+  nativeHookRelaySocketEnabled,
+} from "./native-hook-relay-socket.js";
 
 export type JsonValue =
   | null
@@ -84,6 +88,14 @@ export type RegisterNativeHookRelayParams = {
   ttlMs?: number;
   command?: NativeHookRelayCommandOptions;
   signal?: AbortSignal;
+  /**
+   * FORK 2026-12-08 (offload v2 review): the same relay id for every run that names the same key
+   * (a session). codex 0.172 keeps the hook commands a loaded thread got on its first turn over a
+   * connection: `thread/resume` with new hooks on the same connection does not apply them
+   * (scratch probe 2026-12-08). With a fresh id per run, every later turn's hook named an id the
+   * gateway had already dropped, and each tool call got the relay's "not found" answer, a refusal.
+   */
+  relayIdKey?: string;
 };
 
 export type NativeHookRelayCommandOptions = {
@@ -245,7 +257,9 @@ export function registerNativeHookRelay(
   params: RegisterNativeHookRelayParams,
 ): NativeHookRelayRegistrationHandle {
   pruneExpiredNativeHookRelays();
-  const relayId = randomUUID();
+  const relayId = params.relayIdKey
+    ? `${params.provider}-${createHash("sha256").update(`${params.provider}\0${params.relayIdKey}`).digest("hex").slice(0, 32)}`
+    : randomUUID();
   const allowedEvents = normalizeAllowedEvents(params.allowedEvents);
   const registration: NativeHookRelayRegistration = {
     relayId,
@@ -261,17 +275,86 @@ export function registerNativeHookRelay(
   relays.set(relayId, registration);
   return {
     ...registration,
-    commandForEvent: (event) =>
-      buildNativeHookRelayCommand({
-        provider: params.provider,
-        relayId,
-        event,
-        timeoutMs: params.command?.timeoutMs,
-        executable: params.command?.executable,
-        nodeExecutable: params.command?.nodeExecutable,
-      }),
-    unregister: () => unregisterNativeHookRelay(relayId),
+    commandForEvent: (event) => {
+      // FORK 2026-12-08 (offload v2): the lean socket client unless a caller named its own
+      // executable or OPENCLAW_NATIVE_HOOK_RELAY_TRANSPORT=cli asks for the CLI (native-hook-relay-socket.ts).
+      const socket =
+        !params.command?.executable && nativeHookRelaySocketEnabled()
+          ? ensureNativeHookRelaySocket({
+              invoke: invokeNativeHookRelay,
+              fallbacks: renderNativeHookRelayFallbacks(params.provider),
+            })
+          : undefined;
+      return socket
+        ? buildNativeHookRelaySocketCommand({
+            provider: params.provider,
+            relayId,
+            event,
+            timeoutMs: params.command?.timeoutMs,
+            nodeExecutable: params.command?.nodeExecutable,
+            socketPath: socket.socketPath,
+            clientPath: socket.clientPath,
+          })
+        : buildNativeHookRelayCommand({
+            provider: params.provider,
+            relayId,
+            event,
+            timeoutMs: params.command?.timeoutMs,
+            executable: params.command?.executable,
+            nodeExecutable: params.command?.nodeExecutable,
+          });
+    },
+    // A stable id is shared by the runs of one session: an older run's late unregister must not
+    // drop the registration a newer run has put in its place.
+    unregister: () => {
+      if (relays.get(relayId) === registration) {
+        unregisterNativeHookRelay(relayId);
+      }
+    },
   };
+}
+
+/** What the lean client prints per event when the gateway cannot answer: the CLI's own answer. */
+export function renderNativeHookRelayFallbacks(
+  provider: NativeHookRelayProvider,
+): Record<NativeHookRelayEvent, NativeHookRelayProcessResponse> {
+  return Object.fromEntries(
+    NATIVE_HOOK_RELAY_EVENTS.map((event) => [
+      event,
+      renderNativeHookRelayUnavailableResponse({
+        provider,
+        event,
+        message: "Native hook relay unavailable",
+      }),
+    ]),
+  ) as Record<NativeHookRelayEvent, NativeHookRelayProcessResponse>;
+}
+
+/** The hook command for the lean socket client; same option names and order as the CLI command. */
+export function buildNativeHookRelaySocketCommand(params: {
+  provider: NativeHookRelayProvider;
+  relayId: string;
+  event: NativeHookRelayEvent;
+  socketPath: string;
+  clientPath: string;
+  timeoutMs?: number;
+  nodeExecutable?: string;
+}): string {
+  const timeoutMs = normalizePositiveInteger(params.timeoutMs, DEFAULT_RELAY_TIMEOUT_MS);
+  return shellQuoteArgs([
+    params.nodeExecutable ?? process.execPath,
+    params.clientPath,
+    "--socket",
+    params.socketPath,
+    "--provider",
+    params.provider,
+    "--relay-id",
+    params.relayId,
+    "--event",
+    params.event,
+    "--timeout",
+    String(timeoutMs),
+  ]);
 }
 
 export function unregisterNativeHookRelay(relayId: string): void {

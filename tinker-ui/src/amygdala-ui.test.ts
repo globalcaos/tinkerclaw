@@ -1,6 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
 import type { ChangeView, InterventionView, JevDecision, StatusView } from "./amygdala-types.js";
-import { createAmygdalaUi, replyNamesAllow, type AmygdalaUiDeps } from "./amygdala-ui.js";
+import {
+  allowWords,
+  createAmygdalaUi,
+  replyNamesAllow,
+  type AmygdalaUiDeps,
+} from "./amygdala-ui.js";
 
 const TAB = "agent:main:tinker:tabX";
 
@@ -408,21 +413,14 @@ describe("clicks call the gateway with the right parameters", () => {
     await ui.handleClick(btn({ "data-amy-act": "dot" }));
     expect(spies.openPanel).toHaveBeenCalled();
   });
-  // 2026-10-15: no Jev boxes at the end of the turn any more.
-  it("an action with no tool call is a pink bubble at the end of its run; a card that waits for an answer rides on it", async () => {
+  it("hides a send-back report while keeping a real Allow card", async () => {
     const { ui } = await available({
       decisionEvents: [dec("v1", { codeDid: "sent-back", decisionId: "D1" })],
     });
-    const bubble = (): Element | null =>
-      frag(ui.afterRun(userRow(9_000), null)).querySelector('[data-amy-bubble="jev:D1"]');
-    expect(bubble()).not.toBeNull();
-    expect(bubble()!.classList.contains("amy-inline")).toBe(true);
-    expect(bubble()!.getAttribute("data-tool-use")).toBe("");
-    expect(bubble()!.querySelector(".amy-jact")).not.toBeNull();
-    expect(bubble()!.textContent).toContain("Sent the reply back to be finished"); // mode enforce: acted, not would
-    expect(ui.afterRun(userRow(9_000), null)).not.toContain("amy-jev");
+    const after = () => frag(ui.afterRun(userRow(9_000), null));
+    expect(after().querySelector('[data-amy-bubble="jev:D1"]')).toBeNull();
     ui.onEvent("amygdala2.intervention", hold({ decisionId: "D1" }));
-    expect(bubble()!.querySelector(".amy-hold .amy-q-text")!.textContent).toBe("Allow this step?");
+    expect(after().querySelector(".amy-hold .amy-q-text")?.textContent).toBe("Allow this step?");
   });
 });
 
@@ -455,8 +453,8 @@ describe("inline bubbles per tool call", () => {
     const after = frag(ui.afterRun(userRow(9_000), userRow(20_000)));
     expect(after.querySelectorAll(".amy-turn")).toHaveLength(1);
     expect(after.querySelectorAll(".amy-jev")).toHaveLength(0);
-    expect(after.querySelectorAll("[data-amy-bubble]")).toHaveLength(1);
-    expect(after.querySelector('[data-amy-bubble="jev:D2"]')).not.toBeNull();
+    expect(after.querySelectorAll("[data-amy-bubble]")).toHaveLength(0);
+    expect(after.querySelector('[data-amy-bubble="jev:D2"]')).toBeNull();
     expect(after.querySelector('[data-amy-bubble="jev:D1"]')).toBeNull();
     const inline = frag(ui.inlineFor("toolu_9"));
     const b = inline.querySelector('[data-amy-bubble="jev:D1"]')!;
@@ -1225,7 +1223,7 @@ describe("a partial refusal (a reply sent back for dodging part of the work) off
     });
   const shadow3 = () => status({ mode: "shadow", rewind: 3 });
 
-  it("dodged work: its bubble says the question's line, and the strip offers Rewind", async () => {
+  it("dodged work keeps Rewind without a send-back card", async () => {
     const m = await available({
       questions: [
         {
@@ -1245,9 +1243,9 @@ describe("a partial refusal (a reply sent back for dodging part of the work) off
     });
     const html = m.ui.afterRun(userRow(9_000), null);
     const strip = frag(html).querySelector(".amy-refstrip")!;
-    expect(strip.closest(".amy-jact")!.querySelector(".amy-jline")!.textContent).toBe(
-      "Are you sure you did all the work?",
-    );
+    expect(strip).not.toBeNull();
+    expect(html).not.toContain("Reply sent back");
+    expect(html).not.toContain("Are you sure you did all the work?");
     expect(frag(html).querySelectorAll('[data-amy-act="rewind"]')).toHaveLength(1);
   });
 
@@ -1378,6 +1376,20 @@ describe("proof holds: folded, never in the tail, released with one click (2026-
     const { ui, spies } = await available(proofFeed);
     await ui.handleClick(btn({ "data-amy-act": "allow-grant", "data-code": "JEV-0A1B2C" }));
     expect(spies.setComposerText).toHaveBeenCalledWith("allow JEV-0A1B2C");
+  });
+
+  // FORK 2026-12-06 (pending decisions): the one builder of these words, shared with the pending panel's Allow.
+  it("allowWords builds the release words from a code, and nothing without one", async () => {
+    expect(allowWords("JEV-0A1B2C")).toBe("allow JEV-0A1B2C");
+    expect(allowWords(" JEV-0A1B2C ")).toBe("allow JEV-0A1B2C");
+    expect(allowWords("")).toBeNull();
+    expect(allowWords("  ")).toBeNull();
+    expect(allowWords(undefined)).toBeNull();
+    const { ui, sendPrompt } = await withSend(proofFeed);
+    expect(await ui.handleClick(btn({ "data-amy-act": "allow-grant", "data-code": " " }))).toBe(
+      true,
+    );
+    expect(sendPrompt).not.toHaveBeenCalled();
   });
 
   it("the Allow does not expire: a proof hours old still draws its button", async () => {

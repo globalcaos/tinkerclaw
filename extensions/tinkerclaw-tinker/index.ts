@@ -407,6 +407,7 @@ const plugin = {
           },
           bigText: { type: "boolean" as const, default: false },
           layout: { type: "string" as const, enum: ["full", "simple"], default: "full" },
+          openAtLatest: { type: "boolean" as const },
           foldSteps: { type: "boolean" as const, default: false },
           yesNo: { type: "boolean" as const, default: false },
           lang: { type: "string" as const, enum: ["en", "es"] },

@@ -34,6 +34,7 @@ vi.mock("./chat.js", () => ({
 // The real lister is exercised by its own suite; here it only has to resolve.
 vi.mock("../../sessions/session-attachments.js", () => ({
   listSessionAttachments: () => [],
+  listSessionAttachmentsAsync: async () => [],
 }));
 
 type FakeKiller = AttachmentKiller & {
@@ -142,6 +143,26 @@ describe("sessions.attachments", () => {
     expect(res.ok).toBe(true);
     expect(res.payload).toEqual({ attachments: [attachment], now: 1_700_000_000_000 });
     expect(listCalls[0]).toEqual({ sessionKey: "agent:main:main", now: 1_700_000_000_000 });
+  });
+
+  // FORK 2026-12-08 (offload v2, lane H): the read-only list may share the scanner's 2 s table; a
+  // Stop always asks for a scan made inside its own call, so the pid it signals is never stale.
+  it("lists from the shared table, while a Stop asks for a fresh scan", async () => {
+    const { handlers, listCalls } = harness({ attachments: [processAttachment()] });
+    await call(handlers, "sessions.attachments", { sessionKey: "s" });
+    await call(handlers, "sessions.attachmentStop", { sessionKey: "s", attachmentId: "nope" });
+    expect(listCalls[0]?.fresh).toBeUndefined();
+    expect(listCalls[1]?.fresh).toBe(true);
+  });
+
+  it("awaits an async lister", async () => {
+    const attachment = processAttachment();
+    const handlers = createSessionAttachmentsHandlers({
+      listAttachments: async () => [attachment],
+      now: () => 5,
+    });
+    const res = await call(handlers, "sessions.attachments", { sessionKey: "s" });
+    expect(res.payload).toEqual({ attachments: [attachment], now: 5 });
   });
 });
 

@@ -23,6 +23,7 @@ import {
   SECOND_OPINION_ONLY_SUPPLIES,
   STUCK_AFTER_ERRORS,
   thalamusRoute,
+  toGptBoardKey,
   UNFUNDED_BY_DEFAULT_SUPPLIES,
   type CallDecision,
   type CallRouter,
@@ -196,7 +197,8 @@ export function createShadowRouter(d: ShadowDeps): {
         floor,
       });
 
-      const incumbentKey = `${meta.provider}/${meta.model}`;
+      // OFFLOAD v2: a call running as codex/<id> sits on the board as openai-codex/<id>.
+      const incumbentKey = toGptBoardKey(`${meta.provider}/${meta.model}`);
       const incumbentEffort =
         b.rungs.find((r) => r.key === incumbentKey && r.effort === meta.thinkLevel)?.effort ??
         b.rungs.find((r) => r.key === incumbentKey)?.effort ??

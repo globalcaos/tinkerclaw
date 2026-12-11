@@ -53,10 +53,61 @@ export function getBridgeTransport(): BridgeTransport {
  * The unit's shell. `exec 0<>` opens the FIFO read-write (never blocks, never EOF). claude is NOT
  * exec'd: the shell outlives it to record the exit status. The TERM/INT/HUP trap is a handler, not
  * an ignore, so claude still gets the default action (an ignored signal would be inherited).
+ *
+ * FORK 2026-12-08 (bug-log `worker-tc-rpc-never-armed`): first it exports each secret the bridge
+ * left in the worker dir (`secret.<NAME>`, 0600, writeWorkerSecretFiles) and deletes the file, so a
+ * token reaches claude's environment without riding `--setenv`, where it would sit in the unit's
+ * properties and in the transient unit file for the life of the worker.
  */
 export const WORKER_SHELL =
-  'trap "true" TERM INT HUP; exec 0<>"$TC_WORKER_DIR/in" 1>>"$TC_WORKER_DIR/out" 2>>"$TC_WORKER_DIR/err"; ' +
+  'trap "true" TERM INT HUP; ' +
+  'for f in "$TC_WORKER_DIR"/secret.*; do [ -f "$f" ] || continue; n=${f##*/secret.}; v=$(cat "$f") && export "$n=$v"; rm -f "$f"; done; unset f n v; ' +
+  'exec 0<>"$TC_WORKER_DIR/in" 1>>"$TC_WORKER_DIR/out" 2>>"$TC_WORKER_DIR/err"; ' +
   '"$@"; code=$?; printf "%s" "$code" > "$TC_WORKER_DIR/exit.tmp"; mv -f "$TC_WORKER_DIR/exit.tmp" "$TC_WORKER_DIR/exit"; exit "$code"';
+
+/** Worker env variables that carry a credential: on the file transport they go by file (WORKER_SHELL). */
+export const WORKER_SECRET_ENV_KEYS = [
+  "TC_MCP_TOKEN",
+  "CLAUDE_CODE_OAUTH_TOKEN",
+  "OPENCLAW_GATEWAY_TOKEN",
+] as const;
+
+const SECRET_FILE_PREFIX = "secret.";
+const SECRET_NAME = /^[A-Z_][A-Z0-9_]*$/;
+
+/**
+ * Move each of `keys` that `env` carries into `<dir>/secret.<NAME>` (0600, in the worker's private
+ * tmpfs dir) and out of `env`. Returns the names moved. A value that cannot be written (or holds a
+ * newline, which `$(cat)` would cut) stays in `env`, so the worker still starts with it.
+ */
+export function writeWorkerSecretFiles(
+  dir: string,
+  env: NodeJS.ProcessEnv,
+  keys: readonly string[] = WORKER_SECRET_ENV_KEYS,
+): { moved: string[]; failed: string[] } {
+  const moved: string[] = [];
+  const failed: string[] = [];
+  for (const key of keys) {
+    const value = env[key];
+    if (typeof value !== "string" || !value || !SECRET_NAME.test(key)) {
+      continue;
+    }
+    if (/[\r\n\0]/.test(value)) {
+      failed.push(key);
+      continue;
+    }
+    try {
+      const file = path.join(dir, `${SECRET_FILE_PREFIX}${key}`);
+      fs.writeFileSync(file, value, { mode: 0o600, flag: "w" });
+      fs.chmodSync(file, 0o600);
+      delete env[key];
+      moved.push(key);
+    } catch {
+      failed.push(key);
+    }
+  }
+  return { moved, failed };
+}
 
 export function workersRoot(): string {
   const runtime = process.env.XDG_RUNTIME_DIR?.trim();

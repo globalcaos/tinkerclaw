@@ -304,6 +304,8 @@ export type ThalamusCandidatesParams = {
   relCostFor: (key: string) => number | undefined;
   /** User's dial suggestion stays available to the planner; other feasibility checks still apply. */
   suggestedModelKey?: string;
+  /** Verified peer of the dial suggestion, admitted under the same ceiling exception. */
+  suggestedPeerKey?: string;
   /**
    * OPTIONAL PER-TASK BASIS. `provider/model` key -> average OUTPUT tokens to
    * complete ONE task on that model, or undefined when the caller's table has no
@@ -577,6 +579,7 @@ export function thalamusCandidates(params: ThalamusCandidatesParams): ThalamusCa
     // `costVerified` carries that gap instead.
     if (
       row.key !== params.suggestedModelKey &&
+      row.key !== params.suggestedPeerKey &&
       ceiling !== undefined &&
       row.effectiveCost !== undefined &&
       row.effectiveCost > ceiling

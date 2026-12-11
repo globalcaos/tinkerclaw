@@ -72,6 +72,11 @@ type SpawnBaseInput = {
   replaceExistingScope?: boolean;
   cwd?: string;
   env?: NodeJS.ProcessEnv;
+  /**
+   * FORK 2026-12-08: raise the child's nice value by this much (1-19) before it runs, so it
+   * yields the CPU to the gateway that shares its cgroup. Linux only; see linux-oom-score.ts.
+   */
+  niceness?: number;
   timeoutMs?: number;
   noOutputTimeoutMs?: number;
   /**

@@ -2,7 +2,12 @@ import { describe, expect, it } from "vitest";
 import { cardCarryLength, endsInsideCard } from "./cut-card.js";
 import { mendCutCard } from "./final-supersede.js";
 import { advanceCursor, closeSegment, nextSegmentWrite } from "./live-continuation.js";
-import { renderSectionedReply, splitSectionedReply, trailingCard } from "./sectioned-reply.js";
+import {
+  isSectionedBubble,
+  renderSectionedReply,
+  splitSectionedReply,
+  trailingCard,
+} from "./sectioned-reply.js";
 
 // The shape of a 2026-11-04 phone report: a reply ending in ✨ DEEPER and a closing card, then a
 // stop-check send-back and a second answer. The first bubble ended on the card's last content line;
@@ -86,5 +91,68 @@ describe("sectioned-reply tolerates a DEEPER body cut inside its card", () => {
     expect(cardAt).toBeGreaterThan(yellow);
     expect(html.slice(yellow, cardAt)).toContain('</div><div class="msg assistant">');
     expect(html).toContain("needs your call\n```</p>");
+  });
+});
+
+// 2026-12-05: 📡 RADAR comes after ✨ DEEPER, so the closing card now ends the radar body. The same cut, one
+// section later: the radar body ends inside its card while the reply is still arriving.
+describe("sectioned-reply tolerates a RADAR body cut inside its card", () => {
+  const radarReply =
+    "**Jarvis:** *Twenty picks.*\n\nThe list.\n\n✨ DEEPER\n\nA hard magic system.\n\n" +
+    "📡 RADAR\n\nA liked video: a small model that runs on a phone.\n\n" +
+    '```html-render\n<div style="padding:10px"><div>\n<b>Open:</b> the scratch needs your call';
+  const draw = (text: string) =>
+    renderSectionedReply(
+      splitSectionedReply(text)!,
+      "",
+      (t) => `<p>${t}</p>`,
+      (t) => t,
+    );
+
+  it("finds the unterminated card at the end of the radar body and closes its fence", () => {
+    const sec = splitSectionedReply(radarReply)!;
+    expect(sec.deeper).toBe("A hard magic system.");
+    const card = trailingCard(sec.radar!)!;
+    expect(card.fence.startsWith("```html-render")).toBe(true);
+    expect(card.fence.endsWith("needs your call\n```")).toBe(true);
+  });
+
+  it("draws the cut card after the radar bubble, as a card", () => {
+    const html = draw(radarReply);
+    const yellow = html.indexOf("msg-deeper");
+    const teal = html.indexOf("msg-radar");
+    const cardAt = html.indexOf("```html-render");
+    expect(teal).toBeGreaterThan(yellow);
+    expect(cardAt).toBeGreaterThan(teal);
+    expect(html.slice(teal, cardAt)).toContain('</div><div class="msg assistant">');
+    expect(html).toContain("needs your call\n```</p>");
+  });
+
+  it("at every cut while the reply arrives: no throw, and no whole line lost", () => {
+    const whole = radarReply + "</div></div>\n```";
+    const lines = [
+      "The list.",
+      "A hard magic system.",
+      "A liked video: a small model that runs on a phone.",
+      '<div style="padding:10px"><div>',
+      "<b>Open:</b> the scratch needs your call",
+      "</div></div>",
+    ];
+    for (let i = 1; i <= whole.length; i++) {
+      const head = whole.slice(0, i);
+      const sec = splitSectionedReply(head);
+      if (!isSectionedBubble(sec)) {
+        continue; // drawn as plain markdown by app.ts, not by this renderer
+      }
+      let html = "";
+      expect(() => {
+        html = draw(head);
+      }).not.toThrow();
+      for (const line of lines) {
+        if (head.includes(line)) {
+          expect([i, html.includes(line)]).toEqual([i, true]);
+        }
+      }
+    }
   });
 });

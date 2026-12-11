@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { serializeAegisRules } from "../../tinkerclaw-learned-intuition/src/rule-based-gate.js";
-import { serializeRules } from "../src/rules.js";
+import {
+  evaluateAegisEnforced,
+  OWNER_OPENED_RULES as OPENED_IN_PROCESS,
+  serializeAegisRules,
+} from "../../tinkerclaw-learned-intuition/src/rule-based-gate.js";
+import { OWNER_OPENED_RULES, serializeRules } from "../src/rules.js";
 
 // One amygdala (2026-10-15): the hook that blocks Claude workers reads src/rules.ts. The older in-process veto in
 // tinkerclaw-learned-intuition still reads its own list; this test fails the moment the two drift apart.
@@ -36,13 +40,16 @@ type R = {
   enforce?: boolean;
   ownerIntent?: string;
 };
+// SECRET_UNREQUESTED only observes since 2026-11-05 (the owner's order). The older list still marks it enforced, and nothing
+// there acts on it: the in-process check skips every rule that needs the owner's words.
+const OBSERVES_HERE = new Set(["SECRET_UNREQUESTED"]);
 const key = (r: R): string =>
   JSON.stringify([
     r.id,
     r.source,
     r.flags ?? "",
     r.scope ?? "",
-    r.enforce ?? false,
+    OBSERVES_HERE.has(r.id) ? null : (r.enforce ?? false),
     r.ownerIntent ?? null,
   ]);
 
@@ -54,5 +61,14 @@ describe("hard rules: one list in practice", () => {
       .map(key)
       .sort();
     expect(ours).toEqual(v31);
+  });
+
+  it("a rule the owner opened is open in the in-process check too, and the closed ones stay closed", () => {
+    expect([...OPENED_IN_PROCESS].sort()).toEqual([...OWNER_OPENED_RULES].sort());
+    const live = (cmd: string): string =>
+      evaluateAegisEnforced("exec", JSON.stringify({ command: cmd }), OPENED_IN_PROCESS).decision;
+    expect(live("ssh box 'rm -rf /srv/old-demo'")).toBe("allow");
+    expect(live("mkfs.ext4 /dev/sdz1")).toBe("hard_block");
+    expect(live("git push --force origin main")).toBe("hard_block");
   });
 });

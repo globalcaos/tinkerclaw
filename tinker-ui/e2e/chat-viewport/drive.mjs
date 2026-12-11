@@ -727,7 +727,7 @@ await fetch(`${URL_}/__mock/state`, {
 });
 const droppedAt = Date.now();
 await page.waitForFunction(
-  () => document.getElementById("gw-label")?.textContent === "Connected",
+  () => document.getElementById("gw-lamp")?.dataset.gwState === "connected",
   null,
   { timeout: 15000, polling: 50 },
 );

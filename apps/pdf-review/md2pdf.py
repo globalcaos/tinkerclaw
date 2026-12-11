@@ -188,9 +188,13 @@ def main(src: str, out: str, keep_marks: bool = False) -> int:
         # PDF or sent it out (burn review F2). Without it a file:// page cannot read another file, also when the
         # policy above is bypassed; a picture still loads (test/md2pdf-inert.py). Not --blink-settings=
         # scriptEnabled=false: with it this Chromium's headless print writes no PDF at all (tried 2026-11-14).
+        # --password-store=basic: without it Chromium asks the locked GNOME keyring for its cookie key and
+        # the Pi desktop shows an "unlock keyring" popup for every chapter built (2026-12-06).
         subprocess.run([CHROME, "--headless=new", "--disable-gpu", "--no-pdf-header-footer",
-                        f"--print-to-pdf={built}", page.as_uri()],
-                       check=True, capture_output=True, timeout=120)
+                        "--password-store=basic", f"--print-to-pdf={built}", page.as_uri()],
+                       # A book chapter with hundreds of full-size pictures needs longer on the Pi (2026-12-08): the
+                       # caller sets MD2PDF_CHROME_TIMEOUT; 120 s stays the default.
+                       check=True, capture_output=True, timeout=int(os.environ.get("MD2PDF_CHROME_TIMEOUT") or 120))
         with file_lock(out):  # the marks are read and the file written with no save in between
             # his own text edit (--keep-marks): every mark; an Apply: those made after the round's marked copy
             carry_marks(Path(out), built, out, keep_marks)

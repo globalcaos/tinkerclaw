@@ -3,16 +3,17 @@
  * Each dump captures: system prompt (by section), tools, conversation history,
  * current prompt, and totals — so you can measure where tokens are spent.
  *
- * Dumps are stored **per-session** in memory (LRU-capped) and on disk
- * under `forensic-sessions/`.  Disk reads are **lazy and single-key**: a
- * session is loaded only when it is asked for by key (`loadSessionFromDisk`).
- * Nothing ever enumerates `forensic-sessions/` — see the FORK 2026-08-28 note
- * below for the 11–14 s cold-start stall that rule exists to prevent.
+ * Dumps are kept **per session** on disk under `forensic-sessions/`, one log per chat that only grows
+ * (`run-log.ts`). Disk reads are **lazy and single-key**: a session's log is indexed only when it is asked for
+ * by key. Nothing ever enumerates `forensic-sessions/` — see the FORK 2026-08-28 note below for the 11–14 s
+ * cold-start stall that rule exists to prevent.
  * Legacy `forensic-latest.json` is read once for cold-start migration and
  * never written to again.
  *
- * A session keeps every call it ever made, whole, and each piece of text once:
- * `run-store.ts` (2026-12-03) owns that form, in memory and on disk.
+ * FORK 2026-12-09 (bug id `forensic-run-whole-reads`): memory holds an INDEX per chat (where each line is, a
+ * digest per pool entry, a few fields per call), never the calls. A call appends what is new and nothing else;
+ * a call is read back by range when the panel asks for it. Both the indexes and the calls read back are kept
+ * under a byte budget derived from the heap limit, report on `diag.caches`, and log what they let go.
  *
  * Writing to the forensic-dumps/ archive only happens when forensic mode
  * is enabled.
@@ -20,16 +21,28 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import v8 from "node:v8";
 import { STATE_DIR } from "../config/paths.js";
+import { registerCache } from "../infra/cache-accounting.js";
+import { createSubsystemLogger } from "../logging/subsystem.js";
 import { redactDeep, redactText } from "../secret-keeper/api.js";
 import { safeJsonStringify } from "../utils/safe-json.js";
 import { isForensicMode } from "./mode.js";
 import { parseSystemPromptSections } from "./parse-system-prompt.js";
-import { readRunFile, RunStore } from "./run-store.js";
+import {
+  type CallMeta,
+  createRunLog,
+  FileChangedError,
+  forensicDigest,
+  openRunLog,
+  type RunLog,
+} from "./run-log.js";
 
 const DUMP_DIR = path.join(STATE_DIR, "forensic-dumps");
 const FORENSIC_SESSION_DIR = path.join(STATE_DIR, "forensic-sessions");
 const LEGACY_DUMP_PATH = path.join(STATE_DIR, "forensic-latest.json");
+
+const log = createSubsystemLogger("forensic");
 
 export interface ForensicDumpInput {
   runId: string;
@@ -51,54 +64,220 @@ function charCount(v: unknown): number {
   return s ? s.length : 0;
 }
 
+// FORK 2026-12-09 (bug id `forensic-run-whole-reads`): a message's JSON length, once per live message object, as its
+// redaction is (the same rule: a context message is not changed after it is sent). Counting wrote the whole
+// conversation out twice per call: 2 x 100 MB of strings per call of a 100 MB chat, 420 ms of the 430 ms an append took.
+const messageChars = new WeakMap<object, number>();
+function messageCharCount(m: unknown): number {
+  if (m === null || typeof m !== "object") {
+    return charCount(m);
+  }
+  let n = messageChars.get(m);
+  if (n === undefined) {
+    n = charCount(m);
+    messageChars.set(m, n);
+  }
+  return n;
+}
+
+/** What `JSON.stringify(messages).length` is, from the messages' own lengths: brackets and a comma between two. */
+function historyCharCount(msgs: unknown[]): number {
+  let n = 2 + Math.max(0, msgs.length - 1);
+  for (const m of msgs) {
+    n +=
+      m !== null && typeof m === "object"
+        ? messageCharCount(m)
+        : (safeJsonStringify(m) ?? "null").length;
+  }
+  return n;
+}
+
 function sanitizeFilenameSegment(s: string): string {
   return s.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 60);
 }
 
-// ─── Run container: stores ALL calls within a single run ───
-export interface ForensicRun {
-  runId: string;
-  dumps: any[];
-  startedAt: string;
-  responses?: any[]; // per-call response content blocks, matched by index with dumps[]
+/** One call of a run, as the index knows it: enough for the run overview, nothing of its text. */
+export interface ForensicCallSummary {
+  timestamp: string;
+  model: string;
+  provider: string;
+  chars: number;
+  tokens: number;
 }
 
-const MAX_SESSIONS = 20;
+/** A run as the index knows it. A call's text is read with `getDumpByIndexForSession`. */
+export interface ForensicRunSummary {
+  runId: string;
+  startedAt: string;
+  calls: readonly ForensicCallSummary[];
+}
 
-// ─── Per-session in-memory store ───
-const sessionRuns = new Map<string, ForensicRun>();
-const sessionAccessOrder: string[] = []; // LRU tracking
-// What holds each run's calls. `run.dumps` are views on it: add a call through `storeOf(run).add`, never by hand.
-const runStores = new WeakMap<ForensicRun, RunStore>();
-// FORK 2026-08-28 — one-shot guard for the legacy `forensic-latest.json` migration.
-// Replaces `loadedFromDisk`, which guarded the deleted directory-wide sweep.
-let legacyMigrationAttempted = false;
+// ─── Budgets: derived from the heap this process may use; the fixed numbers are floors and ceilings ───
+const MIB = 1024 * 1024;
+function heapLimit(): number {
+  return v8.getHeapStatistics().heap_size_limit;
+}
+function derived(share: number, floor: number, ceiling: number): number {
+  return Math.min(ceiling, Math.max(floor, Math.floor(heapLimit() * share)));
+}
+/** Indexes: 1/256 of the heap limit (32 MiB at the gateway's 8 GiB), within 4..32 MiB. */
+const indexBudget = () => derived(1 / 256, 4 * MIB, 32 * MIB);
+/** Calls read back for the panel: 1/256 of the heap limit, within 8..64 MiB. */
+const viewBudget = () => derived(1 / 256, 8 * MIB, 64 * MIB);
+/** An index not touched for this long is let go: memory follows the chats that are active. */
+const INDEX_IDLE_MS = 30 * 60_000;
+/** A call read back serves the clicks on one panel; after this it is read again. */
+const VIEW_IDLE_MS = 2 * 60_000;
+/** A parsed object costs a multiple of its JSON text on the heap. */
+const PARSED_FACTOR = 3;
 
-// ─── Helpers ───
+// ─── Per-file indexes (Map order = least recently used first) ───
+type Held = { log: RunLog; at: number };
+const logs = new Map<string, Held>();
+let lastSessionKey: string | null = null;
+const indexStats = { hits: 0, misses: 0, evictions: 0, evictedBytes: 0 };
 
-// Secret keeper turn 21 (2026-11-29): persistSessionRun rewrites a session's file whole from memory on every dump, so a
-// key the scrubber redacted on disk came back at the next turn. A dump is redacted ONCE, as it enters memory
+type View = { view: any; bytes: number; at: number };
+const views = new Map<string, View>();
+let viewBytes = 0;
+const viewStats = { hits: 0, misses: 0, evictions: 0 };
+
+let lastEvictionLog = 0;
+const EVICTION_LOG_EVERY_MS = 10 * 60_000;
+function noteEvictions(): void {
+  const now = Date.now();
+  if (now - lastEvictionLog < EVICTION_LOG_EVERY_MS) {
+    return;
+  }
+  lastEvictionLog = now;
+  let held = 0;
+  for (const h of logs.values()) {
+    held += h.log.bytes();
+  }
+  log.info(
+    `let go: ${indexStats.evictions} run indexes (${Math.round(indexStats.evictedBytes / 1024)} KiB), ` +
+      `${viewStats.evictions} calls read back, since start; holding ${logs.size} indexes ` +
+      `(${Math.round(held / 1024)} KiB of ${Math.round(indexBudget() / 1024)} KiB), ` +
+      `${views.size} calls (${Math.round(viewBytes / 1024)} KiB of ${Math.round(viewBudget() / 1024)} KiB)`,
+  );
+}
+
+registerCache("forensic.run-index", () => {
+  let bytes = 0;
+  for (const h of logs.values()) {
+    bytes += h.log.bytes();
+  }
+  return {
+    entries: logs.size,
+    bytes,
+    limitBytes: indexBudget(),
+    bytesBasis: "estimate",
+    hits: indexStats.hits,
+    misses: indexStats.misses,
+    evictions: indexStats.evictions,
+    note: `one index per chat log: line places, a digest per pool entry, a few fields per call; idle ${INDEX_IDLE_MS / 60_000} min`,
+  };
+});
+
+registerCache("forensic.call-views", () => ({
+  entries: views.size,
+  bytes: viewBytes,
+  limitBytes: viewBudget(),
+  bytesBasis: "estimate",
+  hits: viewStats.hits,
+  misses: viewStats.misses,
+  evictions: viewStats.evictions,
+  note: `calls read back by range for the forensic panel (JSON bytes x${PARSED_FACTOR}); idle ${VIEW_IDLE_MS / 1000} s`,
+}));
+
+function dropViewsOf(file: string): void {
+  const prefix = `${file}\0`;
+  for (const [k, v] of views) {
+    if (k.startsWith(prefix)) {
+      views.delete(k);
+      viewBytes -= v.bytes;
+    }
+  }
+}
+
+function trimIndexes(keep: string): void {
+  const now = Date.now();
+  let total = 0;
+  for (const h of logs.values()) {
+    total += h.log.bytes();
+  }
+  const budget = indexBudget();
+  for (const [file, h] of logs) {
+    if (file === keep) {
+      continue;
+    }
+    if (total <= budget && now - h.at < INDEX_IDLE_MS) {
+      break; // oldest first: the rest are newer
+    }
+    const b = h.log.bytes();
+    logs.delete(file);
+    dropViewsOf(file);
+    total -= b;
+    indexStats.evictions++;
+    indexStats.evictedBytes += b;
+  }
+  noteEvictions();
+}
+
+function trimViews(): void {
+  const now = Date.now();
+  const budget = viewBudget();
+  for (const [k, v] of views) {
+    if (viewBytes <= budget && now - v.at < VIEW_IDLE_MS) {
+      break;
+    }
+    views.delete(k);
+    viewBytes -= v.bytes;
+    viewStats.evictions++;
+  }
+}
+
+// Secret keeper turn 21 (2026-11-29): persistSessionRun rewrote a session's file whole from memory on every dump, so
+// a key the scrubber redacted on disk came back at the next turn. A dump is redacted ONCE, as it enters memory
 // (`<redacted:RULE>`, rules/detectors.json; the live context is not touched). Messages are the live context objects,
 // the same from call to call, so each one is redacted once and its copy shared by every later dump; the system prompt
 // and tool schemas repeat as equal strings, so the last few are kept. Measured on the Pi, 3.3 MB dump, 456 messages:
 // redactDeep of the whole dump 205-633 ms per call; see status/21b-stores-real-size.md for the cached cost.
 const redactedMessages = new WeakMap<object, unknown>();
+/** Digest of a redacted message's stored text, so a known message is found without writing it out again. */
+const messageDigests = new WeakMap<object, string>();
 const redactedStrings = new Map<string, string>();
-const REDACTED_STRINGS_MAX = 64;
+let redactedStringChars = 0;
+/** Byte bound of the redacted-strings memo: one system prompt and a tool list per active chat fit (2-8 MiB). */
+const redactedStringsBudget = () => derived(1 / 1024, 2 * MIB, 8 * MIB);
+
+registerCache("forensic.redacted-strings", () => ({
+  entries: redactedStrings.size,
+  bytes: redactedStringChars * 2,
+  limitBytes: redactedStringsBudget(),
+  bytesBasis: "utf8",
+  note: "system prompts and tool schemas redacted once (key and value, 2 bytes a character counted as 1 each)",
+}));
 
 function redactStringCached(s: string): string {
   const hit = redactedStrings.get(s);
   if (hit !== undefined) {
+    // most recently used last
+    redactedStrings.delete(s);
+    redactedStrings.set(s, hit);
     return hit;
   }
   const out = redactText(s);
-  if (redactedStrings.size >= REDACTED_STRINGS_MAX) {
-    const oldest = redactedStrings.keys().next().value;
-    if (oldest !== undefined) {
-      redactedStrings.delete(oldest);
-    }
-  }
   redactedStrings.set(s, out);
+  redactedStringChars += s.length + out.length;
+  const budget = redactedStringsBudget() / 2;
+  for (const [k, v] of redactedStrings) {
+    if (redactedStringChars <= budget || redactedStrings.size <= 1) {
+      break;
+    }
+    redactedStrings.delete(k);
+    redactedStringChars -= k.length + v.length;
+  }
   return out;
 }
 
@@ -115,51 +294,39 @@ function redactMessageCached(m: unknown): unknown {
   return out;
 }
 
-/**
- * Turn 21: the scrubber rewrote `filePath` in place (transcript-rewrite-watch.ts reads its signal). Drop the session
- * held in memory for that file, so the next dump reads the redacted file instead of writing the old text over it.
- */
-export function forgetForensicSessionFile(filePath: string): boolean {
-  // Every session that writes this file: a name is cut at 60 characters and other characters become `_`, so two keys
-  // can share one file (3 of 528 store keys on 2026-11-29). Dropping only the first left the others to write the old
-  // text back.
-  const hits = [...sessionRuns.keys()].filter((sk) => sessionFilePath(sk) === filePath);
-  for (const sk of hits) {
-    sessionRuns.delete(sk);
-    const i = sessionAccessOrder.indexOf(sk);
-    if (i >= 0) {
-      sessionAccessOrder.splice(i, 1);
-    }
+function digestOfMessage(m: object): string {
+  let h = messageDigests.get(m);
+  if (h === undefined) {
+    h = forensicDigest(safeJsonStringify(m) ?? "null");
+    messageDigests.set(m, h);
   }
-  return hits.length > 0;
-}
-
-function storeOf(run: ForensicRun): RunStore {
-  let store = runStores.get(run);
-  if (!store) {
-    const fresh = new RunStore();
-    run.dumps = run.dumps.map((dump) => fresh.add(dump));
-    runStores.set(run, fresh);
-    store = fresh;
-  }
-  return store;
+  return h;
 }
 
 function sessionFilePath(sk: string): string {
   return path.join(FORENSIC_SESSION_DIR, `forensic-${sanitizeFilenameSegment(sk)}.json`);
 }
 
-function touchSession(sk: string): void {
-  const idx = sessionAccessOrder.indexOf(sk);
-  if (idx >= 0) {
-    sessionAccessOrder.splice(idx, 1);
-  }
-  sessionAccessOrder.push(sk);
+/**
+ * Turn 21: the scrubber rewrote `filePath` in place (transcript-rewrite-watch.ts reads its signal). Drop the index
+ * held for that file and the calls read back from it. Since 2026-12-09 nothing is written back from memory, so this
+ * only saves the stat that would find the change; it is kept so a rewrite shows at once.
+ */
+export function forgetForensicSessionFile(filePath: string): boolean {
+  const held = logs.delete(filePath);
+  const before = views.size;
+  dropViewsOf(filePath);
+  return held || views.size !== before;
+}
 
-  // Evict oldest from memory if over limit (disk files kept)
-  while (sessionAccessOrder.length > MAX_SESSIONS) {
-    const evict = sessionAccessOrder.shift()!;
-    sessionRuns.delete(evict);
+function setAside(fp: string, err: unknown): void {
+  // The next call writes this path anew, and all call traffic is kept: a file that cannot be read moves aside.
+  const aside = `${fp}.unreadable-${Date.now()}`;
+  try {
+    fs.renameSync(fp, aside);
+    console.warn(`[forensic] unreadable session file kept as ${aside}:`, err);
+  } catch (renameErr) {
+    console.warn(`[forensic] unreadable session file ${fp} could not be set aside:`, renameErr);
   }
 }
 
@@ -176,38 +343,47 @@ function touchSession(sk: string): void {
 // it fires once per process and had already fired 3h20m earlier. It is removed because it
 // independently violates R4 with a hard receipt, NOT because it caused that incident.
 //
-// Everything now goes through this: one `existsSync` + one `readFileSync`, for the ONE
-// session actually asked for, by key.
-function loadSessionFromDisk(sk: string): ForensicRun | null {
-  const fp = sessionFilePath(sk);
-  if (!fs.existsSync(fp)) {
-    return null;
-  }
-  try {
-    // A file that is not a run (no `runId`, no `dumps` list) throws here, so no caller ever gets a run without `.dumps`.
-    const { run, store } = readRunFile(fp);
-    runStores.set(run as ForensicRun, store);
-    return run as ForensicRun;
-  } catch (err) {
-    // The next call writes this path anew, and all call traffic is kept: a file that cannot be read moves aside.
-    const aside = `${fp}.unreadable-${Date.now()}`;
+// Everything now goes through this: one stat for the ONE session asked for, by key, and an index of its log built
+// by a streaming read only when none is held or the file changed under it.
+function indexFor(sk: string, create: boolean): RunLog | null {
+  const file = sessionFilePath(sk);
+  const held = logs.get(file);
+  let runLog: RunLog | null = null;
+  if (held && held.log.fresh()) {
+    indexStats.hits++;
+    runLog = held.log;
+  } else {
+    if (held) {
+      logs.delete(file); // written by someone else (the scrubber): index it again
+      dropViewsOf(file);
+    }
+    indexStats.misses++;
     try {
-      fs.renameSync(fp, aside);
-      console.warn(`[forensic] unreadable session file kept as ${aside}:`, err);
-    } catch (renameErr) {
-      console.warn(`[forensic] unreadable session file ${fp} could not be set aside:`, renameErr);
+      runLog = openRunLog(file);
+    } catch (err) {
+      setAside(file, err);
+      runLog = null;
+    }
+    if (!runLog && create) {
+      fs.mkdirSync(FORENSIC_SESSION_DIR, { recursive: true });
+      runLog = createRunLog(file);
     }
   }
-  return null;
+  if (runLog) {
+    logs.delete(file);
+    logs.set(file, { log: runLog, at: Date.now() });
+    lastSessionKey = sk;
+    trimIndexes(file);
+  }
+  return runLog;
 }
 
 // FORK 2026-08-28 — cold-start migration of the pre-per-session `forensic-latest.json`.
-// Kept, but lazy + one-shot: it costs one `existsSync` on the first cache miss of a cold
-// store and never repeats. It used to live inside the sweep, gated on "no session files
-// exist on disk" — a condition that itself required the 0.97 GB `readdir` to evaluate.
-// Deliberately NOT called from `getLatestRun()`: see the note there.
+// Kept, but lazy + one-shot: it costs one `existsSync` on the first miss of a cold
+// store and never repeats. Deliberately NOT called from `getLatestRun()`: see the note there.
+let legacyMigrationAttempted = false;
 function migrateLegacyDumpOnce(): void {
-  if (legacyMigrationAttempted || sessionRuns.size > 0) {
+  if (legacyMigrationAttempted || logs.size > 0) {
     return;
   }
   legacyMigrationAttempted = true;
@@ -215,132 +391,149 @@ function migrateLegacyDumpOnce(): void {
     if (!fs.existsSync(LEGACY_DUMP_PATH)) {
       return;
     }
-    const raw = fs.readFileSync(LEGACY_DUMP_PATH, "utf-8");
-    const parsed = JSON.parse(raw);
-    let run: ForensicRun;
-    if (parsed && !parsed.dumps) {
-      // Old single-dump format
-      run = {
-        runId: parsed.meta?.runId ?? "unknown",
-        dumps: [parsed],
-        startedAt: parsed.meta?.timestamp ?? new Date().toISOString(),
-      };
-    } else {
-      run = parsed;
-    }
-    const sk = run.dumps?.[0]?.meta?.sessionKey ?? "main";
+    const parsed = JSON.parse(fs.readFileSync(LEGACY_DUMP_PATH, "utf-8"));
+    const dumps: any[] = parsed && !parsed.dumps ? [parsed] : (parsed?.dumps ?? []);
+    const runId = parsed?.dumps ? parsed.runId : (parsed?.meta?.runId ?? "unknown");
+    const sk = dumps[0]?.meta?.sessionKey ?? "main";
     // The per-session file is authoritative: if one already exists for this key the
-    // legacy blob is stale and must NOT overwrite it. The old gate was "no session files
-    // on disk AT ALL", which is only evaluable with the sweep this commit deletes; one
-    // stat on the ONE key the legacy run names is the cheap, equivalent guard.
+    // legacy blob is stale and must NOT overwrite it.
     if (fs.existsSync(sessionFilePath(sk))) {
       return;
     }
-    sessionRuns.set(sk, run);
-    touchSession(sk);
-    // Persist migrated data to new location
-    persistSessionRun(sk);
+    const runLog = indexFor(sk, true);
+    if (!runLog) {
+      return;
+    }
+    for (const d of dumps) {
+      runLog.appendCall(d);
+    }
+    runLog.setRun({
+      runId: String(runId),
+      startedAt: parsed?.startedAt ?? parsed?.meta?.timestamp ?? new Date().toISOString(),
+      start: 0,
+    });
   } catch {
     /* no legacy file — fresh install */
   }
 }
 
-function persistSessionRun(sk: string): void {
-  try {
-    const run = sessionRuns.get(sk);
-    if (!run) {
-      return;
-    }
-    fs.mkdirSync(FORENSIC_SESSION_DIR, { recursive: true });
-    fs.writeFileSync(sessionFilePath(sk), storeOf(run).toJson(run), "utf-8");
-  } catch {
-    /* non-critical — in-memory still works */
-  }
-}
-
-function lastAccessedSessionKey(): string | null {
-  if (sessionAccessOrder.length === 0) {
-    return null;
-  }
-  return sessionAccessOrder[sessionAccessOrder.length - 1];
-}
-
 // ─── Session-aware exports ───
 
-// FORK 2026-08-28 — the ONE disk path into the forensic store. Memory first, then a
-// single-file read for this key (a session may have been evicted past MAX_SESSIONS, or
-// simply never loaded in this process), then the one-shot legacy migration.
-export function getRunForSession(sk: string): ForensicRun | null {
-  const cached = sessionRuns.get(sk);
-  if (cached) {
-    touchSession(sk);
-    return cached;
-  }
-  const fromDisk = loadSessionFromDisk(sk);
-  if (fromDisk) {
-    sessionRuns.set(sk, fromDisk);
-    touchSession(sk);
-    return fromDisk;
+// FORK 2026-08-28 — the ONE disk path into the forensic store: the held index, else the log of this key
+// indexed from its file, then the one-shot legacy migration.
+function existingIndex(sk: string): RunLog | null {
+  const runLog = indexFor(sk, false);
+  if (runLog) {
+    return runLog;
   }
   migrateLegacyDumpOnce();
-  const migrated = sessionRuns.get(sk);
-  if (migrated) {
-    touchSession(sk);
-    return migrated;
+  return logs.has(sessionFilePath(sk)) ? indexFor(sk, false) : null;
+}
+
+function summaryOf(runLog: RunLog): ForensicRunSummary | null {
+  if (runLog.calls.length === 0) {
+    return null;
   }
-  return null;
+  return {
+    runId: runLog.run?.runId ?? "",
+    startedAt: runLog.run?.startedAt ?? "",
+    calls: runLog.calls.map((c: CallMeta) => ({
+      timestamp: c.timestamp,
+      model: c.model,
+      provider: c.provider,
+      chars: c.chars,
+      tokens: c.tokens,
+    })),
+  };
+}
+
+export function getRunForSession(sk: string): ForensicRunSummary | null {
+  const runLog = existingIndex(sk);
+  return runLog ? summaryOf(runLog) : null;
+}
+
+/** Call `index` of a log, read by range; the calls read back are kept a short while under a byte budget. */
+function readCall(sk: string, runLog: RunLog, index: number): any {
+  if (index < 0 || index >= runLog.calls.length) {
+    return null;
+  }
+  const key = `${runLog.file}\0${index}`;
+  const hit = views.get(key);
+  if (hit) {
+    views.delete(key);
+    hit.at = Date.now();
+    views.set(key, hit);
+    viewStats.hits++;
+    return hit.view;
+  }
+  viewStats.misses++;
+  let current = runLog;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const got = current.readCall(index);
+      if (!got) {
+        return null;
+      }
+      const bytes = got.bytes * PARSED_FACTOR;
+      if (bytes <= viewBudget()) {
+        views.set(key, { view: got.view, bytes, at: Date.now() });
+        viewBytes += bytes;
+        trimViews();
+      }
+      return got.view;
+    } catch (err) {
+      if (!(err instanceof FileChangedError) || attempt >= 3) {
+        throw err;
+      }
+      logs.delete(current.file);
+      dropViewsOf(current.file);
+      const again = indexFor(sk, false);
+      if (!again) {
+        return null;
+      }
+      current = again;
+    }
+  }
 }
 
 export function getDumpForSession(sk: string): any {
-  const run = getRunForSession(sk);
-  if (!run || !run.dumps.length) {
+  const runLog = existingIndex(sk);
+  if (!runLog || !runLog.calls.length) {
     return null;
   }
-  return run.dumps[run.dumps.length - 1];
+  return readCall(sk, runLog, runLog.calls.length - 1);
 }
 
 export function getDumpByIndexForSession(sk: string, index: number): any {
-  const run = getRunForSession(sk);
-  if (!run || index < 0 || index >= run.dumps.length) {
+  const runLog = existingIndex(sk);
+  if (!runLog) {
     return null;
   }
-  return run.dumps[index];
+  return readCall(sk, runLog, index);
 }
 
 // ─── Backward-compat exports (fall back to most-recently-accessed session) ───
 
-// FORK 2026-08-28 — deliberately does NO disk I/O, and must stay that way.
-// `lastAccessedSessionKey()` means "most recently touched IN THIS PROCESS", so on a cold
-// LRU the only honest answer is `null`. Re-deriving a "latest" from `readdir` + mtime
+// FORK 2026-08-28 — deliberately never guesses a session.
+// `lastSessionKey` means "most recently touched IN THIS PROCESS", so on a cold
+// store the only honest answer is `null`. Re-deriving a "latest" from `readdir` + mtime
 // would silently hand back a DIFFERENT session's run — a correctness regression far worse
 // than the latency it would save. Every caller already handles null: `forensic.getLive`,
 // `getLiveDetail`, `summarize`, `getResponseLive` and `getResponseDetail` all respond
 // NO_DATA ("No context captured yet." / "No response data yet.").
-export function getLatestRun(): ForensicRun | null {
-  const sk = lastAccessedSessionKey();
-  if (!sk) {
-    return null;
-  }
-  return sessionRuns.get(sk) ?? null;
+export function getLatestRun(): ForensicRunSummary | null {
+  return lastSessionKey ? getRunForSession(lastSessionKey) : null;
 }
 
 export function getLatestDump(): any {
-  const run = getLatestRun();
-  if (!run || !run.dumps.length) {
-    return null;
-  }
-  return run.dumps[run.dumps.length - 1];
+  return lastSessionKey ? getDumpForSession(lastSessionKey) : null;
 }
 
 export function getDumpByIndex(index: number): any {
-  const run = getLatestRun();
-  if (!run || index < 0 || index >= run.dumps.length) {
-    return null;
-  }
-  return run.dumps[index];
+  return lastSessionKey ? getDumpByIndexForSession(lastSessionKey, index) : null;
 }
 
-// ─── Build dump object (always stored in memory) ───
+// ─── Build dump object ───
 function buildDump(input: ForensicDumpInput): any {
   const now = new Date();
 
@@ -362,9 +555,9 @@ function buildDump(input: ForensicDumpInput): any {
     const role = (m as any)?.role ?? "unknown";
     const entry = (byRole[role] ??= { count: 0, chars: 0 });
     entry.count++;
-    entry.chars += charCount(m);
+    entry.chars += messageCharCount(m);
   }
-  const historyChars = charCount(msgs);
+  const historyChars = historyCharCount(msgs);
   const promptChars = input.effectivePrompt.length;
   const totalChars = systemChars + toolsChars + historyChars + promptChars;
 
@@ -404,84 +597,54 @@ function buildDump(input: ForensicDumpInput): any {
   };
 }
 
-// ─── Shared append logic, scoped to a session key ───
-// Keeps dumps across runs so the timeline can access all historical calls.
+// ─── Append one call to the session's log ───
+// Keeps dumps across runs so the timeline can access all historical calls. Costs what the call adds: its new pool
+// entries and its own line, never the rest of the chat (bug id `forensic-run-whole-reads`).
 function upsertRun(sk: string, dump: any, runId: string): void {
-  // FORK 2026-08-28 — lazy single-key load (was: sweep the whole directory).
-  // This also fixes a latent data-loss bug: the old sweep evicted down to
-  // MAX_SESSIONS = 20, so a session whose file was on disk but outside the last 20
-  // was invisible to `sessionRuns.get(sk)` here, and `persistSessionRun` below then
-  // OVERWROTE that file with a brand-new one-dump run.
-  const existing = getRunForSession(sk);
-
-  if (existing) {
-    const store = storeOf(existing);
-    if (existing.runId !== runId) {
-      // New run — update tracking, clear stale response data
-      existing.runId = runId;
-      (existing as any)._currentRunStart = existing.dumps.length;
-      existing.startedAt = dump.meta.timestamp;
-      existing.responses = undefined;
-    }
-    existing.dumps.push(store.add(dump));
-  } else {
-    const store = new RunStore();
-    const run: ForensicRun = {
-      runId,
-      dumps: [store.add(dump)],
-      startedAt: dump.meta.timestamp,
-    };
-    runStores.set(run, store);
-    (run as any)._currentRunStart = 0;
-    sessionRuns.set(sk, run);
+  const runLog = indexFor(sk, true);
+  if (!runLog) {
+    return;
   }
-  touchSession(sk);
-  persistSessionRun(sk);
+  try {
+    if (runLog.run?.runId !== runId) {
+      // New run — the calls from here on are its calls; earlier answers stay in the log.
+      runLog.setRun({ runId, startedAt: dump.meta.timestamp, start: runLog.calls.length });
+    }
+    runLog.appendCall(dump, digestOfMessage);
+  } catch (err) {
+    // the index may count lines that did not reach the file: build it again from the file next time
+    logs.delete(runLog.file);
+    dropViewsOf(runLog.file);
+    console.warn(`[forensic] call not kept for ${sk}:`, err);
+  }
 }
 
-// ─── Finalize run: extract per-call responses from dump history + messagesSnapshot ───
+// ─── Finalize run: extract per-call responses from the calls' history + messagesSnapshot ───
 export async function finalizeForensicRun(
   sk: string,
   runId: string,
   messagesSnapshot: unknown[],
 ): Promise<void> {
-  // FORK 2026-08-28 — lazy single-key load. `_currentRunStart` is an own enumerable
-  // property, so it survives the `safeJsonStringify` round-trip in `persistSessionRun`:
-  // a run re-read from disk finalizes exactly like one still resident in memory.
-  const run = getRunForSession(sk);
-  if (!run || run.runId !== runId) {
+  const runLog = existingIndex(sk);
+  const run = runLog?.run;
+  if (!runLog || !run || run.runId !== runId) {
     return;
   }
+  const total = runLog.calls.length;
+  const startIdx = run.start;
+  const answers: Array<[number, unknown]> = [];
 
-  const totalDumps = run.dumps.length;
-  const startIdx = (run as any)._currentRunStart ?? 0;
-
-  // Preserve existing responses from previous runs
-  const responses: any[] = new Array(totalDumps).fill(null);
-  if (run.responses) {
-    for (let i = 0; i < run.responses.length && i < totalDumps; i++) {
-      responses[i] = run.responses[i];
+  // Strategy: each call i was sent the messages BEFORE it. So call i+1's last assistant message (its pool entry,
+  // noted when the call was kept) is the answer to call i. Only calls of the CURRENT run (startIdx onwards).
+  for (let i = startIdx; i < total - 1; i++) {
+    const la = runLog.calls[i + 1].lastAssistant;
+    if (la < 0) {
+      continue;
     }
-  }
-
-  // Strategy: each dump[i] captures context.messages BEFORE call i.
-  // So dump[i+1].conversation_history.messages contains the response to call i
-  // as its last assistant message (captured before SDK redacts thinking).
-  // Only process dumps from the CURRENT run (startIdx onwards).
-  for (let i = startIdx; i < totalDumps - 1; i++) {
-    const nextDump = run.dumps[i + 1];
-    const msgs = nextDump?.conversation_history?.messages;
-    if (Array.isArray(msgs)) {
-      for (let j = msgs.length - 1; j >= 0; j--) {
-        const m = msgs[j] as any;
-        if (m?.role === "assistant") {
-          const content = Array.isArray(m.content) ? m.content : [];
-          if (content.length > 0) {
-            responses[i] = content;
-          }
-          break;
-        }
-      }
+    const m = runLog.readPool(la);
+    const content = Array.isArray(m?.content) ? m.content : [];
+    if (content.length > 0) {
+      answers.push([i, content]);
     }
   }
 
@@ -490,38 +653,54 @@ export async function finalizeForensicRun(
     const m = messagesSnapshot[j] as any;
     if (m?.role === "assistant") {
       const content = Array.isArray(m.content) ? m.content : [];
-      if (content.length > 0) {
-        responses[totalDumps - 1] = redactDeep(content);
+      if (content.length > 0 && total > 0) {
+        answers.push([total - 1, redactDeep(content)]);
       }
       break;
     }
   }
-
-  run.responses = responses.map((r) => r ?? []);
-  persistSessionRun(sk);
+  try {
+    runLog.appendAnswers(answers);
+  } catch (err) {
+    logs.delete(runLog.file);
+    dropViewsOf(runLog.file);
+    throw err;
+  }
 }
 
 // ─── Get response data for a session ───
+function answersOf(sk: string): any[] | null {
+  const runLog = existingIndex(sk);
+  if (!runLog) {
+    return null;
+  }
+  try {
+    return runLog.readAnswers();
+  } catch (err) {
+    if (!(err instanceof FileChangedError)) {
+      throw err;
+    }
+    logs.delete(runLog.file);
+    return indexFor(sk, false)?.readAnswers() ?? null;
+  }
+}
+
 export function getResponseForSession(sk: string, callIndex?: number): any {
-  const run = getRunForSession(sk);
-  if (!run?.responses?.length) {
+  const responses = answersOf(sk);
+  if (!responses?.length) {
     return null;
   }
   if (callIndex != null) {
-    return run.responses[callIndex] ?? null;
+    return responses[callIndex] ?? null;
   }
-  return run.responses;
+  return responses;
 }
 
 export function getLatestResponses(): any {
-  const run = getLatestRun();
-  if (!run?.responses?.length) {
-    return null;
-  }
-  return run.responses;
+  return lastSessionKey ? getResponseForSession(lastSessionKey) : null;
 }
 
-// ─── Capture: always in memory + persisted, forensic-mode also archives ───
+// ─── Capture: always persisted, forensic-mode also archives ───
 export async function captureForensicDump(input: ForensicDumpInput): Promise<void> {
   const dump = buildDump(input);
   const sk = input.sessionKey || "main";

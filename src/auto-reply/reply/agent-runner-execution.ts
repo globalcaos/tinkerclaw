@@ -38,6 +38,7 @@ import {
   resolveCliRuntimeExecutionProvider,
 } from "../../agents/model-runtime-aliases.js";
 import { isCliProvider, resolveModelRefFromString } from "../../agents/model-selection.js";
+import { approvedSessionPaidModel } from "../../agents/paid-model-admission.js";
 import { buildAgentRuntimeOutcomePlan } from "../../agents/runtime-plan/build.js";
 import {
   resolveGroupSessionKey,
@@ -1194,6 +1195,7 @@ export async function runAgentTurnWithFallback(params: {
       const outcomePlan = buildAgentRuntimeOutcomePlan();
       const fallbackResult = await runWithModelFallback<EmbeddedAgentRunResult>({
         ...resolveModelFallbackOptions(effectiveRun, runtimeConfig),
+        approvedPaidModel: approvedSessionPaidModel(params.getActiveSessionEntry()),
         runId,
         classifyResult: async ({ result, provider, model }) => {
           const classification = outcomePlan.classifyRunResult({
@@ -1952,7 +1954,7 @@ export async function runAgentTurnWithFallback(params: {
         };
       }
 
-      if (isTransientHttp && !didRetryTransientHttpError) {
+      if (isTransientHttp && !didRetryTransientHttpError && !effectiveRun.thalamusStrictFallback) {
         didRetryTransientHttpError = true;
         // Retry the full runWithModelFallback() cycle — transient errors
         // (502/521/etc.) typically affect the whole provider, so falling
@@ -2033,6 +2035,7 @@ export async function runAgentTurnWithFallback(params: {
         params.sessionKey &&
         shouldSurfaceToControlUi &&
         !params.isHeartbeat &&
+        !effectiveRun.thalamusStrictFallback &&
         !isSubagentSessionKey(params.sessionKey)
           ? scheduleRateLimitRetry({
               sessionKey: params.sessionKey,
