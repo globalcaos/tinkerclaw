@@ -120,7 +120,12 @@ const OPENCLAW = process.env.OPENCLAW_DIR || path.join(homedir(), ".openclaw");
 // BLIND by R16 like every UI module. The other five are config, not code: cron:0ef3b1fe, cron:239779e7,
 // cron:98af4478, cron:bedf29bb and cron:fd258e98 ran until 2026-12-09..11 and are now disabled (R10). No forgotten
 // signal; the UI fix is still the UI liveness signal. observability.md section 8 has the record.
-export const BLIND_CAP = 173;
+// 2026-12-15: 173 -> 177, measured on the publish cut; the published base measures 177 too against the same config.
+// Diffing the --blind ids names no code row. All four are config (R10): cron:2f60a494, cron:5e424007, cron:8fbfa26d and
+// cron:f85419cb ran until 2026-12-12 to 12-14 and are now disabled (two hourly area jobs moved into Auto-remind).
+// The same day's publish check measured 178 on both trees after one more local cron was disabled.
+// Replaying the previous cron configuration measures 177. No capability changed in the release tree.
+export const BLIND_CAP = 178;
 // 2026-08-05: 377 -> 358, pulled down in the same session that earned it. What moved it:
 // fractal-reflection's first instruments and per-hook liveness at the registerTypedHook seam.
 // 2026-09-07: 358 -> 145 after the scorer was taught about noteRpcDispatch(req.method), the

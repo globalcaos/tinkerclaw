@@ -264,8 +264,9 @@ export function formatMessageCliText(result: MessageActionRunResult): string[] {
   const width = getTerminalTableWidth();
   const opts: FormatOpts = { width };
 
-  if (result.handledBy === "dry-run") {
-    return [muted(`[dry-run] would run ${result.action} via ${result.channel}`)];
+  if (result.dryRun || result.handledBy === "dry-run") {
+    const note = result.kind === "send" ? "; sender not validated" : "";
+    return [muted(`[dry-run] would run ${result.action} via ${result.channel}${note}`)];
   }
 
   if (result.kind === "broadcast") {

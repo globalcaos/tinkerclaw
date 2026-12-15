@@ -1,6 +1,6 @@
 ---
 name: ui-designer
-description: "Visual design for anything people look at: logos, wordmarks and custom lettering, brand marks and their colourways, icons, mascots and brand characters, UI screens, pages and dashboards, mockups and posters. Use when asked to design or redesign a logo or wordmark, to make something look more techie, modern, premium or futuristic, to build a visual identity or style variations, to design a UI or page, or to judge whether a design works. It starts from the brand's own manual and master files, explores several distinct directions, builds them as code (SVG or HTML), proves each one on a rendered proof sheet (sizes, backgrounds, one colour, blur) and delivers files with the reasons behind them. Not for charts (dataviz) or comparison tables (visual-tables)."
+description: "Visual design for anything people look at: logos, wordmarks and custom lettering, brand marks and their colourways, icons, mascots and brand characters, UI screens, pages and dashboards, mockups and posters. Use when asked to design or redesign a logo or wordmark, to make something look more techie, modern, premium or futuristic, to build a visual identity or style variations, to design a UI or page, fit an interactive presentation on one screen, or judge whether a design works. It starts from the brand's own manual and master files, explores several distinct directions, builds them as code (SVG or HTML), proves each one on a rendered proof sheet (sizes, backgrounds, one colour, blur) and delivers files with the reasons behind them. Not for charts (dataviz) or comparison tables (visual-tables)."
 ---
 
 # UI Designer
@@ -15,8 +15,11 @@ better method found in the wild. Add it to Failures overcome with the date.
 
 ## The rule above taste
 
-Look before you claim. "Reads at 16 px", "balanced", "works on dark": each needs a render you
-viewed in this turn. Run `scripts/proof_sheet.py` on every candidate and open the PNG.
+**Live presentation:** run `scripts/check-viewport.mjs` on the unmodified HTML at 1280×620 and 1280×720. Check the opening and busiest states. The whole diagram, labels and inspector must fit together without scrolling or clipping. Open the PNGs at actual size and read adjacent values.
+
+**When compacting a view:** compare the old and new opening screens. Keep each primary action visible by name beside the values it changes. For a panel, add `--open 'Network parameters' --expect '#c-w'` with the actual button text and field. Edit a value and check its effect. A generic Settings button or a shortcut alone does not count.
+
+**SVG artwork:** run `python3 -I scripts/proof_sheet.py art.svg -o proof.png` for each candidate and open the PNG. A render you have not seen cannot prove legibility.
 
 ## Process
 
@@ -38,8 +41,10 @@ Scale it to the job. A colour tweak skips 3 and 4; a new mark runs every step.
 5. **Build as code.** A parametric generator (Python to SVG, or HTML and CSS). Measure the
    constants from the existing assets: cap height, stroke, angles, radii. Logos ship as outlined
    paths, never as live text.
-6. **Prove.** Proof sheet for every candidate: all sizes, all backgrounds, one colour, inverse,
-   blur. Kill what fails. Show the survivors side by side.
+6. **Prove.** For a presentation, test the actual panes and their contents, not just the page.
+   Check the normal view and the most crowded selection. Move secondary detail behind a click,
+   not the way to edit a primary value. For vector artwork, compare proof sheets at all sizes and backgrounds,
+   in one colour, inverse and blur. Show the survivors side by side.
 7. **Converge and refine.** Optical corrections, spacing by eye, a consistency audit (same stroke,
    same angles, same radii, same gaps). Details in the references.
 8. **Deliver.** Files in the owner's documents folder, never inside agent config; every colourway
@@ -64,9 +69,35 @@ Scale it to the job. A colour tweak skips 3 and 4; a new mark runs every step.
   cartoon register (one outline, one cel shade), palettes as roles, sticker edge for dark
   backgrounds, one-ink and lockup proofs. Read it for any character.
 - `scripts/proof_sheet.py`: `proof_sheet.py a.svg b.svg -o proof.png --bg "#FFFFFF,#000000"
---widths 96,160,320,720`. Needs cairosvg and Pillow.
+--widths 96,160,320,720`. Needs Pillow and either CairoSVG or PyGObject with GdkPixbuf's SVG loader.
+- `node scripts/check-viewport.mjs deck.html proof '#map' '#ins' '#map svg text' --hash 'tab=detail'`
+  uses Playwright and Chromium (set `CHROMIUM_PATH` if needed). Trusted offline files only. Replace
+  the selectors with actual panes, nodes and labels. Repeat `--hash` for more states. Verify the
+  intended selection in each PNG: the hash alone does not prove the app used it. Geometry does not
+  prove readability. If there are no deep links, drive the controls separately.
+  For a different tab, use a shared selector first, then one `--on-hash` per required pane:
+  `node scripts/check-viewport.mjs deck.html proof '#status' '#modes' --hash 'view=output' --on-hash '#fields' --on-hash '#scene'`.
+  This checks the header on the opening screen and every requested state, and the panes only
+  in the requested states. Use the URL the app retains, omitting defaults it strips. Each pane
+  is checked for clipped or scrolling text inside it. Still read the first and last values and
+  check neighbouring controls for overlap in the screenshots.
+  For a safe, local panel only, `--open TEXT --expect SELECTOR` clicks the single visible button
+  containing TEXT in each state. Choose a unique, initially hidden field. Inspect the opening PNG
+  and the `-open.png` before editing the field separately. The check does not change its value.
 
 ## Failures overcome
+
+- 2026-12-14: The output pane fit while an inner panel hid the final coordinate by 70 px.
+  The check also expected tab-only panes on the opening screen. Require them with `--on-hash`
+  and measure the shared header and nested text on the same run.
+
+- 2026-12-14: All 12 parameter controls survived a redesign but the opening screen no longer
+  named the editor. Geometry and shortcut checks passed. Check the visible label and click it
+  to reveal a real field, then confirm that editing it updates the diagram.
+
+- 2026-12-14: Layer clicks passed while two panes scrolled independently. Test the real viewport,
+  not a tall capture. A missing CairoSVG import also blocked the icon sheet; the renderer now
+  falls back to GdkPixbuf without changing Python's isolation settings.
 
 - 2026-10-01: a sub-brand logo took its colours from an old copy of the brand manual on the
   laptop. The marketing team's current manual had a new digital palette that answered the

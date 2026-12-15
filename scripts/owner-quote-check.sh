@@ -9,6 +9,9 @@ if [[ "${OWNER_QUOTE_GUARD:-}" == "off" ]]; then cat >/dev/null; exit 0; fi
 WHO='(?:the architect|[Tt]he principal|\(principal|[Tt]he architect|[Tt]he owner|\(owner|\(the user|[Tt]he user, 20[0-9-]+)'
 # "the user" only in the possessive form: upstream prompts legitimately say 'Ask the user: "…"'.
 RE="${WHO}(?:'s)?(?: (?:said|asked|wrote|wants?|requested|insisted|noted|added|on [0-9-]+))?[^\"\\n]{0,60}[:,]\\s*[*_]*[\"“]|in (?:the architect|the architect|the owner|the user)'s (?:own )?words"
+# FORK 2026-12-15: a time stamp between the name and the quote (`the architect 11:49 "…"`, `the owner, 09:38 "…"`) and
+# `His words: "…"` passed the rule above; the 12-15 publish found nine such lines by hand.
+RE+="|${WHO}[ ,]+(?:20[0-9]{2}-[0-9]{2}-[0-9]{2},? )?[0-9]{1,2}:[0-9]{2}:? *[*_]*[\"“]|\\b[Hh]is (?:own )?words: *[*_]*[\"“]"
 diff_lines=$(awk '
   /^\+\+\+ / { f = substr($0, 7); next }
   /^\+/ && f != "CLAUDE.md" && f != "AGENTS.md" && f !~ /owner-quote-check/ { print f ": " substr($0, 2) }

@@ -3,5 +3,7 @@ export type CommandQueueEnqueueFn = <T>(
   opts?: {
     warnAfterMs?: number;
     onWait?: (waitMs: number, queuedAhead: number) => void;
+    /** LanePriority (command-queue.ts); Normal when absent. */
+    priority?: number;
   },
 ) => Promise<T>;

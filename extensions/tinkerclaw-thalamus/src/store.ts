@@ -28,6 +28,19 @@ import type {
   Shortlist,
   ShortlistEntry,
 } from "openclaw/plugin-sdk/fork-thalamus";
+import type {
+  EffortEvent,
+  LedgerRole,
+  RoleCallRow,
+  RoleLink,
+  RoleLinkKind,
+  RoleRunRow,
+  RoleRunStart,
+  RoleSink,
+  RoleSource,
+  RootRunLite,
+  RunOutcome,
+} from "./role-ledger.js";
 import type { EnhReviewRow, RoutingReviewRow } from "./tutor.js";
 
 export const SCHEMA_VERSION = 2;
@@ -97,10 +110,33 @@ CREATE INDEX IF NOT EXISTS enh_reviews_ts ON enh_reviews(ts);
 CREATE TABLE IF NOT EXISTS corrections(
   id TEXT PRIMARY KEY, ts INT, session TEXT, run_id TEXT, class TEXT, via TEXT, cards_json TEXT, words TEXT);
 CREATE INDEX IF NOT EXISTS corrections_ts ON corrections(ts);
+CREATE TABLE IF NOT EXISTS role_calls(
+  decision_id TEXT PRIMARY KEY, ts INT, run_id TEXT, call_index INT, session TEXT, role TEXT, role_source TEXT,
+  parent_session TEXT, parent_run TEXT, spawn_depth INT, area TEXT, root_session TEXT, ticket TEXT, card TEXT, step TEXT,
+  requested_model TEXT, requested_effort TEXT, effective_model TEXT, effective_effort TEXT,
+  input INT, cache_read INT, cache_write INT, output INT, started_at INT, ended_at INT, duration_ms INT, duration_source TEXT);
+CREATE INDEX IF NOT EXISTS role_calls_ts ON role_calls(ts);
+CREATE INDEX IF NOT EXISTS role_calls_ticket ON role_calls(ticket, ts);
+CREATE INDEX IF NOT EXISTS role_calls_run ON role_calls(run_id);
+CREATE TABLE IF NOT EXISTS role_runs(
+  run_id TEXT PRIMARY KEY, ts INT, session TEXT, role TEXT, role_source TEXT, parent_session TEXT, parent_run TEXT,
+  spawn_depth INT, area TEXT, root_session TEXT, ticket TEXT, card TEXT, step TEXT, start_ts INT, end_ts INT, ended TEXT,
+  outcome TEXT, outcome_reason TEXT, owner_correction INT, retries INT, tool_calls INT, checks INT,
+  owner_prompt_ts INT, owner_turn INT,
+  effort_selected TEXT, effort_source TEXT, ultracode_selected INT, effort_sent INT, effort_effective TEXT,
+  ultracode_effective INT, effort_outcome TEXT, effort_latency_ms INT);
+CREATE INDEX IF NOT EXISTS role_runs_ts ON role_runs(ts);
+CREATE INDEX IF NOT EXISTS role_runs_session ON role_runs(session, end_ts);
+CREATE INDEX IF NOT EXISTS role_runs_ticket ON role_runs(ticket, ts);
+CREATE TABLE IF NOT EXISTS role_links(
+  run_id TEXT, ticket TEXT, kind TEXT, ts INT, session TEXT, PRIMARY KEY(run_id, ticket, kind));
+CREATE INDEX IF NOT EXISTS role_links_ts ON role_links(ts);
 `;
 
 /** Columns added after the first release of a table. A file made before them gains them in place. */
 const ADDED_COLUMNS: Array<[table: string, column: string, type: string]> = [
+  // The router's own one-line reason (2026-12-13): a cron-auto row names the quota pace that chose its model.
+  ["decisions", "reason", "TEXT"],
   ["decisions", "domain", "TEXT"],
   ["decisions", "topic", "TEXT"],
   ["decisions", "step_kind", "TEXT"],
@@ -119,6 +155,10 @@ const ADDED_COLUMNS: Array<[table: string, column: string, type: string]> = [
   ["enh_uses", "rounds", "INT"],
   ["enh_uses", "pointers_json", "TEXT"],
   ["enh_uses", "pointer_skip", "TEXT"],
+  // Role ledger review fixes (2026-12-13, finding 8): where the effective model was read (provider | route).
+  ["role_calls", "effective_model_source", "TEXT"],
+  // Finding 4: when an open grade window closes by time (null: closed, or no window).
+  ["role_runs", "grade_due_ts", "INT"],
 ];
 
 const json = (v: unknown): string => JSON.stringify(v);
@@ -181,6 +221,8 @@ export type DecisionRow = {
   domain?: string;
   topic?: string;
   stepKind?: string;
+  /** The router's one-line reason; absent on a decision written before 2026-12-13. */
+  reason?: string;
 };
 
 /** A decision at a fresh point: a digest, a check, a finish, or a stuck escalation. `acted` is false in shadow. */
@@ -190,7 +232,8 @@ export type FreshPointRow = {
   session?: string;
   runId: string;
   callIndex?: number;
-  kind: "digest" | "check" | "finish" | "stuck" | "leaf";
+  // FORK 2026-12-13 (role policy shadow): "role-shadow" rows come from role-shadow-record.ts.
+  kind: "digest" | "check" | "finish" | "stuck" | "leaf" | "role-shadow";
   mode: string;
   acted: boolean;
   reason: string;
@@ -308,7 +351,7 @@ export type UseRow = {
   pointerSkip?: string;
 };
 
-export class ThalamusStore {
+export class ThalamusStore implements RoleSink {
   private readonly db: Database.Database;
 
   constructor(path: string | ":memory:") {
@@ -364,8 +407,8 @@ export class ThalamusStore {
         `INSERT OR REPLACE INTO decisions(id,ts,session,run_id,call_index,lane,mode,task_read,step_read,situation_ref,
           dial_idx,private,degraded,incumbent,chosen,chosen_effort,chosen_feed,pick,pick_effort,switch_kind,switch_reason,
           n_star,applied,would_change,price,incumbent_price,money_basis,reserved_reason,options_json,vetoes_json,ladder_json,compute_ms,
-          domain,topic,step_kind)
-         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+          domain,topic,step_kind,reason)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       )
       .run(
         d.id,
@@ -416,6 +459,7 @@ export class ThalamusStore {
         x.domain ?? null,
         x.topic ?? null,
         x.stepKind ?? null,
+        d.reason ?? null,
       );
   }
 
@@ -453,6 +497,7 @@ export class ThalamusStore {
       ...(typeof r.domain === "string" && r.domain ? { domain: r.domain } : {}),
       ...(typeof r.topic === "string" && r.topic ? { topic: r.topic } : {}),
       ...(typeof r.step_kind === "string" && r.step_kind ? { stepKind: r.step_kind } : {}),
+      ...(typeof r.reason === "string" && r.reason ? { reason: r.reason } : {}),
     };
   }
 
@@ -1373,6 +1418,486 @@ export class ThalamusStore {
     }));
   }
 
+  // ─── the role ledger (FORK 2026-12-13, role-ledger.ts) ──────────────────────────────────────────────────────
+  // Each recorded call linked to its role, parent, objective, asked-for and effective model and effort, and real
+  // call time; each run to its graded outcome, checks, retries and the owner prompt it serves. Numbers and keys only.
+
+  insertRoleCall(r: RoleCallRow): void {
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO role_calls(decision_id,ts,run_id,call_index,session,role,role_source,parent_session,parent_run,
+          spawn_depth,area,root_session,ticket,card,step,requested_model,requested_effort,effective_model,effective_effort,
+          input,cache_read,cache_write,output,started_at,ended_at,duration_ms,duration_source,effective_model_source)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      )
+      .run(
+        r.decisionId,
+        r.ts,
+        r.runId,
+        r.callIndex,
+        r.session || null,
+        r.role,
+        r.source,
+        r.parentSession,
+        r.parentRun,
+        r.spawnDepth,
+        r.area,
+        r.rootSession,
+        r.ticket,
+        r.card,
+        r.step,
+        r.requestedModel,
+        r.requestedEffort,
+        r.effectiveModel,
+        r.effectiveEffort,
+        r.input,
+        r.cacheRead,
+        r.cacheWrite,
+        r.output,
+        r.startedAt,
+        r.endedAt,
+        r.durationMs,
+        r.durationSource,
+        r.effectiveModelSource,
+      );
+  }
+
+  /**
+   * A run's end. An effort event or a verdict may have landed first (they upsert the same row), so neither is
+   * overwritten here: a failed outcome already recorded stays, and effort columns keep what the event said.
+   */
+  upsertRoleRun(r: RoleRunRow): void {
+    const b = (v: boolean | null): number | null => (v === null ? null : v ? 1 : 0);
+    this.db
+      .prepare(
+        `INSERT INTO role_runs(run_id,ts,session,role,role_source,parent_session,parent_run,spawn_depth,area,root_session,
+          ticket,card,step,start_ts,end_ts,ended,outcome,outcome_reason,owner_correction,retries,tool_calls,checks,
+          owner_prompt_ts,owner_turn,grade_due_ts)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+         ON CONFLICT(run_id) DO UPDATE SET ts=excluded.ts, session=excluded.session, role=excluded.role,
+           role_source=excluded.role_source, parent_session=excluded.parent_session,
+           spawn_depth=excluded.spawn_depth, area=excluded.area, root_session=excluded.root_session, ticket=excluded.ticket,
+           card=excluded.card, step=excluded.step, end_ts=excluded.end_ts, ended=excluded.ended,
+           start_ts=COALESCE(role_runs.start_ts, excluded.start_ts),
+           parent_run=CASE WHEN role_runs.start_ts IS NOT NULL THEN role_runs.parent_run ELSE excluded.parent_run END,
+           outcome=CASE WHEN role_runs.outcome IN ('retry','corrected','empty','unproven','error') THEN role_runs.outcome ELSE excluded.outcome END,
+           grade_due_ts=CASE WHEN role_runs.outcome IN ('retry','corrected','empty','unproven','error') THEN NULL ELSE excluded.grade_due_ts END,
+           outcome_reason=COALESCE(role_runs.outcome_reason, excluded.outcome_reason),
+           owner_correction=CASE WHEN role_runs.owner_correction = 1 THEN 1 ELSE excluded.owner_correction END,
+           retries=excluded.retries, tool_calls=excluded.tool_calls, checks=excluded.checks,
+           owner_prompt_ts=excluded.owner_prompt_ts, owner_turn=excluded.owner_turn`,
+      )
+      .run(
+        r.runId,
+        r.ts,
+        r.session,
+        r.role,
+        r.source,
+        r.parentSession,
+        r.parentRun,
+        r.spawnDepth,
+        r.area,
+        r.rootSession,
+        r.ticket,
+        r.card,
+        r.step,
+        r.startTs,
+        r.endTs,
+        r.ended,
+        r.outcome,
+        r.outcomeReason,
+        b(r.ownerCorrection),
+        r.retries,
+        r.toolCalls,
+        r.checks,
+        r.ownerPromptTs,
+        r.ownerTurn ? 1 : 0,
+        r.gradeDueTs,
+      );
+  }
+
+  /**
+   * The effort handshake of a turn (lane L2's lifecycle event). Absent event: the columns stay null. A row made here
+   * before the run ends carries the database clock as `ts`, so pruning reaches it even if no end ever comes.
+   */
+  setRoleRunEffort(e: EffortEvent): void {
+    const b = (v: boolean | null): number | null => (v === null ? null : v ? 1 : 0);
+    this.db
+      .prepare(
+        `INSERT INTO role_runs(run_id,ts,effort_selected,effort_source,ultracode_selected,effort_sent,effort_effective,
+          ultracode_effective,effort_outcome,effort_latency_ms) VALUES(?,CAST(strftime('%s','now') AS INTEGER)*1000,?,?,?,?,?,?,?,?)
+         ON CONFLICT(run_id) DO UPDATE SET effort_selected=excluded.effort_selected, effort_source=excluded.effort_source,
+           ultracode_selected=excluded.ultracode_selected, effort_sent=excluded.effort_sent,
+           effort_effective=excluded.effort_effective, ultracode_effective=excluded.ultracode_effective,
+           effort_outcome=excluded.effort_outcome, effort_latency_ms=excluded.effort_latency_ms`,
+      )
+      .run(
+        e.turnRunId,
+        e.selected,
+        e.selectedSource,
+        b(e.ultracodeSelected),
+        b(e.sent),
+        e.effective,
+        b(e.ultracodeApplied),
+        e.outcome,
+        e.latencyMs,
+      );
+  }
+
+  /** Calls of a run written before its effort event arrived take the effort that event says took effect. */
+  setRoleCallsEffort(runId: string, effort: string): void {
+    this.db
+      .prepare(
+        "UPDATE role_calls SET effective_effort=? WHERE run_id=? AND effective_effort IS NULL",
+      )
+      .run(effort, runId);
+  }
+
+  /** A live-grade verdict. `corrected` also marks the owner's correction. */
+  setRoleRunGrade(runId: string, outcome: RunOutcome, reason: string): void {
+    const corrected = outcome === "corrected" ? 1 : 0;
+    this.db
+      .prepare(
+        `INSERT INTO role_runs(run_id,ts,outcome,outcome_reason,owner_correction) VALUES(?,CAST(strftime('%s','now') AS INTEGER)*1000,?,?,?)
+         ON CONFLICT(run_id) DO UPDATE SET outcome=excluded.outcome, outcome_reason=excluded.outcome_reason,
+           owner_correction=CASE WHEN excluded.owner_correction = 1 THEN 1 ELSE role_runs.owner_correction END,
+           grade_due_ts=NULL`,
+      )
+      .run(runId, outcome, reason, corrected);
+  }
+
+  /**
+   * A run's start, written when it is first seen (review finding 5): its parent run is fixed at that moment and kept
+   * across a restart. A start already written is never replaced; an effort row made earlier gains the start.
+   */
+  noteRoleRunStart(r: RoleRunStart): void {
+    this.db
+      .prepare(
+        `INSERT INTO role_runs(run_id,ts,session,role,role_source,parent_session,parent_run,spawn_depth,area,root_session,
+          ticket,card,step,start_ts,owner_turn) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,0)
+         ON CONFLICT(run_id) DO UPDATE SET
+           session=COALESCE(role_runs.session, excluded.session), role=COALESCE(role_runs.role, excluded.role),
+           role_source=COALESCE(role_runs.role_source, excluded.role_source),
+           parent_session=COALESCE(role_runs.parent_session, excluded.parent_session),
+           spawn_depth=COALESCE(role_runs.spawn_depth, excluded.spawn_depth), area=COALESCE(role_runs.area, excluded.area),
+           root_session=COALESCE(role_runs.root_session, excluded.root_session),
+           ticket=COALESCE(role_runs.ticket, excluded.ticket), card=COALESCE(role_runs.card, excluded.card),
+           step=COALESCE(role_runs.step, excluded.step),
+           parent_run=CASE WHEN role_runs.start_ts IS NULL THEN excluded.parent_run ELSE role_runs.parent_run END,
+           start_ts=COALESCE(role_runs.start_ts, excluded.start_ts)`,
+      )
+      .run(
+        r.runId,
+        r.startTs,
+        r.session,
+        r.role,
+        r.source,
+        r.parentSession,
+        r.parentRun,
+        r.spawnDepth,
+        r.area,
+        r.rootSession,
+        r.ticket,
+        r.card,
+        r.step,
+        r.startTs,
+      );
+  }
+
+  roleRunStart(runId: string): { parentRun: string | null; startTs: number } | undefined {
+    const r = this.db
+      .prepare("SELECT parent_run, start_ts FROM role_runs WHERE run_id=? AND start_ts IS NOT NULL")
+      .get(runId) as { parent_run: string | null; start_ts: number } | undefined;
+    return r ? { parentRun: r.parent_run ?? null, startTs: r.start_ts } : undefined;
+  }
+
+  /** Failed runs in a row, the newest first, that ended in this chat before `beforeTs`. */
+  roleFailedStreak(session: string, beforeTs: number): number {
+    const rows = this.db
+      .prepare(
+        "SELECT outcome FROM role_runs WHERE session=? AND end_ts < ? ORDER BY end_ts DESC LIMIT 20",
+      )
+      .all(session, beforeTs) as Array<{ outcome: string | null }>;
+    let n = 0;
+    for (const r of rows) {
+      if (r.outcome && r.outcome !== "ended-clean") n += 1;
+      else break;
+    }
+    return n;
+  }
+
+  /**
+   * Close the grade windows that are due (finding 4): a run that ended normally and got no negative verdict reads
+   * `ended-clean`, meaning no negative evidence, not proof. A verdict that comes later still replaces it.
+   */
+  settleRoleRunsDue(nowTs: number): number {
+    return this.db
+      .prepare(
+        `UPDATE role_runs SET outcome='ended-clean', outcome_reason='no-negative-verdict:6h',
+           owner_correction=COALESCE(owner_correction,0), grade_due_ts=NULL
+         WHERE outcome IS NULL AND grade_due_ts IS NOT NULL AND grade_due_ts <= ?`,
+      )
+      .run(nowTs).changes;
+  }
+
+  /** The owner's next prompt in `session` closes the windows of its runs that ended before it. */
+  settleRoleRunsAtPrompt(session: string, promptTs: number): number {
+    return this.db
+      .prepare(
+        `UPDATE role_runs SET outcome='ended-clean', outcome_reason='no-negative-verdict:next-owner-prompt',
+           owner_correction=COALESCE(owner_correction,0), grade_due_ts=NULL
+         WHERE session=? AND outcome IS NULL AND grade_due_ts IS NOT NULL AND end_ts <= ?`,
+      )
+      .run(session, promptTs).changes;
+  }
+
+  /** A root run named a ticket with openclaw-ticket.mjs (spec: send, verify: read). */
+  insertRoleLink(l: RoleLink): void {
+    this.db
+      .prepare("INSERT OR IGNORE INTO role_links(run_id,ticket,kind,ts,session) VALUES(?,?,?,?,?)")
+      .run(l.runId, l.ticket, l.kind, l.ts, l.session);
+  }
+
+  listRoleLinks(o: { sinceTs: number }): RoleLink[] {
+    const rows = this.db
+      .prepare("SELECT * FROM role_links WHERE ts >= ? ORDER BY ts")
+      .all(o.sinceTs) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      runId: r.run_id as string,
+      ticket: r.ticket as string,
+      kind: r.kind as RoleLinkKind,
+      ts: r.ts as number,
+      session: r.session as string,
+    }));
+  }
+
+  /** The calls of these runs, whatever their ticket (a root's linked runs have none). */
+  listRoleCallsForRuns(runIds: readonly string[]): RoleCallRow[] {
+    const out: RoleCallRow[] = [];
+    for (let i = 0; i < runIds.length; i += 500) {
+      const ids = runIds.slice(i, i + 500);
+      const rows = this.db
+        .prepare(
+          `SELECT * FROM role_calls WHERE run_id IN (${ids.map(() => "?").join(",")}) ORDER BY ts`,
+        )
+        .all(...ids) as Array<Record<string, unknown>>;
+      out.push(...rows.map((r) => ThalamusStore.roleCallOf(r)));
+    }
+    return out;
+  }
+
+  /** The newest owner prompt recorded in this chat at or before `atOrBeforeTs` (after a restart, from disk). */
+  lastOwnerPrompt(session: string, atOrBeforeTs: number): number | null {
+    const r = this.db
+      .prepare(
+        "SELECT MAX(owner_prompt_ts) p FROM role_runs WHERE session=? AND owner_turn=1 AND owner_prompt_ts <= ?",
+      )
+      .get(session, atOrBeforeTs) as { p: number | null } | undefined;
+    return typeof r?.p === "number" ? r.p : null;
+  }
+
+  private static placeOf(r: Record<string, unknown>) {
+    const s = (v: unknown): string | null => (typeof v === "string" && v ? v : null);
+    const n = (v: unknown): number | null => (typeof v === "number" ? v : null);
+    return {
+      role: (s(r.role) ?? "other") as LedgerRole,
+      source: (s(r.role_source) ?? "none") as RoleSource,
+      parentSession: s(r.parent_session),
+      parentRun: s(r.parent_run),
+      spawnDepth: n(r.spawn_depth),
+      area: s(r.area),
+      rootSession: s(r.root_session),
+      ticket: s(r.ticket),
+      card: s(r.card),
+      step: s(r.step),
+    };
+  }
+
+  listRoleCalls(o: {
+    sinceTs: number;
+    ticket?: string;
+    area?: string;
+    limit?: number;
+  }): RoleCallRow[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM role_calls WHERE ts >= ? AND (? IS NULL OR ticket = ?) AND (? IS NULL OR area = ?)
+         ORDER BY ts LIMIT ?`,
+      )
+      .all(
+        o.sinceTs,
+        o.ticket ?? null,
+        o.ticket ?? null,
+        o.area ?? null,
+        o.area ?? null,
+        Math.min(50_000, Math.max(1, o.limit ?? 50_000)),
+      ) as Array<Record<string, unknown>>;
+    return rows.map((r) => ThalamusStore.roleCallOf(r));
+  }
+
+  private static roleCallOf(r: Record<string, unknown>): RoleCallRow {
+    const n = (v: unknown): number | null => (typeof v === "number" ? v : null);
+    const s = (v: unknown): string | null => (typeof v === "string" && v ? v : null);
+    return {
+      ...ThalamusStore.placeOf(r),
+      decisionId: r.decision_id as string,
+      ts: r.ts as number,
+      runId: r.run_id as string,
+      callIndex: r.call_index as number,
+      session: s(r.session) ?? "",
+      requestedModel: s(r.requested_model),
+      requestedEffort: s(r.requested_effort),
+      effectiveModel: s(r.effective_model),
+      effectiveModelSource:
+        (s(r.effective_model_source) as RoleCallRow["effectiveModelSource"]) ?? null,
+      effectiveEffort: s(r.effective_effort),
+      input: n(r.input),
+      cacheRead: n(r.cache_read),
+      cacheWrite: n(r.cache_write),
+      output: n(r.output),
+      startedAt: n(r.started_at),
+      endedAt: n(r.ended_at),
+      durationMs: n(r.duration_ms),
+      durationSource: (s(r.duration_source) as RoleCallRow["durationSource"]) ?? null,
+    };
+  }
+
+  listRoleRuns(o: {
+    sinceTs: number;
+    ticket?: string;
+    area?: string;
+    limit?: number;
+  }): RoleRunRow[] {
+    const n = (v: unknown): number | null => (typeof v === "number" ? v : null);
+    const s = (v: unknown): string | null => (typeof v === "string" && v ? v : null);
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM role_runs WHERE ts >= ? AND session IS NOT NULL AND (? IS NULL OR ticket = ?)
+         AND (? IS NULL OR area = ?) ORDER BY ts LIMIT ?`,
+      )
+      .all(
+        o.sinceTs,
+        o.ticket ?? null,
+        o.ticket ?? null,
+        o.area ?? null,
+        o.area ?? null,
+        Math.min(50_000, Math.max(1, o.limit ?? 50_000)),
+      ) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      ...ThalamusStore.placeOf(r),
+      runId: r.run_id as string,
+      ts: r.ts as number,
+      session: r.session as string,
+      startTs: n(r.start_ts),
+      endTs: n(r.end_ts),
+      ended: (s(r.ended) as RoleRunRow["ended"]) ?? null,
+      outcome: (s(r.outcome) as RunOutcome | null) ?? null,
+      outcomeReason: s(r.outcome_reason),
+      ownerCorrection:
+        r.owner_correction === null || r.owner_correction === undefined
+          ? null
+          : r.owner_correction === 1,
+      gradeDueTs: n(r.grade_due_ts),
+      retries: n(r.retries),
+      toolCalls: n(r.tool_calls),
+      checks: n(r.checks),
+      ownerPromptTs: n(r.owner_prompt_ts),
+      ownerTurn: r.owner_turn === 1,
+    }));
+  }
+
+  /** The root chats' runs since `sinceTs`, for the owner's wait (prompt to the root's answer). */
+  listRootRuns(roots: readonly string[], sinceTs: number): RootRunLite[] {
+    if (roots.length === 0) return [];
+    const rows = this.db
+      .prepare(
+        `SELECT session, owner_prompt_ts, end_ts, ended FROM role_runs
+         WHERE ts >= ? AND session IN (${roots.map(() => "?").join(",")})`,
+      )
+      .all(sinceTs, ...roots) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      session: r.session as string,
+      ownerPromptTs: typeof r.owner_prompt_ts === "number" ? r.owner_prompt_ts : null,
+      endTs: typeof r.end_ts === "number" ? r.end_ts : null,
+      ended: typeof r.ended === "string" ? r.ended : null,
+    }));
+  }
+
+  /** Every recorded call and run since `sinceTs`, summed per role: the trial's top line. */
+  roleTotals(sinceTs: number): Array<{
+    role: string;
+    calls: number;
+    uncached: number;
+    cacheRead: number;
+    cacheWrite: number;
+    output: number;
+    /** Calls with at least one counter unknown (stored null): the sums above are a lower bound when this is not 0. */
+    usageUnknown: number;
+    durationMs: number;
+    durationKnown: number;
+    runs: number;
+    failedRuns: number;
+    ownerCorrections: number;
+  }> {
+    const calls = this.db
+      .prepare(
+        `SELECT COALESCE(role,'other') role, COUNT(*) calls, COALESCE(SUM(input),0) uncached,
+           COALESCE(SUM(cache_read),0) cache_read, COALESCE(SUM(cache_write),0) cache_write, COALESCE(SUM(output),0) output,
+           COALESCE(SUM(duration_ms),0) duration_ms, COUNT(duration_ms) duration_known,
+           SUM(CASE WHEN input IS NULL OR cache_read IS NULL OR cache_write IS NULL OR output IS NULL THEN 1 ELSE 0 END) usage_unknown
+         FROM role_calls WHERE ts >= ? GROUP BY 1`,
+      )
+      .all(sinceTs) as Array<Record<string, number | string>>;
+    const runs = this.db
+      .prepare(
+        `SELECT COALESCE(role,'other') role, COUNT(*) runs,
+           SUM(CASE WHEN outcome IN ('retry','corrected','empty','unproven','error') THEN 1 ELSE 0 END) failed,
+           SUM(CASE WHEN owner_correction = 1 THEN 1 ELSE 0 END) corrected
+         FROM role_runs WHERE ts >= ? AND session IS NOT NULL GROUP BY 1`,
+      )
+      .all(sinceTs) as Array<Record<string, number | string>>;
+    const out = new Map<string, ReturnType<ThalamusStore["roleTotals"]>[number]>();
+    const row = (role: string) => {
+      let r = out.get(role);
+      if (!r) {
+        r = {
+          role,
+          calls: 0,
+          uncached: 0,
+          cacheRead: 0,
+          cacheWrite: 0,
+          output: 0,
+          usageUnknown: 0,
+          durationMs: 0,
+          durationKnown: 0,
+          runs: 0,
+          failedRuns: 0,
+          ownerCorrections: 0,
+        };
+        out.set(role, r);
+      }
+      return r;
+    };
+    for (const c of calls) {
+      const r = row(String(c.role));
+      r.calls = Number(c.calls);
+      r.uncached = Number(c.uncached);
+      r.cacheRead = Number(c.cache_read);
+      r.cacheWrite = Number(c.cache_write);
+      r.output = Number(c.output);
+      r.usageUnknown = Number(c.usage_unknown);
+      r.durationMs = Number(c.duration_ms);
+      r.durationKnown = Number(c.duration_known);
+    }
+    for (const x of runs) {
+      const r = row(String(x.role));
+      r.runs = Number(x.runs);
+      r.failedRuns = Number(x.failed ?? 0);
+      r.ownerCorrections = Number(x.corrected ?? 0);
+    }
+    return [...out.values()];
+  }
+
   // ─── housekeeping ───────────────────────────────────────────────────────────────────────────
 
   counts(): {
@@ -1432,6 +1957,10 @@ export class ThalamusStore {
       this.db.prepare("DELETE FROM units WHERE ts < ?").run(ts);
       // The owner's words go with the retention window too; the lesson ledger keeps its own short excerpts.
       this.db.prepare("DELETE FROM corrections WHERE ts < ?").run(ts);
+      // FORK 2026-12-13: the role ledger goes with its decisions.
+      this.db.prepare("DELETE FROM role_calls WHERE ts < ?").run(ts);
+      this.db.prepare("DELETE FROM role_runs WHERE ts < ?").run(ts);
+      this.db.prepare("DELETE FROM role_links WHERE ts < ?").run(ts);
       return this.db.prepare("DELETE FROM decisions WHERE ts < ?").run(ts).changes;
     });
     this.countsMemo = undefined;

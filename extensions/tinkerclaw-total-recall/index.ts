@@ -13,7 +13,7 @@
  *
  * Tool:  recall (query + optional limit/scope) — searches the session transcripts (FORK 2026-10-09);
  *        recall (id + optional offset/length) — one evicted tool result or entry back (FORK 2026-10-25)
- * Gateway method: engram.search (Tinker UI search)
+ * Gateway method: engram.search (Tinker UI search); recall.switch.get / recall.switch.set (the recall switch)
  *
  * Cross-extension discovery: writes `~/.openclaw/cognitive/total-recall.json`
  * so other extensions (e.g. Round Table) can detect Total Recall availability.
@@ -22,6 +22,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { getHeapStatistics } from "node:v8";
 import { Type, type Static } from "@sinclair/typebox";
 import { emitAgentEvent } from "openclaw/plugin-sdk/agent-harness-runtime";
@@ -562,6 +563,179 @@ async function recallTopEvents(query: string, store: EventStore, limit: number) 
  * `engram.search` gateway RPC. Exported (rather than inlined in `register`) so the
  * respond-arity contract can be asserted directly by a unit test with a stub respond.
  */
+// -- Recall switch (FORK 2026-12-13, recall line) --------------------------------
+//
+// Off means the pack is not injected for that chat (and not rebuilt for it), not merely hidden on the page. One small
+// state file, read through a 2 s cache so a turn does not hit the disk on each hook call; a set clears the cache.
+// File: `<state dir>/data/recall-switch.json`, `{ "global": true, "chats": { "<sessionKey>": false } }`. A missing
+// file or key is on; a chat value of `true` or a missing key follows `global`; `false` is off for that chat.
+
+export type RecallSwitchState = { global: boolean; chats: Record<string, boolean> };
+
+export type RecallSwitchView = {
+  ok: true;
+  global: boolean;
+  chat: boolean | null;
+  on: boolean;
+  file: string;
+  source: string;
+};
+
+export type RecallSwitchError = { ok: false; error: string };
+
+const RECALL_SWITCH_CACHE_MS = 2_000;
+let recallSwitchCache: { file: string; state: RecallSwitchState; readAtMs: number } | undefined;
+
+export function recallSwitchFile(): string {
+  return join(resolveStateDir(), "data", "recall-switch.json");
+}
+
+/** Drops the cached state (a set does this; tests too). */
+export function clearRecallSwitchCache(): void {
+  recallSwitchCache = undefined;
+}
+
+function parseRecallSwitchState(raw: unknown): RecallSwitchState {
+  const obj = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+  const chats: Record<string, boolean> = {};
+  if (obj.chats && typeof obj.chats === "object") {
+    for (const [key, value] of Object.entries(obj.chats as Record<string, unknown>)) {
+      if (typeof value === "boolean") {
+        chats[key] = value;
+      }
+    }
+  }
+  return { global: obj.global !== false, chats };
+}
+
+export function readRecallSwitch(nowMs: number = Date.now()): RecallSwitchState {
+  const file = recallSwitchFile();
+  if (
+    recallSwitchCache &&
+    recallSwitchCache.file === file &&
+    nowMs - recallSwitchCache.readAtMs < RECALL_SWITCH_CACHE_MS
+  ) {
+    return recallSwitchCache.state;
+  }
+  let state: RecallSwitchState = { global: true, chats: {} };
+  try {
+    if (existsSync(file)) {
+      state = parseRecallSwitchState(JSON.parse(readFileSync(file, "utf-8")));
+    }
+  } catch {
+    // An unreadable file reads as the default: recall on.
+  }
+  recallSwitchCache = { file, state, readAtMs: nowMs };
+  return state;
+}
+
+/** The effective value for one chat: global on and the chat not turned off. */
+export function recallOnFor(sessionKey: string, nowMs?: number): boolean {
+  const state = readRecallSwitch(nowMs);
+  return state.global && (state.chats[sessionKey] ?? true);
+}
+
+/** This plugin's root, where index.ts sits. */
+const RECALL_PLUGIN_DIR = dirname(fileURLToPath(import.meta.url));
+
+/**
+ * The md that explains the recall line: this plugin's README.md, else the source checkout's copy (a build that
+ * ships no README beside its code), else "".
+ */
+export function recallSourcePath(fromDir: string = RECALL_PLUGIN_DIR): string {
+  const own = join(fromDir, "README.md");
+  if (existsSync(own)) {
+    return own;
+  }
+  for (let dir = fromDir; ; dir = dirname(dir)) {
+    const candidate = join(dir, "extensions", "tinkerclaw-total-recall", "README.md");
+    if (existsSync(candidate)) {
+      return candidate;
+    }
+    if (dirname(dir) === dir) {
+      return "";
+    }
+  }
+}
+
+export function recallSwitchView(sessionKey?: string): RecallSwitchView {
+  const state = readRecallSwitch();
+  const chat =
+    sessionKey !== undefined && sessionKey in state.chats ? state.chats[sessionKey] : null;
+  return {
+    ok: true,
+    global: state.global,
+    chat,
+    on: state.global && chat !== false,
+    file: recallSwitchFile(),
+    source: recallSourcePath(),
+  };
+}
+
+function writeRecallSwitchState(state: RecallSwitchState): void {
+  const file = recallSwitchFile();
+  mkdirSync(dirname(file), { recursive: true });
+  const tmp = `${file}.tmp`;
+  writeFileSync(tmp, `${JSON.stringify(state, null, 2)}\n`);
+  renameSync(tmp, file);
+  clearRecallSwitchCache();
+}
+
+function sessionKeyParam(raw: unknown): string | undefined {
+  return typeof raw === "string" && raw.trim() ? raw.trim() : undefined;
+}
+
+/** `recall.switch.get { sessionKey }`. */
+export function getRecallSwitch(params: unknown): RecallSwitchView | RecallSwitchError {
+  const p = (params ?? {}) as Record<string, unknown>;
+  const sessionKey = sessionKeyParam(p.sessionKey);
+  if (!sessionKey) {
+    return { ok: false, error: "sessionKey is required" };
+  }
+  return recallSwitchView(sessionKey);
+}
+
+/** `recall.switch.set { scope: "chat", sessionKey, on }` or `{ scope: "global", on }`. */
+export function setRecallSwitch(params: unknown): RecallSwitchView | RecallSwitchError {
+  const p = (params ?? {}) as Record<string, unknown>;
+  if (typeof p.on !== "boolean") {
+    return { ok: false, error: "on must be true or false" };
+  }
+  const sessionKey = sessionKeyParam(p.sessionKey);
+  clearRecallSwitchCache();
+  const state = readRecallSwitch();
+  if (p.scope === "global") {
+    writeRecallSwitchState({ ...state, global: p.on });
+  } else if (p.scope === "chat") {
+    if (!sessionKey) {
+      return { ok: false, error: "sessionKey is required for scope chat" };
+    }
+    writeRecallSwitchState({ ...state, chats: { ...state.chats, [sessionKey]: p.on } });
+  } else {
+    return { ok: false, error: 'scope must be "chat" or "global"' };
+  }
+  return recallSwitchView(sessionKey);
+}
+
+// FORK 2026-12-13 (recall line): bad params answer `{ ok: false, error }` in the payload, as the page reads it.
+export function handleRecallSwitchGet({
+  params,
+  respond,
+}: Pick<GatewayMethodHandlerArg, "params" | "respond">): void {
+  respond(true, getRecallSwitch(params));
+}
+
+export function handleRecallSwitchSet({
+  params,
+  respond,
+}: Pick<GatewayMethodHandlerArg, "params" | "respond">): void {
+  try {
+    respond(true, setRecallSwitch(params));
+  } catch (err) {
+    respond(true, { ok: false, error: `could not save: ${String(err)}` });
+  }
+}
+
 export async function handleEngramSearch({
   params,
   respond,
@@ -1849,6 +2023,10 @@ export default definePluginEntry({
         if (sessionKey.includes("heartbeat") || sessionKey.includes("cron")) {
           return;
         }
+        // FORK 2026-12-13 (recall line): switched off for this chat (or every chat): no pack, no refresh.
+        if (!recallOnFor(sessionKey)) {
+          return;
+        }
 
         const query = payload.query ?? payload.userMessage ?? payload.prompt ?? "";
         if (!query.trim() || isSlashCommandPrompt(query)) {
@@ -2249,6 +2427,10 @@ export default definePluginEntry({
     // Gateway method: engram.search -- Tinker UI search endpoint
     // -------------------------------------------------------------------
     api.registerGatewayMethod("engram.search", handleEngramSearch);
+
+    // FORK 2026-12-13 (recall line): the recall switch, per chat and global (Recall switch above).
+    api.registerGatewayMethod("recall.switch.get", handleRecallSwitchGet);
+    api.registerGatewayMethod("recall.switch.set", handleRecallSwitchSet);
 
     api.logger.info(`[total-recall] ready (budget=${budgetTokens}, baseDir=${ENGRAM_BASE_DIR})`);
   },

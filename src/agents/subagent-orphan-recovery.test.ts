@@ -3,6 +3,7 @@ import * as sessions from "../config/sessions.js";
 import * as gateway from "../gateway/call.js";
 import * as sessionUtils from "../gateway/session-utils.fs.js";
 import * as announceDelivery from "./subagent-announce-delivery.js";
+import { SUBAGENT_RESTART_CUT_ERROR } from "./subagent-lifecycle-events.js";
 import {
   recoverOrphanedSubagentSessions,
   scheduleOrphanRecovery,
@@ -203,6 +204,25 @@ describe("subagent-orphan-recovery", () => {
     expect(result.failed).toBe(0);
     expect(result.skipped).toBe(0);
     expect(gateway.callGateway).toHaveBeenCalledOnce();
+  });
+
+  // Bug-log `subagent-run-killed-by-restart-stays-running`: a gateway boot ends a run the stop cut
+  // (subagent-registry.ts restoreSubagentRunsOnce) and tells its parent to dispatch again; a resume
+  // on top of that would run the work twice. The row still carries the stop's `abortedLastRun`.
+  it("does not resume a run the boot ended as cut by the restart", async () => {
+    mockSingleAbortedSession({ status: "running" });
+    const activeRuns = createActiveRuns(
+      createTestRunRecord({
+        endedAt: Date.now(),
+        endedReason: "subagent-error",
+        outcome: { status: "error", error: SUBAGENT_RESTART_CUT_ERROR },
+      }),
+    );
+
+    const result = await recoverOrphanedSubagentSessions({ getActiveRuns: () => activeRuns });
+
+    expect(result).toMatchObject({ recovered: 0, failed: 0, skipped: 1 });
+    expect(gateway.callGateway).not.toHaveBeenCalled();
   });
 
   it("handles multiple orphaned sessions", async () => {

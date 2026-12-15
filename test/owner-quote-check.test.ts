@@ -42,6 +42,31 @@ describe("scripts/owner-quote-check.sh", () => {
     ).toBe(1);
   });
 
+  it("blocks a quote with a time stamp between the name and the words, and 'His words:' (2026-12-15)", () => {
+    expect(
+      run(
+        added(
+          "a.ts",
+          '// FORK 2026-12-13 (compact head, the architect 11:49 "just show the number")',
+        ),
+      ),
+    ).toBe(1);
+    expect(
+      run(added("q.md", '- **Why:** the owner, 09:38 "the chat still shows green text"')),
+    ).toBe(1);
+    expect(run(added("q.md", '- the owner, 2026-12-11 18:13: "show me the families"'))).toBe(1);
+    expect(run(added("a.ts", '// His words: "pick the cheapest one that has credits"'))).toBe(1);
+    expect(run(added("a.ts", '  card step add --ask "<his words>" --ticket <key>'))).toBe(0);
+    expect(
+      run(
+        added(
+          "a.ts",
+          "// the owner, 11:53: the stand-in adapts to the cheapest model with credits",
+        ),
+      ),
+    ).toBe(0);
+  });
+
   it("passes neutral comments and upstream-style prompts that address the user", () => {
     expect(run(added("a.ts", "// FORK 2026-10-28: wake the phone app via FCM"))).toBe(0);
     expect(run(added("a.ts", 'const p = "Ask the user: \\"Continue?\\"";'))).toBe(0);

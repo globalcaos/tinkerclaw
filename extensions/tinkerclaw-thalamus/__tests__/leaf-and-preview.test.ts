@@ -146,10 +146,14 @@ describe("the leaf resolver in the runtime", () => {
     await t.rt.start();
     const resolver = getLeafModelResolver()!;
     full.cooling.add(supplyOfKey(opus.key));
-    expect(
-      resolver.resolve({ site: "subagent", role: "worker", prompt: "Debug the regression" }),
-    ).toEqual({ model: sol.key, thinking: "high" });
-    expect(resolver.resolve({ role: "slave", prompt: "List the files" })).toEqual({
+    const worker = resolver.resolve({
+      site: "subagent",
+      role: "worker",
+      prompt: "Debug the regression",
+    });
+    expect(worker).toMatchObject({ model: sol.key, thinking: "high" });
+    expect(worker?.reason).toMatch(/^pace unknown \(/);
+    expect(resolver.resolve({ role: "slave", prompt: "List the files" })).toMatchObject({
       model: terra.key,
       thinking: "low",
     });

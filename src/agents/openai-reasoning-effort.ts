@@ -1,6 +1,13 @@
 import { normalizeLowercaseStringOrEmpty } from "../shared/string-coerce.js";
 
-export type OpenAIReasoningEffort = "none" | "minimal" | "low" | "medium" | "high" | "xhigh";
+export type OpenAIReasoningEffort =
+  | "none"
+  | "minimal"
+  | "low"
+  | "medium"
+  | "high"
+  | "xhigh"
+  | "max";
 
 export type OpenAIApiReasoningEffort = OpenAIReasoningEffort | (string & {});
 
@@ -21,6 +28,11 @@ const GPT_5_PRO_REASONING_EFFORTS = ["high"] as const;
 const GPT_51_CODEX_MAX_REASONING_EFFORTS = ["none", "medium", "high", "xhigh"] as const;
 const GPT_51_CODEX_MINI_REASONING_EFFORTS = ["medium"] as const;
 const GENERIC_REASONING_EFFORTS = ["low", "medium", "high"] as const;
+// GPT-6 family, read from our ChatGPT seat's own 400 lists (2026-12-13, all 8 models): low→max, never
+// `minimal`; `none` only on the three that accepted it.
+const GPT_6_REASONING_EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
+const GPT_6_NONE_REASONING_EFFORTS = ["none", "low", "medium", "high", "xhigh", "max"] as const;
+const GPT_6_NONE_MODEL_IDS = new Set(["gpt-6.1-terra", "gpt-6-luna", "gpt-6-sol"]);
 
 function normalizeModelId(id: string | null | undefined): string {
   return normalizeLowercaseStringOrEmpty(id ?? "").replace(/-\d{4}-\d{2}-\d{2}$/u, "");
@@ -70,6 +82,14 @@ export function resolveOpenAISupportedReasoningEfforts(
   }
   if (id === "gpt-5.1-codex-max") {
     return GPT_51_CODEX_MAX_REASONING_EFFORTS;
+  }
+  if (/^gpt-6(?:\.\d+)?(?:-|$)/u.test(id)) {
+    return GPT_6_NONE_MODEL_IDS.has(id) ? GPT_6_NONE_REASONING_EFFORTS : GPT_6_REASONING_EFFORTS;
+  }
+  // FORK 2026-12-13: probed live on the ChatGPT Codex backend: every gpt-5.6* model accepts max
+  // (effort echoed back), the same low→max list as GPT-6.
+  if (provider === "openai-codex" && /^gpt-5\.6(?:[.-]|$)/u.test(id)) {
+    return GPT_6_REASONING_EFFORTS;
   }
   if (/^gpt-5(?:\.\d+)?-codex(?:-|$)/u.test(id) || provider === "openai-codex") {
     return GPT_CODEX_REASONING_EFFORTS;
@@ -124,6 +144,14 @@ export function resolveOpenAIReasoningEffortForModel(params: {
   }
   if (requested === "xhigh" && supported.includes("high")) {
     return "high";
+  }
+  // A "max" the model lacks steps DOWN to its top rung. Before 2026-12-13 it fell to the line below,
+  // which returns the FIRST supported effort, i.e. the lowest.
+  if (requested === "max") {
+    const top = (["xhigh", "high"] as const).find((e) => supported.includes(e));
+    if (top) {
+      return top;
+    }
   }
   return supported.find((effort) => effort !== "none");
 }

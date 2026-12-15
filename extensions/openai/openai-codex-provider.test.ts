@@ -55,6 +55,15 @@ describe("openai codex provider", () => {
     loginOpenAICodexDeviceCodeMock.mockReset();
   });
 
+  it("offers GPT-6 low→max with off and without minimal (seat probe 2026-12-13)", () => {
+    const provider = buildOpenAICodexProviderPlugin();
+    const ids = (modelId: string) =>
+      (provider.resolveThinkingProfile?.({ modelId } as never)?.levels ?? []).map((l) => l.id);
+    expect(ids("gpt-6.3-astra")).toEqual(["off", "low", "medium", "high", "xhigh", "max"]);
+    expect(ids("gpt-6-luna")).toEqual(["off", "low", "medium", "high", "xhigh", "max"]);
+    expect(ids("gpt-5.5")).toEqual(["off", "minimal", "low", "medium", "high", "xhigh"]);
+  });
+
   it("falls back to the cached credential when accountId extraction fails", async () => {
     const provider = buildOpenAICodexProviderPlugin();
     const credential = {
@@ -69,6 +78,15 @@ describe("openai codex provider", () => {
     );
 
     await expect(provider.refreshOAuth?.(credential)).resolves.toEqual(credential);
+  });
+
+  it("offers xhigh and max for gpt-5.6 on Codex, xhigh only for gpt-5.5", () => {
+    const provider = buildOpenAICodexProviderPlugin();
+    const ids = (modelId: string) =>
+      (provider.resolveThinkingProfile?.({ modelId } as never)?.levels ?? []).map((l) => l.id);
+    expect(ids("gpt-5.6-sol")).toEqual(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+    expect(ids("gpt-5.5")).not.toContain("max");
+    expect(ids("gpt-5.1")).not.toContain("xhigh");
   });
 
   it("rethrows unrelated refresh failures", async () => {

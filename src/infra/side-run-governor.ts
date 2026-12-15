@@ -576,9 +576,20 @@ export function dispatchWhenSideRunGranted<T>(
     return dispatch();
   }
   return (async () => {
+    const since = Date.now();
     const lease = await acquireSideRun({ kind, id: key, ...(signal ? { signal } : {}) });
+    // FORK 2026-12-14 (stuck guard, cause 6): an accepted announce that never ran left no trace; these two lines
+    // say whether it got its slot and how its dispatch ended.
+    console.info(
+      `[side-run] ${kind} ${lease ? "granted" : "withdrawn"} key=${key} waitedMs=${Date.now() - since}`,
+    );
     try {
-      return await dispatch();
+      const out = await dispatch();
+      console.info(`[side-run] ${kind} settled key=${key} ok`);
+      return out;
+    } catch (err) {
+      console.info(`[side-run] ${kind} settled key=${key} error=${String(err).slice(0, 200)}`);
+      throw err;
     } finally {
       lease?.release();
     }

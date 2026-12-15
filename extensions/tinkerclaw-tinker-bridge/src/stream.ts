@@ -34,7 +34,7 @@ import {
   describeCliCommandOutcome,
   extractCliCommand,
 } from "./cli-command.js";
-import { type CliContextSource, cliContextFor } from "./cli-context.js";
+import { type CliContextReader, type CliContextSource, cliContextFor } from "./cli-context.js";
 import {
   DEFAULT_CWD,
   DEFAULT_DISALLOWED_TOOLS,
@@ -43,6 +43,8 @@ import {
   maxOutputTokensFor,
   PROVIDER_ID,
 } from "./defaults.js";
+import type { EffortRecord } from "./effort-handshake.js";
+import { finalTextData } from "./final-text-event.js";
 import { forkParentRunId, forkSourceFor, noteRunWorker, type ForkSource } from "./fork-parent.js";
 import type { FractalGuardMode } from "./fractal-guard.js";
 import { scheduleFractalLedger } from "./fractal-ledger.js";
@@ -629,6 +631,29 @@ export type SubagentStreamEvent = {
 };
 
 /**
+ * FORK 2026-12-13 (Thalamus role review L2): a turn's effort record (effort-handshake.ts) on the bus as lifecycle
+ * phase "effort", the path final-text takes, so Thalamus stores what the turn really ran. Bound to one run: a late
+ * answer is still booked on that run (data.turnRunId), never on a later one.
+ *
+ * Re-review N1: the bus run id is `${runId}:effort`, never the turn's own. The chat finalizer (server-chat.ts) reads
+ * any other event under a run id as a retry and cancels that run's pending error finalize; a late record (5-120 s
+ * after its request) inside the 15 s grace would drop the chat's error final, the run-registry shift and
+ * clearAgentRunContext. The ledger joins on data.turnRunId, so it does not need the turn's id on the bus.
+ */
+export function effortEventSink(
+  runId: string,
+  sessionKey: string | undefined,
+): (rec: EffortRecord) => void {
+  return (rec) =>
+    emitAgentEvent({
+      runId: `${runId}:effort`,
+      sessionKey,
+      stream: "lifecycle",
+      data: { ...rec },
+    });
+}
+
+/**
  * Pure: turns the CLI's stdout lines into the owner's call events. `nextCallIndex` numbers each new
  * call; `now` is the observation time the caller stamps on every event a line produces.
  */
@@ -941,11 +966,15 @@ export function createCompactionLineReader(): {
       const tokensBefore = compactionTokenCount(metadata.pre_tokens);
       const tokensAfter = compactionTokenCount(metadata.post_tokens);
       const durationMs = compactionTokenCount(metadata.duration_ms);
+      // FORK 2026-12-13 (lane B): the CLI's own reason, kept apart from the executor trigger.
+      const reason =
+        metadata.trigger === "auto" || metadata.trigger === "manual" ? metadata.trigger : undefined;
       return [
         {
           phase: "end",
           completed: true,
           ...CLI_COMPACTION,
+          ...(reason ? { reason } : {}),
           ...(tokensBefore !== undefined ? { tokensBefore } : {}),
           ...(tokensAfter !== undefined ? { tokensAfter } : {}),
           ...(durationMs !== undefined ? { durationMs } : {}),
@@ -966,6 +995,36 @@ export function createCompactionLineReader(): {
     return [];
   };
   return { read, isCompacting: () => compacting };
+}
+
+/**
+ * FORK 2026-12-13 (Thalamus economy, lane B; context-contract.md beside its brief): a completed
+ * CLI compaction gets the KIND of context it replaced, for the mega-chat Gantt. The boundary's
+ * stdout line can beat the CLI's transcript write, so the count is taken BEFORE refresh(): a
+ * boundary read by that refresh yields its own pre-boundary snapshot; otherwise the reader still
+ * holds the pre-boundary context. Transcript I/O never breaks the stream: on any error the event
+ * goes out without `shed`, as before this change. Estimates only (CompactionShed).
+ */
+export function withCompactionShed(
+  event: CompactionTelemetryEvent,
+  readerFor: () => CliContextReader | undefined,
+): CompactionTelemetryEvent {
+  if (event.phase !== "end" || !event.completed) {
+    return event;
+  }
+  try {
+    const reader = readerFor();
+    if (!reader) {
+      return event;
+    }
+    const before = reader.boundaryCount();
+    reader.refresh();
+    const shed = reader.shedSince(before);
+    return shed ? { ...event, shed } : event;
+  } catch (err) {
+    log.warn(`compaction shed skipped: ${formatErrorMessage(err)}`);
+    return event;
+  }
 }
 
 export function createClaudeCodeStreamFn(opts: CreateStreamFnInput = {}): StreamFn {
@@ -1513,6 +1572,18 @@ export function createClaudeCodeStreamFn(opts: CreateStreamFnInput = {}): Stream
           return;
         }
         textEnded = true;
+        // 2026-12-11: tell the bus how the turn's reply ended (final-text-event.ts), once, for Thalamus live grading.
+        if (runId && accumulatedText.trim()) {
+          log.info(
+            `final_text emit runId=${runId} len=${accumulatedText.length} sessionKey=${openclawSessionKey ?? "?"}`,
+          );
+          emitAgentEvent({
+            runId,
+            sessionKey: openclawSessionKey,
+            stream: "lifecycle",
+            data: finalTextData(accumulatedText),
+          });
+        }
         if (log.debug) {
           log.debug(
             `emit text_end contentIndex=${textIndex()} content.len=${accumulatedText.length}`,
@@ -2142,8 +2213,15 @@ export function createClaudeCodeStreamFn(opts: CreateStreamFnInput = {}): Stream
           // CLI's compaction included (F3a). The reader answers only the compaction lines; init
           // and the `requesting` status (the call tracker's, above) come back empty.
           if (runId) {
+            const cliReader = () =>
+              worker.sessionId && worker.cwd
+                ? cliContextFor(resolveTranscriptPath(worker.cwd, worker.sessionId))
+                : undefined;
             for (const event of compactionLines.read(line)) {
-              emitCompactionTelemetry({ runId, sessionKey: openclawSessionKey }, event);
+              emitCompactionTelemetry(
+                { runId, sessionKey: openclawSessionKey },
+                withCompactionShed(event, cliReader),
+              );
               if (event.phase === "end") {
                 lastCompactionEnd = event;
               }
@@ -2267,6 +2345,10 @@ export function createClaudeCodeStreamFn(opts: CreateStreamFnInput = {}): Stream
               thinkLevel: optionThinkLevel,
               ultracode: optionUltracode,
               ...(optionThinkSource ? { thinkSource: optionThinkSource } : {}),
+              // FORK 2026-12-13 (Thalamus role review L2): the turn's effort record (effort-handshake.ts) on the
+              // bus as lifecycle phase "effort", the path final-text takes, so Thalamus stores what the turn really
+              // ran. Bound to THIS run: a late answer is still booked on it, never on a later run.
+              ...(runId ? { onEffort: effortEventSink(runId, openclawSessionKey) } : {}),
               // FORK 2026-11-13 (bug-log.md `fresh-session-no-recap`): OpenClaw sent the chat's whole history
               // and only the last prompt goes to the CLI. A worker that could not resume the chat's session
               // asks for the last turns as text and puts them in front of this prompt.

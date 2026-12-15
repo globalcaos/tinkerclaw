@@ -12,6 +12,7 @@ import {
   readDesk,
   readMasterSheet,
   refreshMasterSheet,
+  STANDING_RULES_FILE,
   ticketContractFor,
 } from "./butler-contract.js";
 
@@ -247,13 +248,19 @@ describe("butler contract", () => {
       "The ticket keeps the rest. The length of your answer to a result is not fixed: size it by what it tells him.",
       "Keep a sentence only if it gives him something he does not already hold and that could change what he decides or does; judge what he already holds from what you know of him: what he said, what he has seen in this chat, the sheet.",
       "Nothing new for him: one line. A decision with real costs: as long as it needs, and no longer.",
-      "A heading, a table, a list copied from the ticket or a closing summary card that repeats the text tells him nothing: leave it out.",
+      "A heading, a table or a list copied from the ticket tells him nothing: leave it out.",
+      "Structure that is yours (what you compare, rank or count) goes in the text as a markdown table, not in a run of sentences.",
+      "End every answer with a closing card, an `html-render` block with a bold title and one row for each thing the text does not carry as structure: status, open items, numbers.",
+      "The card never repeats a sentence of the text; with nothing of that kind, the title alone.",
+      "It goes after your text and any `choices` block, before the `points` block of 6b.",
       "He opens the whole answer with the Full answer button under yours, which shows it over the mega-chat; what is there need not be said here.",
       "when he asked to be shown a page, a document or a picture, that artifact belongs in this reply; the Full answer button is extra, not a substitute.",
       "The same when he says a change did not arrive: paste the current artifact here first.",
     ]) {
       expect(rule6).toContain(s);
     }
+    // 2026-12-11: the card holds what the text lacks as structure and never repeats it; the old ban on "a closing summary card that repeats the text" is kept in that sense
+    expect(rule6).not.toContain("a closing summary card that repeats the text tells him nothing");
     // 2026-12-07 (mega-chat only): a ticket's chat is never put on his screen
     expect(rule6).not.toContain("ticket's chat on screen");
     expect(rule6.endsWith("paste the current artifact here first.")).toBe(true);
@@ -297,7 +304,7 @@ describe("butler contract", () => {
     expect(lines[at("6e. ")]).toContain("`NO ROOM`");
   });
 
-  it("rule 6b ends an unprompted answer with a points block: a title, then one line per topic", () => {
+  it("rule 6b ends every answer, prompted or not, with a points block: a title, then one line per topic", () => {
     const block = butlerContractFor("tinker:root1", desk, tool)!.block;
     const lines = block.split("\n");
     const at = lines.findIndex((l) => l.startsWith("6b. "));
@@ -306,7 +313,8 @@ describe("butler contract", () => {
     expect(at).toBeLessThan(lines.indexOf("Limits"));
     const rule = lines[at];
     for (const s of [
-      "An answer you write without his prompt (a ticket's result, a wake) ends with a fenced block whose language is `points`.",
+      "Every answer you write in this chat, to his prompt or without one (a ticket's result, a wake), even one line, ends with a fenced block whose language is `points`.",
+      "Why: this chat carries several subjects at once, and the block lets him answer the subject of this answer with Discuss without retyping which one it is, and fold it with Dismiss once read.",
       "First line: a title for the answer, eight words at most; he sees it when he folds the answer.",
       "Then one line per topic he may want to answer, twelve words at most each, worded so that his decision can follow it.",
       "A topic that is an item on the panel ends with that item's id in square brackets.",
@@ -346,7 +354,7 @@ describe("butler contract", () => {
     expect(at).toBe(lines.indexOf("```points") + 5);
     expect(at).toBeLessThan(lines.indexOf("Limits"));
     expect(lines[at]).toBe(
-      "6c. Fold a report in this chat that is obsolete, already answered or overtaken: `report collapse <key> --why obsolete|answered|overtaken` (keys: `report list`). He opens it with a tap.",
+      "6c. Fold an answer in this chat, to his prompt or to a wake, that is obsolete, already answered or overtaken: `report collapse <key> --why obsolete|answered|overtaken` (keys: `report list`). He opens it with a tap.",
     );
     const t = `  node ${path.dirname(tool)}/openclaw-ticket.mjs`;
     for (const cmd of [
@@ -545,6 +553,20 @@ describe("butler contract", () => {
     fs.utimesSync(sheet, at(31), at(31));
     expect(refreshMasterSheet(fresh, now, start)).toBe(true);
     expect(started).toHaveLength(3);
+
+    // A standing order newer than the sheet makes a 5-minute-old sheet stale at once.
+    const ruled = tempDir();
+    fs.writeFileSync(path.join(ruled, MASTER_SHEET_REFRESHER), "#!/bin/sh\n");
+    const ruledSheet = path.join(ruled, MASTER_SHEET_FILE);
+    const rules = path.join(ruled, STANDING_RULES_FILE);
+    fs.writeFileSync(ruledSheet, "Away: nobody known\n");
+    fs.writeFileSync(rules, "- Keep the mega-chat free.\n");
+    fs.utimesSync(ruledSheet, at(5), at(5));
+    fs.utimesSync(rules, at(10), at(10));
+    expect(refreshMasterSheet(ruled, now, start)).toBe(false);
+    fs.utimesSync(rules, at(2), at(2));
+    expect(refreshMasterSheet(ruled, now, start)).toBe(true);
+    expect(started).toHaveLength(4);
   });
 
   // 2026-12-06: a butler spent four minutes and eight tool calls on one hand-over, reading the notes to write
@@ -575,6 +597,141 @@ describe("butler contract", () => {
     expect(guide).toContain("the owner's default and Thalamus decide");
     expect(guide).toContain("model × effort table in your system prompt");
     expect(guide).toContain("Raise the model before the effort");
+  });
+
+  // 2026-12-11 (tasks panel): the board is his view of the area; the sweep opens with it, every send names its
+  // card, and a result moves the card before the chat hears one sentence and the link.
+  describe("the Tasks board", () => {
+    const block = butlerContractFor("tinker:root1", desk, tool)!.block;
+    const lines = block.split("\n");
+    const rule = (p: string) => lines.find((l) => l.startsWith(p))!;
+    const rule0 = lines.slice(lines.indexOf("Every turn, first") + 1, lines.indexOf("Every reply"));
+
+    it("rule 0a: the sweep opens with the board, and a dropped step is started again or parked this turn", () => {
+      const at = rule0.findIndex((l) => l.startsWith("0a. "));
+      // after the rule 0 lines, still inside "Every turn, first"
+      expect(at).toBeGreaterThan(rule0.findIndex((l) => l.startsWith("   In your reply")));
+      const r = rule0[at];
+      for (const s of [
+        "The sweep opens with this area's Tasks board, before the tickets and the panel",
+        "Read it before anything else.",
+        "`✋ dismissed by him`",
+        "`💬 discussed by him`",
+        "`⚠ dropped`",
+        "in this same turn, start it again",
+        '`card step <card> <step> --parked --waits-for "<what>" [--until <when>]`',
+      ]) {
+        expect(r).toContain(s);
+      }
+    });
+
+    it("rule 0b: a dismissed card stops only its own work, gets no report, and comes back only with card reopen --why", () => {
+      const r = rule("0b. ");
+      for (const s of [
+        "he no longer wants to hear about that subject",
+        "Stop the work that served only that card: `stop <key>` each ticket after `stop:`, and their long jobs.",
+        "Keep the work of the tickets after `keep:`",
+        "Write no report about it in this chat.",
+        "Never bring the card back by yourself",
+        '`card reopen <card> --why "<reason>"`',
+      ]) {
+        expect(r).toContain(s);
+      }
+    });
+
+    it("rule 0c: a discussed card is answered and sent with --card, never guessed", () => {
+      const r = rule("0c. ");
+      expect(r).toContain("send its work with `--card <id>` (with `--step <id> --again`");
+      expect(r).toContain("never guess it from his words");
+    });
+
+    it("rule 0d: an empty board with open work is filled from sweep --all first, unchecked tags cleared on confirm", () => {
+      const r = rule("0d. ");
+      expect(
+        r.startsWith(
+          "0d. `board: empty` while the tickets have open work: before anything else, run `sweep --all` and fill the board from it",
+        ),
+      ).toBe(true);
+      expect(r).toContain("`unchecked`");
+      expect(r).toContain(
+        "`card step <card> <step> --going` (or the state you checked) confirms it and clears the tag",
+      );
+    });
+
+    it("rule 2b: every send carries --ask and its card, one step per ask, a repeat with --step --again", () => {
+      const at = lines.findIndex((l) => l.startsWith("2b. "));
+      expect(at).toBe(lines.findIndex((l) => l.startsWith("2. ")) + 1);
+      const r = lines[at];
+      for (const s of [
+        "Every send carries its card. `--ask` always; `--card <id>` when the card is known",
+        '`--card-new "<title>"` for a new subject',
+        "A prompt with several asks becomes one step per ask",
+        "goes with `--step <id> --again`, never as a new step",
+      ]) {
+        expect(r).toContain(s);
+      }
+    });
+
+    it("rule 5d: the step moves and card say is written before the report, which is one sentence and the link", () => {
+      const at = lines.findIndex((l) => l.startsWith("5d. "));
+      expect(at).toBe(lines.findIndex((l) => l.startsWith("5c. ")) + 1);
+      expect(at).toBeLessThan(lines.findIndex((l) => l.startsWith("6. ")));
+      const r = lines[at];
+      const say = r.indexOf("`card say <card>");
+      const report = r.indexOf(
+        "THEN the report in this chat is that one sentence and the link, nothing more",
+      );
+      expect(
+        r.indexOf(
+          'FIRST move the step: `card step <card> <step> --done --proof "<the check made on the address he uses>"`',
+        ),
+      ).toBeGreaterThan(0);
+      expect(say).toBeGreaterThan(r.indexOf("FIRST move the step"));
+      expect(report).toBeGreaterThan(say);
+      for (const s of [
+        "`--needs <pending id>`",
+        '`--parked --waits-for "<what>"`',
+        "140 characters at most",
+        "a butler who has known him for decades",
+        "No reason, no method, no list, no number unless the number is the result; new words every time",
+        '"exactly as you want it" only after the check of rule 5b',
+        "no closing card, no table, no account of what changed",
+        "A document: the link to the new version. A page or an app: the link; the steps are on the card.",
+        "Longer only when something is broken that he must know, or a decision has real cost",
+        "In this root chat the task card takes the place of the persona's closing summary card for a report.",
+      ]) {
+        expect(r).toContain(s);
+      }
+      // the summary-card exception reaches rule 6, whose closing card stays for every other answer
+      expect(rule("6. ")).toContain(
+        "before the `points` block of 6b. A report of a ticket's result has none: its task card takes that place (rule 5d).",
+      );
+    });
+
+    it("keeps the points block of 6b, which the page needs for Dismiss and Discuss on a report", () => {
+      expect(rule("5d. ")).toContain("(the `points` block of 6b still ends it)");
+      expect(rule("6b. ")).toContain("ends with a fenced block whose language is `points`");
+      expect(lines).toContain("```points");
+    });
+
+    it("lists the board verbs of the tool, and the sweep says it opens with the board", () => {
+      const t = `  node ${path.dirname(tool)}/openclaw-ticket.mjs`;
+      for (const cmd of [
+        `${t} send … --ask "<his words>" [--card <id> | --card-new "<title>"] [--step <id> --again]`,
+        `${t} card list `,
+        `${t} card add --title "<title>"`,
+        `${t} card step <card> add --label "<label>" --ask "<his words>" [--ticket <key>]`,
+        `${t} card step <card> <step> --going | --claimed | --done --proof "<check>" | --parked --waits-for "<what>" [--until <when>] | --needs <pending id> | --again ["<words>"]`,
+        `${t} card say <card> "<one sentence>" [--link "<kind>|<label>|<href>"]`,
+        `${t} card drop <card> --why "<why>"`,
+        `${t} card reopen <card> --why "<reason>"`,
+      ]) {
+        expect(block).toContain(cmd);
+      }
+      expect(lines.find((l) => l.startsWith(`${t} sweep`))).toContain(
+        "It opens with the board (rule 0a)",
+      );
+    });
   });
 
   it("gives the garage's root its two tickets", () => {
@@ -694,6 +851,14 @@ describe("ticket contract", () => {
       "A step the guard holds needs no item: the panel shows the guard's own card.",
       'A question he dismissed on the panel is seen, not answered: do not file it again; go on with the option you recommended or your own default where the work allows, otherwise wait. File it again only when it blocks your work or has a closing time, with `--again "<why it is back>"` on the same need add; he sees the reason on the card.',
       `When one of your own jobs ends after you already answered (a long job or a child woke you), run \`${t} wake\` first in that turn, so the butler hears how it ended.`,
+      "Your steps are on the area's Tasks board (the butler's `send` names them: `card <id> step <id>`). Keep them true as you work:",
+      `  ${t} card step <card> <step> --claimed   you hold it finished; your answer says what you checked, on the address he uses`,
+      `  ${t} card step <card> <step> --parked --waits-for "<what>" [--until <when>]   it waits on something real`,
+      `  ${t} card step <card> <step> --needs <pending id>   it waits on the panel item you filed`,
+      `  ${t} card step <card> <step> --going   you started it again`,
+      `  ${t} card step <card> add --label "<short label>" --ask "<what it is for>"   a sub-task you found`,
+      `  ${t} card link <card> "<kind>|<label>|<href>"   the one thing he opens: doc, page, app, picture, draft or answer`,
+      "Never write `done` on a step and never the card's sentence: the butler does, after checking.",
       "For every worker launch, fan-out and restart: use a flat-fee seat (GPT or Claude), or wait. Do not copy a previous model argument without checking. Never select a pay-per-token model or use --paid unless the owner explicitly named that model for this work.",
       "When a long job of yours fails or stops, read the end of its log before you start it again, and start it again only with a change that answers that failure. A job that stopped on a usage limit waits for the reset (`python3 -I ~/.openclaw/workspace/scripts/claude-seat-vault.py room`, exit 1 = no room) or moves to a flat seat; never restart it at once.",
       "</ticket_contract>",
@@ -722,6 +887,22 @@ describe("ticket contract", () => {
     ["an empty key", ""],
   ])("gives %s no ticket block", (_name, key) => {
     expect(ticketContractFor(key, desk, tool)).toBeNull();
+  });
+
+  // 2026-12-11 (tasks panel): a ticket keeps its own steps true; done and the card's sentence stay the butler's.
+  it("keeps its steps true on the board with --claimed and --parked --waits-for, and never writes done", () => {
+    const block = ticketContractFor(K("tka"), desk, tool)!.block;
+    for (const s of [
+      `  ${t} card step <card> <step> --claimed   you hold it finished; your answer says what you checked`,
+      `  ${t} card step <card> <step> --parked --waits-for "<what>"`,
+      `  ${t} card link <card> "<kind>|<label>|<href>"`,
+      `  ${t} card step <card> add --label`,
+      "Never write `done` on a step and never the card's sentence: the butler does, after checking.",
+    ]) {
+      expect(block).toContain(s);
+    }
+    expect(block).not.toContain("--done");
+    expect(block).not.toContain("card say");
   });
 
   it("gives a chain's slave end no ticket block, and its master still one", () => {

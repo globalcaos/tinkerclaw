@@ -165,6 +165,92 @@ describe("compaction telemetry contract", () => {
     );
   });
 
+  it("lane B: a cli-internal end carries its reason and what it shed, as declared estimated fields", () => {
+    emitCompactionTelemetry(
+      { runId: "run-b", sessionKey: "agent:main:tinker:b1" },
+      {
+        phase: "end",
+        trigger: "cli-internal",
+        lane: "cc-bridge",
+        provenance: "exact",
+        completed: true,
+        reason: "auto",
+        tokensBefore: 367_868,
+        tokensAfter: 27_123,
+        shed: {
+          toolResults: 210_000,
+          conversation: 90_000,
+          injected: 30_000,
+          toolResultCount: 141,
+          keptSystem: 24_000,
+        },
+      },
+    );
+    const [, record] = emitEventMock.mock.calls[0] as [string, Record<string, unknown>];
+    expect(record.fields).toEqual({
+      trigger: "cli-internal",
+      lane: "cc-bridge",
+      provenance: "exact",
+      reason: "auto",
+      shed_tool_results: 210_000,
+      shed_conversation: 90_000,
+      shed_injected: 30_000,
+      shed_tool_result_count: 141,
+      kept_system: 24_000,
+      shed_provenance: "estimated",
+      recoverable: "transcript",
+    });
+    const declared = getCatalogEvent("compaction.run");
+    expect(Object.keys(record.fields as object).filter((key) => !declared?.fields[key])).toEqual(
+      [],
+    );
+    // The wire payload is unchanged: the new figures go to the ledger only.
+    const wire = emitAgentEventMock.mock.calls.at(-1)?.[0] as { data: Record<string, unknown> };
+    expect(wire.data).not.toHaveProperty("shed");
+    expect(wire.data).not.toHaveProperty("reason");
+  });
+
+  it("lane B: an unknown shed figure is omitted, never 0; no shed means no shed fields", () => {
+    emitCompactionTelemetry(
+      { runId: "run-c" },
+      {
+        phase: "end",
+        trigger: "cli-internal",
+        lane: "cc-bridge",
+        provenance: "exact",
+        completed: true,
+        shed: { toolResults: Number.NaN, toolResultCount: 0 },
+      },
+    );
+    emitCompactionTelemetry(
+      { runId: "run-d" },
+      {
+        phase: "end",
+        trigger: "queued",
+        lane: "embedded",
+        provenance: "estimated",
+        completed: true,
+      },
+    );
+    const [[, withShed], [, without]] = emitEventMock.mock.calls as [
+      string,
+      Record<string, unknown>,
+    ][];
+    expect(withShed.fields).toEqual({
+      trigger: "cli-internal",
+      lane: "cc-bridge",
+      provenance: "exact",
+      shed_tool_result_count: 0,
+      shed_provenance: "estimated",
+      recoverable: "transcript",
+    });
+    expect(without.fields).toEqual({
+      trigger: "queued",
+      lane: "embedded",
+      provenance: "estimated",
+    });
+  });
+
   it("A4: an unknown figure is written as NULL, never 0, and an incomplete end says so", () => {
     emitCompactionTelemetry(
       { runId: "run-4" },

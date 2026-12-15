@@ -20,6 +20,7 @@ import type { EventStore } from "../../memory/engram/event-store.js";
 import { estimateTokens } from "../../memory/engram/event-store.js";
 import { globalFtsMultiSearch } from "../../memory/engram/global-fts-bridge.js";
 import { parseMentions } from "../../memory/engram/mention-parser.js";
+import { isInjectedContext } from "../../memory/engram/retrieval-integration.js";
 import type { SearchResult, SearchFilters } from "../../memory/engram/search-index.js";
 import { ftsSearch, vectorSearch } from "../../memory/engram/search-index.js";
 import type { MMRItem } from "../../memory/mmr.js";
@@ -112,7 +113,8 @@ function expandViaBacklinks(args: {
       }
       seen.add(link.sourceId);
       const event = eventStore.readById(link.sourceId);
-      if (!event) {
+      // FORK 2026-12-13 (recall line): an old row that carries a pack or a wrapper is never put back.
+      if (!event || isInjectedContext(event.content)) {
         continue;
       }
       neighbors.push({
@@ -226,6 +228,9 @@ function buildDefaultAssemble(
         // Vector search failure is non-fatal — FTS results are sufficient
       }
     }
+
+    // FORK 2026-12-13 (recall line): rows that carry an earlier pack or a prompt wrapper stay out of this pack.
+    candidates = candidates.filter((c) => !isInjectedContext(c.event.content));
 
     if (candidates.length === 0 && sections.length === 0) {
       return null;

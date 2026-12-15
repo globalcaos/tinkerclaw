@@ -572,6 +572,8 @@ export const OpenClawSchema = z
         store: z.string().optional(),
         maxConcurrentRuns: z.number().int().positive().optional(),
         defaultModel: z.string().trim().min(1).optional(),
+        autoReference: z.string().trim().min(1).optional(),
+        autoBand: z.number().min(0).max(30).optional(),
         retry: z
           .object({
             maxAttempts: z.number().int().min(0).max(10).optional(),

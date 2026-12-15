@@ -82,6 +82,12 @@ export const webHandlers: GatewayRequestHandlers = {
         respondProviderUnsupported(respond, provider.id);
         return;
       }
+      // FORK 2026-12-13: a forced relink deletes the current pairing; ask first, before stopping.
+      const refusal = await provider.gateway.credentialDeleteRefusal?.({ accountId });
+      if (refusal) {
+        respond(true, { message: refusal }, undefined);
+        return;
+      }
       const wasRunning = wasChannelRunning({
         context,
         channelId: provider.id,

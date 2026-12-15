@@ -5,6 +5,7 @@ import { isAcpRuntimeSpawnAvailable } from "../acp/runtime/availability.js";
 import type { SessionEntry } from "../config/sessions/types.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import type { SubagentSpawnPreparation } from "../context-engine/types.js";
+import { noteCronAutoPick } from "../infra/cron-auto-picks.js";
 import { stringifyRouteThreadId } from "../plugin-sdk/channel-route.js";
 import { listRegisteredPluginAgentPromptGuidance } from "../plugins/command-registry-state.js";
 import type { SubagentLifecycleHookRunner } from "../plugins/hooks.js";
@@ -253,6 +254,9 @@ function buildDirectChildSessionPatch(patch: Record<string, unknown>): Partial<S
   }
   if (typeof patch.spawnedBy === "string" && patch.spawnedBy.trim()) {
     entry.spawnedBy = patch.spawnedBy.trim();
+  }
+  if (typeof patch.chatSessionKey === "string" && patch.chatSessionKey.trim()) {
+    entry.chatSessionKey = patch.chatSessionKey.trim();
   }
   if (typeof patch.spawnedWorkspaceDir === "string" && patch.spawnedWorkspaceDir.trim()) {
     entry.spawnedWorkspaceDir = patch.spawnedWorkspaceDir.trim();
@@ -862,6 +866,15 @@ export async function spawnSubagentDirect(
     };
   }
   const { resolvedModel, thinkingOverride } = plan;
+  // A worker Thalamus placed by pace: its own model calls are recorded as `pace-auto` with this reason (2026-12-13).
+  if (plan.autoReason && resolvedModel) {
+    noteCronAutoPick(childSessionKey, {
+      key: resolvedModel,
+      effort: thinkingOverride ?? "",
+      reason: plan.autoReason,
+      kind: "pace-auto",
+    });
+  }
   const providerDefault = resolveDefaultModelForAgent({ cfg, agentId: targetAgentId }).provider;
   const ref = parseModelRef(resolvedModel, providerDefault);
   const approvedPaidModel =
@@ -1079,6 +1092,8 @@ export async function spawnSubagentDirect(
   });
   const spawnLineagePatchError = await patchChildSession({
     spawnedBy: spawnedByKey,
+    // FORK 2026-12-13: the asking chat, written before the child's run starts (see SessionEntry.chatSessionKey).
+    ...(ctx.chatSessionKey?.trim() ? { chatSessionKey: ctx.chatSessionKey.trim() } : {}),
     ...(spawnedMetadata.workspaceDir ? { spawnedWorkspaceDir: spawnedMetadata.workspaceDir } : {}),
   });
   if (spawnLineagePatchError) {

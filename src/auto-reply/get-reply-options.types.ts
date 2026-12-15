@@ -201,4 +201,17 @@ export type GetReplyOptions = {
    * it or the report dies silently.
    */
   onPromptDisposition?: (disposition: PromptDisposition) => void;
+  /**
+   * FORK 2026-12-11 (lifecycles.md "Prompts owed a reply (the ledger)"): the prompt was REFUSED before
+   * any run started, for a reason that passes (today: no subscription model of the session's Thalamus
+   * pair can serve). Returns true when the caller KEPT the prompt and will run it again by itself
+   * (chat.send's prompt ledger); the refusal text then says so. Returns "again" when it was kept and
+   * the chat was already told so at an earlier refusal: this refusal then says nothing, so a prompt
+   * that waits a night for a model does not fill its chat with the same line at every retry. Not a
+   * PromptDisposition on purpose: that union is mirrored on the chat wire (logs-chat.ts) and the
+   * Tinker page reads it.
+   */
+  onPromptRefused?: (refusal: PromptRefusal) => boolean | "again";
 };
+
+export type PromptRefusal = { reason: "no-capacity"; pair: string };

@@ -1,12 +1,15 @@
 import { describe, expect, it, test } from "vitest";
 import {
+  isPickerVisibilityHoldout,
   isResellerRoute,
+  isUsOpenWeightUnroutable,
   modelCatalogIdsForPickerAndPanel,
   modelNameAndVersion,
   latestOfFamily,
   panelIdsDownToCopilot,
   pickerChipLabels,
   softHyphenate,
+  spentBackLabel,
   withoutRouteTwins,
 } from "./model-surface-catalog.js";
 
@@ -31,6 +34,44 @@ describe("softHyphenate", () => {
 });
 
 describe("picker and Smart/More model catalog", () => {
+  test("holds out Astra 6.2 in every catalog form without hiding other Astras", () => {
+    expect(
+      modelCatalogIdsForPickerAndPanel([
+        "openai-codex/gpt-6.2-astra",
+        "openai/gpt-6.2-astra",
+        "aa:gpt-6-2-astra",
+        "openai-codex/gpt-6-astra",
+      ]),
+    ).toEqual(["openai-codex/gpt-6-astra"]);
+  });
+  test("holds out Astra 6.2 under any route, including the codex id its turns run as (2026-12-12)", () => {
+    for (const id of [
+      "codex/gpt-6.2-astra",
+      "openrouter/openai/gpt-6.2-astra",
+      "aa:gpt-6-2-astra",
+      "OPENAI-CODEX/GPT-6.2-ASTRA",
+    ]) {
+      expect(isPickerVisibilityHoldout(id)).toBe(true);
+    }
+    for (const id of [
+      "openai-codex/gpt-6.3-astra",
+      "aa:gpt-6-3-astra-persistent",
+      "openai-codex/gpt-6.2-sol",
+    ]) {
+      expect(isPickerVisibilityHoldout(id)).toBe(false);
+    }
+  });
+  test("drops a configured US open-weight model only while its route is down (2026-12-12)", () => {
+    expect(isUsOpenWeightUnroutable("openrouter/meta/muse-spark-open", -0.04)).toBe(true);
+    expect(isUsOpenWeightUnroutable("openrouter/meta/muse-spark-open", 5)).toBe(false);
+    expect(isUsOpenWeightUnroutable("openrouter/meta/muse-spark-open", null)).toBe(false);
+    // DeepInfra has credit: routable. A Chinese lab and an uncensored build keep their row even on a dead route.
+    expect(isUsOpenWeightUnroutable("deepinfra/nvidia/NVIDIA-Nemotron-3.5-Super-VL", -1)).toBe(
+      false,
+    );
+    expect(isUsOpenWeightUnroutable("openrouter/qwen/qwen3.7-max", -1)).toBe(false);
+    expect(isUsOpenWeightUnroutable("openrouter/nousresearch/hermes-4-405b", -1)).toBe(false);
+  });
   test("keeps every direct configured model, including Opus 4.8, Grok 4.7, and More-tier models", () => {
     const configured = [
       "claude-code/claude-opus-4-8",
@@ -83,7 +124,7 @@ describe("MORE MODELS never draws a model twice", () => {
 });
 
 describe("picker + SMART MODELS cut at Copilot (display only)", () => {
-  test("keeps everything down to and including Copilot, nothing below (Sonnet and Haiku too)", () => {
+  test("keeps everything down to and including Copilot, nothing below but Haiku (the architect's keep list)", () => {
     const smartestFirst = [
       "claude-code/claude-opus-5-5",
       "openrouter/moonshotai/kimi-k3",
@@ -97,6 +138,7 @@ describe("picker + SMART MODELS cut at Copilot (display only)", () => {
       "claude-code/claude-opus-5-5",
       "openrouter/moonshotai/kimi-k3",
       "copilot/copilot-think-deeper",
+      "claude-code/claude-haiku-4-5",
     ]);
   });
 
@@ -117,13 +159,12 @@ describe("picker + SMART MODELS cut at Copilot (display only)", () => {
     ]);
   });
 
-  test("keeps the Spark local model below Copilot", () => {
+  test("keeps the Spark local model and Haiku below Copilot (the architect's keep list), nothing else", () => {
     const copilot = "copilot/copilot-think-deeper";
     const local = "spark-ollama/huihui_ai/qwen3.8-abliterated:latest";
-    expect(panelIdsDownToCopilot([copilot, "claude-code/claude-haiku-4-5", local])).toEqual([
-      copilot,
-      local,
-    ]);
+    expect(
+      panelIdsDownToCopilot([copilot, "claude-code/claude-haiku-5-5", "xai/grok-4.5", local]),
+    ).toEqual([copilot, "claude-code/claude-haiku-5-5", local]);
   });
 
   test("a catalog without Copilot is not cut", () => {
@@ -414,5 +455,35 @@ describe("pickerChipLabels: the nickname, no version, unique on screen (the owne
     );
     expect(labels.get("openai-codex/gpt-5.5")).toBe("fallback:openai-codex/gpt-5.5");
     expect(labels.get("openai/gpt-4o")).toBe("fallback:openai/gpt-4o");
+  });
+});
+
+// Picker cleanup (the architect's order of Saturday 12 Dec): every picker entry must give him a reason to pick it.
+// Kimi is back in the picker since Sunday 13 Dec (the architect 12:30).
+describe("picker cleanup: Kimi shown again, spent chips say when they come back", () => {
+  test("no Kimi route is held out of the picker (2026-12-13)", () => {
+    for (const id of [
+      "deepinfra/moonshotai/Kimi-K3",
+      "openrouter/moonshotai/kimi-k3.1-pro",
+      "deepinfra/moonshotai/Kimi-K2.7-Code",
+      "deepinfra/moonshotai/Kimi-K2.6",
+    ]) {
+      expect(isPickerVisibilityHoldout(id)).toBe(false);
+    }
+    expect(isPickerVisibilityHoldout("deepinfra/Qwen/Qwen3.8-2.4T-A95B")).toBe(false);
+    expect(
+      modelCatalogIdsForPickerAndPanel(["deepinfra/moonshotai/Kimi-K3", "xai/grok-4.6"]),
+    ).toEqual(["deepinfra/moonshotai/Kimi-K3", "xai/grok-4.6"]);
+  });
+
+  test("a spent model's chip says when it comes back (Madrid time)", () => {
+    // Saturday 10 Jan 2026, 20:00 in Madrid (UTC+1 in winter).
+    const now = Date.parse("2026-01-10T19:00:00Z");
+    const tz = "Europe/Madrid";
+    expect(spentBackLabel("2026-01-10T21:30:00Z", now, tz)).toBe("22:30");
+    expect(spentBackLabel("2026-01-12T12:57:53Z", now, tz)).toBe("Mon 13:57");
+    expect(spentBackLabel("2026-01-17T06:00:00Z", now, tz)).toBe("17 Jan");
+    expect(spentBackLabel("2026-01-10T18:00:00Z", now, tz)).toBe("");
+    expect(spentBackLabel(null, now, tz)).toBe("");
   });
 });

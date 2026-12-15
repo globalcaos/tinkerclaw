@@ -16,6 +16,8 @@ export type ProjectsConfig = {
   openPhrase?: string;
   items?: Array<{ name: string; icon?: string; instructionsFile?: string }>;
   longChatMessages?: number;
+  /** The "My files" row: only handed to the page (index.ts pageSettings), read in tinker-ui/src/projects-files.ts. */
+  files?: { label?: string; url: string; icon?: string };
 };
 
 type PartId = "sheet" | "file";

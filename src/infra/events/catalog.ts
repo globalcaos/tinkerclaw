@@ -628,24 +628,51 @@ export const EVENT_CATALOG: readonly CatalogEvent[] = [
     n2: "tokens_after",
     n3: "tokens_dropped (measured by the executor, else before minus after)",
     n4: null,
-    fields: { trigger: "enum", lane: "enum", provenance: "enum" },
+    // reason .. recoverable: lane B of the Thalamus economy (2026-12-13), cli-internal rows only;
+    // what the summary replaced, ESTIMATED tokens (shed_provenance), never billed savings.
+    // kept_system is the fixed prefix: inside tokens_before, outside tokens_after (the CLI's after
+    // counts only the messages); the shed_* parts need not add up to tokens_dropped (CompactionShed).
+    fields: {
+      trigger: "enum",
+      lane: "enum",
+      provenance: "enum",
+      reason: "enum",
+      shed_tool_results: "number",
+      shed_conversation: "number",
+      shed_injected: "number",
+      shed_tool_result_count: "number",
+      kept_system: "number",
+      shed_provenance: "enum",
+      recoverable: "enum",
+    },
     uiIngestable: false,
   },
-  // ENGRAM's pointer-level manifest (J1): what pointer compaction moved out, one level BELOW a
-  // compaction.run row. Not a ledger row and not read by the panel's counters; not wired yet.
+  // Tool-result eviction (Thalamus economy lane B, 2026-12-13): the embedded lane's context
+  // pruner replaced old tool results in what it SENDS once the prompt cache had gone cold; the
+  // transcript is untouched. One row per pruning pass that changed something. Not a compaction and
+  // not a ledger row: the panel's compaction counters never read it.
   {
     name: "context.evict",
     kind: "outcome",
     retention: "event",
     paper: null,
-    question: "How much context does pointer eviction remove?",
-    label: null,
+    question:
+      "Which stale tool results does each chat stop resending, and how much context is that?",
+    // "pointer" stays reserved for ENGRAM's pointer manifest (J1), still unwired.
+    label: "action (tool-evict, pointer)",
     durMs: null,
     n1: "evicted_count",
-    n2: "evicted_tokens",
-    n3: null,
-    n4: null,
-    fields: {},
+    n2: "evicted_tokens (estimated)",
+    n3: "tokens_before (estimated)",
+    n4: "tokens_after (estimated)",
+    fields: {
+      trimmed: "number",
+      cleared: "number",
+      reason: "enum",
+      lane: "enum",
+      provenance: "enum",
+      recoverable: "enum",
+    },
     uiIngestable: false,
   },
   {

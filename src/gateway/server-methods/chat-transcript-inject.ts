@@ -51,6 +51,11 @@ export function appendInjectedAssistantMessageToTranscript(params: {
   idempotencyKey?: string;
   abortMeta?: GatewayInjectedAbortMeta;
   now?: number;
+  /**
+   * A user turn no runner wrote (chat.send's pre-run failure branch), written just before this
+   * message. No transcript update is emitted for it: chat.send emitted it when it accepted the prompt.
+   */
+  precedingUserMessage?: Record<string, unknown>;
 }): GatewayInjectedTranscriptAppendResult {
   const now = params.now ?? Date.now();
   const usage = {
@@ -105,12 +110,25 @@ export function appendInjectedAssistantMessageToTranscript(params: {
     // the parent chain and can hide compaction summaries from context.
     // FORK 2026-12-09 (gateway RAM, megachat root lane): the leaf comes from the end of the file
     // (appendTranscriptEntriesAtTail); pi's whole-file open runs only when the ends cannot prove it.
+    // FORK 2026-12-14 (refused-turn-keeps-prompt): a preceding user turn travels in the same batch,
+    // so it lands just above this message even in a file with no assistant message yet.
+    const userTurn = params.precedingUserMessage as
+      | (AppendMessageArg & Record<string, unknown>)
+      | undefined;
     const atTail = appendTranscriptEntriesAtTail(params.transcriptPath, [
+      ...(userTurn ? [{ kind: "message" as const, message: userTurn }] : []),
       { kind: "message", message: messageBody },
     ]);
-    const messageId = atTail.ok
-      ? (atTail.ids[0] as string)
-      : SessionManager.open(params.transcriptPath).appendMessage(messageBody);
+    let messageId: string;
+    if (atTail.ok) {
+      messageId = atTail.ids.at(-1) as string;
+    } else {
+      const session = SessionManager.open(params.transcriptPath);
+      if (userTurn) {
+        session.appendMessage(userTurn);
+      }
+      messageId = session.appendMessage(messageBody);
+    }
     emitSessionTranscriptUpdate({
       sessionFile: params.transcriptPath,
       message: messageBody,

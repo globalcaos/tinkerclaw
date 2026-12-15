@@ -288,6 +288,42 @@ describe("a state POST that changes the chain list is traced", () => {
   });
 });
 
+// FORK 2026-12-13: the voice's failures and heap readings reach this server's journal (tinker-ui voice-log.ts).
+describe("the voice log", () => {
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 150));
+  const body = JSON.stringify({
+    kind: "error",
+    via: "piper",
+    msg: "[voice-in-browser] voice chain failed RangeError: Array buffer allocation failed",
+    textLen: 1234,
+    heapUsed: 2147483648,
+    heapLimit: 4294967296,
+  });
+  it("a report from this page is one [voice] line with path, length and heap", async () => {
+    const status = await send(
+      "POST",
+      "/api/voice-log",
+      { "content-type": "application/json", origin: own(), "x-tinker-action": "voice-log" },
+      body,
+    );
+    assert.equal(status, 204);
+    await settle();
+    assert.match(
+      out,
+      /\[voice\] error via=piper len=1234 heap=2048\/4096MB \(50%\) \[voice-in-browser\] voice chain failed RangeError/,
+    );
+  });
+  it("a POST without the page's header is refused", async () => {
+    const status = await send(
+      "POST",
+      "/api/voice-log",
+      { "content-type": "application/json", origin: own() },
+      body,
+    );
+    assert.equal(status, 403);
+  });
+});
+
 // FORK 2026-12-05: the area book (tinker-ui/src/areas.ts) is one choice holding a stamped document. A page posts its
 // whole snapshot, so without a rule a page that had not re-read the file would put an older book back, and a page with
 // no book would delete it.

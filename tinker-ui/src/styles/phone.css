@@ -627,9 +627,6 @@ body.phone #settings-menu > button[role="menuitem"] {
   order: -1;
   min-height: 44px;
 }
-body.phone #settings-menu .settings-pages {
-  grid-template-columns: minmax(0, 1fr);
-}
 body.phone .phone-drawer-tools .toolbox {
   flex-direction: column;
   flex-wrap: nowrap;
@@ -721,6 +718,11 @@ body.phone #phone-tab-tickets::after,
 body.phone #phone-tab-panels::after {
   left: auto;
   right: 0;
+}
+/* FORK 2026-12-14: a sheet over the chat (the Tasks board, the area Gantt) has its own buttons under the strip
+   (a step's ⏰ sat 24 px under the Tickets strip); while one is open the tab takes taps only on itself. */
+body.phone:has(#phone-tasks-pane:not([hidden]), #phone-area-chart:not([hidden])) .phone-rim-tab::after {
+  width: 100%;
 }
 body.phone #phone-tab-panels {
   top: calc(var(--phone-vh, 100dvh) * 0.58 - 28px);
@@ -1059,13 +1061,54 @@ body.phone .chat-head {
 }
 
 body.phone .phone-gantt {
-  min-width: 46px; height: 44px; padding: 0 6px; border-radius: 9px;
-  border: 1px solid #ad8c63; background: #443222; color: #ffe4b9;
+  min-width: 46px;
+  height: 44px;
+  padding: 0 6px;
+  border-radius: 9px;
+  border: 1px solid #ad8c63;
+  background: #443222;
+  color: #ffe4b9;
   font: 600 13px/1 system-ui;
 }
-body.phone .phone-gantt[hidden] { display: none; }
-body.phone .chat-area > #phone-area-chart:not([hidden]) {
-  position: fixed; inset: var(--phone-top) 0 0 !important; z-index: 980;
+body.phone .phone-gantt[hidden] {
+  display: none;
 }
-body.phone .area-gantt-close { width: 44px; height: 44px; bottom: max(8px,env(safe-area-inset-bottom)); }
-body.phone #phone-area-chart .area-gantt-close {position:absolute;right:4px;z-index:2;border:1px solid #aa8055;background:#413023;color:#ffe1ac;border-radius:6px;}
+/* FORK 2026-12-13 (compact head): the Gantt button is the desk's glyph (area-gantt-chart.css), Tasks its number. */
+body.phone #phone-gantt {
+  min-width: 44px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+body.phone #phone-gantt::before {
+  content: "";
+  width: 16px;
+  height: 13px;
+  background:
+    linear-gradient(#ffcf7a, #ffcf7a) 0 0 / 9px 3px,
+    linear-gradient(#9fd7c3, #9fd7c3) 3px 5px / 10px 3px,
+    linear-gradient(#f2a7c7, #f2a7c7) 7px 10px / 9px 3px;
+  background-repeat: no-repeat;
+}
+body.phone .phone-tasks {
+  min-width: 44px;
+}
+body.phone .chat-area > #phone-area-chart:not([hidden]) {
+  position: fixed;
+  inset: var(--phone-top) 0 0 !important;
+  z-index: 980;
+}
+body.phone .area-gantt-close {
+  width: 44px;
+  height: 44px;
+  bottom: max(8px, env(safe-area-inset-bottom));
+}
+body.phone #phone-area-chart .area-gantt-close {
+  position: absolute;
+  right: 4px;
+  z-index: 2;
+  border: 1px solid #aa8055;
+  background: #413023;
+  color: #ffe1ac;
+  border-radius: 6px;
+}

@@ -311,8 +311,11 @@ export function appendTranscriptEntriesAtTail(
       // pi would glue the new line onto the last one: let pi do exactly that.
       return fail("unterminated");
     }
-    // pi writes a non-assistant entry only once the file holds an assistant message.
-    const needAssistant = drafts.length > 0 && !isAssistantDraft(drafts[0]);
+    // pi writes a non-assistant entry only once the session holds an assistant message, then
+    // flushes every entry it held back. A batch that brings its own assistant message ends where
+    // pi would end, so only a batch with none needs one already on disk. FORK 2026-12-14
+    // (refused-turn-keeps-prompt): a refused prompt and its error row, in a chat with no answer yet.
+    const needAssistant = drafts.length > 0 && !drafts.some((draft) => isAssistantDraft(draft));
     facts = scanTailFacts(fd, size, needAssistant, counter);
   } finally {
     fs.closeSync(fd);

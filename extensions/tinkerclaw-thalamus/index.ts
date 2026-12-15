@@ -303,6 +303,8 @@ export default definePluginEntry({
       runtime.anticipateReport(typeof p.sinceTs === "number" ? { sinceTs: p.sinceTs } : {}),
     );
     method("thalamus.panel", () => runtime.panel());
+    // FORK 2026-12-13: the role ledger, per objective, for the Gantt and the 72 h role trial. Reads only.
+    method("thalamus.roleLedger", (p) => runtime.roleLedger(p));
     method("thalamus.learning.pin", (p) =>
       typeof p.taskId === "string" && typeof p.cardId === "string"
         ? runtime.pin({

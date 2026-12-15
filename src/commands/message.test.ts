@@ -172,6 +172,42 @@ async function runMessageCommand(opts: Record<string, unknown> = {}) {
 }
 
 describe("messageCommand", () => {
+  it.each(["direct", "gateway"] as const)(
+    "labels a core %s send preview without a receipt",
+    async (via) => {
+      const { formatMessageCliText } = await import("./message-format.js");
+      const sendResult = { channel: "forum", to: "123456", via, mediaUrl: null, dryRun: true };
+      const text = formatMessageCliText({
+        kind: "send",
+        action: "send",
+        channel: sendResult.channel,
+        to: sendResult.to,
+        handledBy: "core",
+        payload: sendResult,
+        sendResult,
+        dryRun: true,
+      }).join("\n");
+      expect(text).toContain("[dry-run]");
+      expect(text).toContain("sender not validated");
+      expect(text).not.toMatch(/✅|\bsent\b|message id/i);
+    },
+  );
+
+  it("does not report a core poll preview as sent", async () => {
+    const { formatMessageCliText } = await import("./message-format.js");
+    const text = formatMessageCliText({
+      kind: "poll",
+      action: "poll",
+      channel: "forum",
+      to: "123456",
+      handledBy: "core",
+      payload: {},
+      dryRun: true,
+    }).join("\n");
+    expect(text).toContain("[dry-run]");
+    expect(text).not.toMatch(/✅|\bsent\b|message id/i);
+  });
+
   it("gives the gateway call 60 s, so a slow send is not reported as a failure", async () => {
     const rawConfig = createTelegramSecretRawConfig();
     const resolvedConfig = createTelegramResolvedTokenConfig("12345:resolved-token");

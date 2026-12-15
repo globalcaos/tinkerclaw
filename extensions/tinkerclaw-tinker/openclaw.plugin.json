@@ -39,6 +39,12 @@
             "type": "boolean",
             "description": "Open every tab at its latest row instead of the row it was left on. Off by default."
           },
+          "modelColors": {
+            "type": "string",
+            "enum": ["brand", "price"],
+            "default": "brand",
+            "description": "What colors the MODELS panel. brand: each maker's color and logo, as it ships. price: green, amber or red by list price (thirds of the listed models; gray when no list price is known), with the maker's name above each model and a legend."
+          },
           "foldSteps": {
             "type": "boolean",
             "default": false,
@@ -59,6 +65,45 @@
             "enum": ["none", "eclipse"],
             "default": "none",
             "description": "The agent's mark, in the theme's accent color: beside its name, on the empty chat of the simple layout, in place of 🔮 or 🌑 in tabs and labels, and as a moon that crosses a circle while it thinks."
+          },
+          "assistants": {
+            "type": "array",
+            "maxItems": 20,
+            "description": "Named assistants listed, in groups, at the top of the Agents view. A name writes \"<Name>, \" at the start of the message box and sends nothing; another name takes its place. Left out: no list.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["items"],
+              "properties": {
+                "group": {
+                  "type": "string",
+                  "maxLength": 60,
+                  "description": "Title of the group."
+                },
+                "items": {
+                  "type": "array",
+                  "maxItems": 50,
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["name"],
+                    "properties": {
+                      "name": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 40,
+                        "description": "The name written in the box."
+                      },
+                      "job": {
+                        "type": "string",
+                        "maxLength": 80,
+                        "description": "One line on what this assistant does, shown beside the name."
+                      }
+                    }
+                  }
+                }
+              }
+            }
           },
           "welcome": {
             "type": "object",
@@ -173,6 +218,30 @@
             "default": 30,
             "minimum": 0,
             "description": "In a project's chat with this many messages, one line by the box offers a new chat of the same project. A prompt and its answer are two messages. 0: never."
+          },
+          "files": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["url"],
+            "description": "A row at the top of the list that opens the agent's index of the files it made, in a new tab. Left out: no row.",
+            "properties": {
+              "label": {
+                "type": "string",
+                "maxLength": 80,
+                "description": "Words of the row. Left out: \"My files\" in the page's language."
+              },
+              "url": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 2000,
+                "description": "Address of the index: http(s), or a path on this site. Anything else shows no row."
+              },
+              "icon": {
+                "type": "string",
+                "maxLength": 20,
+                "description": "Emoji of the row. Left out: an open folder."
+              }
+            }
           }
         }
       }
@@ -194,6 +263,9 @@
     "look.openAtLatest": {
       "label": "Open tabs at the latest message"
     },
+    "look.modelColors": {
+      "label": "Color of the models panel"
+    },
     "look.foldSteps": {
       "label": "Fold the steps of a running turn"
     },
@@ -202,6 +274,9 @@
     },
     "look.lang": {
       "label": "Language of the look"
+    },
+    "look.assistants": {
+      "label": "My assistants"
     },
     "look.welcome.greeting": {
       "label": "Greeting of an empty chat"
@@ -240,6 +315,18 @@
     },
     "projects.longChatMessages": {
       "label": "Messages before the long-chat notice"
+    },
+    "projects.files": {
+      "label": "My files row"
+    },
+    "projects.files.label": {
+      "label": "Words of the row"
+    },
+    "projects.files.url": {
+      "label": "Address of the files index"
+    },
+    "projects.files.icon": {
+      "label": "Emoji of the row"
     }
   }
 }

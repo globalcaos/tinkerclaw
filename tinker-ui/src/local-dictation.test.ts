@@ -166,14 +166,73 @@ describe("startLocalDictation", () => {
     );
     await expect(session.stop()).resolves.toBe("Hello testing");
   });
-  it("settles on natural end and ignores late recognition results", async () => {
+  const said = (speech: EventTarget, ...results: Array<[string, boolean]>) =>
+    speech.dispatchEvent(
+      Object.assign(new Event("result"), {
+        results: results.map(([transcript, isFinal]) => ({ isFinal, 0: { transcript } })),
+      }),
+    );
+
+  it("keeps listening through a 20 s silence and keeps the words from before it", async () => {
+    let clock = 0;
     const speech = new FakeRecognition();
+    const starts = vi.spyOn(speech, "start");
+    const updates: string[] = [];
+    const session = startLocalDictation(
+      speech,
+      undefined,
+      (finals, interim) => updates.push(`${finals}|${interim}`),
+      () => clock,
+    );
+    said(speech, ["I left the", true]);
+    clock += 3_000;
+    // Chrome closes the session after a few seconds of silence; then nothing for 20 s.
+    speech.dispatchEvent(new Event("end"));
+    for (let i = 0; i < 3; i++) {
+      clock += 7_000;
+      speech.dispatchEvent(Object.assign(new Event("error"), { error: "no-speech" }));
+      speech.dispatchEvent(new Event("end"));
+    }
+    said(speech, ["blue folder with Maya Chen", true]);
+    expect(starts).toHaveBeenCalledTimes(5);
+    expect(updates.at(-1)).toBe("I left the blue folder with Maya Chen|");
+    await expect(session.stop()).resolves.toBe("I left the blue folder with Maya Chen");
+  });
+
+  it("keeps words still marked interim when a session closes, without repeating them", async () => {
+    let clock = 0;
+    const speech = new FakeRecognition();
+    const session = startLocalDictation(speech, undefined, undefined, () => clock);
+    said(speech, ["Hello", true], ["there", false]);
+    clock += 5_000;
+    speech.dispatchEvent(new Event("end"));
+    said(speech, ["again", true]);
+    await expect(session.stop()).resolves.toBe("Hello there again");
+  });
+
+  it("ends the take after three instant failures and ignores late results", async () => {
+    const speech = new FakeRecognition();
+    const starts = vi.spyOn(speech, "start");
     const onUpdate = vi.fn();
-    const session = startLocalDictation(speech, undefined, onUpdate);
+    const session = startLocalDictation(speech, undefined, onUpdate, () => 0);
+    speech.dispatchEvent(new Event("end"));
+    speech.dispatchEvent(new Event("end"));
     speech.dispatchEvent(new Event("end"));
     speech.dispatchEvent(Object.assign(new Event("result"), { results: [] }));
     await expect(session.result).resolves.toBe("");
+    expect(starts).toHaveBeenCalledTimes(3);
     expect(onUpdate).not.toHaveBeenCalled();
+  });
+
+  it("ends the take on a microphone permission error", async () => {
+    const speech = new FakeRecognition();
+    const starts = vi.spyOn(speech, "start");
+    const session = startLocalDictation(speech, undefined, undefined, () => 0);
+    said(speech, ["first words", true]);
+    speech.dispatchEvent(Object.assign(new Event("error"), { error: "not-allowed" }));
+    speech.dispatchEvent(new Event("end"));
+    await expect(session.result).resolves.toBe("first words");
+    expect(starts).toHaveBeenCalledTimes(1);
   });
 
   it("returns empty on error before any speech", async () => {

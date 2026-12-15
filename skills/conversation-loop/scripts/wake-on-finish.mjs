@@ -11,7 +11,8 @@
 // Usage:
 //   node wake-on-finish.mjs --watch <slaveKey> --wake <masterKey> \
 //        [--label "<name>"] [--brief] [--message "turn finished, continue"] \
-//        [--max-chars 4000] [--timeout 3600] [--ready-file /tmp/x.ready]
+//        [--max-chars 4000] [--timeout 3600] [--ready-file /tmp/x.ready] \
+//        [--armed-at <epoch ms>] [--record <file.json>]
 //
 //   --brief      send ONLY the short line, never the slave's reply text. Use when the
 //                master must not read the slave's answer (it audits the artifact instead).
@@ -22,6 +23,19 @@
 // whom. Label defaults to the slave tab's own cookiePhrase.
 //
 // Stop an armed watcher:  systemctl --user stop converse-wake-<slave-id>.service
+//
+// FORK 2026-12-11 (bug-log `ticket-wake-dies-with-its-process`): the duty "wake the master when this turn ends"
+// lived only in this process, so a reboot or a crash lost it. The ticket tool now writes the duty on disk first
+// (--record) and passes its own arm time (--armed-at); the same argv is started again by `openclaw-ticket.mjs
+// rearm` when the unit is gone. --armed-at is the transcript line: a reply written after it proves the watched
+// turn ran even if no watcher was alive to see it (owed, sent once); a reply before it is an older turn, never a
+// finish. The timeout counts from it too, so a re-armed watcher does not start a fresh 6 h.
+// Exit codes (the record follows them, so a kill and a done duty cannot be confused):
+//   0  the wake was delivered (the gateway acked the send)      record deleted
+//   4  the watcher's own --timeout ran out (its wake was tried)  record deleted
+//   3  the wake was not delivered (the gateway never acked it)   record kept: a re-arm owes it
+//   2  bad usage or no token                                     record kept
+//   killed by a signal (unit stopped, machine stopped)           record kept
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
@@ -51,7 +65,24 @@ if (!SLAVE || !MASTER) {
   console.error("wake-on-finish: --watch <slaveKey> --wake <masterKey> required");
   process.exit(2);
 }
-const ARMED_AT = Date.now();
+// The arm time, from the ticket tool when it armed us (the same across re-arms), else now.
+const ARMED_AT_ARG = Number(arg("armed-at"));
+const ARMED_AT = Number.isFinite(ARMED_AT_ARG) && ARMED_AT_ARG > 0 ? ARMED_AT_ARG : Date.now();
+const RECORD = arg("record");
+const EXIT_DELIVERED = 0;
+const EXIT_UNDELIVERED = 3;
+const EXIT_TIMED_OUT = 4;
+/** The duty is done: drop its record so no re-arm starts this watcher again. */
+function settleRecord(why) {
+  if (!RECORD) return;
+  try {
+    fs.rmSync(RECORD, { force: true });
+    console.error(`wake record removed (${why})`);
+  } catch (err) {
+    console.error(`wake record not removed (${why}): ${err?.message ?? err}`);
+  }
+}
+let timedOut = false;
 
 const WS_URL = (process.env.OPENCLAW_GATEWAY_URL ?? "http://127.0.0.1:18789").replace(
   /^http/,
@@ -120,6 +151,8 @@ function limitRetryAt(text, now = Date.now()) {
 const sleep = (ms) => new Promise((r) => setTimeout(r, Math.max(0, ms)));
 const MASTER_CHECK_MS = Number(process.env.WOF_MASTER_CHECK_MS ?? 10_000);
 const MAX_LIMIT_RETRIES = 6;
+/** Tests only: the pause between two tries of the wake's send. */
+const SEND_RETRY_MS = Number(process.env.WOF_SEND_RETRY_MS ?? 10_000);
 /** Tests only: wait this long instead of until the reset. */
 const LIMIT_WAIT_MS = process.env.WOF_LIMIT_WAIT_MS ? Number(process.env.WOF_LIMIT_WAIT_MS) : null;
 const waitUntil = (at) => sleep(LIMIT_WAIT_MS ?? at - Date.now());
@@ -135,6 +168,7 @@ async function wake(body, why) {
 async function deliver(message, why, tries) {
   watchingMaster = true;
   const sentAt = Date.now();
+  let acked = false;
   for (let i = 0; i < 6; i++) {
     try {
       const body = {
@@ -150,12 +184,26 @@ async function deliver(message, why, tries) {
         if (!/additional propert|unexpected property/i.test(String(err?.message ?? err))) throw err;
         await req("sessions.send", body);
       }
+      acked = true;
       console.error(`woke ${MASTER} (${why})`);
       break;
     } catch (err) {
       console.error("wake failed:", err?.message ?? err);
-      await sleep(10_000);
+      await sleep(SEND_RETRY_MS);
     }
+  }
+  if (timedOut) {
+    settleRecord("timeout");
+  } else if (acked) {
+    settleRecord("delivered");
+  } else if (!tries) {
+    // The gateway never took the wake (gone, refusing): the duty stays on disk for a re-arm.
+    console.error(`wake not delivered (${why}) — the record stays for a re-arm`);
+    watchingMaster = false;
+    try {
+      ws.close();
+    } catch {}
+    process.exit(EXIT_UNDELIVERED);
   }
   // Read the master's answer: a usage-limit envelope means the wake was not received.
   for (let i = 0; i < 15; i++) {
@@ -186,7 +234,7 @@ async function deliver(message, why, tries) {
   try {
     ws.close();
   } catch {}
-  process.exit(0);
+  process.exit(timedOut ? EXIT_TIMED_OUT : EXIT_DELIVERED);
 }
 
 // A `final` chat event is NOT the end of the turn. An agent run emits a `final` for every
@@ -458,12 +506,17 @@ function connect() {
 connect();
 // A watcher that dies silently is worse than one that never armed: on expiry the master is
 // woken anyway, told it timed out, so the loop surfaces instead of stalling.
-setTimeout(() => {
-  wake(
-    `no terminal event from the watched session after ${Math.round(TIMEOUT_MS / 1000)}s — check its status before resending`,
-    "timeout",
-  );
-}, TIMEOUT_MS).unref?.();
+setTimeout(
+  () => {
+    if (done) return;
+    timedOut = true;
+    wake(
+      `no terminal event from the watched session after ${Math.round(TIMEOUT_MS / 1000)}s — check its status before resending`,
+      "timeout",
+    );
+  },
+  ARMED_AT + TIMEOUT_MS - Date.now(),
+).unref?.();
 
 // Secret Keeper (2026-11-28): openclaw.json may hold "${NAME}" instead of the gateway token; resolved like the
 // gateway does (process env, then ~/.openclaw/.env). Canonical copy: ~/src/tinkerclaw/scripts/lib/config-ref.mjs

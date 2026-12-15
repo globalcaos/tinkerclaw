@@ -130,8 +130,13 @@ describe("Total Recall registration", () => {
     const mod = await import("../index.js");
     mod.default.register(api as any);
 
-    expect(registerGatewayMethod).toHaveBeenCalledTimes(1);
+    // FORK 2026-12-13 (recall line): plus the recall switch's get and set.
+    expect(registerGatewayMethod).toHaveBeenCalledTimes(3);
     expect(registerGatewayMethod.mock.calls[0][0]).toBe("engram.search");
+    expect(registerGatewayMethod.mock.calls.slice(1).map((c) => c[0])).toEqual([
+      "recall.switch.get",
+      "recall.switch.set",
+    ]);
     expect(typeof registerGatewayMethod.mock.calls[0][1]).toBe("function");
   });
 

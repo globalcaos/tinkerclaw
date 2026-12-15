@@ -201,6 +201,22 @@ describe("the board builder gives the answer v2's inline block gave", () => {
     ).toBe(false);
   });
 
+  it("excludes Fable even if it is the only allowed model and the dial suggests it", () => {
+    const key = "claude-code/claude-fable-5-2";
+    const parts = buildThalamusBoardParts({
+      catalog: { [key]: { intelligenceIndex: 70 } },
+      thalamusCandidates,
+      snapshot: undefined,
+      nowMs: NOW,
+      suggestedModelKey: key,
+      allowedModelKeys: new Set([key]),
+      windowRows: [],
+      billingForKey: () => ({ kind: "subscription", availability: "available" }),
+    });
+    expect(parts.rungs).toEqual([]);
+    expect(parts.secondOpinionRungs).toEqual([]);
+  });
+
   it("does not put unverified, spent, or metered models on any automatic rung", () => {
     const catalog = buildThalamusCatalog(CONFIGURED);
     for (const view of [

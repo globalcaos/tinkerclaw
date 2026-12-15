@@ -69,6 +69,9 @@ describe("the cache feed", () => {
         output: 7,
         stopReason: "stop",
         modelKey: OPUS,
+        // FORK 2026-12-13 (role ledger, review finding 8): the measured counters, null where unknown.
+        usage: { input: 1, cacheRead: 5, cacheWrite: 0, output: 7 },
+        closeOnly: false,
       },
     ]);
   });

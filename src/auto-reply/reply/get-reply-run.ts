@@ -524,8 +524,25 @@ export async function runPreparedReply(
   }
   if (modelState.thalamusNoCapacity) {
     typing.cleanup();
+    // FORK 2026-12-11 (bug-log `restart-prompt-debt-in-memory`, failure c): a refusal is not an
+    // answer. Tell the caller, so a kept prompt (chat.send's ledger) runs again by itself when a
+    // model can serve, instead of this text ending it as a normal reply.
+    const pair = modelState.thalamusNoCapacity;
+    let kept: boolean | "again" = false;
+    try {
+      const receipt = opts?.onPromptRefused?.({ reason: "no-capacity", pair });
+      kept = receipt === "again" ? "again" : receipt === true;
+    } catch {
+      kept = false;
+    }
+    if (kept === "again") {
+      // Kept, and the chat already says so: a retry refused again adds no line.
+      return undefined;
+    }
     return {
-      text: `No subscription model in the ${modelState.thalamusNoCapacity} pair is available right now. Try again when capacity returns, or select a model explicitly.`,
+      text: kept
+        ? `No subscription model in the ${pair} pair is available right now. This prompt is kept and will run by itself when a model can serve.`
+        : `No subscription model in the ${pair} pair is available right now. Try again when capacity returns, or select a model explicitly.`,
     };
   }
   // When the user sends media without text, provide a minimal body so the agent
@@ -656,13 +673,14 @@ export async function runPreparedReply(
       catalog: thinkingCatalog,
     });
     if (fallbackThinkLevel !== requestedThinkLevel) {
-      if (explicitThink) {
-        // Mirror directive-handling.impl.ts info note; logVerbose is the only
-        // surfacing channel this run-path has (no system-event/ack/preamble here).
-        logVerbose(
-          `${requestedThinkLevel} not supported for ${provider}/${model}; using ${fallbackThinkLevel}.`,
-        );
-      }
+      // FORK 2026-12-13: always on, for every source (slider pin, stored level, default, typed
+      // /think). It was verbose-only and typed-only, so a slider Max that ran as high left no
+      // trace of the requested level beside the effective one.
+      console.log(
+        `[effort-clamp] session=${sessionKey} model=${provider}/${model} requested=${requestedThinkLevel}` +
+          ` effective=${fallbackThinkLevel ?? "off"} source=${thinkSource}${explicitThink ? " typed=1" : ""}` +
+          ` reason=unsupported-by-model`,
+      );
       const previousThinkLevel = resolvedThinkLevel;
       resolvedThinkLevel = fallbackThinkLevel;
       if (
@@ -872,6 +890,7 @@ export async function runPreparedReply(
       // machinery. Undefined on a pinned turn because THALAMUS does not route one at all.
       thalamusChain: modelState.thalamusRoute?.chain,
       thalamusStrictFallback: modelState.thalamusStrictFallback,
+      thalamusAutoChat: modelState.thalamusAutoChat,
       authProfileId,
       authProfileIdSource,
       thinkLevel: resolvedThinkLevel,

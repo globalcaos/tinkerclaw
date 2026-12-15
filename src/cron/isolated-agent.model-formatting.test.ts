@@ -34,12 +34,17 @@ vi.mock("./isolated-agent/run-model-selection.runtime.js", () => ({
   DEFAULT_MODEL: "claude-opus-4-6",
   DEFAULT_PROVIDER: "anthropic",
   getModelRefStatus: getModelRefStatusMock,
+  isThinkingLevelSupported: () => true,
   loadModelCatalog: loadModelCatalogMock,
+  normalizeThinkLevel: (v: unknown) => (typeof v === "string" && v ? v : undefined),
   normalizeModelSelection: normalizeModelSelectionMock,
   resolveAllowedModelRef: resolveAllowedModelRefMock,
   resolveConfiguredModelRef: resolveConfiguredModelRefMock,
   resolveHooksGmailModel: resolveHooksGmailModelMock,
 }));
+
+const { readThalamusBoardMock } = vi.hoisted(() => ({ readThalamusBoardMock: vi.fn() }));
+vi.mock("../infra/thalamus-board.js", () => ({ readThalamusBoard: readThalamusBoardMock }));
 
 import { resolveCronModelSelection } from "./isolated-agent/model-selection.js";
 
@@ -356,6 +361,98 @@ describe("cron model formatting and precedence edge cases", () => {
         },
         { provider: "anthropic", model: "claude-sonnet-4-6" },
       );
+    });
+
+    it("cron.defaultModel auto asks Thalamus and returns its effort and pace reason", async () => {
+      readThalamusBoardMock.mockReturnValue({
+        rungs: [
+          {
+            key: "openai-codex/gpt-6.1-terra",
+            effort: "high",
+            smart: 42.5,
+            cost: 0.4,
+            basis: "measured",
+          },
+          { key: "xai/grok-4.6", effort: "high", smart: 44.3, cost: 0.7, basis: "measured" },
+        ],
+        supplies: new Map([
+          [
+            "xai",
+            {
+              id: "xai",
+              kind: "subscription",
+              windows: [],
+              spent: true,
+              shadow: 1,
+              ballistic: false,
+            },
+          ],
+          [
+            "openai",
+            {
+              id: "openai",
+              kind: "subscription",
+              windows: [],
+              spent: false,
+              shadow: -0.1,
+              ballistic: false,
+            },
+          ],
+        ]),
+      });
+      const result = await selectModel({ cfg: { cron: { defaultModel: "auto" } } });
+      expect(result).toMatchObject({
+        ok: true,
+        provider: "openai-codex",
+        model: "gpt-6.1-terra",
+        auto: { effort: "high" },
+      });
+      expect(result.ok && result.auto?.reason).toMatch(
+        /^cron-auto pace: openai -10 pts \(xai spent\)/,
+      );
+    });
+
+    it("a named payload.model wins over cron.defaultModel auto", async () => {
+      readThalamusBoardMock.mockClear();
+      await expectSelectedModel(
+        {
+          cfg: { cron: { defaultModel: "auto" } },
+          payload: {
+            kind: "agentTurn",
+            message: DEFAULT_MESSAGE,
+            model: "anthropic/claude-sonnet-4-6",
+          },
+        },
+        { provider: "anthropic", model: "claude-sonnet-4-6" },
+      );
+      expect(readThalamusBoardMock).not.toHaveBeenCalled();
+    });
+
+    it("cron auto with no runnable subscription fails the run instead of picking a metered route", async () => {
+      readThalamusBoardMock.mockReturnValue({
+        rungs: [{ key: "xai/grok-4.6", effort: "high", smart: 44.3, cost: 0.7, basis: "measured" }],
+        supplies: new Map([
+          [
+            "xai",
+            {
+              id: "xai",
+              kind: "subscription",
+              windows: [],
+              spent: true,
+              shadow: 1,
+              ballistic: false,
+            },
+          ],
+        ]),
+      });
+      const result = await selectModel({
+        cfg: {},
+        payload: { kind: "agentTurn", message: DEFAULT_MESSAGE, model: "auto" },
+      });
+      expect(result).toEqual({
+        ok: false,
+        error: "cron-auto: no subscription model can run now (xai spent)",
+      });
     });
 
     it("rejects an invalid cron.defaultModel through the cron model resolver", async () => {

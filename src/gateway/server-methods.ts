@@ -63,6 +63,7 @@ import { nodeHandlers } from "./server-methods/nodes.js";
 import { observabilitySnapshotHandlers } from "./server-methods/observability-snapshot.js";
 import { pluginHostHookHandlers } from "./server-methods/plugin-host-hooks.js";
 import { pluginProbesHandlers } from "./server-methods/plugin-probes.js";
+import { promptLedgerStatusHandlers } from "./server-methods/prompt-ledger-status.js";
 import { pushHandlers } from "./server-methods/push.js";
 import { sendHandlers } from "./server-methods/send.js";
 import { sessionAttachmentsHandlers } from "./server-methods/session-attachments.js";
@@ -75,6 +76,7 @@ import { skillsHandlers } from "./server-methods/skills.js";
 import { sloBurnRateHandlers } from "./server-methods/slo-burn-rate.js";
 import { systemHandlers } from "./server-methods/system.js";
 import { talkHandlers } from "./server-methods/talk.js";
+import { tinkerDraftHandlers } from "./server-methods/tinker-draft.js";
 import { toolsCatalogHandlers } from "./server-methods/tools-catalog.js";
 import { toolsEffectiveHandlers } from "./server-methods/tools-effective.js";
 import { ttsHandlers } from "./server-methods/tts.js";
@@ -173,6 +175,10 @@ export const coreGatewayHandlers: GatewayRequestHandlers = {
   // FORK 2026-09-29: gateway.drain / gateway.drainRelease — hold every live turn at its next
   // model-call boundary before a restart (lifecycles.md L4b).
   ...gatewayDrainHandlers,
+  // FORK 2026-12-11: promptLedger.status — the prompts owed a reply (prompt-ledger.ts), read-only.
+  ...promptLedgerStatusHandlers,
+  // FORK 2026-12-11: tinker.draft.* — the composer's unsent draft kept by the gateway (tinker-draft-store.ts).
+  ...tinkerDraftHandlers,
   // FORK 2026-05-10: files.resolveBareName — bare-filename → absolute-path
   // resolver that walks an allowlist of project roots so the click handler can
   // open files referenced as just `BRIEFING.md` (no leading path) via xdg-open.

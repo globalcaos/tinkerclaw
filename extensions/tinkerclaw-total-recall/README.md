@@ -35,6 +35,16 @@ The quotes are exact lines from the result, so the agent can also search for the
 
 Nothing to configure: eviction runs in the embedded agent runner and is on by default (`ENGRAM_TOOL_EVICTION=0` in the gateway's environment turns it off). The agent needs the `recall` tool, so add `recall` to `tools.alsoAllow`. Chats on a CLI lane (claude-code and other CLI backends) keep their own context, so eviction does not reach them.
 
+## The 🧠 Memory recall line and its switch
+
+Before each turn Total Recall puts a short pack of earlier memories in front of your prompt: `## Retrieved Memory Context` (this chat's own events) and `## From the Shared Memory Bank` (notes every chat shares). The model reads it; it is not your words. In the Tinker UI it shows as one blue line on the right, `🧠 Memory recall · N items`, with the full pack folded under "show what was sent to the model" and a link to this file.
+
+To turn it off, use the `🧠 Recall` switch in the chat header (this chat only), or the "Memory recall in every chat" switch inside any recall line's fold (every chat). Off means recall stops injecting for that chat: no pack is sent and none is rebuilt. It is not merely hidden. Memory is still stored, and the `recall` tool still works.
+
+The state lives in `~/.openclaw/data/recall-switch.json`: `{ "global": true, "chats": { "<sessionKey>": false } }`. A missing file or key is on. Gateway methods: `recall.switch.get { sessionKey }` and `recall.switch.set { scope: "chat", sessionKey, on }` or `{ scope: "global", on }`; both answer `{ ok, global, chat, on, file, source }`.
+
+Recall never stores or returns its own packs: a user turn is stored without the pack and the prompt wrappers around the words, and an older row that still carries a pack, a `<turn_context>` block or the chat-row contract is skipped when a pack is built.
+
 ## Pairs Well With
 
 - **[@globalcaos/openclaw-memory-enhancements](https://github.com/globalcaos/tinkerclaw/tree/main/extensions/tinkerclaw-memory-enhancements)** — the hippocampus index makes ENGRAM lookups O(1) on known concepts. Big speedup once the corpus grows past a few thousand events.

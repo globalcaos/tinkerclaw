@@ -1,0 +1,895 @@
+/* FORK 2026-12-11 (tasks panel): the board over an area's mega-chat (src/tasks-panel.ts). Look B, "Quiet slate": the
+   skin's own surfaces, soft depth instead of lines, and the state as the one accent on a card. Every colour, radius
+   and shadow comes from the skin's variables (base.css :root, look-colors.ts); the state colours are
+   --tasks-needs/-dropped/-going/-parked/-done and the card radius --tasks-radius, which a skin may set. */
+.tasks-board {
+  --tk-needs: var(--tasks-needs, var(--yellow));
+  --tk-dropped: var(--tasks-dropped, var(--red));
+  --tk-going: var(--tasks-going, var(--blue));
+  --tk-parked: var(--tasks-parked, var(--muted));
+  --tk-done: var(--tasks-done, var(--green));
+  --tk-radius: var(--tasks-radius, 10px);
+  --tk-ground: var(--tasks-ground, var(--bg));
+  --tk-card: var(--tasks-card, var(--surface));
+  --tk-card-quiet: color-mix(in srgb, var(--surface) 55%, var(--bg));
+  --tk-ink: var(--text);
+  /* Secondary ink: the skin's muted on a light skin; lifted toward the text on a dark one, where muted reads too dim. */
+  --tk-ink-soft: light-dark(var(--muted), color-mix(in srgb, var(--muted) 62%, var(--text)));
+  --tk-control: var(--surface);
+  --tk-control-on-card: var(--surface2);
+  --tk-control-hover: color-mix(in srgb, var(--surface2) 82%, var(--text));
+  --tk-on-state: var(--bg);
+  --tk-on-accent: var(--look-on-accent, var(--bg));
+  --tk-ring: var(--accent);
+  /* Depth: the skin's ink on a light skin, its ground darkened on a dark one (color-scheme comes with the skin). */
+  --tk-shade-near: light-dark(
+    color-mix(in srgb, var(--text) 10%, transparent),
+    color-mix(in srgb, var(--bg) 70%, black 30%)
+  );
+  --tk-shade-far: light-dark(
+    color-mix(in srgb, var(--text) 16%, transparent),
+    color-mix(in srgb, color-mix(in srgb, var(--bg) 40%, black) 75%, transparent)
+  );
+  --tk-depth: 0 1px 2px var(--tk-shade-near), 0 10px 28px -8px var(--tk-shade-far);
+  --tk-target: 32px;
+  --tk-state: var(--tk-going);
+  box-sizing: border-box;
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 0 24px 48px;
+  background: var(--tk-ground);
+  color: var(--tk-ink);
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.4;
+}
+.tasks-board *,
+.tasks-board *::before,
+.tasks-board *::after {
+  box-sizing: border-box;
+}
+/* Zero specificity: the pending card drawn in a needs-you step keeps its own button colours. */
+:where(.tasks-board button) {
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+.tasks-board button:focus-visible {
+  outline: 2px solid var(--tk-ring);
+  outline-offset: 2px;
+}
+.tasks-board .tc--needs-you,
+.tasks-board .tp-chip--needs-you,
+.tasks-board .tp-sec--needs-you {
+  --tk-state: var(--tk-needs);
+}
+.tasks-board .tc--dropped,
+.tasks-board .tp-chip--dropped,
+.tasks-board .tp-sec--dropped {
+  --tk-state: var(--tk-dropped);
+}
+.tasks-board .tc--going,
+.tasks-board .tp-chip--going,
+.tasks-board .tp-sec--going {
+  --tk-state: var(--tk-going);
+}
+.tasks-board .tc--parked,
+.tasks-board .tp-chip--parked,
+.tasks-board .tp-sec--parked {
+  --tk-state: var(--tk-parked);
+}
+.tasks-board .tc--done,
+.tasks-board .tp-chip--done,
+.tasks-board .tp-sec--done {
+  --tk-state: var(--tk-done);
+}
+
+/* ── top row: back, chips, scope ── */
+.tasks-board .tp-top {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 0 -24px;
+  padding: 16px 24px 12px;
+  background: var(--tk-ground);
+}
+.tasks-board .tp-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.tasks-board .tp-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: var(--tk-target);
+  padding: 0 12px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--tk-control);
+  font-size: 13px;
+}
+.tasks-board .tp-chip::before {
+  content: "";
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--tk-state);
+}
+.tasks-board .tp-chip--on {
+  background: var(--tk-state);
+  color: var(--tk-on-state);
+}
+.tasks-board .tp-chip--on::before {
+  background: currentColor;
+}
+.tasks-board .tp-n {
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.tasks-board .tp-scope {
+  display: inline-flex;
+  margin-left: auto;
+  padding: 2px;
+  border-radius: 999px;
+  background: var(--tk-control);
+}
+.tasks-board .tp-scope-opt {
+  min-height: calc(var(--tk-target) - 4px);
+  padding: 0 12px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--tk-ink-soft);
+}
+.tasks-board .tp-scope-opt--on {
+  background: color-mix(in srgb, var(--text) 18%, var(--surface));
+  color: var(--tk-ink);
+  box-shadow: 0 1px 2px var(--tk-shade-near);
+}
+.tasks-board .tc-btn.tp-back {
+  background: var(--tk-control);
+  color: var(--tk-ink);
+}
+.tasks-board .tp-calm {
+  margin: 8px 0 0;
+  color: var(--tk-ink-soft);
+  font-size: 14px;
+}
+
+/* ── sections ── */
+.tasks-board .tp-sec {
+  margin-top: 24px;
+}
+.tasks-board .tp-sec-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 12px;
+  font-size: 14px;
+  font-weight: 600;
+}
+.tasks-board .tp-sec-title::before {
+  content: "";
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--tk-state);
+}
+.tasks-board .tp-grid {
+  display: grid;
+  /* Two or three columns on the desk: never narrower than 320 px, never more than three. */
+  grid-template-columns: repeat(auto-fill, minmax(max(320px, calc((100% - 32px) / 3)), 1fr));
+  gap: 16px;
+  align-items: start;
+}
+.tasks-board .tp-more {
+  margin-top: 12px;
+}
+
+/* ── a card: one accent (the state), the family a thin edge, depth not lines ── */
+.tasks-board .tc {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  overflow: hidden;
+  padding: 16px 16px 12px 20px;
+  border-left: 4px solid var(--family, #b9ab92);
+  border-radius: var(--tk-radius);
+  background: var(--tk-card);
+  color: var(--tk-ink);
+  box-shadow: var(--tk-depth);
+  cursor: pointer;
+}
+.tasks-board .tc--needs-you,
+.tasks-board .tc--dropped {
+  box-shadow:
+    var(--tk-depth),
+    0 0 28px -10px var(--tk-state);
+}
+/* The outcome first: a tinted pill, then new, time and Dismiss; the title on its own line under it. */
+.tasks-board .tc-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.tasks-board .tc-top .tc-time {
+  margin-left: auto;
+}
+.tasks-board .tc-out {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 10px 2px 2px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--tk-state) 14%, transparent);
+  color: color-mix(in srgb, var(--tk-state) 70%, var(--tk-ink));
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+}
+.tasks-board .tc-out .tc-mark {
+  width: 20px;
+  height: 20px;
+  background: var(--tk-state);
+  color: var(--tk-on-state);
+  font-size: 12px;
+}
+.tasks-board .tc--line .tc-out {
+  flex: 0 0 auto;
+}
+.tasks-board .tc-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.tasks-board .tc-mark {
+  flex: 0 0 auto;
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--tk-state) 20%, transparent);
+  color: var(--tk-state);
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1;
+}
+.tasks-board .tc > .tc-title {
+  margin-top: -4px;
+}
+.tasks-board .tc-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+.tasks-board .tc-new {
+  flex: 0 0 auto;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--tk-on-accent);
+  font-size: 11px;
+  font-weight: 700;
+}
+.tasks-board .tc-time {
+  flex: 0 0 auto;
+  color: var(--tk-ink-soft);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.tasks-board .tc-line {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.5;
+}
+/* No fresh line from the butler: the step speaks, a shade quieter. */
+.tasks-board .tc-line--step {
+  color: var(--tk-ink-soft);
+}
+/* Blocker and next action, set apart from the summary. */
+.tasks-board .tc-block {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--tk-state) 9%, var(--tk-card));
+}
+.tasks-board .tc-block > div {
+  display: flex;
+  gap: 8px;
+  min-width: 0;
+}
+.tasks-board .tc-block dt {
+  flex: 0 0 auto;
+  min-width: 72px;
+  color: color-mix(in srgb, var(--tk-state) 70%, var(--tk-ink));
+  font-size: 12px;
+  font-weight: 700;
+}
+.tasks-board .tc-block dd {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+/* Repeat asks: done / total and a thin bar, then Remaining and Completed. */
+.tasks-board .tc-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.tasks-board .tc-check-bar {
+  flex: 1 1 auto;
+  height: 4px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--tk-control-on-card);
+}
+.tasks-board .tc-check-bar > span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--tk-done);
+}
+.tasks-board .tc-group-title {
+  margin-bottom: -6px;
+  color: var(--tk-ink-soft);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+.tasks-board .tc-verified {
+  margin-right: auto;
+  color: var(--tk-done);
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.tasks-board .td-reason {
+  margin-left: 24px;
+  font-size: 12px;
+}
+
+/* ── buttons: a filled surface, never a bare word ── */
+.tasks-board .tc-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: var(--tk-target);
+  padding: 0 12px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--tk-control-on-card);
+  color: var(--tk-ink);
+  font-size: 13px;
+  font-weight: 600;
+}
+.tasks-board .tc-btn:hover {
+  background: var(--tk-control-hover);
+}
+.tasks-board .tc-btn--quiet {
+  background: transparent;
+  color: var(--tk-ink-soft);
+}
+.tasks-board .tc-btn--quiet:hover {
+  background: var(--tk-control-on-card);
+  color: var(--tk-ink);
+}
+.tasks-board .tc-dismiss {
+  flex: 0 0 auto;
+  margin: -4px -4px -4px 4px;
+  font-size: 12px;
+  font-weight: 500;
+}
+.tasks-board .tc-acts {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.tasks-board .tc-link {
+  display: flex;
+  align-items: center;
+  min-height: 40px;
+  padding: 8px 12px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--tk-control-on-card);
+  color: var(--tk-ink);
+  font-size: 14px;
+  font-weight: 600;
+  text-align: left;
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, currentColor 35%, transparent);
+  text-underline-offset: 3px;
+}
+.tasks-board .tc-link:hover {
+  background: var(--tk-control-hover);
+}
+.tasks-board .tc--done .tc-link {
+  min-height: 52px;
+  font-size: 15px;
+}
+
+/* ── steps: a compact strip of labels ── */
+.tasks-board .tc-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.tasks-board .ts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 8px;
+  min-height: 28px;
+  font-size: 13px;
+}
+.tasks-board .ts > .ts-mark {
+  flex: 0 0 16px;
+}
+.tasks-board .ts > .ts-label {
+  flex: 1 1 0;
+}
+.tasks-board .ts-mark {
+  text-align: center;
+  color: var(--tk-ink-soft);
+}
+.tasks-board .ts--going .ts-mark,
+.tasks-board .ts--claimed .ts-mark {
+  color: var(--tk-going);
+  animation: tk-breathe 2.4s ease-in-out infinite;
+}
+.tasks-board .ts--needs-you .ts-mark {
+  color: var(--tk-needs);
+  font-weight: 700;
+}
+.tasks-board .ts--done .ts-mark {
+  color: var(--tk-done);
+}
+.tasks-board .ts--drop-amber .ts-mark {
+  color: var(--tk-needs);
+  animation: none;
+}
+.tasks-board .ts--drop-red .ts-mark {
+  color: var(--tk-dropped);
+  animation: none;
+}
+.tasks-board .ts-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tasks-board .ts--done .ts-label {
+  color: var(--tk-ink-soft);
+}
+.tasks-board .ts-extra {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  color: var(--tk-ink-soft);
+  font-size: 12px;
+}
+.tasks-board .ts-drop--amber {
+  color: var(--tk-needs);
+  font-weight: 600;
+}
+.tasks-board .ts-drop--red {
+  color: var(--tk-dropped);
+  font-weight: 600;
+}
+.tasks-board .ts-need {
+  flex: 1 0 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 0 4px 24px;
+}
+/* Auto-remind: a small clock on every unfinished step; quiet until hovered or focused. */
+.tasks-board .ts-note {
+  flex: 0 0 auto;
+  display: inline-grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  margin: -2px -4px -2px 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  font-size: 13px;
+  opacity: 0.55;
+}
+.tasks-board .ts-note:hover,
+.tasks-board .ts-note:focus-visible {
+  background: var(--tk-control-on-card);
+  opacity: 1;
+}
+/* Daa: hand this one decision back to the butler. */
+.tasks-board .ts-daa {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: var(--tk-target);
+  padding: 0 10px;
+  border-radius: 8px;
+  background: var(--tk-card-quiet);
+  color: var(--tk-ink-soft);
+  font-size: 12px;
+  cursor: pointer;
+}
+.tasks-board .ts-daa input {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--accent);
+}
+.tasks-board .ts-daa:has(input:checked) {
+  color: var(--tk-ink);
+}
+.tasks-board .ts-daa:has(input:focus-visible) {
+  outline: 2px solid var(--tk-ring);
+  outline-offset: 2px;
+}
+.tasks-board .ts-out {
+  font-weight: 600;
+}
+.tasks-board .ts-out--decision {
+  color: var(--tk-needs);
+}
+.tasks-board .ts-out--blocked {
+  color: var(--tk-dropped);
+}
+.tasks-board .ts-out--verified {
+  color: var(--tk-done);
+}
+.tasks-board .tc-fold {
+  min-height: 24px;
+  padding: 0 0 0 24px;
+  border: 0;
+  background: transparent;
+  color: var(--tk-ink-soft);
+  font-size: 12px;
+}
+.tasks-board .tc-fold:hover {
+  color: var(--tk-ink);
+}
+
+/* ── parked: one line until tapped ── */
+.tasks-board .tc--line {
+  padding-top: 8px;
+  padding-bottom: 8px;
+  background: var(--tk-card-quiet);
+  box-shadow: none;
+}
+.tasks-board .tc--line .tc-mark {
+  background: transparent;
+}
+.tasks-board .tc--line .tc-title {
+  display: block;
+  /* The title wins the line; what it waits for takes what is left. */
+  flex: 0 0 auto;
+  max-width: 60%;
+  font-size: 14px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.tasks-board .tc-waits {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--tk-ink-soft);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ── details ── */
+.tasks-board .tc-details {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 12px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--surface2) 60%, var(--tk-card));
+}
+.tasks-board .td-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.tasks-board .td-step {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+}
+.tasks-board .td-head {
+  display: flex;
+  gap: 8px;
+  width: 100%;
+  font-weight: 600;
+}
+.tasks-board .td-when {
+  margin-left: auto;
+  color: var(--tk-ink-soft);
+  font-size: 12px;
+  font-weight: 400;
+}
+.tasks-board .td-ask {
+  margin: 0 0 0 24px;
+  color: var(--tk-ink);
+  font-style: italic;
+  white-space: pre-wrap;
+}
+.tasks-board .td-ticket,
+.tasks-board .td-proof {
+  margin-left: 24px;
+  color: var(--tk-ink-soft);
+  font-size: 12px;
+}
+.tasks-board .td-proof {
+  color: var(--tk-done);
+}
+.tasks-board .td-discuss {
+  min-height: 28px;
+  margin: 4px 0 0 24px;
+  padding: 0 10px;
+  background: var(--tk-card);
+  font-size: 12px;
+}
+
+/* ── undo line, folds at the foot ── */
+.tasks-board .tc-undo {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 44px;
+  padding: 0 8px 0 16px;
+  border-radius: var(--tk-radius);
+  background: var(--tk-card-quiet);
+  color: var(--tk-ink-soft);
+}
+.tasks-board .tc-undo .tc-btn,
+.tasks-board .tc-gone .tc-btn {
+  color: var(--accent);
+}
+.tasks-board .tp-fold {
+  margin-top: 24px;
+}
+.tasks-board .tp-fold-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: var(--tk-target);
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--tk-ink-soft);
+  font-size: 14px;
+  font-weight: 600;
+}
+.tasks-board .tp-fold-head::before {
+  content: "▸";
+}
+.tasks-board .tp-fold-head[aria-expanded="true"]::before {
+  content: "▾";
+}
+.tasks-board .tp-fold .tp-grid {
+  margin-top: 12px;
+}
+.tasks-board .tp-gone-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-width: 640px;
+  margin-top: 8px;
+}
+.tasks-board .tc-gone {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: var(--tk-target);
+  padding: 0 4px 0 16px;
+  border-radius: 8px;
+  background: var(--tk-card-quiet);
+  color: var(--tk-ink-soft);
+}
+.tasks-board .tc-gone-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ── phone: one column, 44 px targets ── */
+.tasks-board--phone {
+  --tk-target: 44px;
+  padding: 0 12px 32px;
+}
+.tasks-board--phone .tp-top {
+  margin: 0 -12px;
+  padding: 12px;
+}
+.tasks-board--phone .tp-scope {
+  order: 2;
+}
+/* Phone: every filter stays in view; the chips wrap to a second line, never scroll off the edge. */
+.tasks-board--phone .tp-chips {
+  order: 3;
+  flex: 1 0 100%;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+.tasks-board--phone .tp-chip {
+  flex: 0 0 auto;
+  gap: 6px;
+  padding: 0 10px;
+}
+.tasks-board--phone .tp-grid {
+  grid-template-columns: 1fr;
+  gap: 12px;
+}
+.tasks-board--phone .ts-extra {
+  order: 2;
+  flex: 1 0 100%;
+  padding-left: 24px;
+}
+/* Phone: the clock stays on the label's line; extras and the decision wrap under it. */
+.tasks-board--phone .ts-note {
+  order: 1;
+  width: 44px;
+  height: 44px;
+  margin: -8px -8px -8px 0;
+}
+.tasks-board--phone .ts-label {
+  white-space: normal;
+}
+.tasks-board--phone .tc-btn,
+.tasks-board--phone .tc-link,
+.tasks-board--phone .tc-fold,
+.tasks-board--phone .td-discuss {
+  min-height: 44px;
+}
+.tasks-board--phone .tc-dismiss {
+  margin: -8px -8px -8px 4px;
+}
+
+/* ── motion only where something changed ── */
+/* Going: moving stripes along the card's top. */
+.tasks-board .tc--going::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 3px;
+  background-image: repeating-linear-gradient(
+    -45deg,
+    var(--tk-going) 0 6px,
+    color-mix(in srgb, var(--tk-going) 45%, transparent) 6px 12px
+  );
+  background-size: 34px 34px;
+  animation: tk-stripes 1.6s linear infinite;
+}
+/* A card that changed section since the last paint (tasks-panel.ts marks it once) slides into its new place. */
+.tasks-board .tc[data-tasks-moved] {
+  animation: tk-moved 0.5s cubic-bezier(0.2, 0.7, 0.2, 1) both;
+}
+@keyframes tk-breathe {
+  50% {
+    opacity: 0.35;
+  }
+}
+@keyframes tk-stripes {
+  to {
+    background-position: 34px 0;
+  }
+}
+@keyframes tk-moved {
+  from {
+    opacity: 0;
+    transform: translateY(-16px);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .tasks-board *,
+  .tasks-board *::before {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+.tasks-board--phone .ts-need {
+  order: 3;
+}
+
+/* Step note (⏰ on a step): a small card of the skin, under the step row. */
+.tasks-note {
+  flex: 1 0 100%;
+  display: grid;
+  gap: 4px;
+  margin: 4px 0 4px 24px;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface2);
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.tasks-note-head {
+  font-weight: 700;
+}
+.tasks-note-quiet {
+  color: light-dark(var(--muted), color-mix(in srgb, var(--muted) 62%, var(--text)));
+}
+/* Auto-remind lines in the chat: one button per step, back to the Tasks board. */
+.reminder-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+.reminder-step-link {
+  max-width: 100%;
+  min-height: 28px;
+  padding: 2px 10px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface2);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.reminder-step-link:hover {
+  background: color-mix(in srgb, var(--surface2) 82%, var(--text));
+}
+.reminder-step-link:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.reminder-step-link--gold {
+  border-color: color-mix(in srgb, var(--yellow) 55%, var(--border));
+}
+.reminder-step-link--red {
+  border-color: color-mix(in srgb, var(--red) 55%, var(--border));
+}

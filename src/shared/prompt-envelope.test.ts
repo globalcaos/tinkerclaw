@@ -17,6 +17,9 @@ const CONTRACT =
   "\n\n<!-- TINKERCLAW chat-row contract -->\nBefore EVERY tool call in your response, emit one assistant text\nsentence stating (a) the artifact";
 
 const AGENT_TURNS: Record<string, string> = {
+  // FORK 2026-12-14 (green announce rows): sessions_send's announce turn, with Jev's advice and the humour block in front.
+  announce:
+    '<recipe_advice source="Jev">Use: conversation-loop · source: Jev</recipe_advice>\n\n## Humor: the purple line only\nKeep it dry.\n\n[Mon 2026-12-14 00:34 GMT+1] Agent-to-agent announce step.',
   fractal: `[Fri 2026-10-09 13:10 GMT+2] ⟦AGENT:🌿 Fractal · prompt 174⟧ The turn above is finished. This is its Fractal reflection: a turn of its own, with every tool.${DOCTRINE}`,
   longjob: `${SENDER.replace(/Tinker UI/g, "longjob")}[Wed 2026-10-07 08:12 GMT+2] ⟦AGENT:⏳ Longjob · build finished⟧ [longjob] build finished, exit 0`,
   background:

@@ -90,6 +90,43 @@ describe("OpenAI GPT-5.6 has max; older xhigh stays an allow-list", () => {
   });
 });
 
+describe("GPT-6 family: low→max, no minimal (seat probe 2026-12-13)", () => {
+  const ids = [
+    "gpt-6.3-astra",
+    "gpt-6.2-astra",
+    "gpt-6.2-sol",
+    "gpt-6.1-sol",
+    "gpt-6.1-terra",
+    "gpt-6-astra",
+    "gpt-6-sol",
+    "gpt-6-luna",
+  ];
+  for (const provider of ["openai-codex", "openai", "codex"]) {
+    it(`gives every GPT-6 model on ${provider} low·medium·high·xhigh·max`, () => {
+      for (const id of ids) {
+        expect(resolveProviderEffortLadder(provider, id).levels).toEqual([
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max",
+        ]);
+      }
+    });
+  }
+
+  it("reaches GPT-6 through OpenRouter's openai/ vendor prefix", () => {
+    expect(resolveProviderEffortLadder("openrouter", "openai/gpt-6.3-astra").levels).toContain(
+      "max",
+    );
+  });
+
+  it("does not catch a gpt-60 or a gpt-5 id", () => {
+    expect(resolveProviderEffortLadder("openai-codex", "gpt-5.4").levels).not.toContain("max");
+    expect(resolveProviderEffortLadder("openai-codex", "gpt-60").levels).toContain("minimal");
+  });
+});
+
 describe("the re-seller's ladder wins over the lab's", () => {
   it("gives a Claude model served by Copilot the Copilot ladder", () => {
     const l = resolveProviderEffortLadder("github-copilot", "claude-opus-4.7");

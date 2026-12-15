@@ -423,6 +423,29 @@
           }
         }
       },
+      "rolePolicy": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "The owner-approved role policy (2026-12-13, src/shared/thalamus-role-policy.ts): workers on the worker pair and executors on the slave pair, chosen by responsibility not depth; effort from complexity and verifiability. Shadow computes it next to the live pick and records both; it changes no model, pin or effort.",
+        "properties": {
+          "mode": {
+            "type": "string",
+            "enum": ["off", "shadow", "enforce"],
+            "default": "shadow",
+            "description": "off = compute nothing; shadow = compute and record the policy pick next to the live pick, keep the live pick; enforce = apply the policy pick to sessions started at or after shadowSince. A misspelt mode is off."
+          },
+          "shadowSince": {
+            "type": "number",
+            "minimum": 0,
+            "description": "Epoch ms, written at deploy. Only sessions that started at or after it are recorded (or enforced). Unset: nothing is recorded."
+          },
+          "newTicketsOnly": {
+            "type": "boolean",
+            "default": true,
+            "description": "Only sessions started after shadowSince count. False: every session with a role counts."
+          }
+        }
+      },
       "orchestrate": {
         "type": "object",
         "additionalProperties": false,

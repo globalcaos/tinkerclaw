@@ -99,7 +99,14 @@ const OPENAI_CODEX_XHIGH_MODEL_IDS = [
   OPENAI_CODEX_GPT_53_MODEL_ID,
   "gpt-5.2-codex",
   "gpt-5.1-codex",
+  // FORK 2026-12-13: the Codex CLI catalog (~/.codex/models_cache.json, client 0.172.0, fetched
+  // 2026-12-13) lists xhigh for every gpt-5.6* row (gpt-6* has its own profile above the fallback).
+  "gpt-5.6",
 ] as const;
+// FORK 2026-12-13: the ChatGPT Codex backend also takes `max` for gpt-5.6* (gpt-6* has its own
+// profile). Probed live on every gpt-6* and gpt-5.6* model in the gateway catalog: HTTP 200 with
+// reasoning.effort echoed as max; `ultra` is refused ("Supported values are: ... 'high', 'xhigh', and 'max'").
+const OPENAI_CODEX_MAX_MODEL_IDS = ["gpt-5.6"] as const;
 const OPENAI_CODEX_MODERN_MODEL_IDS = [
   OPENAI_CODEX_GPT_55_MODEL_ID,
   OPENAI_CODEX_GPT_55_PRO_MODEL_ID,
@@ -472,18 +479,35 @@ export function buildOpenAICodexProviderPlugin(): ProviderPlugin {
     },
     resolveDynamicModel: (ctx) => resolveCodexForwardCompatModel(ctx),
     buildAuthDoctorHint: (ctx) => buildOpenAICodexAuthDoctorHint(ctx),
-    resolveThinkingProfile: ({ modelId }) => ({
-      levels: [
-        { id: "off" },
-        { id: "minimal" },
-        { id: "low" },
-        { id: "medium" },
-        { id: "high" },
-        ...(matchesExactOrPrefix(modelId, OPENAI_CODEX_XHIGH_MODEL_IDS)
-          ? [{ id: "xhigh" as const }]
-          : []),
-      ],
-    }),
+    resolveThinkingProfile: ({ modelId }) =>
+      // GPT-6: low→max, no minimal (our seat's 400 list, 2026-12-13). "off" stays: a profile
+      // without it clamps an off session UP to its top rung.
+      /^gpt-6(?:\.\d+)?(?:-|$)/i.test(modelId.trim())
+        ? {
+            levels: [
+              { id: "off" },
+              { id: "low" },
+              { id: "medium" },
+              { id: "high" },
+              { id: "xhigh" },
+              { id: "max" },
+            ],
+          }
+        : {
+            levels: [
+              { id: "off" },
+              { id: "minimal" },
+              { id: "low" },
+              { id: "medium" },
+              { id: "high" },
+              ...(matchesExactOrPrefix(modelId, OPENAI_CODEX_XHIGH_MODEL_IDS)
+                ? [{ id: "xhigh" as const }]
+                : []),
+              ...(matchesExactOrPrefix(modelId, OPENAI_CODEX_MAX_MODEL_IDS)
+                ? [{ id: "max" as const }]
+                : []),
+            ],
+          },
     isModernModelRef: ({ modelId }) => matchesExactOrPrefix(modelId, OPENAI_CODEX_MODERN_MODEL_IDS),
     preferRuntimeResolvedModel: (ctx) => {
       if (normalizeProviderId(ctx.provider) !== PROVIDER_ID) {

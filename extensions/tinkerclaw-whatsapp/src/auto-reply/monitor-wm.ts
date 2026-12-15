@@ -60,6 +60,7 @@ import { buildMentionConfig } from "./mentions.js";
 import { createWebChannelStatusController } from "./monitor-state.js";
 import { createEchoTracker } from "./monitor/echo.js";
 import { createWebOnMessageHandler } from "./monitor/on-message.js";
+import { whatsmeowStartFailureHint } from "./start-failure-hint.js";
 import type { WebInboundMsg, WebMonitorTuning } from "./types.js";
 
 type ReplyResolver = typeof import("./reply-resolver.runtime.js").getReplyFromConfig;
@@ -205,9 +206,7 @@ export async function monitorWebChannelWm(
         // Only suggest relinking when a QR would actually help. WhatsApp refuses
         // to issue one to an outdated client, so telling the architect to scan
         // was a month of misdirection.
-        const relinkHint = errText.includes("err-client-outdated")
-          ? "Relinking will NOT help: WhatsApp is rejecting this client build as outdated."
-          : "Use the Relink button to scan a new QR code.";
+        const relinkHint = whatsmeowStartFailureHint(errText);
         runtime.error(`WhatsApp (whatsmeow) failed to start: ${errText}. ${relinkHint}`);
         terminal = true;
         break;

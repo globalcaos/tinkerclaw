@@ -1,6 +1,7 @@
 import {
   formatThinkingLevels,
   isThinkingLevelSupported,
+  listThinkingLevels,
   normalizeThinkLevel,
   normalizeVerboseLevel,
   resolveSupportedThinkingLevel,
@@ -9,6 +10,7 @@ import {
 import { formatCliCommand } from "../cli/command-format.js";
 import type { CliDeps } from "../cli/deps.types.js";
 import type { SessionEntry } from "../config/sessions/types.js";
+import { loadAreaView, loadChains } from "../gateway/tab-chain-contract.js";
 import {
   clearAgentRunContext,
   emitAgentEvent,
@@ -18,6 +20,12 @@ import { formatErrorMessage } from "../infra/errors.js";
 import { buildOutboundSessionContext } from "../infra/outbound/session-context.js";
 import { thalamusRouteUnavailable } from "../infra/thalamus-billing.js";
 import { modelChoiceOwned, pickOwnedModel } from "../infra/thalamus-call-router.js";
+import {
+  objectiveForSpawn,
+  roleEnforceOn,
+  runRoleShadow,
+  subagentPairCandidates,
+} from "../infra/thalamus-role-shadow.js";
 import { createSubsystemLogger } from "../logging/subsystem.js";
 import { normalizeAgentId } from "../routing/session-key.js";
 import { resolveAgentIdFromSessionKey } from "../routing/session-key.js";
@@ -804,6 +812,81 @@ async function agentCommandInternal(
       }
     }
 
+    // FORK 2026-12-13 — ROLE POLICY SHADOW (src/infra/thalamus-role-shadow.ts). The live block above calls a spawn a
+    // worker at depth 1 and a slave deeper; the owner-approved policy decides by responsibility (owns an objective, or
+    // a closed spec with a mechanical check). Shadow records both picks once per run for spawns whose spawner chain
+    // leads to a ticket created after `thalamus.rolePolicy.shadowSince` (the ticket's birth, never the child's start:
+    // a new child of an old ticket is not a new ticket; a headless spawn with no asking chat has no known owner and is
+    // not recorded), and
+    // changes nothing. Only `enforce` (off by default) moves the spawn to the policy pick, through the same override
+    // path as the live replacement, and sets its effort unless the spawn pinned one. A model named at the spawn is a
+    // pin. The live effort is read before the default and the fallback below, so it is labelled `pre-directive`.
+    if (spawnSite && sessionEntry && sessionKey) {
+      const spawnEntry = sessionEntry;
+      const explicitRef = explicitModelOverride
+        ? parseModelRef(explicitModelOverride, explicitProviderOverride ?? defaultProvider)
+        : undefined;
+      const liveRef = explicitRef
+        ? modelKey(explicitRef.provider, explicitRef.model)
+        : sessionEntry.modelOverride?.trim()
+          ? modelKey(
+              sessionEntry.providerOverride?.trim() || defaultProvider,
+              sessionEntry.modelOverride.trim(),
+            )
+          : modelKey(defaultProvider, defaultModel);
+      const pinned =
+        hasExplicitRunOverride || (hasStoredOverride && storedModelOverrideSource !== "auto");
+      const shadow = runRoleShadow({
+        cfg,
+        site: "subagent",
+        sessionKey,
+        objective: () =>
+          objectiveForSpawn(
+            { view: loadAreaView(), chains: loadChains() },
+            sessionStore,
+            spawnEntry.chatSessionKey ??
+              normalizedSpawned.spawnedBy ??
+              spawnEntry.spawnedBy ??
+              spawnEntry.parentSessionKey,
+          ),
+        turnKey: runId,
+        runId,
+        hints: () => ({
+          site: "subagent",
+          spawnDepth: spawnEntry.spawnDepth,
+          subagentRole: spawnEntry.subagentRole,
+          label: spawnEntry.label,
+          task: opts.message ?? body,
+        }),
+        pin: pinned ? { model: liveRef, effort: resolvedThinkLevel ?? null } : null,
+        candidatesFor: (pair) =>
+          subagentPairCandidates(cfg, pair, (key) => allowAnyModel || allowedModelKeys.has(key)),
+        live: { model: liveRef, effort: resolvedThinkLevel ?? null, effortStage: "pre-directive" },
+        effortApplies: !thinkOnce && !thinkOverride,
+      });
+      const enforced = shadow.apply?.candidate;
+      // Enforce and no pin, read again here: the hook's answer alone never moves a pick (review B1).
+      if (enforced && shadow.apply && sessionStore && !pinned && roleEnforceOn(cfg)) {
+        const ref =
+          enforced.runtimeKey !== liveRef
+            ? parseModelRef(enforced.runtimeKey, defaultProvider)
+            : undefined;
+        if (ref) {
+          const { updated } = applyModelOverrideToSessionEntry({
+            entry: sessionEntry,
+            selection: ref,
+            selectionSource: "auto",
+          });
+          if (updated)
+            await persistSessionEntry({ sessionStore, sessionKey, storePath, entry: sessionEntry });
+        }
+        // The effort too, on the same model as well (review 9): the record says applied only for what runs.
+        if (!thinkOnce && !thinkOverride && shadow.apply.effort) {
+          resolvedThinkLevel = normalizeThinkLevel(shadow.apply.effort);
+        }
+      }
+    }
+
     if (sessionEntry && sessionStore && sessionKey && hasStoredOverride) {
       const entry = sessionEntry;
       const overrideProvider = sessionEntry.providerOverride?.trim() || defaultProvider;
@@ -917,11 +1000,18 @@ async function agentCommandInternal(
         const previousThinkLevel = resolvedThinkLevel;
         resolvedThinkLevel = fallbackThinkLevel;
         if (explicitThink) {
+          // FORK 2026-12-14: name the profile the check saw. A claude-code profile always holds max
+          // (tinker-bridge thinking-budget.ts); five levels means the provider was missing from the
+          // ACTIVE plugin registry at this moment (see [registry-swap] in plugins/runtime.ts).
+          const offered = listThinkingLevels(provider, model, thinkingCatalog);
           console.error(
-            `[agent] thinking level "${requestedThinkLevel}" not supported for ${provider}/${model}; using ${fallbackThinkLevel}.`,
+            `[agent] thinking level "${requestedThinkLevel}" not supported for ${provider}/${model}; using ${fallbackThinkLevel}. offered=${offered.join(",")} session=${sessionKey ?? "?"}`,
           );
         }
+        // An explicit request (spawn --thinking, /think) is never written back downgraded: a
+        // transient registry miss would otherwise stick to every later turn of the session.
         if (
+          !explicitThink &&
           sessionEntry &&
           sessionStore &&
           sessionKey &&

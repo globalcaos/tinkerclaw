@@ -143,6 +143,12 @@ async function moveEntryToFailedWithLogging(
   }
 }
 
+// The initial send stores its error in the queue. A newly working sender must
+// not turn a permanent rejection into a late delivery on restart or reconnect.
+function hasPermanentFailure(entry: QueuedDelivery): boolean {
+  return typeof entry.lastError === "string" && isPermanentDeliveryError(entry.lastError);
+}
+
 async function deferRemainingEntriesForBudget(
   entries: readonly QueuedDelivery[],
   stateDir: string | undefined,
@@ -150,7 +156,15 @@ async function deferRemainingEntriesForBudget(
   // Increment retryCount so entries that are repeatedly deferred by the
   // recovery budget eventually hit MAX_RETRIES and get pruned.
   await Promise.allSettled(
-    entries.map((entry) => failDelivery(entry.id, "recovery time budget exceeded", stateDir)),
+    entries.map(({ id }) =>
+      withActiveDeliveryClaim(id, async () => {
+        // Never overwrite a permanent failure recorded since the startup scan.
+        const current = await loadPendingDelivery(id, stateDir);
+        if (current && !hasPermanentFailure(current)) {
+          await failDelivery(id, "recovery time budget exceeded", stateDir);
+        }
+      }),
+    ),
   );
 }
 
@@ -284,6 +298,14 @@ export async function drainPendingDeliveries(opts: {
           continue;
         }
 
+        if (hasPermanentFailure(currentEntry)) {
+          opts.log.warn(
+            `${opts.logLabel}: entry ${entry.id} has a permanent error — skipping replay`,
+          );
+          await moveEntryToFailedWithLogging(entry.id, opts.log, opts.stateDir);
+          continue;
+        }
+
         if (currentEntry.retryCount >= MAX_RETRIES) {
           try {
             await moveToFailed(currentEntry.id, opts.stateDir);
@@ -380,6 +402,13 @@ export async function recoverPendingDeliveries(opts: {
       const currentEntry = await loadPendingDelivery(entry.id, opts.stateDir);
       if (!currentEntry) {
         opts.log.info(`Recovery skipped for delivery ${entry.id}: already gone`);
+        continue;
+      }
+
+      if (hasPermanentFailure(currentEntry)) {
+        opts.log.warn(`Delivery ${entry.id} has a permanent error — skipping replay`);
+        await moveEntryToFailedWithLogging(entry.id, opts.log, opts.stateDir);
+        summary.failed += 1;
         continue;
       }
 

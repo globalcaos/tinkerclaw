@@ -91,7 +91,7 @@
   box-sizing: border-box;
   border-bottom: 1px solid var(--rule);
 }
-.ag-row:nth-child(even) {
+.ag-row.ag-alt {
   background: #f6efdf;
 }
 .ag-chart .ag-label {
@@ -144,23 +144,11 @@
 }
 .ag-overlay {
   position: absolute;
-  top: 32px;
+  top: 54px;
   bottom: 0;
   left: var(--labels);
   right: var(--next);
   pointer-events: none;
-}
-.ag-overlay svg {
-  width: 100%;
-  height: 100%;
-  overflow: hidden;
-}
-.ag-overlay path {
-  stroke: #66543c;
-  stroke-width: 1.6;
-  fill: none;
-  pointer-events: stroke;
-  cursor: help;
 }
 .ag-fold,
 .ag-now {
@@ -181,12 +169,12 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  border: 1px dashed #7b6a51;
+  border: 1.5px dashed var(--edge, #7b6a51);
   font-size: 11px;
 }
 .ag-chart .ag-pending.owner {
   border-style: solid;
-  background: repeating-linear-gradient(125deg, #fff8eb 0 4px, #e6dccb 4px 6px);
+  background: repeating-linear-gradient(125deg, #fff8eb 0 4px, var(--tint, #e6dccb) 4px 6px);
 }
 .ag-tip {
   position: fixed;
@@ -205,6 +193,14 @@
 }
 .ag-tip div {
   margin-top: 5px;
+}
+/* A context mark's card, pinned by click or tap: every line is reachable by scrolling. */
+.ag-tip.pinned {
+  pointer-events: auto;
+  max-height: min(85vh, calc(100dvh - 12px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  touch-action: pan-y;
 }
 .ag-error {
   padding: 10px;
@@ -233,9 +229,6 @@
   color: white;
   font: 600 10px system-ui;
   padding: 1px 3px;
-}
-.ag-overlay svg {
-  display: block;
 }
 .ag-future {
   overflow-y: hidden;
@@ -280,10 +273,6 @@
 .phone .ag-chart .ag-pending {
   font-size: 10px;
 }
-/* 30+ curves in a 200 px track are a wall of lines: they stay faint until their bar is tapped. */
-.phone .ag-overlay path:not(.hot) {
-  stroke-opacity: 0.1;
-}
 
 .ag-cue-icon {
   display: inline-grid;
@@ -294,13 +283,13 @@
   width: 100%;
   height: 100%;
   fill: none;
-  stroke: #fff3dc;
+  stroke: var(--ink, #fff3dc);
   stroke-width: 1.7;
   stroke-linecap: round;
   stroke-linejoin: round;
 }
 .ag-cue-icon.deploy svg path:first-child {
-  fill: #fff3dc;
+  fill: var(--ink, #fff3dc);
 }
 .ag-tip > strong {
   display: block;
@@ -395,24 +384,36 @@
   height: 10px;
   border-radius: 3px;
 }
+.ag-key i {
+  --hue: #8a7d6b;
+  --edge: #5e5243;
+}
 .ag-key-done i {
-  background: var(--done);
+  background: var(--hue);
 }
 .ag-key-running i {
-  background: repeating-linear-gradient(110deg, transparent 0 5px, #fff7 5px 8px), var(--running);
+  background: repeating-linear-gradient(110deg, transparent 0 5px, #fff8 5px 8px), var(--hue);
 }
 .ag-key-todo i {
-  border: 1.5px dashed #7b6a51;
+  border: 1.5px dashed var(--edge);
   box-sizing: border-box;
 }
-.ag-key-split i,
-.ag-key-merge i {
-  height: 0;
-  border-top: 2px solid var(--split);
-  border-radius: 0;
+.ag-key-failed i {
+  background: var(--hue);
+  box-shadow: inset -4px 0 0 var(--failed);
 }
-.ag-key-merge i {
-  border-color: var(--merge);
+.ag-key-strand i {
+  height: 8px;
+  background: linear-gradient(
+    var(--hue) 0 2px,
+    transparent 2px 3px,
+    var(--hue) 3px 5px,
+    transparent 5px 6px,
+    var(--hue) 6px 8px
+  );
+  background-size: 70% 100%;
+  background-repeat: no-repeat;
+  border-radius: 0;
 }
 .ag-trunk {
   background: #efe4cf !important;
@@ -435,10 +436,12 @@
   height: 20px;
   min-width: 6px;
   padding: 0;
-  border: 0;
+  border: 1.5px solid var(--edge);
   border-radius: 5px;
-  background: linear-gradient(#ffffff40, #ffffff00 60%, #0000001a), var(--done);
+  box-sizing: border-box;
+  background: var(--hue);
   box-shadow: 0 1px 2px #3a291c30;
+  overflow: visible;
   transition:
     transform 0.12s,
     box-shadow 0.12s;
@@ -449,26 +452,49 @@
   box-shadow: 0 3px 9px #3a291c55;
   z-index: 4;
 }
-.ag-chart .ag-task.running {
-  background: repeating-linear-gradient(110deg, transparent 0 6px, #fff6 6px 9px), var(--running);
-  background-size: 25px 100%;
+/* Each piece takes the hue of the family its ask belongs to (drift shows as other hues inside the frame). */
+.ag-piece {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  min-width: 1px;
+  pointer-events: none;
+}
+.ag-task > .ag-piece:first-child {
+  border-radius: 3px 0 0 3px;
+}
+/* Running: the same hue under moving light stripes. */
+.ag-chart .ag-task.running:after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 3px;
+  background: repeating-linear-gradient(110deg, transparent 0 6px, #fffc 6px 10px);
+  background-size: 28px 100%;
   animation: ag-run 2s linear infinite;
+  pointer-events: none;
+}
+.ag-chart .ag-task.running {
+  background: var(--tint);
 }
 .ag-chart .ag-task.failed {
-  background: var(--failed);
+  border-right: 5px solid var(--failed);
+  border-top-color: var(--failed);
+  border-bottom-color: var(--failed);
 }
 @keyframes ag-run {
   to {
-    background-position: 25px 0;
+    background-position: 28px 0;
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  .ag-chart .ag-task.running {
+  .ag-chart .ag-task.running:after {
     animation: none;
   }
 }
 .ag-outcome {
   position: absolute;
+  z-index: 2;
   left: 100%;
   top: 50%;
   margin-left: 4px;
@@ -478,44 +504,340 @@
   box-sizing: border-box;
   transform: translateY(-50%);
   border-radius: 50%;
-  background: #3b2c1f;
-}
-.ag-outcome.merge {
-  background: #5a3a70;
-}
-.ag-outcome.deploy {
-  background: #8a3b1c;
-}
-.ag-outcome.document {
-  background: #2d5160;
+  background: var(--hue);
+  box-shadow: 0 0 0 1.5px var(--edge);
 }
 .ag-chart .ag-pending.todo {
   display: inline-block;
-  border: 1.5px dashed #7b6a51;
+  border: 1.5px dashed var(--edge, #7b6a51);
   border-radius: 5px;
   color: #6a5a45;
 }
-.ag-overlay path {
-  stroke-width: 1.4;
-  stroke-opacity: 0.32;
+
+/* 2026-12-11 evening: families. Colour is the family; the legend acts; groups under a band in their hue. */
+.ag-families {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 18px 0 0;
 }
-.ag-overlay path.hot {
-  stroke-opacity: 1;
-  stroke-width: 2.6;
+.ag-chart .ag-fam {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px 3px 7px;
+  border: 1px solid var(--rule);
+  border-radius: 14px;
+  background: #fffcf6;
+  font-size: 13px;
 }
-.ag-overlay path.split {
-  stroke: var(--split);
+.ag-fam i {
+  width: 12px;
+  height: 12px;
+  border-radius: 4px;
+  background: var(--hue);
+  box-shadow: inset 0 0 0 1px var(--edge);
 }
-.ag-overlay path.merge {
-  stroke: var(--merge);
+.ag-fam b {
+  min-width: 18px;
+  padding: 0 5px;
+  border-radius: 8px;
+  background: var(--tint);
+  font-size: 12px;
+  text-align: center;
 }
-.ag-overlay path:hover {
-  stroke-opacity: 1;
-  stroke-width: 2.5;
+.ag-chart .ag-fam.selected {
+  outline: 2px solid var(--edge);
+  outline-offset: -1px;
+  background: var(--tint);
 }
-.ag-overlay circle.split {
-  fill: var(--split);
+.ag-chart .ag-fam.selected b {
+  background: #fffcf6;
 }
-.ag-overlay circle.merge {
-  fill: var(--merge);
+.ag-band {
+  display: flex;
+  align-items: center;
+  height: 18px;
+  padding-left: 10px;
+  border-top: 2px solid var(--hue);
+  border-bottom: 1px solid var(--rule);
+  background: var(--wash);
+  font: 700 10px/1 system-ui;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: #3d3022;
+}
+.ag-band span:before {
+  content: "";
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 6px;
+  border-radius: 2px;
+  background: var(--hue);
+  vertical-align: -1px;
+}
+.ag-row.ag-dim > *,
+.ag-band.ag-dim {
+  opacity: 0.25;
+}
+/* The purity mark: the ticket's asks by family, own family first. */
+.ag-purity {
+  display: inline-flex;
+  width: 32px;
+  height: 5px;
+  margin-right: 7px;
+  vertical-align: 2px;
+  border-radius: 2px;
+  overflow: hidden;
+  box-shadow: 0 0 0 1px #3d302233;
+  cursor: help;
+}
+.ag-purity i {
+  display: block;
+  min-width: 2px;
+  margin-right: 1px;
+}
+.ag-purity i:last-child {
+  margin-right: 0;
+}
+/* Parallel sub-agents: thin strands under the bar. */
+.ag-has-strands .ag-task {
+  top: 9px;
+}
+.ag-strand {
+  position: absolute;
+  height: 2px;
+  min-width: 3px;
+  border-block: 1px solid transparent;
+  background-clip: padding-box !important;
+  margin-top: -1px;
+  cursor: help;
+  outline: none;
+}
+.ag-has-strands .ag-strand {
+  margin-top: -3px;
+}
+.ag-strand.failed {
+  box-shadow: inset -4px 0 0 var(--failed);
+}
+.ag-strand:hover,
+.ag-strand:focus-visible {
+  background-clip: border-box !important;
+  z-index: 2;
+}
+.ag-xn {
+  position: absolute;
+  z-index: 3;
+  top: 31px;
+  transform: translateX(-50%);
+  padding: 0 3px;
+  border-radius: 3px;
+  background: var(--paper);
+  font: 700 9px/11px system-ui;
+  color: #3d3022;
+  pointer-events: none;
+}
+/* Width strip: workers at once, stacked by family hue. */
+.ag-strip {
+  height: 22px;
+  background: #fbf3e4;
+  font: 600 9px/22px system-ui;
+  color: #665842;
+}
+.ag-strip .ag-label {
+  padding-block: 0;
+}
+.ag-strip .ag-track svg {
+  display: block;
+  width: 100%;
+  height: 20px;
+  margin-top: 1px;
+}
+.ag-strip .ag-future {
+  font-size: 9px;
+}
+.ag-strip rect.dim {
+  opacity: 0.2;
+}
+/* Phone: the mark sits under the two text lines, so the narrow label keeps its title. */
+.phone .ag-chart .ag-label {
+  position: relative;
+}
+.phone .ag-purity {
+  position: absolute;
+  left: 6px;
+  bottom: 3px;
+  width: 24px;
+  height: 4px;
+  margin: 0;
+}
+.phone .ag-key {
+  gap: 2px 12px;
+  margin-top: 10px;
+  font-size: 11px;
+}
+.phone .ag-key i {
+  width: 16px;
+  height: 8px;
+}
+.phone .ag-families {
+  gap: 4px;
+  margin-top: 12px;
+}
+.phone .ag-chart .ag-fam {
+  font-size: 12px;
+  padding: 2px 8px 2px 6px;
+}
+/* The time axis and the width strip stay on screen while the rows scroll (a chip's focus scrolls to its group). */
+.ag-axis,
+.ag-strip {
+  position: sticky;
+  z-index: 6;
+}
+.ag-axis {
+  top: 0;
+}
+.ag-strip {
+  top: 32px;
+}
+/* Context events (2026-12-13): a small mark above the bar where a chat's context was cut down. Shape says what
+   happened (triangle = old tool results dropped, bow tie = compacted, circle = both in one mark); the ink is the
+   same wood brown on every family so colour still means family only. */
+.ag-chart .ag-ctx {
+  position: absolute;
+  z-index: 5;
+  top: 0;
+  width: 14px;
+  height: 12px;
+  margin-left: -7px;
+  padding: 0;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: default;
+}
+.ag-ctx i,
+.ag-key-ctx-eviction i,
+.ag-key-ctx-compaction i {
+  display: block;
+  width: 10px;
+  height: 9px;
+  background: #3b2a1c;
+  box-shadow: 0 0 0 1px #fcf7ed;
+}
+.ag-ctx.eviction i,
+.ag-key-ctx-eviction i {
+  clip-path: polygon(0 0, 100% 0, 50% 100%);
+}
+.ag-ctx.compaction i,
+.ag-key-ctx-compaction i {
+  clip-path: polygon(0 0, 50% 45%, 100% 0, 100% 100%, 50% 55%, 0 100%);
+}
+.ag-ctx.mixed i {
+  width: 9px;
+  border-radius: 50%;
+}
+.ag-ctx b {
+  position: absolute;
+  left: 11px;
+  top: -2px;
+  font: 700 9px/1 system-ui;
+  color: #3b2a1c;
+  background: #fcf7ed;
+  border-radius: 3px;
+  padding: 0 1px;
+}
+.ag-ctx:hover i,
+.ag-ctx:focus-visible i {
+  transform: scale(1.3);
+}
+.ag-ctx:focus-visible {
+  outline: 2px solid #3b2a1c;
+  outline-offset: 1px;
+}
+.ag-key .ag-key-ctx-eviction i,
+.ag-key .ag-key-ctx-compaction i {
+  width: 11px;
+  height: 10px;
+  border-radius: 0;
+}
+.phone .ag-chart .ag-ctx {
+  width: 20px;
+  height: 14px;
+  margin-left: -10px;
+}
+.phone .ag-ctx i {
+  width: 11px;
+  height: 10px;
+}
+
+/* 2026-12-13: the chart takes the Tinker skin (look.ts sets body.look-themed and the :root variables).
+   The original skin keeps the cream paper; family hues stay as they are on every skin. */
+.look-themed .ag-chart {
+  --paper: var(--surface);
+  --wood: var(--text);
+  --rule: var(--border);
+}
+.look-themed .ag-chart button,
+.look-themed .ag-tools select,
+.look-themed .ag-chart .ag-fam,
+.look-themed .ag-chart .ag-fam.selected b {
+  background: var(--bg);
+  color: var(--text);
+}
+.look-themed .ag-chart .selected,
+.look-themed .ag-ctx:focus-visible {
+  outline-color: var(--accent);
+}
+.look-themed .ag-axis {
+  color: var(--muted);
+}
+.look-themed .ag-row.ag-alt,
+.look-themed .ag-axis,
+.look-themed .ag-strip,
+.look-themed .ag-tip-domain {
+  background: var(--surface2);
+}
+.look-themed .ag-trunk {
+  background: var(--surface2) !important;
+}
+.look-themed .ag-head > small,
+.look-themed .ag-label small,
+.look-themed .ag-strip,
+.look-themed .ag-chart .ag-pending.todo {
+  color: var(--muted);
+}
+.look-themed .ag-band,
+.look-themed .ag-xn,
+.look-themed .ag-ctx b {
+  color: var(--text);
+}
+.look-themed .ag-ctx b {
+  background: var(--surface);
+}
+.look-themed .ag-ctx i {
+  background: var(--text);
+  box-shadow: 0 0 0 1px var(--surface);
+}
+.look-themed .ag-chart .ag-pending.owner {
+  background: repeating-linear-gradient(125deg, var(--surface) 0 4px, var(--tint, var(--surface2)) 4px 6px);
+}
+.look-themed .ag-now {
+  border-left-color: var(--text);
+}
+.look-themed .ag-now-label {
+  background: var(--text);
+  color: var(--bg);
+}
+.look-themed .ag-spine {
+  background: var(--muted);
+}
+.look-themed .ag-tip {
+  background: var(--surface);
+  color: var(--text);
+  border-color: var(--border);
 }

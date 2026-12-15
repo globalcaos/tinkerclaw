@@ -20,6 +20,11 @@ export function newToken() {
   return "gk_" + crypto.randomBytes(24).toString("base64url");
 }
 
+/** A row's session id. Cookies carry it, so a rotation gives the row a new one (old sessions end). */
+export function newTokenId() {
+  return "t_" + crypto.randomBytes(4).toString("hex");
+}
+
 export function idOk(s) {
   return typeof s === "string" && /^[A-Za-z0-9._:-]{1,80}$/.test(s);
 }
@@ -68,7 +73,7 @@ export function addPerson(rows, { displayName, operatorId, seatId, admin = false
   }
   const token = hash ? null : newToken();
   const row = {
-    tokenId: "t_" + crypto.randomBytes(4).toString("hex"),
+    tokenId: newTokenId(),
     operatorId: id,
     displayName: name,
     seatId: seatId ?? id,

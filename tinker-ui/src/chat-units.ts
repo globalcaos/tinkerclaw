@@ -3,6 +3,7 @@ import { railCapHtml, railSegmentHtml, type ChatRail, type RailModel } from "./c
 import { settleChoices, type ChoicesState } from "./choices-block.js";
 import { historyRowIdentity, historyRowTime } from "./history-reconcile.js";
 import { detectInjectedContext } from "./injected-context.js";
+import { parseCronPrompt } from "./recall-line.js";
 import {
   narrationIndices,
   opensSpokenLine,
@@ -20,10 +21,12 @@ import {
   reportTime,
   reportTitle,
   rowText,
+  shownReceipt,
   type AreaTicket,
   type ExchangeMark,
   type MarkInfo,
   type MarkWhy,
+  type Receipt,
 } from "./report-acts.js";
 import { isFractalSectionText } from "./sectioned-reply.js";
 /**
@@ -43,7 +46,7 @@ import { isFractalSectionText } from "./sectioned-reply.js";
  * the queue) is injected, so the grouping rules are testable here with no browser entry point.
  */
 import { placeStopBubbles, type StopBubble } from "./stop-bubble-placement.js";
-import { detectAgentMessage, detectSystemNotice } from "./system-notice.js";
+import { detectAgentMessage, detectSystemNotice, stripRecallPack } from "./system-notice.js";
 
 /** A transcript row as the renderer reads it: server wire JSON plus the client's `_` stamps. */
 // oxlint-disable-next-line typescript-eslint/no-explicit-any
@@ -152,8 +155,8 @@ export type ChatUnitDeps = {
   foldLive?: boolean;
   /**
    * FORK 2026-12-06 (report acts, tinker-ui.md §5.8BM) — set only in the mega view (the area switch on, an area's root
-   * chat on screen). Each complete REPORT (an exchange whose opening row an agent or the system wrote,
-   * isReportOpener) gets Read and Discuss under its answer, or, when its key is in `readKeys`, is folded whole to one
+   * chat on screen). Each complete REPORT (an exchange opened by a prompt, his own or an agent's or the
+   * system's, opensAnswerWithActs) gets Read and Discuss under its answer, or, when its key is in `readKeys`, is folded whole to one
    * line. Absent: nothing changes, byte for byte.
    */
   reports?: ReportDeps;
@@ -169,6 +172,11 @@ export type ReportDeps = {
   errors?: ReadonlyMap<string, string>;
   /** Report key → who set its mark and why (report-acts.ts markInfosFor): a butler's reason shows on the folded line. */
   marks?: ReadonlyMap<string, MarkInfo>;
+  /**
+   * FORK 2026-12-13 (response receipts) — report key → his receipt (report-acts.ts receiptsFor, this page's unconfirmed
+   * ticks over it). Absent: no Read tick state and no hint beyond "unseen" under a report, none on a folded line.
+   */
+  receipts?: ReadonlyMap<string, Receipt>;
   /** Called once per exchange, in order: a complete report with what its taps need, or `report: null`. */
   seen?: (x: ExchangeMark & { found?: ReportFound }) => void;
   /**
@@ -201,6 +209,10 @@ export type ReportFound = {
   /** Set when the butler folded it: its reason, and its note for the line's tooltip. */
   why?: MarkWhy;
   note?: string;
+  /** FORK 2026-12-13 (response receipts): the unit key of the answer's first row, the head the glimpse rule watches. */
+  answerUnit: string;
+  /** His receipt as the report shows it (report-acts.ts shownReceipt); present only when the deps carry receipts. */
+  receipt?: Receipt;
 };
 
 /** Key of the thinking-indicator unit (it is never a row). */
@@ -247,7 +259,12 @@ export function promptAuthorOf(
     detectInjectedContext(text) ||
     detectSystemNotice(text) ||
     detectAgentMessage(text) ||
-    isAgentPrompt(text);
+    isAgentPrompt(text) ||
+    // FORK 2026-12-13 (recall line): a cron turn, or a turn that is only a recall pack, is the system's, not his.
+    (() => {
+      const rest = stripRecallPack(text);
+      return !!parseCronPrompt(rest) || (rest !== text && !rest.trim());
+    })();
   return { by: other ? "other" : "owner", text };
 }
 
@@ -257,7 +274,24 @@ function ownerAnswerOf(row: Row, extractUserText: (msg: unknown) => string | nul
   return a?.by === "owner" ? (ownerWords(a.text) ?? null) : null;
 }
 
-/** FORK 2026-12-06 (report acts) — a row that opens a report: a prompt an agent or the system wrote, not the owner. */
+/**
+ * FORK 2026-12-11 (acts on every answer) — a row that opens an exchange whose complete answer gets Dismiss and Discuss
+ * in the mega view: any prompt, his own or one an agent or the system wrote. The mega-chat carries several subjects at
+ * once and each answer is about one: Discuss answers that subject without retyping which, Dismiss folds what he has
+ * read. Both needs hold whoever opened the exchange (the architect 2026-12-11 21:57: buttons on only half the answers).
+ */
+export function opensAnswerWithActs(
+  row: Row,
+  extractUserText: (msg: unknown) => string | null,
+): boolean {
+  return promptAuthorOf(row, extractUserText) !== null;
+}
+
+/**
+ * FORK 2026-12-06 (report acts) — a row an agent or the system wrote, not the owner. Since 2026-12-11 it no longer
+ * decides which answers get the buttons (opensAnswerWithActs does); it still joins two agent rows back to back into
+ * one exchange (joinsNext).
+ */
 export function isReportOpener(
   row: Row,
   extractUserText: (msg: unknown) => string | null,
@@ -744,8 +778,8 @@ export function buildChatUnits(view: Row[], deps: ChatUnitDeps): ChatUnit[] {
         liveStreamActive && intermediateIndices.some((j) => view[j]._temporary);
       const isStreaming = hasTemporaries || (i === view.length && streamMsgUid !== null);
 
-      // FORK 2026-12-06 (report acts) — is this exchange a complete REPORT? Its opening row is a prompt an agent or the
-      // system wrote (isReportOpener: the choice buttons' own test of his prompts), it has an answer, and that answer
+      // FORK 2026-12-06 (report acts) — is this exchange a complete REPORT? Its opening row is a prompt (his, an agent's
+      // or the system's: opensAnswerWithActs, since 2026-12-11), it has an answer, and that answer
       // is complete: nothing streams in it, and the chat's turn is not still going (the last run).
       const opener = runStart > 0 ? view[runStart - 1] : null;
       let report: ReportFound | null = null;
@@ -756,7 +790,7 @@ export function buildChatUnits(view: Row[], deps: ChatUnitDeps): ChatUnit[] {
         answerIndices.length > 0 &&
         !isStreaming &&
         !(i === view.length && (rep.tailInFlight || live)) &&
-        isReportOpener(opener, extractUserText)
+        opensAnswerWithActs(opener, extractUserText)
       ) {
         const source = answerIndices.map((j) => rowText(view[j])).join("\n\n");
         const key = reportKey(source);
@@ -780,6 +814,8 @@ export function buildChatUnits(view: Row[], deps: ChatUnitDeps): ChatUnit[] {
             from: reportFrom(openerText),
             time: reportTime(historyRowTime(last)),
             folded: rep.readKeys.has(key),
+            answerUnit: chatRowKey(view[answerIndices[0]], answerIndices[0]),
+            ...(rep.receipts ? { receipt: shownReceipt(rep.receipts.get(key), mark) } : {}),
             ...(mark?.by === "butler" && mark.why
               ? { why: mark.why, ...(mark.note ? { note: mark.note } : {}) }
               : {}),
@@ -956,7 +992,13 @@ export function buildChatUnits(view: Row[], deps: ChatUnitDeps): ChatUnit[] {
         }
         units.splice(at, 0, {
           key: `report-acts:${lastKey}`,
-          html: reportActsHtml(report.key, rep?.errors?.get(report.key), esc, report.ticket),
+          html: reportActsHtml(
+            report.key,
+            rep?.errors?.get(report.key),
+            esc,
+            report.ticket,
+            report.receipt,
+          ),
         });
       }
 

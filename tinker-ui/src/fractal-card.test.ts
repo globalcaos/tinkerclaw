@@ -169,3 +169,26 @@ describe("the folded line names what changed (2026-10-10)", () => {
     ).toBe("changed fractal-prompt.md, SKILL.md, x.ts +1 · commit a3c6659");
   });
 });
+
+describe("fractalCardHtml after a gateway restart (2026-12-13)", () => {
+  it("never shows a bare 'Open to load the reflection.' for a cut card", () => {
+    const resent = fractalCardHtml(
+      card({ restart: { resentAt: Date.UTC(2026, 11, 13, 11, 43) } }),
+      deps,
+    );
+    expect(resent).toMatch(/🌿 Fractal · cut by a gateway restart, sent again at \d\d:\d\d/);
+    expect(resent).toContain("This reflection was cut by a gateway restart, sent again at");
+    expect(resent).not.toContain("Open to load the reflection.");
+    const refired = fractalCardHtml(card({ restart: { lostAt: 1, refiredAt: 2 } }), deps);
+    expect(refired).toContain("lost to a gateway restart, fired again at");
+  });
+
+  it("a cut card that ran again shows the new reflection, with the note on its fold", () => {
+    const html = fractalCardHtml(
+      card({ status: "done", text: "fixed the skill", restart: { resentAt: 1 } }),
+      deps,
+    );
+    expect(html).toContain("<p>fixed the skill</p>");
+    expect(html).toContain("cut by a gateway restart, sent again at");
+  });
+});

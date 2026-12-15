@@ -2,6 +2,13 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { PolicyTable } from "openclaw/plugin-sdk/fork-thalamus";
+// FORK 2026-12-13 — the role policy's guard is parsed by the same function core code uses at the call sites
+// (model-selection.ts, agent-command.ts read `plugins.entries["tinkerclaw-thalamus"].config.rolePolicy`), so the plugin
+// and the gateway cannot read one block two ways. Direct import, as leaf-resolver.ts does for thalamus-supply.
+import {
+  parseRolePolicyConfig,
+  type RolePolicyConfig,
+} from "../../../src/shared/thalamus-role-policy.js";
 import { DEFAULT_TUTOR_LADDER } from "./tutor.js";
 
 export type ThalamusMode = "off" | "shadow" | "enforce";
@@ -165,6 +172,13 @@ export type ThalamusConfig = {
     maxChars: number;
     preferred: { en: string[]; es: string[]; ca: string[]; default: string[] };
   };
+  /**
+   * FORK 2026-12-13 — the owner-approved role policy (src/shared/thalamus-role-policy.ts). `shadow` (default): the call
+   * sites compute the policy's model and effort next to the live pick, record both for sessions started at or after
+   * `shadowSince`, and keep the live pick. `enforce` applies it to those sessions; `off` computes nothing. A misspelt
+   * mode is `off`; an unset `shadowSince` records nothing (the deploy writes it).
+   */
+  rolePolicy: RolePolicyConfig;
   dataDir: string;
   retentionDays: number;
 };
@@ -370,6 +384,7 @@ export function parseConfig(raw: Raw): ThalamusConfig {
         default: strs(preferred.default, []),
       },
     },
+    rolePolicy: parseRolePolicyConfig(r.rolePolicy),
     dataDir: str(r.dataDir, DEFAULT_DATA_DIR),
     retentionDays: Math.max(1, num(r.retentionDays, 90)),
   };

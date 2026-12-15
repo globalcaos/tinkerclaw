@@ -23,6 +23,9 @@ function createDepthLimitConfig(subagents?: Record<string, unknown>) {
     agents: {
       defaults: {
         workspace: "/tmp/workspace-main",
+        // A subscription route: the built-in default (openai/gpt-5.5) is metered, and the
+        // pay-per-token gate refuses metered children without owner approval.
+        model: "claude-code/claude-sonnet-5-5",
         subagents: {
           maxSpawnDepth: 1,
           ...subagents,
@@ -106,6 +109,24 @@ describe("subagent spawn depth + child limits", () => {
       subagentControlScope: "none",
     });
     expect(typeof childSession?.spawnedWorkspaceDir).toBe("string");
+  });
+
+  // FORK 2026-12-13 (role ledger): the asking chat reaches the child's entry before its run, so a ticket's fan-out
+  // can be tied to its ticket even when spawnedBy is the headless sink.
+  it("stores the asking chat on the child entry, and nothing when there is none", async () => {
+    const asked = await spawnSubagentDirect(
+      { task: "hello" },
+      {
+        agentSessionKey: "agent:main:main",
+        workspaceDir: "/tmp/workspace-main",
+        chatSessionKey: "agent:main:tinker:mxticket1",
+      },
+    );
+    expect(persistedStore?.[asked.childSessionKey as string]).toMatchObject({
+      chatSessionKey: "agent:main:tinker:mxticket1",
+    });
+    const plain = await spawnFrom("agent:main:main");
+    expect(persistedStore?.[plain.childSessionKey as string]?.chatSessionKey).toBeUndefined();
   });
 
   it("rejects callers when stored spawn depth is already at the configured max", async () => {

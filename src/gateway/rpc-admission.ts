@@ -48,6 +48,7 @@ export const HEAVY_RPC_CLASSES: Readonly<Record<string, AdmissionClassName>> = {
   "amygdala2.feed": "scan",
   "fractal.feed": "scan",
   "fractal.ledger": "scan",
+  "fractal.promptStates": "scan",
 };
 
 export const DEFAULT_ADMISSION_LIMITS: Readonly<Record<AdmissionClassName, AdmissionLimit>> = {

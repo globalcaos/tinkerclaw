@@ -65,6 +65,10 @@ export type ShadowDeps = {
   cfg: () => ThalamusConfig;
   board: (nowMs: number) => ThalamusBoardLike | undefined;
   handPicked: (sessionKey: string | undefined, agentId: string | undefined) => boolean;
+  /** A cron run on `auto`: the model Thalamus picked by pace, kept, with the pace reason on the row. */
+  autoPick?: (
+    sessionKey: string | undefined,
+  ) => { reason: string; kind?: "cron-auto" | "pace-auto" } | undefined;
   holder: LedgerHolder;
   feed: CacheFeed;
   store: () => ThalamusStore | undefined;
@@ -209,6 +213,7 @@ export function createShadowRouter(d: ShadowDeps): {
       const conversationKey = meta.sessionKey ?? meta.runId;
       const threadTokens = Math.max(1, view.estimatedTokens);
       const handPicked = isPicked(meta.sessionKey, meta.agentId, nowMs);
+      const autoPicked = handPicked ? undefined : d.autoPick?.(meta.sessionKey);
       const dialBar =
         thalamusRoute({ rungs: b.rungs, biasIdx: b.dialIdx, domain: run.task.kind.value })
           ?.target ??
@@ -236,6 +241,9 @@ export function createShadowRouter(d: ShadowDeps): {
         incumbentKey,
         incumbentEffort,
         handPicked,
+        ...(autoPicked
+          ? { autoPicked: { reason: autoPicked.reason, kind: autoPicked.kind ?? "cron-auto" } }
+          : {}),
         dialIdx: b.dialIdx,
         dialBar,
         feedTokens: { thread: threadTokens, brief: Math.min(4000, threadTokens) },

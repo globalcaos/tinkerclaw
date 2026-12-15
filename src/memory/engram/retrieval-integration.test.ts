@@ -11,7 +11,9 @@ import type { EventStore } from "./event-store.js";
 import type { MemoryEvent } from "./event-types.js";
 import {
   assembleRetrievalPack,
+  assembleRetrievalPackAsync,
   DEFAULT_RETRIEVAL_MAX_TOKENS,
+  isInjectedContext,
   isProviderRefusal,
   mmrRerank,
   type ScoredEvent,
@@ -431,5 +433,66 @@ describe("provider refusals never return through recall (2026-11-29)", () => {
     const pack = assembleRetrievalPack("conveyor belt", store);
     expect(pack).toContain("request byte is cleared");
     expect(pack).not.toContain("API Error");
+  });
+});
+
+// FORK 2026-12-13 (recall line): user turns were stored with the pack in front, so each pack retrieved the ones
+// before it. Invented rows, shaped like the stored ones; the rows stay in the store and only the packs skip them.
+describe("packs skip rows that carry an injected pack or wrapper", () => {
+  const poisonedRows = [
+    "## Retrieved Memory Context\n\n## Retrieved Context\n[2026-12-05T10:00:00] [user_message] greenhouse valve\n\n[Sat 2026-12-12 20:43 GMT+1] greenhouse valve again",
+    "## From the Shared Memory Bank\n\n[2026-12-04T09:00:00] [agent_message] greenhouse valve opened",
+    "<turn_context>\nnow: Sat\n</turn_context>\n[Sat 2026-12-12 21:00 GMT+1] greenhouse valve status",
+    "greenhouse valve check\n\n<!-- TINKERCLAW chat-row contract -->\nBefore EVERY tool call",
+  ];
+
+  beforeEach(() => {
+    appendUserMsg("the greenhouse valve sticks when it is cold");
+    poisonedRows.forEach((row, i) => appendUserMsg(row, i + 2));
+  });
+
+  it("names every marker", () => {
+    for (const row of poisonedRows) {
+      expect(isInjectedContext(row)).toBe(true);
+    }
+    expect(isInjectedContext("the greenhouse valve sticks")).toBe(false);
+  });
+
+  it("session pack: the head appears exactly once, as its own, and no turn_context", async () => {
+    for (const raw of [
+      assembleRetrievalPack("greenhouse valve", store),
+      await assembleRetrievalPackAsync("greenhouse valve", store),
+    ]) {
+      // The plugin wraps the pack this way (tinkerclaw-total-recall refreshPackInBackground).
+      const pack = "## Retrieved Memory Context\n\n" + raw + "\n";
+      expect(raw).toContain("the greenhouse valve sticks when it is cold");
+      expect(pack.split("## Retrieved Memory Context")).toHaveLength(2);
+      expect(pack.startsWith("## Retrieved Memory Context")).toBe(true);
+      expect(pack).not.toContain("## From the Shared Memory Bank");
+      expect(pack).not.toContain("<turn_context>");
+      expect(pack).not.toContain("chat-row contract");
+    }
+    expect(store.count()).toBe(5);
+  });
+
+  it("shared-bank pack: the same filter", async () => {
+    const raw = await assembleRetrievalPackAsync("greenhouse valve", store);
+    const pack = "## From the Shared Memory Bank\n\n" + raw + "\n";
+    expect(pack.split("## From the Shared Memory Bank")).toHaveLength(2);
+    expect(pack).not.toContain("## Retrieved Memory Context");
+    expect(pack).not.toContain("<turn_context>");
+  });
+
+  it("an only-poisoned store gives an empty pack", () => {
+    const other = createEventStore({ baseDir: tmpDir, sessionKey: "poisoned-only" });
+    other.append({
+      turnId: 1,
+      sessionKey: "poisoned-only",
+      kind: "user_message",
+      content: poisonedRows[0],
+      tokens: estimateTokens(poisonedRows[0]),
+      metadata: { importance: 7 },
+    });
+    expect(assembleRetrievalPack("greenhouse valve", other)).toBe("");
   });
 });

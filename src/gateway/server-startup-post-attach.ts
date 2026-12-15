@@ -473,6 +473,17 @@ export async function startGatewaySidecars(params: {
     scheduleRestartAbortedMainSessionRecovery();
   });
 
+  // FORK 2026-12-11 (lifecycles.md "Prompts owed a reply (the ledger)"): the boot pays the prompts an
+  // earlier boot accepted and never answered, once the recovery pass above has ended (or 120 s), then
+  // a retry tick for refused and failed ones. Not under tests: it starts a timer over the state dir.
+  await measureStartup(params.startupTrace, "sidecars.prompt-ledger-replay", async () => {
+    if (!shouldCheckRestartSentinel()) {
+      return;
+    }
+    const { schedulePromptLedgerReplay } = await import("./prompt-ledger-replay.js");
+    schedulePromptLedgerReplay();
+  });
+
   return { pluginServices };
 }
 

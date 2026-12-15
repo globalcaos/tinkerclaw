@@ -173,6 +173,12 @@ reflections on a routed budget-panel regression wrote up a login detour, called 
 no evidence, and missed that the brief told the ticket to close the tmux name the next login
 reused; the code he pasted minutes later was lost.)
 
+A claim that something is absent ("only X sets it", "the page cannot", "nothing reads it") needs a
+search whose output was not cut: \`head -N\` or a result limit shows what is there, never what is
+not. (2026-12-14: a reflection wrote to memory that the page could not approve a paid model, from a
+grep cut at eight lines; a later match was the page's own approval path, and the main turn's reading
+of the same code had already found it.)
+
 ### Four moves, in order, before anything else
 
 - [ ] **1. Name the wrong decision** in one line: what was done or skipped, and in which turn.
@@ -401,6 +407,12 @@ diagrams and asked whether the Fractal turn had caught the gap. It had not.
 
 ### Sub-checks: each is a gap class the owner found before Fractal did
 
+- [ ] **A completed search is not an answer.** When a background task served an open question,
+      match its receipt to the result and read the reply **after** the last tool. A progress line
+      followed by silence leaves the question open. Report even an inconclusive result, separate
+      from later checks. Respect requested silence and answers already delivered. (2026-12-13:
+      a search finished and its output was read, but the only visible text promised to read it.
+      The owner had to ask for the finding nearly three hours later.)
 - [ ] **Hedges, workarounds, warnings.** Every hedge in the reply ("not confirmed", "unverified",
       "I did not find"), every workaround (a hook or tool refused a legitimate action and the turn
       went around it), every warning the runtime put in context: write what is known, assumed and
@@ -496,12 +508,23 @@ diagrams and asked whether the Fractal turn had caught the gap. It had not.
       probe before the reply goes out. (2026-10-15: a colleague was told a lab machine did not
       answer, from the previous day's note, with no command to it in the turn; ping and login
       worked at the first try.)
+- [ ] **Before suggesting a resend, check what can still send.** Match the intended recipient and
+      content against completed history and pending retries. A preview is not a sender check, and a
+      receipt on another route proves only that delivery. If a failed copy remains queued, test
+      restart and reconnect with a fake sender before recommending even a manual retry. Never
+      send or clear a live copy as a test. (2026-12-15: a Teams draft was offered for manual
+      sending while startup recovery could still replay the copy marked permanently failed.)
 - [ ] **Messages for another person.** A message meant to let someone DO something (log in, pay,
       show up) is read as the recipient: does it carry every input they need (address, name,
       token, date) and nothing the ask did not request (a diagnosis, tips, questions)? (2026-10-05:
       a colleague needed a token and got a note about an outage instead.) Every physical fact it depends on (a button, a port, a menu path) is checked against
       the vendor's spec for the exact model; a sibling model or a forum post is not evidence.
       (2026-10-09: a colleague was told to press a BIOS button his motherboard model does not have.)
+- [ ] **Whose account is it?** For a draft written in someone's voice, trace each claim that they
+      agreed, approved or signed to their own words. If only a record says so, attribute it to the
+      record. Keep a differing recollection separate; do not decide validity from the discrepancy.
+      (2026-12-13: a draft turned a vote reported in minutes into personal assent. The earlier
+      review could have caught the change of speaker without knowing the sender would dispute it.)
 - [ ] **Class listings.** A delivery that lists the members of a class (machines, files, people) is
       held against a census of that class from every source that names a member, retired, pending
       and commented-out entries included; name each one left out and why. (2026-10-05: the machines
@@ -520,6 +543,12 @@ diagrams and asked whether the Fractal turn had caught the gap. It had not.
       traffic, a target diagram drew a new cable from the main router to the robot switches and
       made its phase mandatory, for a need nobody had stated; the colleague asked why the switches
       needed that link at all.)
+- [ ] **A generator is tested on a second input.** When the ask is a repeatable method, check
+      a different input with the same code and no hand tuning. Compare each requested output
+      with its starting template. Count preparation, retries and repairs per accepted result.
+      A tuned example is a baseline, not evidence that the method scales. (2026-12-13: repeated
+      work on one illustrated face did not test the cast. The two-person trial then fitted both
+      bodies but left one face unchanged and the other without fitted controls.)
 - [ ] **A rebuilt or copied artifact re-inherits every old correction.** When a turn rewrites
       content into a new artifact (a new layout, a merged version, a copy for another audience),
       list the dated corrections in the note or recipe that governs that content and grep the new
@@ -548,6 +577,15 @@ diagrams and asked whether the Fractal turn had caught the gap. It had not.
       plan gave the new homes and no fate for the old card under the map, two turns went live with
       both, and their reflections read pictures that stopped at the window's edge, one of them of
       a page that was switched off. The old panels were found on the live page by its owner.)
+- [ ] **A live presentation fits one viewport.** In the unmodified file, check the opening and
+      busiest views at laptop size with browser bars. Measure the actual inner dimensions, each
+      pane's overflow and the bounds of its labels. Read adjacent values in an unscaled screenshot.
+      (2026-12-14: layer clicks passed while the graph and its inspector scrolled separately. At
+      1280×620 the opening graph extended 1,049 px beyond its pane.)
+      When a view gets smaller, compare the primary actions on the old and new opening screens.
+      For each editor moved into a panel, look for a visible button named for what it edits. Use
+      it without a shortcut, change a value and check the result. (2026-12-14: a redesign kept
+      all 12 controls behind Settings but lost the visible way to edit network parameters.)
 - [ ] **An asked-for control is found cold, as a control.** When the ask names a control or another
       visible thing (a button on a named card, a switch, a field), open the picture and look for it
       without the source and without knowing where it is. Its presence in the page, a passing click

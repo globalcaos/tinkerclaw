@@ -185,6 +185,24 @@ export function takeFractalArmForTerminal(
   return { sessionKey, promptKeys, armedAt, ...(prompt ? { prompt } : {}) };
 }
 
+/**
+ * FORK 2026-12-13 — a run that took over a turn a gateway restart froze names that turn on its events (`resumesRunId`,
+ * live-continuation.ts resumedTurnOf). It answers that turn's prompt, so the frozen run's arm rides with it, as a
+ * follow-up run's arms do. Before this the arm waited for an end of the frozen run that never came, and the prompt
+ * showed no Fractal at all (IT chat, 2026-12-13 15:10: run 9f4d092a frozen at 15:14, taken by 79701b88).
+ */
+export function scopeWithResumedTurn(
+  scope: TerminalScope | null,
+  runId: string,
+  frozenRunId: string | undefined,
+): TerminalScope | null {
+  if (!frozenRunId || frozenRunId === runId || scope?.kind === "prompt") {
+    return scope;
+  }
+  const keys = scope?.kind === "linked" ? scope.keys : [];
+  return keys.includes(frozenRunId) ? scope : { kind: "linked", keys: [...keys, frozenRunId] };
+}
+
 // ─── Its own session: beside the chat, never in it (2026-10-09) ───
 
 /** `:fractal` keys already sit in the collapsed "Reflections" group of the session list. */

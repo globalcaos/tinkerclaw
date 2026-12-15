@@ -41,6 +41,8 @@ import { createTerminal } from "./term.mjs";
 
 export const DEVICE_COOKIE = "jarvis_device";
 export const DEVICE_HEADER = "x-jarvis-device";
+// The only POSTs that get the device token forwarded (behind opts.ownerAreaHistory), matched on req.url as sent.
+const OWNER_POST_URLS = new Set(["/api/bring-up", "/api/pending/receipt"]);
 export const PAIR_TTL_MS = 15 * 60 * 1000;
 const COOKIE_MAX_AGE = 31536000;
 const FAIL_LIMIT = 8;
@@ -1758,7 +1760,20 @@ export function createDoor(opts) {
       /^\/api\/gantt\/area\/[a-z0-9][a-z0-9-]{0,63}$/.test(p)
         ? auth.token
         : undefined;
-    proxy(req, res, dev, areaCredential);
+    // 2026-12-14: the owner's bring-up and pending-receipt POSTs carry the same verified token, so
+    // tinker-prod-ui can check the device against its owner list (isBringUpOwner). Literal req.url
+    // only (no query, no encoded or dotted variant), a same-origin fetch, loopback upstream, no seat.
+    const ownerPostCredential =
+      opts.ownerAreaHistory === true &&
+      upHost === "127.0.0.1" &&
+      req.method === "POST" &&
+      OWNER_POST_URLS.has(req.url) &&
+      req.headers["x-tinker-seat"] === undefined &&
+      req.headers.origin !== "null" &&
+      site === "same-origin"
+        ? auth.token
+        : undefined;
+    proxy(req, res, dev, areaCredential ?? ownerPostCredential);
   }
 
   const term = createTerminal({ audit, live, openDir: path.join(dir, "term-open") });

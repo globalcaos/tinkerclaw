@@ -206,3 +206,20 @@ describe("createOpenAIThinkingLevelWrapper", () => {
     expect(payloads[0]?.reasoning).toEqual({ effort: "xhigh" });
   });
 });
+
+describe("createOpenAIThinkingLevelWrapper — max on GPT-6", () => {
+  it("sends max to a GPT-6 model and keeps xhigh for a model without max", () => {
+    const gpt6 = {
+      api: "openai-codex-responses",
+      provider: "openai-codex",
+      id: "gpt-6.3-astra",
+    } as Model<"openai-codex-responses">;
+    const a = createPayloadCapture({ initialReasoning: { effort: "xhigh" } });
+    void createOpenAIThinkingLevelWrapper(a.baseStreamFn, "max")(gpt6, { messages: [] }, {});
+    expect(a.payloads[0]?.reasoning).toMatchObject({ effort: "max" });
+
+    const b = createPayloadCapture({ initialReasoning: { effort: "xhigh" } });
+    void createOpenAIThinkingLevelWrapper(b.baseStreamFn, "max")(openaiModel, { messages: [] }, {});
+    expect(b.payloads[0]?.reasoning).toMatchObject({ effort: "xhigh" });
+  });
+});

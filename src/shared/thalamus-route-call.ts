@@ -107,6 +107,8 @@ export type RouteCallParams = {
   incumbentEffort?: string;
   /** The user picked this model: nothing else is considered. */
   handPicked: boolean;
+  /** A cron run on `auto` whose model Thalamus already picked by pace: kept like a hand pick, with this reason. */
+  autoPicked?: { reason: string; kind?: "cron-auto" | "pace-auto" };
 
   dialIdx: number;
   /** The dial's intelligence bar in AA points, from v2's anchored dial (`thalamusRoute().target`). */
@@ -219,8 +221,9 @@ export function routeCall(p: RouteCallParams): CallDecision | undefined {
     writeTier: p.writeTier,
   };
 
-  // 1. A hand-picked model is never replaced. Nothing else runs.
-  if (p.handPicked) {
+  // 1. A hand-picked model is never replaced. Nothing else runs. A cron-auto pick was made by Thalamus itself, by
+  //    pace, moments earlier: it is kept the same way, and the row says why.
+  if (p.handPicked || p.autoPicked) {
     const rung =
       p.rungs.find(
         (r) => r.key === p.incumbentKey && r.effort === (p.incumbentEffort ?? r.effort),
@@ -240,10 +243,15 @@ export function routeCall(p: RouteCallParams): CallDecision | undefined {
       vetoes: [],
       pick: only,
       chosen: only,
-      switch: { kind: "keep", reason: "hand-picked" },
+      switch: {
+        kind: "keep",
+        reason: p.handPicked ? "hand-picked" : (p.autoPicked?.kind ?? "cron-auto"),
+      },
       moneyBasis: only.moneyBasis,
       wouldChange: false,
-      reason: "hand-picked model kept",
+      reason: p.handPicked
+        ? "hand-picked model kept"
+        : (p.autoPicked?.reason ?? p.autoPicked?.kind ?? "cron-auto"),
     };
   }
 

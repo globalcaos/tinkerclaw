@@ -10,6 +10,7 @@ import { thalamusRouteUnavailable } from "../infra/thalamus-billing.js";
 import { recordSupplyLimit } from "../infra/thalamus-cooling.js";
 import { createSubsystemLogger } from "../logging/subsystem.js";
 import { normalizeOptionalString } from "../shared/string-coerce.js";
+import { isManualOnlyThalamusModel } from "../shared/thalamus-frontier.js";
 import { sanitizeForLog } from "../terminal/ansi.js";
 import { hasAnyAuthProfileStoreSource } from "./auth-profiles/source-check.js";
 import type { AuthProfileStore } from "./auth-profiles/types.js";
@@ -818,13 +819,21 @@ export async function runWithModelFallback<T>(params: {
   approvedPaidModel?: string;
   /** Role-routed attempts require a fresh subscription reading, including retries. */
   strictSubscription?: boolean;
+  /** Auto chat cannot attempt a manual-only model, including via configured fallback aliases. */
+  autoChat?: boolean;
 }): Promise<ModelFallbackRunResult<T>> {
-  const resolvedCandidates = resolveFallbackCandidates({
+  const configuredCandidates = resolveFallbackCandidates({
     cfg: params.cfg,
     provider: params.provider,
     model: params.model,
     fallbacksOverride: params.fallbacksOverride,
   });
+  const resolvedCandidates = params.autoChat
+    ? configuredCandidates.filter((candidate) => !isManualOnlyThalamusModel(candidate.model))
+    : configuredCandidates;
+  if (params.autoChat && configuredCandidates.length > 0 && resolvedCandidates.length === 0) {
+    throw new Error("No eligible Auto chat model. Fable requires explicit selection.");
+  }
   const primary = resolvedCandidates[0];
   const refusal = primary && paidModelRefusal(primary, params.approvedPaidModel);
   if (refusal) {
@@ -850,7 +859,9 @@ export async function runWithModelFallback<T>(params: {
     const candidate = candidates[i];
     // FORK: billing gate — skip metered models that are over budget or when primary has headroom
     const _bKey = `${candidate.provider}/${candidate.model}`;
-    if (params.cfg && params.strictSubscription) {
+    // 2026-12-13 (the architect): an Auto chat falls back only to a subscription model that can run now, whatever model
+    // its bias row names (was: only when the candidate was Opus). Never pay-per-token, never automatically.
+    if (params.cfg && (params.strictSubscription || params.autoChat)) {
       const blocked = thalamusRouteUnavailable(params.cfg, _bKey, true);
       if (blocked) {
         attempts.push({ provider: candidate.provider, model: candidate.model, error: blocked });

@@ -352,6 +352,9 @@ export interface FractalDecisionReport {
   longjobs: number;
   background: number;
   why?: string;
+  /** FORK 2026-12-13 — the other prompt runs this Fractal covers, and (task-over) every run, for the record. */
+  aliases?: string[];
+  runs?: string[];
 }
 
 function plural(n: number, word: string): string {
@@ -483,6 +486,8 @@ export function createFractalDeferrer(deps: FractalDeferDeps) {
         longjobs: liveJobs,
         background: liveBg,
         why: verdict.why,
+        ...(fire.aliases.length > 0 ? { aliases: fire.aliases } : {}),
+        ...(fire.runs ? { runs: fire.runs.map((r) => r.runId) } : {}),
       });
       deps.fire(fire);
     }
@@ -525,12 +530,14 @@ export function createFractalDeferrer(deps: FractalDeferDeps) {
       const liveBg = counts.background ?? 0;
       const held = findKey(readDeferred(deps.storage), run.sessionKey, deps.matches) !== null;
       if (liveJobs === 0 && liveBg === 0 && !held) {
+        const aliases = (run.aliases ?? []).filter((a) => a !== run.runId);
         report({
           decision: "fired",
           sessionKey: run.sessionKey,
           parentRunId: run.runId,
           longjobs: 0,
           background: 0,
+          ...(aliases.length > 0 ? { aliases } : {}),
         });
         deps.fire({
           parentRunId: run.runId,
@@ -538,7 +545,7 @@ export function createFractalDeferrer(deps: FractalDeferDeps) {
           armedAt: run.armedAt,
           ...(run.prompt ? { prompt: run.prompt } : {}),
           ...(run.reply ? { reply: run.reply } : {}),
-          aliases: [],
+          aliases,
         });
         return "fired";
       }
@@ -636,3 +643,23 @@ export function createFractalDeferrer(deps: FractalDeferDeps) {
 }
 
 export type FractalDeferrer = ReturnType<typeof createFractalDeferrer>;
+
+/**
+ * FORK 2026-12-13 — the prompt runs a deferral of this origin holds (each armed prompt and the prompts it answered):
+ * their bubbles say "🌿 waits for the task to end" until the task Fractal fires.
+ */
+export function deferredPromptRunIds(storage: Storage): Set<string> {
+  const out = new Set<string>();
+  for (const rec of Object.values(readDeferred(storage))) {
+    for (const r of Array.isArray(rec?.runs) ? rec.runs : []) {
+      if (r?.kind !== "prompt" || typeof r.runId !== "string") {
+        continue;
+      }
+      out.add(r.runId);
+      for (const a of r.aliases ?? []) {
+        out.add(a);
+      }
+    }
+  }
+  return out;
+}

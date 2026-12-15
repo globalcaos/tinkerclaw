@@ -1,0 +1,40 @@
+/* The MODELS panel colored by price (look.modelColors "price", model-price-colors.ts). Every rule needs a class
+   or an id that paintModelPrices adds, so the panel as it ships is untouched. The tier color comes from the row. */
+.model-row.model-price-tier {
+  box-shadow: inset 3px 0 0 var(--price-tier-color);
+}
+.model-row.model-price-tier .model-name-col > .model-provider-icon {
+  display: none;
+}
+.model-row.model-price-tier .model-name {
+  flex-shrink: 0;
+}
+.model-maker-name {
+  display: inline-flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  line-height: 1.15;
+}
+.model-maker {
+  font-size: 9px;
+  line-height: 11px;
+  letter-spacing: 0.02em;
+  color: var(--muted);
+  white-space: nowrap;
+}
+#model-price-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  padding: 4px 8px 8px;
+  font-size: 11px;
+  color: var(--muted);
+}
+#model-price-legend i {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  margin-right: 5px;
+  vertical-align: 0;
+}

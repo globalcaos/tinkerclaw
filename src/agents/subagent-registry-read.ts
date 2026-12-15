@@ -1,4 +1,5 @@
 import { getAgentRunContext } from "../infra/agent-events.js";
+import { SUBAGENT_RESTART_CUT_ERROR } from "./subagent-lifecycle-events.js";
 import { subagentRuns } from "./subagent-registry-memory.js";
 import {
   countActiveDescendantRunsFromRuns,
@@ -46,6 +47,26 @@ export function getSubagentRunByChildSessionKey(childSessionKey: string): Subage
     getSubagentRunsSnapshotForRead(subagentRuns),
     childSessionKey,
   );
+}
+
+/**
+ * FORK 2026-12-11 (bug-log `subagent-run-killed-by-restart-stays-running`) — the sub-agent run a
+ * gateway restart ended, if `runId` is one. `agent.wait` answers it at once: the new gateway never
+ * ran it, so no lifecycle event would ever answer a wait on it.
+ */
+export function getSubagentRunEndedByRestart(
+  runId: string,
+): (SubagentRunRecord & { endedAt: number }) | undefined {
+  const entry = subagentRuns.get(runId);
+  if (
+    !entry ||
+    typeof entry.endedAt !== "number" ||
+    entry.outcome?.status !== "error" ||
+    entry.outcome.error !== SUBAGENT_RESTART_CUT_ERROR
+  ) {
+    return undefined;
+  }
+  return entry as SubagentRunRecord & { endedAt: number };
 }
 
 export function isSubagentRunLive(

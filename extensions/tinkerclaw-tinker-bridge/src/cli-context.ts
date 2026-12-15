@@ -102,12 +102,38 @@ export type CliContextSource = {
   compose(billed: number): CallComposition | undefined;
 };
 
+/**
+ * FORK 2026-12-13 (Thalamus economy, lane B; ~/Documents/AI_reports/thalamus-economy-2026-12-13/
+ * context-contract.md): what kind of context a CLI compaction replaced. ESTIMATED tokens (the one
+ * anatomy estimator over chars), measured from this reader's buckets just before the boundary; the
+ * count is exact. conversation folds in userMessage (earlier prompts are conversation once compacted).
+ * injected is the hook text, moral code, skills and tool deltas inside the messages (sent again after).
+ * keptSystem is what crosses the boundary unchanged: the system prompt, its moral code, and r0. It is
+ * outside the CLI's postTokens (messages only); scope rules in CompactionShed (compaction-telemetry.ts).
+ */
+export type CliContextShed = {
+  toolResults: number;
+  conversation: number;
+  injected: number;
+  toolResultCount: number;
+  keptSystem: number;
+};
+
 export type CliContextReader = CliContextSource & {
   /**
    * The buckets as itemised, before reconciliation: tokens per key (toolSchemas includes r0) and
    * r0 itself. Undefined when nothing was read. For tests and measurements.
    */
   itemised(): { tokens: Record<CallCompositionKey, number>; r0: number | undefined } | undefined;
+  /** How many compaction boundaries this reader has read; only ever grows. */
+  boundaryCount(): number;
+  /**
+   * What the latest compaction replaced, when a boundary was read after `boundariesBefore` (pass
+   * boundaryCount() taken BEFORE refresh()); else the context as read so far, which is still the
+   * pre-boundary context when the CLI's stdout line beat its transcript write. Undefined when
+   * nothing was ever read.
+   */
+  shedSince(boundariesBefore: number): CliContextShed | undefined;
 };
 
 /** A first read larger than this is skipped (COST, above). */
@@ -285,6 +311,9 @@ export function createCliContextReader(transcriptPath: string): CliContextReader
   let systemPromptChars = 0;
   let moralInSystemPromptChars = 0;
   let running = emptyRunning();
+  let toolResultCount = 0;
+  let boundaries = 0;
+  let lastShed: CliContextShed | undefined;
   let r0: number | undefined;
   /** message.ids already seen while looking for the first call's usage; dropped once r0 is set. */
   let usageIdsSeen: Set<string> | null = new Set();
@@ -296,6 +325,7 @@ export function createCliContextReader(transcriptPath: string): CliContextReader
     systemPromptChars = 0;
     moralInSystemPromptChars = 0;
     running = emptyRunning();
+    toolResultCount = 0;
     r0 = undefined;
     usageIdsSeen = new Set();
   };
@@ -316,6 +346,19 @@ export function createCliContextReader(transcriptPath: string): CliContextReader
     toolResults: estimateTokens(running.toolResults),
     userMessage: estimateTokens(running.userMessage),
   });
+
+  const shedNow = (): CliContextShed => {
+    const t = tokensNow();
+    return {
+      toolResults: t.toolResults,
+      conversation: t.conversation + t.userMessage,
+      injected: estimateTokens(running.moralCode) + t.injectedFiles + t.skills + t.toolSchemas,
+      toolResultCount,
+      // What a boundary does NOT reset: the system-prompt snapshot, its moral code, and r0.
+      keptSystem:
+        estimateTokens(systemPromptChars) + estimateTokens(moralInSystemPromptChars) + (r0 ?? 0),
+    };
+  };
 
   const onAttachment = (attachment: Rec) => {
     switch (attachment.type) {
@@ -410,6 +453,7 @@ export function createCliContextReader(transcriptPath: string): CliContextReader
       const block = asRecord(raw);
       if (block?.type === "tool_result") {
         hasToolResult = true;
+        toolResultCount += 1;
         running.toolResults += textOf(block.content).length;
       } else if (block?.type === "text" && typeof block.text === "string") {
         texts.push(block.text);
@@ -475,7 +519,10 @@ export function createCliContextReader(transcriptPath: string): CliContextReader
     }
     if (record.type === "system") {
       if (record.subtype === "compact_boundary") {
+        lastShed = shedNow();
+        boundaries += 1;
         running = emptyRunning();
+        toolResultCount = 0;
       }
       return;
     }
@@ -592,7 +639,14 @@ export function createCliContextReader(transcriptPath: string): CliContextReader
     return reconcileComposition(tokens, target);
   };
 
-  return { refresh, compose, itemised };
+  const shedSince = (boundariesBefore: number): CliContextShed | undefined => {
+    if (boundaries > boundariesBefore && lastShed) {
+      return lastShed;
+    }
+    return parsedAny ? shedNow() : undefined;
+  };
+
+  return { refresh, compose, itemised, boundaryCount: () => boundaries, shedSince };
 }
 
 /** Transcripts whose reader is kept, so reads stay incremental across turns; least recent dropped first. */

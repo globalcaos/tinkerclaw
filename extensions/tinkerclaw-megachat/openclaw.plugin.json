@@ -10,6 +10,12 @@
   "configSchema": {
     "type": "object",
     "additionalProperties": false,
-    "properties": {}
+    "properties": {
+      "areaGantt": {
+        "type": "boolean",
+        "default": false,
+        "description": "Open the per-area Gantt on the gateway's own /api/gantt/area/* (owner-only history; same as TINKER_OWNER_AREA_HISTORY=1). Off by default."
+      }
+    }
   }
 }

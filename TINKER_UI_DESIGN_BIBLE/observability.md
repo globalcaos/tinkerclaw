@@ -479,7 +479,7 @@ instrument; never substitute it for one.
 ## 8. The ratchet
 
 `BLIND_CAP` in `scripts/bible/capability-coverage.mjs` is the measured structural status quo —
-**173 on 2026-12-11** — and the build stops when that measurement rises. The stop is intentionally
+**178 on 2026-12-15** — and the build stops when that measurement rises. The stop is intentionally
 cheap and binary; the diagnosis is neither. It asks whether a capability arrived with nothing
 watching it, or whether the scorer lost context about a signal that already exists.
 
@@ -489,6 +489,15 @@ ids of `bccd23656df` (where 164 was set) and develop, against the same config, n
 a name, so R9 reads them for the first time; they were as unwatched before, because the only per-tool log line
 comes from one plugin's hook. The third is config, not code: `cron:b3bd4481` (amygdala-overseer) last ran on
 2026-11-30 and is now disabled. No forgotten signal; the tools wait for a per-tool signal at the core tool seam.
+
+**2026-12-15: 177 → 178.** A scheduled job was disabled after the release check. The public base and
+release cut both measured 178 with identical BLIND sets. With the previous cron configuration, the
+cut still measured 177. The gate continues to count disabled jobs.
+
+**2026-12-15: 173 → 177.** Found by the publish cut; the published base measures 177 as well against today's config.
+The `--blind` ids of the base and the cut are the same set, so no code row is new. The four are config: `cron:2f60a494`,
+`cron:5e424007`, `cron:8fbfa26d` and `cron:f85419cb` ran until 2026-12-12 to 12-14 and are now disabled (R10); two of them
+were hourly area jobs that moved into the Auto-remind standing job (§5.8BU). No forgotten signal.
 
 **2026-12-11: 167 → 173.** Found by the publish cut. Diffing the `--blind` ids of `fca5dc0843e8` (where 167 was
 set) and develop, against the same config, names one code row: `ui.panel.panel-handle`, a new tinker-ui module,

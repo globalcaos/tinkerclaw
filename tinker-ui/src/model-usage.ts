@@ -435,9 +435,15 @@ function getChatGptUsage(chatgptValue: unknown, nowMs: number): ModelUsageInfo |
   const planName = planRaw ? (CHATGPT_PLAN_NAMES[planRaw.toLowerCase()] ?? planRaw) : undefined;
   const tooltip = `${planName ? `ChatGPT ${planName}\n` : ""}${formatUsageTooltip(lines, resetIso, nowMs)}`;
 
+  // FORK 2026-12-13 (the architect, 14:24): the top bar is the 5-hour window and the orange bar the week.
+  // With no 5-hour window open the meter sends Weekly alone, and it used to land in the top slot,
+  // so the week grew in the 5-hour bar while the orange bar sat at 0%. Place each window by what it
+  // is: no 5-hour window means an empty top bar.
+  const shortWindow = windows[0].label === "5h" ? windows[0] : undefined;
+  const longWindow = shortWindow ? windows[1] : windows[windows.length - 1];
   return {
-    topPct: clampPct(windows[0].utilization),
-    bottomPct: windows[1] ? clampPct(windows[1].utilization) : 0,
+    topPct: shortWindow ? clampPct(shortWindow.utilization) : 0,
+    bottomPct: longWindow ? clampPct(longWindow.utilization) : 0,
     tooltip,
     resetIso,
     // `windows` is sorted shortest-first above, which is exactly the order the
@@ -492,12 +498,13 @@ function claudeAccountUsage(
       ? null
       : asString(notes?.seven_day);
   // FORK 2026-11-03: Anthropic can answer with no 5h window at all (`five_hour: null`; an
-  // account with no session limit open). That is ABSENT, as on the Grok row below, never a
-  // 0% that reads as fresh headroom: the row then carries its weekly pool alone.
+  // account with no session limit open). The hover leaves the 5h row out, never "5h: 0%".
+  // FORK 2026-12-13 (the architect, 14:24): the bars follow the same rule as every row: no 5-hour window
+  // open means an empty top bar, and the week grows in the orange bar.
   if (fiveHourPct == null) {
     const resetIso = asString(longWindow?.resets_at);
     return {
-      topPct: longPct ?? 0,
+      topPct: 0,
       bottomPct: longPct ?? 0,
       tooltip: formatUsageTooltip(
         [{ label: longLabel, pct: longPct ?? 0, suffix: longNote }],
@@ -748,13 +755,13 @@ export function getModelUsage(
         ? [{ label: productName, pct: productPct }]
         : [];
     });
-    // One pool, so both bars carry it: the second bar keeps this row's visual
-    // rhythm consistent with the two-window providers above it in the panel.
+    // FORK 2026-12-13 (the architect, 14:24): no 5-hour window means an empty top bar; the one pool grows
+    // in the orange bar, like the week on every other row.
     // One window means nothing to pick between — but it still counts down, so the
     // instant rides along and the minute tick keeps it honest like every other row.
     const resetIso = asString(xai?.period_end);
     return {
-      topPct: usage,
+      topPct: 0,
       bottomPct: usage,
       tooltip: formatUsageTooltip([{ label, pct: usage }, ...productLines], resetIso, nowMs, [
         xai?.on_demand_cap_cents === 0

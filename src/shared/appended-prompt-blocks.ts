@@ -39,8 +39,58 @@ export const LEADING_PROMPT_BLOCKS: readonly RegExp[] = [
   // restart report then kept 8 KB of memory in front of its `[System]` line, so the amygdala screened it as the owner's
   // request). No closing tag: it ends at the LAST line opening with a delivery stamp, so a stamp quoted inside a memory
   // stays out of the owner's words.
-  /^\s*## (?:Retrieved Memory Context|From the Shared Memory Bank)\n[\s\S]*\n(?=\s*\[[^\]\n]*\d{4}-\d{2}-\d{2} \d{2}:\d{2}[^\]\n]*\])/,
+  // FORK 2026-12-13 (recall line): a cron turn has no stamp, so the pack also ends at the LAST cron mark line
+  // (`[cron:<uuid> <job>]`), and a queued turn opens with the gateway's Queued line before the pack (both measured).
+  // FORK 2026-12-13 (standing jobs): with recall off the humor plugin's block opens the turn instead; it is cut the same
+  // way, and only up to a stamp or cron mark (the lookahead), so a text with no seam stays whole.
+  /^\s*(?:\[Queued user message that arrived while the previous turn was still active\]\n)?\s*## (?:Retrieved Memory Context|From the Shared Memory Bank|Humor: the purple line only)\n[\s\S]*\n(?=\s*\[(?:[^\]\n]*\d{4}-\d{2}-\d{2} \d{2}:\d{2}[^\]\n]*|cron:[0-9a-f-]{36}[^\]\n]*)\])/,
+  // FORK 2026-12-14 (green announce rows): Jev's advice tag in FRONT of the humor block or a stamp (agent-to-agent
+  // announce turns). Cut only when one of those follows, so the humor cut above runs next.
+  /^\s*<recipe_advice\b[^>]*>[\s\S]*?<\/recipe_advice>\s*(?=## Humor: the purple line only\n|\[(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) \d{4}-\d{2}-\d{2}\b)/,
 ];
+
+// FORK 2026-12-13 (recall line): the seam rule of the recall-line design, as one function. tinker-ui keeps its own
+// copy (system-notice.ts), so both read a stored turn the same way.
+/** The gateway's lead line on a prompt that arrived while the previous turn ran. */
+export const QUEUED_LEAD =
+  "[Queued user message that arrived while the previous turn was still active]";
+const RECALL_PACK_OPEN = /^\s*## (?:Retrieved Memory Context|From the Shared Memory Bank)(?:\n|$)/;
+/** FORK 2026-12-13 (standing jobs): turn context that opens a turn once recall is off; a seam must follow it. */
+const CONTEXT_OPEN =
+  /^\s*(?:<recipe_advice\b[^>]*>[\s\S]*?<\/recipe_advice>|## Humor: the purple line only(?:\n|$))/;
+/** A line opening with a delivery stamp `[Sat 2026-12-12 20:43 GMT+1]` or a cron mark `[cron:<uuid> <job>]`. */
+const RECALL_PACK_END =
+  /^(?:\[(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) \d{4}-\d{2}-\d{2}\b[^\]\n]*\]|\[cron:[0-9a-f-]{36}[\s\]])/gm;
+
+/**
+ * Splits a user turn into the Queued `lead` ("" when absent), the recall `pack` (with every plugin block after it,
+ * trimmed) and the `rest` from the LAST stamp or cron mark line on ("" when there is none). Null when the turn has no
+ * pack. A turn opened by the humor block (recall off) splits the same way, but only when a stamp or mark follows. LAST, so a stamp or mark quoted inside an old memory stays inside the pack.
+ */
+export function splitRecallPack(text: string): { lead: string; pack: string; rest: string } | null {
+  let body = text;
+  let lead = "";
+  const q = /^\s*/.exec(body)?.[0].length ?? 0;
+  if (body.startsWith(`${QUEUED_LEAD}\n`, q)) {
+    lead = QUEUED_LEAD;
+    body = body.slice(q + QUEUED_LEAD.length + 1);
+  }
+  const recall = RECALL_PACK_OPEN.test(body);
+  if (!recall && !CONTEXT_OPEN.test(body)) {
+    return null;
+  }
+  let cut = -1;
+  for (const m of body.matchAll(RECALL_PACK_END)) {
+    cut = m.index;
+  }
+  if (cut < 0 && !recall) {
+    return null;
+  }
+  if (cut < 0) {
+    return { lead, pack: body.trim(), rest: "" };
+  }
+  return { lead, pack: body.slice(0, cut).trim(), rest: body.slice(cut) };
+}
 
 /** The owner's prompt without the leading blocks above (repeated: a prompt can carry both). */
 export function withoutLeadingPromptBlocks(text: string): string {

@@ -38,7 +38,7 @@ describe("app.ts sends a choice tap as the owner's prompt and keeps his draft (s
     const h = slice('closest(\n      ".choice-btn",', "\n  });\n");
     expect(h).toContain("btn.disabled ||");
     expect(h).toContain('!btn.closest("#messages") ||');
-    expect(h).toContain("sendOwnerTap(text)");
+    expect(h).toContain("sendOwnerTap(markTapped(label || text, text))");
     expect(h).not.toMatch(/\breq\(|\bsend\(|sendFromComposer\(/);
   });
 
@@ -51,7 +51,9 @@ describe("app.ts sends a choice tap as the owner's prompt and keeps his draft (s
     expect(gate).toMatch(
       /if \(isCommandLikeChoice\(text\)\) \{\s*console\.warn\("\[choices\] refused a command-shaped option"\);\s*return;\s*\}/,
     );
-    expect(h.indexOf("isCommandLikeChoice(text)")).toBeLessThan(h.indexOf("sendOwnerTap(text)"));
+    expect(h.indexOf("isCommandLikeChoice(text)")).toBeLessThan(
+      h.indexOf("sendOwnerTap(markTapped(label || text, text))"),
+    );
   });
 
   it("every inline html-render card is cleaned with the options that forbid the choice attributes", () => {

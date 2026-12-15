@@ -48,6 +48,7 @@ import {
   seedSeats,
   sha256Hex,
   newToken,
+  newTokenId,
 } from "./table.mjs";
 import { defaultLedgerFile, readLedgerGroups, usageReport } from "./usage.mjs";
 
@@ -288,7 +289,7 @@ export const REGULAR_WS_METHODS = new Map([
 export function regularMayCall(
   method,
   params,
-  { operatorId, canon, defaultAgent = "main", mainKey = "main", scope, hiveIds = [] },
+  { operatorId, canon, defaultAgent = "main", mainKey = "main", scope, hiveIds = [], sharedMain },
 ) {
   const no = (message) => ({ ok: false, message });
   const r = typeof method === "string" ? REGULAR_WS_METHODS.get(method) : undefined;
@@ -300,6 +301,10 @@ export function regularMayCall(
   const agent = `agent:${String(defaultAgent).toLowerCase()}:`;
   const me = String(operatorId).toLowerCase();
   const main = String(mainKey || "main").toLowerCase();
+  // FORK 2026-12-11: the team's shared Main (DOOR_SHARED_MAIN) is usually the owner's own
+  // `hive:<owner>:main`. Without this the hive rule below refused it to everyone but the owner,
+  // although the ACL shows it to every seat (acl.mjs, 2026-11-25).
+  const sharedKey = typeof sharedMain === "string" && sharedMain ? canon(sharedMain) : null;
   const keys = [];
   const shared = [];
   for (const f of r.keys) {
@@ -313,6 +318,12 @@ export function regularMayCall(
     if (raw === "global" || raw === "unknown" || k.includes("::") || k.endsWith(":"))
       return no(`${method}: "${f}" must name one of your chats.`);
     if (!k.startsWith(agent)) return no("Only this agent's chats are open to you.");
+    if (sharedKey && k === sharedKey) {
+      // Judged by the ACL as the shared chat (visible unless hidden or deleted), never claimed.
+      keys.push(k);
+      shared.push(k);
+      continue;
+    }
     const rest = k.slice(agent.length);
     if (rest === "main" || rest === main) {
       // `main`, the configured main key and their `agent:<id>:` forms are ONE chat at the gateway:
@@ -495,7 +506,9 @@ export function createDoor(opts) {
     if (!fresh && now - cache.checkedAt < 500) return cache.rows;
     try {
       const st = fs.statSync(tableFile);
-      if (st.mtimeMs !== cache.mtimeMs)
+      // fresh: always re-read. mtime ticks are coarse (a write a few ms after the last read can keep
+      // the same mtime), so comparing it alone can miss a revocation.
+      if (fresh || st.mtimeMs !== cache.mtimeMs)
         cache = { mtimeMs: st.mtimeMs, rows: loadRows(tableFile), checkedAt: now };
       else cache.checkedAt = now;
     } catch {
@@ -648,13 +661,15 @@ export function createDoor(opts) {
     const m = /^users\/([A-Za-z0-9._:-]{1,80})\/(rotate|revoke|delete|admin)$/.exec(sub);
     if (m && req.method === "POST") {
       const [, id, action] = m;
-      const all = rows().map((r) => ({ ...r }));
+      // Body first, then the current table, with no await until it is saved: a copy taken before
+      // the body arrived could write back a change (a revocation) made in between.
+      const body = JSON.parse((await readBody(req)) || "{}");
+      const all = rows(true).map((r) => ({ ...r }));
       const r = all.find((x) => x.operatorId === id);
       if (!r) {
         json(res, 404, { error: "no such person" });
         return true;
       }
-      const body = JSON.parse((await readBody(req)) || "{}");
       const at = new Date().toISOString();
       const losesAdmin =
         (action === "revoke" ||
@@ -675,6 +690,7 @@ export function createDoor(opts) {
         token = newToken();
         r.hash = sha256Hex(token);
         r.token = token;
+        r.tokenId = newTokenId(); // cookies and sockets made with the old token stop working
         r.status = "active";
         r.rotatedAt = at;
         delete r.revokedAt;
@@ -699,7 +715,14 @@ export function createDoor(opts) {
 
   const server = http.createServer(async (req, res) => {
     const ip = req.socket.remoteAddress ?? "?";
-    const url = new URL(req.url ?? "/", "http://door");
+    // A target like `//` makes URL throw; outside the try that rejection would end the process.
+    let url;
+    try {
+      url = new URL(req.url ?? "/", "http://door");
+    } catch {
+      res.writeHead(400, { "Content-Type": "text/plain" }).end("Bad request");
+      return;
+    }
     try {
       if (url.pathname === "/tinker/login" || url.pathname === "/tinker/login/") {
         if (req.method === "GET") {
@@ -728,7 +751,10 @@ export function createDoor(opts) {
           const token = ctype.includes("application/json")
             ? String(JSON.parse(raw || "{}").token ?? "")
             : (new URLSearchParams(raw).get("token") ?? "");
-          const row = findRowByToken(rows(), token.trim());
+          // The current table, not the 500 ms cache: a revocation just made in the terminal holds,
+          // and the lastLoginAt write below does not save an older copy over it.
+          const current = rows(true);
+          const row = findRowByToken(current, token.trim());
           if (!row) {
             noteFail(ip);
             audit({ ev: "login_fail", ip });
@@ -739,7 +765,7 @@ export function createDoor(opts) {
           }
           audit({ ev: "login_ok", ip, tokenId: row.tokenId, operatorId: row.operatorId });
           writeRows(
-            rows().map((r) =>
+            current.map((r) =>
               r.tokenId === row.tokenId ? { ...r, lastLoginAt: new Date().toISOString() } : r,
             ),
           );
@@ -995,6 +1021,7 @@ export function createDoor(opts) {
             mainKey: gatewayMain.mainKey,
             scope: gatewayMain.scope,
             hiveIds: rows().map((r) => r.operatorId),
+            sharedMain: opts.sharedMain,
           });
           if (!v.ok) {
             audit({ ev: "ws_denied_method", operatorId: user.operatorId, method });

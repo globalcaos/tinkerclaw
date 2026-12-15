@@ -10,7 +10,15 @@
  *
  * The contract the key carries, for a participant outside core:
  *   globalThis[Symbol.for("openclaw.restartDrain")] = { participants: Map<id, participant>, active }
- *   participant = { drain(budgetMs): Promise<RestartDrainReport>, release(): void | Promise<void> }
+ *   participant = {
+ *     drain(budgetMs, othersSettled?): Promise<RestartDrainReport>,
+ *     release(): void | Promise<void>,
+ *   }
+ * `othersSettled` (since 2026-12-11) resolves once every OTHER participant's drain has settled. A
+ * participant may ignore it (the embedded runner and the cc-bridge do); `preparing` uses it to stop
+ * waiting a short grace after the runners are done (createPreparingPromptTracker below). The state
+ * object may also carry `releaseListeners` (core's own bookkeeping for setRestartAwareTimeout); a
+ * participant outside core neither reads nor writes it, and may create the object without it.
  */
 export type RestartDrainReport = {
   /** Turns held at a model-call boundary. Nothing further is spent on them. */
@@ -23,18 +31,25 @@ export type RestartDrainReport = {
   ended: string[];
   /**
    * Turns still mid-call when the budget ran out; a stop cuts them (still resumed at boot). From
-   * `preparing`: prompts acked and still preparing. Their run never started, so a stop loses them and
-   * nothing re-runs them at boot; each one is logged with its session.
+   * `preparing`: prompts acked and still preparing when it settled. Their run never started; the
+   * prompt ledger keeps each one on disk and dispatches it again after the restart. Each one is
+   * logged with its session.
    */
   unfinished: string[];
 };
 
 export type RestartDrainParticipant = {
-  drain(budgetMs: number): Promise<RestartDrainReport>;
+  /** `othersSettled` resolves once every other participant's drain has settled (optional to use). */
+  drain(budgetMs: number, othersSettled?: Promise<void>): Promise<RestartDrainReport>;
   release(): void | Promise<void>;
 };
 
-type DrainState = { participants: Map<string, RestartDrainParticipant>; active: boolean };
+type DrainState = {
+  participants: Map<string, RestartDrainParticipant>;
+  active: boolean;
+  /** Called at every releaseRestartDrain. Optional: a copy outside core creates the state without it. */
+  releaseListeners?: Set<() => void>;
+};
 
 const KEY = Symbol.for("openclaw.restartDrain");
 
@@ -79,12 +94,24 @@ export async function drainForRestart(budgetMs: number): Promise<RestartDrainRes
   s.active = true;
   const startedAt = Date.now();
   const entries = [...s.participants.entries()];
+  // One "settled" signal per participant; each participant is handed the others' signals joined.
+  const settledSignals = entries.map(() => {
+    let done: () => void = () => {};
+    const promise = new Promise<void>((resolve) => {
+      done = resolve;
+    });
+    return { promise, done };
+  });
+  const othersSettled = (index: number): Promise<void> =>
+    Promise.all(settledSignals.filter((_, i) => i !== index).map((x) => x.promise)).then(() => {});
   const reports = await Promise.all(
-    entries.map(async ([id, p]) => {
+    entries.map(async ([id, p], index) => {
       try {
-        return [id, await p.drain(Math.max(0, budgetMs))] as const;
+        return [id, await p.drain(Math.max(0, budgetMs), othersSettled(index))] as const;
       } catch {
         return [id, EMPTY] as const;
+      } finally {
+        settledSignals[index]?.done();
       }
     }),
   );
@@ -104,6 +131,14 @@ export async function drainForRestart(budgetMs: number): Promise<RestartDrainRes
 export async function releaseRestartDrain(): Promise<void> {
   const s = state();
   s.active = false;
+  // Every restart-aware timer alive now starts a full new window (setRestartAwareTimeout).
+  for (const listener of s.releaseListeners ?? []) {
+    try {
+      listener();
+    } catch {
+      // one timer's bookkeeping must not keep the others, or the participants, held
+    }
+  }
   await Promise.all(
     [...s.participants.values()].map(async (p) => {
       try {
@@ -113,6 +148,60 @@ export async function releaseRestartDrain(): Promise<void> {
       }
     }),
   );
+}
+
+// ── timers that expire a run ─────────────────────────────────────────────────────────────────────
+
+/**
+ * FORK 2026-12-11 (lifecycles.md L4b; bug-log `drain-waits-then-kills`, same class as
+ * `fast-fail-kills-held-turn`). A timer that fails a run for silence or for time must not fail one
+ * the drain holds on purpose. On 12-11 each 600 s drain ended with the turns it held dying as
+ * `FailoverError: LLM request timed out.`: the embedded runner's LLM idle watchdog
+ * (llm-idle-timeout.ts) ran its 600 s window over a cc-bridge worker the bridge had frozen.
+ *
+ * A plain setTimeout, except: when it comes due while a drain is active it does not fire, and every
+ * releaseRestartDrain (the restart was called off, or the process goes on after an in-process
+ * restart) re-arms it for a full `ms` from the release, whether it had come due or not. A stop that
+ * follows the drain ends the process with the run still held, which boot recovery resumes.
+ */
+export type RestartAwareTimer = { clear(): void };
+
+export function setRestartAwareTimeout(onExpire: () => void, ms: number): RestartAwareTimer {
+  const s = state();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let done = false;
+  const listeners = (s.releaseListeners ??= new Set());
+  const finish = (): void => {
+    done = true;
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+    listeners.delete(onRelease);
+  };
+  const fire = (): void => {
+    timer = undefined;
+    if (done || state().active) {
+      // Held: wait for the release (onRelease), or for the stop.
+      return;
+    }
+    finish();
+    onExpire();
+  };
+  const arm = (): void => {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+    timer = setTimeout(fire, Math.min(Math.max(0, ms), MAX_TIMER_MS));
+  };
+  function onRelease(): void {
+    if (!done) {
+      arm();
+    }
+  }
+  listeners.add(onRelease);
+  arm();
+  return { clear: finish };
 }
 
 // ── `preparing`: prompts acked whose run has not started yet ─────────────────────────────────────
@@ -127,17 +216,25 @@ export async function releaseRestartDrain(): Promise<void> {
  *
  * A tracker is that span's participant. Its owner tracks a prompt from the ack until the prompt's run
  * starts or until the prompt no longer needs a run of its own (steered, backlogged or refused,
- * aborted, settled). `drain(budget)` waits, within the budget, until nothing is preparing, counting
- * prompts acked while it waits. It reports the ones that left as `ended` and the ones still preparing
- * at the deadline as `unfinished`, and logs each of those once, through the logger tracked with it:
+ * aborted, settled). `drain(budget, othersSettled?)` waits until nothing is preparing, counting
+ * prompts acked while it waits, and at most until the first of:
+ *   - `graceMs` after `othersSettled` resolved (every runner is held or done), and
+ *   - the budget.
+ * `graceMs` is 5000, or OPENCLAW_RESTART_DRAIN_PREPARING_MS when that is a number >= 0. With no
+ * `othersSettled` (an old caller, a test) only the budget bounds it, as before 2026-12-11. It reports
+ * the prompts that left as `ended` and the ones still preparing as `unfinished`, and logs each of
+ * those once, through the logger tracked with it (the start is machine-read; keep it exact):
  *   restart drain (preparing): UNFINISHED key=<promptKey> sessionKey=<sessionKey> preparingMs=<ms>
+ *   — acked, its run never started; the prompt ledger dispatches it again after the restart
  * It holds nothing, so `release` has nothing to let go of.
  *
- * KNOWN LIMIT, the 2026-09-30 case itself: a preparation that makes a model call of its own (the
- * memory flush is an embedded run) is held at that call like any run that starts during a drain.
- * The prompt behind it cannot leave preparation, so the drain waits out its whole budget and then
- * reports the prompt; the prompt is still lost, but no longer silently. Not waiting would need the
- * flush not to be held, which belongs to the reply pipeline, not to this participant.
+ * FORK 2026-12-11 (bug-log `drain-waits-then-kills`), the 2026-09-30 case itself, no longer a limit:
+ * a prompt acked behind a busy turn, or behind a preparation that makes a model call of its own (the
+ * memory flush is an embedded run), cannot leave preparation while the drain holds that turn or
+ * call. Until 12-11 the drain waited out its whole budget for it (600 s at each of three restarts
+ * that day, against about 20 s for the runners) and the stop then lost the prompt. Since the prompt
+ * ledger keeps every accepted prompt on disk and dispatches it again after the restart, waiting buys
+ * nothing: the grace only lets a prompt that is about to start do so.
  *
  * State lives on the tracker; only the registration goes through this file's global key. chat.ts
  * creates one tracker and registers it when it loads, so a drain run from any copy of this module
@@ -168,7 +265,7 @@ export type PreparingPromptTracker = {
   /** The prompts still preparing, oldest first (copies). */
   list(): PreparingPrompt[];
   /** The participant's drain (see above). */
-  drain(budgetMs: number): Promise<RestartDrainReport>;
+  drain(budgetMs: number, othersSettled?: Promise<void>): Promise<RestartDrainReport>;
   participant: RestartDrainParticipant;
 };
 
@@ -177,6 +274,20 @@ export const PREPARING_PARTICIPANT_ID = "preparing";
 
 /** Node fires a setTimeout delay above 2^31-1 ms after 1 ms; OPENCLAW_RESTART_DRAIN_MS is free. */
 const MAX_TIMER_MS = 2_147_483_647;
+
+const DEFAULT_PREPARING_GRACE_MS = 5_000;
+
+/** The grace `preparing` keeps after the others settled; read at each drain. */
+function resolvePreparingGraceMs(): number {
+  const raw = process.env.OPENCLAW_RESTART_DRAIN_PREPARING_MS?.trim();
+  if (raw) {
+    const n = Number(raw);
+    if (Number.isFinite(n) && n >= 0) {
+      return Math.floor(n);
+    }
+  }
+  return DEFAULT_PREPARING_GRACE_MS;
+}
 
 type PreparingEntry = PreparingPrompt & { log: PreparingPromptLog };
 
@@ -221,13 +332,15 @@ export function createPreparingPromptTracker(): PreparingPromptTracker {
     };
   };
 
-  const drain = (budgetMs: number): Promise<RestartDrainReport> =>
+  const drain = (budgetMs: number, othersSettled?: Promise<void>): Promise<RestartDrainReport> =>
     new Promise<RestartDrainReport>((resolve) => {
       const budget = Number.isFinite(budgetMs) ? Math.max(0, budgetMs) : 0;
+      const graceMs = resolvePreparingGraceMs();
       // Every prompt preparing at any moment of this drain, so one acked and placed while it waits
       // is reported too.
       const seen = new Set<PreparingEntry>();
       let timer: ReturnType<typeof setTimeout> | undefined;
+      let graceTimer: ReturnType<typeof setTimeout> | undefined;
       let settled = false;
       function settle(): void {
         if (settled) {
@@ -236,6 +349,9 @@ export function createPreparingPromptTracker(): PreparingPromptTracker {
         settled = true;
         if (timer !== undefined) {
           clearTimeout(timer);
+        }
+        if (graceTimer !== undefined) {
+          clearTimeout(graceTimer);
         }
         listeners.delete(onChange);
         const left = [...prompts];
@@ -249,7 +365,7 @@ export function createPreparingPromptTracker(): PreparingPromptTracker {
         for (const entry of left) {
           try {
             entry.log.warn(
-              `restart drain (preparing): UNFINISHED key=${entry.promptKey} sessionKey=${entry.sessionKey || "-"} preparingMs=${Math.max(0, now - entry.since)} — acked, its run never started; a stop loses it`,
+              `restart drain (preparing): UNFINISHED key=${entry.promptKey} sessionKey=${entry.sessionKey || "-"} preparingMs=${Math.max(0, now - entry.since)} — acked, its run never started; the prompt ledger dispatches it again after the restart`,
             );
           } catch {
             // logging is best-effort
@@ -268,6 +384,15 @@ export function createPreparingPromptTracker(): PreparingPromptTracker {
       onChange();
       if (!settled) {
         timer = setTimeout(settle, Math.min(budget, MAX_TIMER_MS));
+        // The runners are held or done: what still prepares waits behind them, and is on disk.
+        void othersSettled?.then(
+          () => {
+            if (!settled) {
+              graceTimer = setTimeout(settle, Math.min(graceMs, MAX_TIMER_MS));
+            }
+          },
+          () => {},
+        );
       }
     });
 
@@ -289,6 +414,7 @@ export const __testing = {
     const s = state();
     s.participants.clear();
     s.active = false;
+    s.releaseListeners?.clear();
   },
 };
 

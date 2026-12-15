@@ -54,7 +54,7 @@ const r = await page.evaluate(async () => {
   const sp = document.getElementById("readerSpeed"); sp.value = "1.4"; sp.dispatchEvent(new Event("change")); await wait(100);
   out.ctl = window.calls.slice(before).map((c) => c.slice(0, 3).join(":")).join(" ");
   fire({ state: "at", page: target[4], idx: target[5], playing: true, rate: "1.6" }); await wait(200);
-  out.speedShown = sp.value; out.speedKept = localStorage.getItem("reader.speed");
+  out.speedShown = sp.value; out.speedKept = Object.keys(localStorage).filter((k) => /^reader\.[^.]+\.speed$/.test(k)).map((k) => localStorage.getItem(k))[0] ?? localStorage.getItem("reader.speed"); // prefs.js keys it per device since 2026-11-21
   const mark = window.calls.length;
   document.getElementById("readerNext").click(); await wait(200);
   document.getElementById("readerPrev").click(); await wait(200);

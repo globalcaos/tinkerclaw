@@ -6,9 +6,9 @@ import {
   resolveWhatsAppAccount,
   type ResolvedWhatsAppAccount,
 } from "./accounts.js";
+import { handleWhatsAppAction } from "./action-runtime.js";
 // FORK: whatsmeow login — side-effect import forces bundler inclusion
 import "./login-qr-wm.js";
-import { handleWhatsAppAction } from "./action-runtime.js";
 import { createWhatsAppLoginTool } from "./agent-tools-login.js";
 import type { WebChannelStatus } from "./auto-reply/types.js";
 // FORK 2026-05-01: backend selector decides Baileys vs. whatsmeow at startAccount.
@@ -50,6 +50,7 @@ import {
   whatsappSetupWizardProxy,
 } from "./shared.js";
 import { collectWhatsAppStatusIssues } from "./status-issues.js";
+import { trackWhatsAppState } from "./status-state.js";
 
 function normalizeWhatsAppPayloadText(text: string | undefined): string {
   return (text ?? "").replace(/^(?:[ \t]*\r?\n)+/, "");
@@ -430,11 +431,26 @@ export const whatsappPlugin: ChannelPlugin<ResolvedWhatsAppAccount> = {
         linked && authDir
           ? (await loadWhatsAppChannelRuntime()).readWebSelfId(authDir)
           : { e164: null, jid: null };
+      // FORK 2026-12-13: named state + since-when for the Tinker Channels tab.
+      const tracked = authDir
+        ? trackWhatsAppState({
+            authDir,
+            accountId: account.accountId,
+            linked,
+            running: snapshot.running ?? false,
+            connected: snapshot.connected ?? false,
+            lastError: snapshot.lastError ?? null,
+          })
+        : null;
       return {
         configured: linked,
         linked,
         authAgeMs,
         self,
+        state: tracked?.state ?? null,
+        stateSince: tracked?.stateSince ?? null,
+        lastRealError: tracked?.lastRealError ?? null,
+        lastRealErrorAt: tracked?.lastRealErrorAt ?? null,
         running: snapshot.running ?? false,
         connected: snapshot.connected ?? false,
         lastConnectedAt: snapshot.lastConnectedAt ?? null,
@@ -541,7 +557,42 @@ export const whatsappPlugin: ChannelPlugin<ResolvedWhatsAppAccount> = {
       }
       return (await loadWhatsAppChannelRuntime()).waitForWebLogin({ accountId, timeoutMs });
     },
+    credentialDeleteRefusal: async ({ accountId }) => {
+      const backend = process.env.OPENCLAW_WHATSAPP_BACKEND?.toLowerCase().trim();
+      if (backend !== "whatsmeow" && backend !== "wm") {
+        return null;
+      }
+      const { loadConfig } = await import("openclaw/plugin-sdk/config-runtime");
+      const { resolveUserPath } = await import("openclaw/plugin-sdk/text-runtime");
+      const { pairingDeleteRefusal } = await import("./store-guard.js");
+      const { getActiveWebListener } = await import("./active-listener.js");
+      const account = resolveWhatsAppAccount({ cfg: loadConfig(), accountId });
+      return pairingDeleteRefusal({
+        authDir: resolveUserPath(account.authDir),
+        connected: Boolean(getActiveWebListener(account.accountId)),
+      });
+    },
     logoutAccount: async ({ account, runtime }) => {
+      // FORK 2026-12-13: a logout deletes the pairing; refuse while it may still work,
+      // and keep a SQLite backup of the store before it goes (store-guard.ts).
+      const backend = process.env.OPENCLAW_WHATSAPP_BACKEND?.toLowerCase().trim();
+      if (backend === "whatsmeow" || backend === "wm") {
+        const { pairingDeleteRefusal, backupStoreBeforeDelete } = await import("./store-guard.js");
+        const { getActiveWebListener } = await import("./active-listener.js");
+        const { resolveUserPath } = await import("openclaw/plugin-sdk/text-runtime");
+        const authDir = resolveUserPath(account.authDir);
+        const refusal = pairingDeleteRefusal({
+          authDir,
+          connected: Boolean(getActiveWebListener(account.accountId)),
+        });
+        if (refusal) {
+          throw new Error(refusal);
+        }
+        const copy = await backupStoreBeforeDelete(authDir);
+        if (copy) {
+          runtime?.log?.(`WhatsApp store backed up to ${copy}`);
+        }
+      }
       const cleared = await (
         await loadWhatsAppChannelRuntime()
       ).logoutWeb({

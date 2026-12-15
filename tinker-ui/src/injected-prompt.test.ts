@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { markTapped } from "../../src/shared/tap-marker.js";
 import {
   splitInjectedPrompt,
   recipeNoticeFromInjected,
@@ -293,5 +294,23 @@ describe("the advice line in a stored turn", () => {
 
   it("never folds a human's own sentence that merely mentions the tag name", () => {
     expect(splitInjectedPrompt("what does recipe_advice do?\n\n---\n\nthanks")).toBeNull();
+  });
+});
+
+// FORK 2026-12-13 (tap marker): the marker line is part of what the bubble shows. The splitter must neither fold it as
+// a machine block (that would hide that a tap sent the prompt) nor fold the button's words with it.
+describe("splitInjectedPrompt and a tap's marker", () => {
+  const tapped = markTapped("Yes, everywhere", "Extend the pace rule to subagent workers");
+
+  it("a tap-marked prompt alone is not split: the whole of it is the bubble", () => {
+    expect(splitInjectedPrompt(tapped)).toBeNull();
+  });
+
+  it("with an appended doctrine block, the marker and the words stay visible and only the block folds", () => {
+    const doctrine = REAL_FRACTAL_TURN.slice(REAL_FRACTAL_TURN.indexOf("\n\n---\n\n"));
+    const s = splitInjectedPrompt(tapped + doctrine);
+    expect(s).not.toBeNull();
+    expect(s?.visible).toBe(tapped);
+    expect(s?.injected).not.toContain("Sent by a tap");
   });
 });

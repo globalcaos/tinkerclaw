@@ -8,7 +8,11 @@ import { join } from "node:path";
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { createArtifactStore } from "./artifact-store.js";
 import { createEventStore, generateULID } from "./event-store.js";
-import { createIngestionPipeline, DEFAULT_ARTIFACT_THRESHOLD_BYTES } from "./ingestion.js";
+import {
+  createIngestionPipeline,
+  DEFAULT_ARTIFACT_THRESHOLD_BYTES,
+  userMessageToStore,
+} from "./ingestion.js";
 import type { MemoryReconciler, ReconciliationDecision } from "./reconciliation.js";
 
 let tmpDir: string;
@@ -435,5 +439,56 @@ describe("persistence", () => {
     expect(all).toHaveLength(2);
     expect(all[0].kind).toBe("user_message");
     expect(all[1].kind).toBe("agent_message");
+  });
+});
+
+// ============================================================
+// FORK 2026-12-13 (recall line) — only the owner's words of a user turn are stored
+// ============================================================
+// Invented text, shaped like the stored turns: the pack, a plugin block, then the stamped or cron line.
+describe("user turns are stored without the recall pack or wrappers", () => {
+  const pack = [
+    "## Retrieved Memory Context",
+    "",
+    "## Retrieved Context",
+    "[2026-12-06T07:37:17] [agent_message] the lamp test passed on the bench",
+  ].join("\n");
+  const humor = "## Humor: the purple line only\nKeep it dry.";
+  const stamped = "[Sat 2026-12-12 20:43 GMT+1] how warm is the shed?";
+  const cron =
+    "[cron:2f60a494-ee03-45e4-aa73-f9dc54ac816a garden hourly review] Continue the review.";
+
+  it("cuts a stamped turn to its own line", () => {
+    const ev = makePipeline().ingestUserMessage(`${pack}\n\n${humor}\n\n${stamped}`, 1);
+    expect(ev.content).toBe(stamped);
+  });
+
+  it("cuts a cron turn to its mark line", () => {
+    expect(userMessageToStore(`${pack}\n\n${humor}\n\n${cron}`)).toBe(cron);
+  });
+
+  it("drops a Queued lead with the pack", () => {
+    const queued = "[Queued user message that arrived while the previous turn was still active]";
+    expect(userMessageToStore(`${queued}\n${pack}\n\n${stamped}`)).toBe(stamped);
+  });
+
+  it("cuts turn_context anywhere and the appended chat-row contract", () => {
+    const text = `<turn_context>\nnow: Sat\n</turn_context>\n${stamped}\n<turn_context>x</turn_context>\n\n<!-- TINKERCLAW chat-row contract -->\nBefore EVERY tool call`;
+    expect(userMessageToStore(text)).toBe(stamped);
+  });
+
+  it("stores nothing for a pack with no seam, or words that still carry a pack head", () => {
+    const p = makePipeline();
+    const ev = p.ingestUserMessage(`${pack}\n\n${humor}`, 1);
+    expect(ev.id).toBe("");
+    p.ingestUserMessage(`${stamped} see ## From the Shared Memory Bank above`, 2);
+    p.ingestUserMessage("<turn_context>only</turn_context>", 3);
+    expect(p.eventStore.count()).toBe(0);
+  });
+
+  it("stores a plain turn unchanged", () => {
+    expect(makePipeline().ingestUserMessage("open the restart log", 1).content).toBe(
+      "open the restart log",
+    );
   });
 });

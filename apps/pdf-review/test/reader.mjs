@@ -1,13 +1,19 @@
 // End-to-end check of read-aloud: highlight, page turns, saved place, resume, start from a selection.
-// node test/reader.mjs   (needs server.py on 127.0.0.1:18820; restores state/bookmarks.json after)
+// node test/reader.mjs   (Pi: PW_CHROMIUM=/usr/bin/chromium)
+// 2026-12-11: it starts its own server (own port and state folder; the bookmarks of this checkout are restored after)
+// and makes its own sample paper (six pages: a running header on every page, a numbered title on page 3), so it no
+// longer needs papers/sample-paper.pdf, which was never in the repository, or the live viewer on port 18820.
 import { createRequire } from "node:module";
 import fs from "node:fs";
 import { execFileSync } from "node:child_process";
+import { testServer, PY } from "./contract-lib.mjs";
 
 const require = createRequire(new globalThis.URL("../../../package.json", import.meta.url));
 const { chromium } = require("playwright");
 
-const BASE = "http://127.0.0.1:18820";
+const srv = testServer("reader", 18881);
+await srv.start();
+const BASE = srv.base;
 const URL = `${BASE}/viewer/web/viewer.html?file=/papers/sample-paper.pdf`;
 const STATE = new globalThis.URL("../", import.meta.url).pathname + "state/bookmarks.json";
 const PAPER = new globalThis.URL("../", import.meta.url).pathname + "papers/sample-paper.pdf";
@@ -15,6 +21,7 @@ const EDGE = new globalThis.URL("../", import.meta.url).pathname + "papers/zz-ed
 const ORDER = new globalThis.URL("../", import.meta.url).pathname + "papers/zz-order-test.pdf";
 const REBUILT = new globalThis.URL("../", import.meta.url).pathname + "papers/rebuilt/sample-paper.pdf";
 const saved = fs.existsSync(STATE) ? fs.readFileSync(STATE) : null;
+execFileSync(PY, ["-I", new globalThis.URL("./make-sample-paper.py", import.meta.url).pathname, PAPER]);
 
 let failures = 0;
 const check = (ok, what, detail = "") => {
@@ -24,12 +31,22 @@ const check = (ok, what, detail = "") => {
 
 const browser = await chromium.launch({ executablePath: process.env.PW_CHROMIUM || undefined, args: ["--autoplay-policy=no-user-gesture-required"] });
 try {
-  const ctx = await browser.newContext({ viewport: { width: 1400, height: 1000 } });
+  // No service worker: it takes over after the first reload, and the speech requests then no longer show on the page (2026-12-11).
+  const ctx = await browser.newContext({ viewport: { width: 1400, height: 1000 }, serviceWorkers: "block" });
+  // The speech is a short silent clip, served at once: this checks the reader (highlight, page turns, saved place,
+  // pauses), and a real Piper synthesis took 17 s a sentence on a busy machine, which no sleep could wait for.
+  const wav = Buffer.alloc(44 + 8000);
+  wav.write("RIFF", 0); wav.writeUInt32LE(36 + 8000, 4); wav.write("WAVEfmt ", 8); wav.writeUInt32LE(16, 16); wav.writeUInt16LE(1, 20);
+  wav.writeUInt16LE(1, 22); wav.writeUInt32LE(16000, 24); wav.writeUInt32LE(32000, 28); wav.writeUInt16LE(2, 32); wav.writeUInt16LE(16, 34);
+  wav.write("data", 36); wav.writeUInt32LE(8000, 40); // 0.25 s of silence, 16 kHz mono
+  await ctx.route("**/api/tts", (r) => r.fulfill({ status: 200, contentType: "audio/wav", body: wav }));
   const page = await ctx.newPage();
   page.on("pageerror", (e) => console.error("[pageerror]", e.message));
-  page.on("console", (m) => m.type() === "error" && console.error("[console]", m.text()));
+  page.on("console", (m) => (process.env.DEBUG || m.type() === "error") && console.error("[console]", m.type(), m.text().slice(0, 300)));
   const spoken = [];
   page.on("request", (r) => r.url().endsWith("/api/tts") && spoken.push(JSON.parse(r.postData()).text));
+  // Waits for the voice to be asked for n sentences (a busy machine takes seconds, where a fixed sleep guessed one).
+  const spokeSoon = async (n = 1, ms = 25000) => { for (const end = Date.now() + ms; Date.now() < end; await new Promise((r) => setTimeout(r, 200))) if (spoken.length >= n) return true; return false; };
 
   const open = async () => {
     await page.goto(URL);
@@ -89,16 +106,18 @@ try {
   check(chip.includes(`p.${m2.page}`) && !(await page.isHidden("#readerResume")), "resume chip after reopening", chip);
   spoken.length = 0;
   await page.click("#readerResume");
-  await page.waitForFunction(() => PDFViewerApplication.page === 3, null, { timeout: 10000 });
-  await page.waitForFunction((n) => n, spoken.length, { timeout: 100 }).catch(() => {});
-  await page.waitForTimeout(800);
+  await page.waitForFunction((p) => PDFViewerApplication.page === p, m2.page, { timeout: 10000 }); // the view goes to the saved page
+  await spokeSoon(1);
   check(spoken[0]?.startsWith(m2.text.slice(0, 40)), "resume starts at the saved sentence", `“${spoken[0]?.slice(0, 50)}”`);
   await page.click("#readerPlay"); // pause
 
   // 4. Select text on page 5 and press Read: it starts at the sentence holding the selection.
   await page.evaluate(() => { PDFViewerApplication.page = 5; });
   await page.waitForSelector('.page[data-page-number="5"] .textLayer span');
-  const target = page.locator('.page[data-page-number="5"] .textLayer span').nth(12);
+  // The first line from span 12 on that starts a sentence: a drag 2 px into a narrow first letter ("little") skips it.
+  const sentenceSpan = (from) => page.evaluate((from) => [...document.querySelectorAll('.page[data-page-number="5"] .textLayer span')]
+    .findIndex((s, i) => i >= from && /^[A-Z]/.test(s.textContent) && s.textContent.trim().length >= 25), from);
+  const target = page.locator('.page[data-page-number="5"] .textLayer span').nth(await sentenceSpan(12));
   const box = await target.boundingBox();
   const word = (await target.textContent()).trim();
   await page.mouse.move(box.x + 2, box.y + box.height / 2);
@@ -108,7 +127,7 @@ try {
   console.log("selection before Read:", JSON.stringify(await page.evaluate(() => String(getSelection()))));
   spoken.length = 0;
   await page.click("#readerPlay");
-  await page.waitForTimeout(1200);
+  await spokeSoon(2);
   const m4 = await mark();
   console.log("first requests after Read:", JSON.stringify(spoken.slice(0, 3).map((t) => t.slice(0, 40))));
   const want = word.replace(/\s+/g, " ").slice(0, 10);
@@ -141,7 +160,7 @@ try {
   await page.waitForTimeout(500);
   await page.evaluate(() => { PDFViewerApplication.page = 5; });
   await page.waitForSelector('.page[data-page-number="5"] .textLayer span');
-  const t7 = page.locator('.page[data-page-number="5"] .textLayer span').nth(30);
+  const t7 = page.locator('.page[data-page-number="5"] .textLayer span').nth(await sentenceSpan(30));
   const b7 = await t7.boundingBox();
   const w7 = (await t7.textContent()).trim().replace(/\s+/g, " ").slice(0, 10);
   await page.mouse.move(b7.x + 2, b7.y + b7.height / 2);
@@ -153,7 +172,7 @@ try {
   check(await here.isVisible(), "▶ appears in the selection toolbar");
   spoken.length = 0;
   if (await here.isVisible()) await here.click();
-  await page.waitForTimeout(1500);
+  await spokeSoon(2);
   const m7 = await mark();
   check(m7.page === 5 && spoken.slice(0, 3).some((t) => t.startsWith(w7)) &&
     (await page.textContent("#readerPlay")).includes("Pause"), "▶ reads from the selection, even mid-reading", `p.${m7.page}, want “${w7}…”`);
@@ -166,7 +185,7 @@ try {
   await page.locator("#viewerContainer").click({ position: { x: 5, y: 5 } }); // focus the page, not a button
   spoken.length = 0;
   await page.keyboard.press("Space");
-  await page.waitForTimeout(1500);
+  await spokeSoon(1);
   check(!spoken[0]?.startsWith(p4[0].text.slice(0, 30)) && (await page.textContent("#readerPlay")).includes("Pause"),
     "Space goes on from the remembered sentence", `“${spoken[0]?.slice(0, 40)}”`);
   await page.keyboard.press("Space");
@@ -176,8 +195,12 @@ try {
 
   // 5. The paper is rebuilt (new document ID, a page added in front): the place is found again.
   const m5 = await mark();
-  execFileSync("python3", ["-c", `
-import fitz, os, sys
+  execFileSync(PY, ["-I", "-c", `
+try:
+    import pymupdf as fitz
+except ImportError:
+    import fitz
+import os, sys
 src, dst = sys.argv[1], sys.argv[2]
 os.makedirs(os.path.dirname(dst), exist_ok=True)
 d = fitz.open(src); d.insert_page(0)
@@ -190,14 +213,18 @@ d.save(dst)`, PAPER, REBUILT]);
   check(chip5.includes(`p.${m5.page + 1}`), "rebuilt paper: place moves with the inserted page", `${chip5}, was p.${m5.page}`);
   spoken.length = 0;
   await page.click("#readerResume");
-  await page.waitForTimeout(1500);
+  await spokeSoon(2);
   check(spoken.slice(0, 3).some((t) => t.startsWith(m5.text.slice(0, 30))), "rebuilt paper: resumes on the same sentence", `“${spoken[0]?.slice(0, 40)}”`);
   await page.click("#readerPlay");
 
   // 9. Text printed right up to the page edge is read; a footer repeated page to page and a page
   // number are not (the Ink & Switch essay lost its first and last lines to a fixed band).
-  execFileSync("python3", ["-c", `
-import fitz, sys
+  execFileSync(PY, ["-I", "-c", `
+try:
+    import pymupdf as fitz
+except ImportError:
+    import fitz
+import sys
 d = fitz.open()
 for n in ("one", "two"):
     p = d.new_page(width=595, height=842)
@@ -216,8 +243,12 @@ d.save(sys.argv[1])`, EDGE]);
 
   // 10. Reading order: down the main column, a margin note after the paragraph beside it, a sentence
   // cut by the page break read whole, and the note beside that paragraph held until it ends overleaf.
-  execFileSync("python3", ["-c", `
-import fitz, sys
+  execFileSync(PY, ["-I", "-c", `
+try:
+    import pymupdf as fitz
+except ImportError:
+    import fitz
+import sys
 d = fitz.open()
 def main(p, y, t): p.insert_text((50, y), t, fontsize=12)
 def note(p, y, t): p.insert_text((420, y), t, fontsize=9)
@@ -246,12 +277,14 @@ d.save(sys.argv[1])`, ORDER]);
   spoken.length = 0;
   await page.evaluate(() => { window.pdfReader.read(1, 2); });
   await page.waitForFunction(() => PDFViewerApplication.page === 2, null, { timeout: 30000 }).catch(() => {});
-  await page.waitForTimeout(1500);
+  await spokeSoon(2);
   await page.click("#readerPlay");
   check(spoken[0]?.startsWith("Beta begins") && spoken[1] === "Beta then says more." && !spoken.some((x) => x.startsWith("of the page")),
     "reading skips the end it already read and turns the page", JSON.stringify(spoken.slice(0, 3).map((x) => x.slice(0, 24))));
 } finally {
   await browser.close();
+  await srv.stop();
+  fs.rmSync(PAPER, { force: true });
   fs.rmSync(REBUILT, { force: true });
   fs.rmSync(EDGE, { force: true });
   fs.rmSync(ORDER, { force: true });

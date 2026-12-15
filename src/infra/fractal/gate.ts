@@ -11,6 +11,8 @@
  * patterns miss; `decideFractalGate` merges the two.
  */
 
+import { stripTapMarker } from "../../shared/tap-marker.js";
+
 export type FractalTrigger = "correction" | "friction" | "delivery" | "channel";
 
 /** Canonical order: the result lists triggers in this order, and the prompt's chapters follow it. */
@@ -163,7 +165,8 @@ export function ownerWords(prompt: string): string {
     }
     s = next;
   }
-  return s.replace(/<!--[\s\S]*?-->/g, " ").trim();
+  // FORK 2026-12-13 (tap marker): a tap's marker line is the page's words; its label ("Try again") must not read as his.
+  return stripTapMarker(s.replace(/<!--[\s\S]*?-->/g, " ").trim()).trim();
 }
 
 /** Lower case, accents off, curly apostrophes straight: "No és això" and "no es aixo" read the same. */

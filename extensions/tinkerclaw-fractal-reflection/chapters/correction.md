@@ -22,6 +22,12 @@ reflections on a routed budget-panel regression wrote up a login detour, called 
 no evidence, and missed that the brief told the ticket to close the tmux name the next login
 reused; the code he pasted minutes later was lost.)
 
+A claim that something is absent ("only X sets it", "the page cannot", "nothing reads it") needs a
+search whose output was not cut: `head -N` or a result limit shows what is there, never what is
+not. (2026-12-14: a reflection wrote to memory that the page could not approve a paid model, from a
+grep cut at eight lines; a later match was the page's own approval path, and the main turn's reading
+of the same code had already found it.)
+
 ### Four moves, in order, before anything else
 
 - [ ] **1. Name the wrong decision** in one line: what was done or skipped, and in which turn.

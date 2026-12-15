@@ -355,6 +355,12 @@ export type ChannelGatewayAdapter<ResolvedAccount = unknown> = {
     currentQrDataUrl?: string;
   }) => Promise<ChannelLoginWithQrWaitResult>;
   logoutAccount?: (ctx: ChannelLogoutContext<ResolvedAccount>) => Promise<ChannelLogoutResult>;
+  /**
+   * FORK 2026-12-13: why this account's credentials must NOT be deleted now (a relink or a
+   * logout), or null. The gateway asks BEFORE it stops the channel, so a refusal leaves a
+   * working channel running (WhatsApp: a pairing that may still work is kept).
+   */
+  credentialDeleteRefusal?: (params: { accountId?: string }) => Promise<string | null>;
 };
 
 export type ChannelAuthAdapter = {

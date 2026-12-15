@@ -1916,3 +1916,87 @@ describe("devices.mjs phoneOnlineWarning", () => {
     );
   });
 });
+
+describe("owner credential forwarding (ownerAreaHistory)", () => {
+  let owner, optedInPort, plainDoor, plainPort;
+  before(async () => {
+    ({ server: owner } = createDoor({
+      dir,
+      upstream: `127.0.0.1:${upPort}`,
+      tripDir,
+      readGatewayToken: () => GW,
+      ownerAreaHistory: true,
+      trailFile: path.join(tmp, "trail-owner", "trail.jsonl"),
+    }));
+    optedInPort = await listen(owner);
+    ({ server: plainDoor } = createDoor({
+      dir,
+      upstream: `127.0.0.1:${upPort}`,
+      tripDir,
+      readGatewayToken: () => GW,
+      trailFile: path.join(tmp, "trail-plain", "trail.jsonl"),
+    }));
+    plainPort = await listen(plainDoor);
+  });
+  after(() => {
+    owner.close();
+    plainDoor.close();
+  });
+
+  const SAME = { "Sec-Fetch-Site": "same-origin" };
+  /** The device token the upstream saw, or undefined. */
+  async function seen(port, method, url, extra = {}) {
+    const r = await req(port, method, url, {
+      headers: { "X-Jarvis-Device": phone.token, ...extra },
+      body: method === "POST" ? "{}" : undefined,
+    });
+    // A refusal by the door itself (403 on a cross-site write) means nothing reached the upstream.
+    if (r.status === 403) return undefined;
+    assert.equal(r.status, 200, `${method} ${url}`);
+    return JSON.parse(r.body).headers["x-jarvis-device"];
+  }
+
+  it("forwards the token on the two literal same-origin POSTs", async () => {
+    assert.equal(await seen(optedInPort, "POST", "/api/bring-up", SAME), phone.token);
+    assert.equal(await seen(optedInPort, "POST", "/api/pending/receipt", SAME), phone.token);
+  });
+
+  it("keeps the gantt-area GET forward as before", async () => {
+    const h = { ...SAME, "X-Tinker-Action": "gantt-area" };
+    assert.equal(await seen(optedInPort, "GET", "/api/gantt/area/it", h), phone.token);
+    assert.equal(await seen(optedInPort, "GET", "/api/gantt/area/it"), undefined);
+  });
+
+  it("strips the token on every variant, method, origin, seat and without the opt-in", async () => {
+    const cases = [
+      ["POST", "/api/bring-up?x=1", SAME],
+      ["POST", "/api/bring-up/", SAME],
+      ["POST", "/api//bring-up", SAME],
+      ["POST", "/api/./bring-up", SAME],
+      ["POST", "/api/%62ring-up", SAME],
+      ["POST", "/API/bring-up", SAME],
+      ["POST", "/api/pending/receipt?id=1", SAME],
+      ["POST", "/api/pending/receipts", SAME],
+      ["POST", "/api/pending", SAME],
+      ["GET", "/api/bring-up", SAME],
+      ["PUT", "/api/pending/receipt", SAME],
+      ["POST", "/api/bring-up", {}],
+      ["POST", "/api/bring-up", { "Sec-Fetch-Site": "cross-site" }],
+      ["POST", "/api/bring-up", { "Sec-Fetch-Site": "same-site" }],
+      ["POST", "/api/bring-up", { "Sec-Fetch-Site": "none" }],
+      ["POST", "/api/bring-up", { ...SAME, Origin: "null" }],
+      ["POST", "/api/pending/receipt", { ...SAME, "X-Tinker-Seat": "s1" }],
+      ["POST", "/api/gantt/area/it", { ...SAME, "X-Tinker-Action": "gantt-area" }],
+    ];
+    for (const [m, u, h] of cases) {
+      assert.equal(await seen(optedInPort, m, u, h), undefined, `${m} ${u} ${JSON.stringify(h)}`);
+    }
+    assert.equal(await seen(plainPort, "POST", "/api/bring-up", SAME), undefined);
+    assert.equal(await seen(plainPort, "POST", "/api/pending/receipt", SAME), undefined);
+  });
+
+  it("refuses an unpaired caller before any forward", async () => {
+    const r = await req(optedInPort, "POST", "/api/bring-up", { headers: SAME, body: "{}" });
+    assert.notEqual(r.status, 200);
+  });
+});

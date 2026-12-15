@@ -2,7 +2,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
+  drainPendingDeliveries,
   enqueueDelivery,
+  failDelivery,
   loadPendingDeliveries,
   MAX_RETRIES,
   recoverPendingDeliveries,
@@ -97,6 +99,43 @@ describe("delivery-queue recovery", () => {
     expect(entries[0]?.retryCount).toBe(1);
     expect(entries[0]?.lastError).toBe("network down");
   });
+
+  it.each(["startup", "reconnect", "restart after budget exhaustion"])(
+    "does not replay a stored permanent failure on %s even if the sender now works",
+    async (scenario) => {
+      const id = await enqueueDelivery(
+        { channel: "demo-channel", to: "user:abc", payloads: [{ text: "hi" }] },
+        tmpDir(),
+      );
+      await failDelivery(id, "Outbound not configured for channel: demo-channel", tmpDir());
+      setQueuedEntryState(tmpDir(), id, { retryCount: 1, lastAttemptAt: Date.now() - 60_000 });
+      const [original] = await loadPendingDeliveries(tmpDir());
+      const deliver = vi.fn().mockResolvedValue([]);
+
+      if (scenario === "reconnect") {
+        await drainPendingDeliveries({
+          drainKey: "demo-channel:default",
+          logLabel: "test reconnect",
+          cfg: baseCfg,
+          log: createRecoveryLog(),
+          stateDir: tmpDir(),
+          deliver: asDeliverFn(deliver),
+          selectEntry: () => ({ match: true, bypassBackoff: true }),
+        });
+      } else {
+        if (scenario === "restart after budget exhaustion") {
+          await runRecovery({ deliver, maxRecoveryMs: 0 });
+        }
+        const { result } = await runRecovery({ deliver });
+        expect(result).toMatchObject({ recovered: 0, failed: 1 });
+      }
+
+      expect(deliver).not.toHaveBeenCalled();
+      expect(await loadPendingDeliveries(tmpDir())).toHaveLength(0);
+      const archived = path.join(tmpDir(), "delivery-queue", "failed", `${id}.json`);
+      expect(JSON.parse(fs.readFileSync(archived, "utf8"))).toEqual(original);
+    },
+  );
 
   it("moves entries to failed/ immediately on permanent delivery errors", async () => {
     const id = await enqueueDelivery(

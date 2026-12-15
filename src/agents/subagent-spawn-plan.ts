@@ -113,6 +113,8 @@ export function resolveSubagentModelAndThinkingPlan(params: {
     resolvedModel,
     modelApplied: Boolean(resolvedModel),
     thinkingOverride: thinkingPlan.thinkingOverride,
+    // Thalamus's pace reason for a model it chose (2026-12-13); the spawn notes it on the child for the feed.
+    ...(owned?.reason ? { autoReason: owned.reason } : {}),
     initialSessionPatch: {
       ...(resolvedModel
         ? {

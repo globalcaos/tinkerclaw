@@ -96,6 +96,7 @@ export type FollowupRun = {
     thalamusChain?: readonly string[];
     /** Role-routed Auto may only retry on the exact subscription peer, if any. */
     thalamusStrictFallback?: boolean;
+    thalamusAutoChat?: boolean;
     authProfileId?: string;
     authProfileIdSource?: "auto" | "user";
     thinkLevel?: ThinkLevel;

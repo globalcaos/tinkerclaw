@@ -98,3 +98,34 @@ describe("a redacted prompt and its claude-cli import", () => {
     expect(ids(merged)).toEqual(["33333333", "cli:44444444"]);
   });
 });
+
+// FORK 2026-12-13 — a cron turn whose job text sets `TC_SESSION_KEY=…`: the stored row holds the log redactor's mask
+// (6 + … + 4), the claude-cli copy the whole key, so each hourly turn drew twice (agent:main:tinker:mxaz7y75, 12:27:08
+// and its import 12:27:13). Invented job text and keys.
+describe("a cron prompt whose redacted ENV value differs from its claude-cli import", () => {
+  const humor = '## Humor: the purple line only\n\n- "The kettle sings." → no reaction';
+  const job = (key: string) =>
+    `${humor}\n\n[cron:0f3c2a9e-1b2d-4c5e-8f70-a1b2c3d4e5f6 Garden hourly] Sweep using ` +
+    `TC_SESSION_KEY=${key} node sweep.mjs. Report the delta.`;
+
+  it("are one prompt when only the masked value differs", () => {
+    const merged = merge({
+      localMessages: [localRow("5cd26109", 21, T, job("agent:…ab12"))],
+      importedMessages: [
+        // The claude-cli copy after withoutChatRowContract (cli-session-history.ts), as the merge receives it.
+        importRow("c0ffee01", T + 5600, job("agent:main:tinker:mxgardenab12")),
+      ],
+    });
+    expect(ids(merged)).toEqual(["5cd26109"]);
+  });
+
+  it("stay two prompts when the words around the value differ", () => {
+    const merged = merge({
+      localMessages: [localRow("aaaaaaaa", 22, T, "Set API_KEY=one and run the garden job.")],
+      importedMessages: [
+        importRow("bbbbbbbb", T + 500, "Set API_KEY=two and stop the garden job."),
+      ],
+    });
+    expect(ids(merged)).toEqual(["aaaaaaaa", "cli:bbbbbbbb"]);
+  });
+});

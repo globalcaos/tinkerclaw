@@ -59,3 +59,91 @@ describe.each(roles)("%s role", (role) => {
     expect(rankRoleRoutes({ role, promptText, candidates })[0]?.effort).toBe(effort);
   });
 });
+
+it("runs the bias row's model at the row's effort, outside its role pair too", () => {
+  const astra = "openai-codex/gpt-6.3-astra";
+  const candidates = ["low", "medium", "high"].flatMap((effort) => [
+    { key: astra, effort },
+    { key: THALAMUS_ROLE_PAIRS.worker[0], effort },
+  ]);
+  const ranked = rankRoleRoutes({
+    role: "worker",
+    promptText: "List the files",
+    candidates,
+    preferredKey: astra,
+    preferredEffort: "high",
+  });
+  expect(ranked.map((r) => `${r.key}@${r.effort}`)).toEqual([
+    `${astra}@high`,
+    `${THALAMUS_ROLE_PAIRS.worker[0]}@low`,
+  ]);
+});
+
+describe("paced role ranking (2026-12-13)", () => {
+  const [opus, sol] = THALAMUS_ROLE_PAIRS.worker;
+  const seat = (key: string, pace: number | undefined, strength = 0.5) => ({
+    key,
+    effort: "medium",
+    headroom: 0.8,
+    strength,
+    pace,
+  });
+  it("gives the turn to the supply furthest behind its pace", () => {
+    for (const [behind, ahead] of [
+      [opus, sol],
+      [sol, opus],
+    ]) {
+      expect(
+        rankRoleRoutes({
+          role: "worker",
+          promptText: "Implement the patch",
+          candidates: [seat(ahead, 0.05), seat(behind, -0.01)],
+          paced: true,
+        })[0]?.key,
+      ).toBe(behind);
+    }
+  });
+  it("lets the preferred row lead only without pace", () => {
+    const candidates = [seat(opus, 0.2), seat(sol, -0.1)];
+    const args = { role: "worker" as const, promptText: "Implement the patch", candidates };
+    expect(rankRoleRoutes({ ...args, preferredKey: opus })[0]?.key).toBe(opus);
+    expect(rankRoleRoutes({ ...args, preferredKey: opus, paced: true })[0]?.key).toBe(sol);
+  });
+  it("keeps the stronger model when the strength gap beats the allowed trade", () => {
+    expect(
+      rankRoleRoutes({
+        role: "worker",
+        promptText: "Implement the patch",
+        candidates: [seat(opus, 0.3, 0.9), seat(sol, -0.3, 0.7)],
+        paced: true,
+      })[0]?.key,
+    ).toBe(opus);
+    expect(
+      rankRoleRoutes({
+        role: "worker",
+        promptText: "Implement the patch",
+        candidates: [seat(opus, 0.3, 0.75), seat(sol, -0.3, 0.7)],
+        paced: true,
+      })[0]?.key,
+    ).toBe(sol);
+  });
+  it("falls back to the old rule, row lead included, when a pace is unknown", () => {
+    expect(
+      rankRoleRoutes({
+        role: "worker",
+        promptText: "Implement the patch",
+        candidates: [seat(opus, undefined, 0.9), seat(sol, -0.5, 0.5)],
+        paced: true,
+      })[0]?.key,
+    ).toBe(opus);
+    expect(
+      rankRoleRoutes({
+        role: "worker",
+        promptText: "Implement the patch",
+        candidates: [seat(opus, undefined, 0.1), seat(sol, -0.5, 0.9)],
+        preferredKey: opus,
+        paced: true,
+      })[0]?.key,
+    ).toBe(opus);
+  });
+});

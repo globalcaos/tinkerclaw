@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getFlag } from "./panels/ui-state.js";
-import { morePages, mountSettingsButton, refreshSettingsSwitches } from "./settings-button.js";
+import { mountSettingsButton, refreshSettingsSwitches } from "./settings-button.js";
 import {
   areaTabsSettingsSwitch,
   FRACTAL_SETTINGS_SWITCH,
@@ -11,11 +11,11 @@ import {
 } from "./settings-switches.js";
 import { closeTopbarCard } from "./topbar-card.js";
 
-// The left column as app.ts builds it: Chat, the hidden pages, the foot. The listener on the column stands in for
+// The left column as app.ts builds it: Chat, the pages, the foot. The listener on the column stands in for
 // app.ts's own (a press on a .nav-btn[data-tab] switches to that page).
 const COLUMN = `<nav class="sidebar">
   <button class="nav-btn nav-active" data-tab="chat" data-hint="Chat"></button>
-  <div class="nav-more" id="nav-more" hidden>
+  <div class="nav-more" id="nav-more">
     <button class="nav-btn" data-tab="overview" data-hint="Overview"><svg viewBox="0 0 24 24"></svg></button>
     <button class="nav-btn" data-tab="config" data-hint="Config"></button>
     <button class="nav-btn" data-tab="logs" data-hint="Logs"><svg viewBox="0 0 24 24"></svg></button>
@@ -55,7 +55,6 @@ function mount(voice: ReturnType<typeof startVoiceSwitch>, openConfig = () => {}
   mountSettingsButton($("#nav-foot"), {
     text: (s) => s,
     switches: [voiceSettingsSwitch(voice), FRACTAL_SETTINGS_SWITCH],
-    pages: morePages,
     openConfig,
   });
 }
@@ -169,7 +168,6 @@ describe("the Area tabs switch", () => {
           },
         }),
       ],
-      pages: morePages,
       openConfig: () => {},
     });
     $("#nav-settings").click();
@@ -181,40 +179,11 @@ describe("the Area tabs switch", () => {
   });
 });
 
-describe("More pages", () => {
-  const entries = () =>
-    [...card()!.querySelectorAll<HTMLElement>(".settings-pages button")].map((b) => b.textContent);
-
-  it("lists the pages that left the column, and one press opens its page through the column's own path", () => {
-    const opened: string[] = [];
-    $(".sidebar").addEventListener("click", (e) => {
-      const btn = (e.target as HTMLElement).closest<HTMLElement>(".nav-btn[data-tab]");
-      if (btn) {
-        opened.push(btn.dataset.tab!);
-      }
-    });
+describe("the pages", () => {
+  it("stand in the column since 2026-12-13: the card lists none of them", () => {
     mount(voiceAt(false).voice);
     $("#nav-settings").click();
-    expect(entries()).toEqual(["Overview", "Logs"]);
-    expect(card()!.querySelectorAll(".settings-pages svg")).toHaveLength(2);
-
-    [...card()!.querySelectorAll<HTMLElement>(".settings-pages button")][1].click();
-    expect(opened).toEqual(["logs"]);
-    expect(card()).toBeNull();
-  });
-
-  it("names Users while its button shows, and marks the page that is open", () => {
-    const users = $('[data-tab="users"]');
-    users.style.display = "";
-    users.dataset.hint = "Users · signed in as Ada";
-    $('[data-tab="logs"]').classList.add("nav-active");
-    mount(voiceAt(false).voice);
-    $("#nav-settings").click();
-    expect(entries()).toEqual(["Overview", "Logs", "Users"]);
-    const current = card()!.querySelector<HTMLElement>('[aria-current="page"]')!;
-    expect(current.dataset.page).toBe("logs");
-    expect(card()!.querySelector<HTMLElement>('[data-page="users"]')!.title).toBe(
-      "Users · signed in as Ada",
-    );
+    expect(card()!.querySelector("h6, .settings-pages")).toBeNull();
+    expect(card()!.textContent).not.toContain("Overview");
   });
 });

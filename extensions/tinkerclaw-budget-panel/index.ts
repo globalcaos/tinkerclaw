@@ -42,6 +42,7 @@ import { join } from "path";
 import { resolveApiKeyForProfile, ensureAuthProfileStore } from "openclaw/plugin-sdk/agent-runtime";
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/core";
 import {
+  CLAUDE_SEAT_MAX_AGE_MS,
   getGrokSeatAvailability,
   getRateLimitSnapshot,
   setBillingSeatReader,
@@ -55,11 +56,13 @@ import {
   buildReserves,
   knownLimits,
   readCooling,
+  readKeeperReading,
   readLiveAccount,
   readReports,
   readVault,
   claudeSeatWindows,
   rememberReport,
+  vaultSeatEvidence,
   weekOwner,
 } from "./src/claude-accounts.js";
 
@@ -153,6 +156,29 @@ const SNAPSHOT_REFRESH_TIMEOUT_MS = 60_000;
  *  harmless noise (this path is usage-tracking only; the brain does not use it).
  *  Log the failure ONCE, then stay quiet until the next SUCCESS resets the guard. */
 const resolveTokenWarned: Set<string> = new Set();
+
+/**
+ * FORK 2026-12-12: a report refused because the gateway still holds the login from before a seat
+ * switch said "asking again in 2 min", but nothing asked: the next fetch came from the 10-minute
+ * snapshot timer or a cold `budget.usage`. One refetch per profile is now armed at the refusal,
+ * after the failed-fetch TTL, and runs the normal snapshot refresh (set in `register`).
+ */
+let refetchAfterSwitch: (() => void) | undefined;
+const switchRefetchArmed: Set<string> = new Set();
+export function armSwitchRefetch(
+  label: string,
+  run: () => void,
+  delayMs = CACHE_TTL_FAILED_MS + 1_000,
+): boolean {
+  if (switchRefetchArmed.has(label)) return false;
+  switchRefetchArmed.add(label);
+  const t = setTimeout(() => {
+    switchRefetchArmed.delete(label);
+    run();
+  }, delayMs);
+  if (typeof t.unref === "function") t.unref();
+  return true;
+}
 
 /** Resolve a fresh token for a profile using the gateway's own auth system (with auto-refresh). */
 async function resolveToken(
@@ -255,6 +281,7 @@ async function fetchProfileUsage(
           `[budget-panel] ${label}: usage report is ${accountLabel(owner)}'s week but the live account is ${accountLabel(liveEmail)} (the gateway still holds the login from before the switch); not shown as live, asking again in 2 min`,
         );
         usageCache[label] = { data: null, ts: Date.now() };
+        armSwitchRefetch(label, refetchAfterSwitch ?? (() => void fetchProfileUsage(label, log)));
         return null;
       }
       usageCache[label] = { data, ts: Date.now(), email: owner, verifiedEmail };
@@ -1137,8 +1164,21 @@ export default function register(api: OpenClawPluginApi) {
       return;
     const cached = usageCache["claude-cli"];
     const account = readLiveAccount();
+    if (!account) return;
     const data = cached?.data;
-    if (!account || !data || cached?.verifiedEmail !== account) return;
+    if (!data || cached?.verifiedEmail !== account) {
+      // FORK 2026-12-12: no report bound to the live account yet (just after a seat switch the
+      // panel refuses the old login's report). The keeper read this account's week with its own
+      // login; use that reading while it is fresh (src/claude-accounts.ts `vaultSeatEvidence`).
+      const evidence = vaultSeatEvidence(
+        readKeeperReading(account),
+        account,
+        Date.now(),
+        CLAUDE_SEAT_MAX_AGE_MS,
+      );
+      if (!evidence) return;
+      return { route: { provider: "claude-code", auth: "cli-login", account }, evidence };
+    }
     return {
       route: { provider: "claude-code", auth: "cli-login", account },
       evidence: {
@@ -1254,6 +1294,7 @@ export default function register(api: OpenClawPluginApi) {
     refreshInFlight = run;
     return run;
   };
+  refetchAfterSwitch = () => void refreshUsageSnapshot();
   void refreshUsageSnapshot(); // prime on boot
   const usageSnapshotTimer = setInterval(() => void refreshUsageSnapshot(), 10 * 60_000);
   if (typeof usageSnapshotTimer.unref === "function") usageSnapshotTimer.unref();

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { markTapped } from "../../shared/tap-marker.js";
 import {
   decideFractalGate,
   fractalGateFailOpen,
@@ -96,6 +97,20 @@ describe("ownerWords", () => {
     const sender = 'Sender (untrusted metadata):\n```json\n{"a":1}\n```\n';
     expect(ownerWords(sender + STAMP + "hello <!-- x again -->" + OLD_SEAM)).toBe("hello");
     expect(ownerWords(STAMP + "hola" + NEW_SEAM)).toBe("hola");
+  });
+
+  // FORK 2026-12-13 (tap marker): the marker line is the page's; its label must not read as his correction.
+  it("drops a tap's marker line; the words the button sent stay and are still judged", () => {
+    expect(
+      ownerWords(STAMP + markTapped("Try again", "Run the tests on the Spark") + NEW_SEAM),
+    ).toBe("Run the tests on the Spark");
+    expect(
+      matchCorrection(STAMP + markTapped("Try again, it is not what I asked", "Run the tests")),
+    ).toBeUndefined();
+    expect(matchCorrection(STAMP + markTapped("No", "That is wrong, redo it"))).toBe(
+      "that is wrong",
+    );
+    expect(matchChannel(STAMP + markTapped("I do not see it", "Show the diff"))).toBeUndefined();
   });
 });
 

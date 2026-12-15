@@ -11,6 +11,8 @@
  *   openclaw-ticket.mjs sweep [--all]        the last answer of each ticket that moved since the caller's previous sweep,
  *                                            one line for each other ticket active in the last 7 days, open or asleep;
  *                                            --all prints every answer again
+ *                                            last: the cards whose sentence is missing or stale, with
+ *                                            proofs, waits and repeats to write it from (`card say`)
  *   openclaw-ticket.mjs list [--json]        the tickets of the caller's area (chain slaves left out, and refused by send);
  *                                            each line names the pin (Auto when none is stored)
  *   openclaw-ticket.mjs open "<title>" [--model <id>]
@@ -20,10 +22,14 @@
  *                                            the last line names the area's other tickets busy right now;
  *                                            --model pins the ticket's model first (auto gives the choice back);
  *                                            --ask: his ask in his own words, the wake's `⟦TASK⟧` line (else the
- *                                            first quoted passage of the message, askLineOf)
+ *                                            first quoted passage of the message, askLineOf), and a `going` step
+ *                                            on the Tasks panel: --card <id> names the card, --card-new "<title>"
+ *                                            makes one, else the ticket's open card or a new one; --step <id>
+ *                                            --again counts a repeat of that step
  *   openclaw-ticket.mjs read <key> [n]       the ticket's last n assistant answers (default 1)
  *   openclaw-ticket.mjs need add --title "<short title>" --why "<two or three sentences>" \
  *       --option "<line>" --option "<line>" [--option …] [--ticket <key>] [--before "<YYYY-MM-DD HH:MM>"] \
+ *       (an option is "[*]<label, 40 characters at most>[ => <the full answer>]"; a longer label is refused)
  *       [--again "<why it is back>"]
  *   openclaw-ticket.mjs need add <file.json> {title, why, ticket?, before?, again?, options: ["<line>", …]}
  *                                            a decision for the owner, shown on the panel of the area's mega-chat;
@@ -41,11 +47,33 @@
  *   openclaw-ticket.mjs report list [--all] [--json]
  *                                            the reports in the caller's own chat, open first (--all: every one);
  *                                            --json: {chat, reports:[{key, at, from, label, task, title, state,
- *                                            mark?}], folded}, `from` the ticket key on the wake or null
+ *                                            mark?, receipt}], folded}, `from` the ticket key on the wake or null;
+ *                                            `receipt` "unseen" | "glimpsed" | "read": his own acts only
  *   openclaw-ticket.mjs report collapse <key> [<key> …] --why obsolete|answered|overtaken [--note "<text>"]
  *                                            fold reports to one line on the page, with the reason
  *   openclaw-ticket.mjs report open <key> [<key> …]
  *                                            unfold them, whoever folded them
+ *
+ *   openclaw-ticket.mjs card add --title "<60 max>" [--link "<kind>|<label>|<href or path>"]
+ *                                            a card on the area's Tasks panel (root only); its id is the last line
+ *   openclaw-ticket.mjs card step <card> add --label "<60 max>" --ask "<his words>" [--ticket <key>]
+ *                                            a step on the card; its id is the last line. The same active ask
+ *                                            filed by the other side of a handoff returns its existing id.
+ *   openclaw-ticket.mjs card step <card> <step> --going | --claimed | --done --proof "<what was checked>" |
+ *       --parked --waits-for "<what>" [--until "<YYYY-MM-DD HH:MM>"] | --needs <pending id> | --again ["<his new words>"]
+ *                                            move a step (--done and --again: root only)
+ *   openclaw-ticket.mjs card say <card> "<one sentence, 140 max>" [--link "<kind>|<label>|<href or path>"]
+ *                                            the card's sentence (root only)
+ *   openclaw-ticket.mjs card link <card> "<kind>|<label>|<href or path>"
+ *                                            the card's one link
+ *   openclaw-ticket.mjs card list [--all] [--json]
+ *                                            the area's open cards, one line each (--all: done and dismissed too;
+ *                                            --json: the feed cards)
+ *   openclaw-ticket.mjs card stuck [<area>] [--send]   every stuck step of the area; --send: the blue sweep into its root
+ *   openclaw-ticket.mjs card drop <card> --why "<text>"
+ *                                            a card made by mistake leaves the board (root only; never finished work)
+ *   openclaw-ticket.mjs card reopen <card> --why "<text>"
+ *                                            file a card he dismissed again, with the reason (root only)
  *
  *   openclaw-ticket.mjs stop <key>          stop the ticket's turn and every child run it started
  *   openclaw-ticket.mjs model <key> <id|auto>
@@ -58,6 +86,9 @@
  *   openclaw-ticket.mjs delete <key> --yes  stop it, close its tab and delete it (the transcript is archived)
  *   openclaw-ticket.mjs usage [--json]       each ticket's tokens today and this Claude week, its share of every
  *                                            Claude chat's tokens and its estimated share of the seat's week
+ *   openclaw-ticket.mjs rearm [--dry-run]   start again every armed wake whose unit is gone (a reboot, a crash) and
+ *                                            whose timeout has not ended; one line per record. Any caller, no
+ *                                            TC_SESSION_KEY: the mega-chat plugin runs it at gateway start
  *
  * Exit codes: 0 done · 1 bad usage · 2 not a root, or the key is not a ticket of this area · 3 the wake
  * could not be armed (nothing sent) · 4 the gateway refused or did not answer.
@@ -83,6 +114,14 @@
  * pins every idle ticket of the area in one call. 2026-12-08: a pin of idle tickets walked sessions.json because
  * `list` did not show the model, then looped `model <key>` twenty-one times.
  *
+ * FORK 2026-12-11 (tasks panel): `card` writes the area's Tasks panel (lib/task-cards.mjs). The root may do
+ * everything in its area; a ticket adds and moves steps (going, claimed, parked, needs) and sets the link only on
+ * cards that hold one of its own steps: only the butler makes, says, drops or reopens a card and marks a step
+ * done (with proof). `send --ask` always files the ask on a card as a `going` step and prints `card <id> step
+ * <id>`; an ask that repeats a step counts it again, one that repeats a step of a card he dismissed reopens that
+ * card. The board never fails a send: a failed write prints `board: not written (<why>)`. The sweep prints the
+ * board first: the cards he dismissed and discussed since the previous sweep, then every dropped step.
+ *
  * Root and ticket follow one definition, shared with the page (tinker-ui/src/areas.ts, applyTicketRequest)
  * and the gateway's tab contract. The tool reads the desk file and never writes it: a new ticket is a
  * request `{id, op:"ticket", masterKey, slaveKey, title?, at}` appended to chain-requests.json beside the
@@ -92,7 +131,7 @@
  * Environment:
  *   TC_SESSION_KEY           the calling chat (must be an area's root)
  *   TINKER_UI_STATE          the desk file (default ~/.openclaw/data/tinker-ui-state.json)
- *   OPENCLAW_STATE_DIR       state dir (default ~/.openclaw); keeps ticket-tool/opened.json
+ *   OPENCLAW_STATE_DIR       state dir (default ~/.openclaw); keeps ticket-tool/opened.json and ticket-wakes/
  *   OPENCLAW_GATEWAY_URL     default http://127.0.0.1:18789 (WS derived)
  *   OPENCLAW_GATEWAY_TOKEN   or gateway.auth.token in ~/.openclaw/openclaw.json
  */
@@ -103,6 +142,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { resolveConfigRef } from "../lib/config-ref.mjs";
+import { sweepNow } from "../lib/megachat-reminder.mjs";
 import {
   addItem,
   dropItem,
@@ -117,12 +157,38 @@ import {
   pendingDirFor,
   readArea,
   readMarkInfo,
+  readReceipts,
   reportsOf,
   setRead,
   sortOpen,
   takeSweepMark,
   TASK_MARK,
 } from "../lib/pending-decisions.mjs";
+import { stuckCount, stuckGroups, stuckLines } from "../lib/stuck-guard.mjs";
+import {
+  addCard,
+  addStep,
+  boardFeed,
+  busyParents,
+  dismissedSimilar,
+  dropCard,
+  findCard,
+  linkNeed,
+  openCardForTicket,
+  openNeedSet,
+  parseLink,
+  quietMs,
+  readBoard,
+  readStep,
+  reopenCard,
+  runningJobChats,
+  sayCard,
+  setLink,
+  setStep,
+  similarStep,
+  stepDropped,
+  taskCardsDirFor,
+} from "../lib/task-cards.mjs";
 import { planCoordination } from "../lib/ticket-coordination.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -151,7 +217,7 @@ const RECENT_OPEN_MS = 60_000;
 const RETRY_MS = 2_000;
 const TRIES = 3;
 const USAGE =
-  'usage: openclaw-ticket.mjs sweep [--all] | plan <file.json> | list [--json] | wake [--task "<one line>"] | open "<title>" [--model <id>] | send <key> <file> [--ask "<one line>"] [--no-wake] [--thinking <level>] [--model <id> [--paid]] | read <key> [n] | need add --title "<title>" --why "<why>" --option "<line>" --option "<line>" [--ticket <key>] [--before "<YYYY-MM-DD HH:MM>"] [--again "<why it is back>"] | need add <file.json> | need list [--all] [--json] | need drop <id> [--why "<text>"] | report list [--all] [--json] | report collapse <key> [<key> …] --why obsolete|answered|overtaken [--note "<text>"] | report open <key> [<key> …] | stop <key> | model <key> <id|auto> [--paid] | model --idle <id|auto> [--paid] | effort <key> <level|auto> | close <key> | delete <key> --yes | usage [--json]';
+  'usage: openclaw-ticket.mjs rearm [--dry-run] | sweep [--all] | plan <file.json> | list [--json] | wake [--task "<one line>"] | open "<title>" [--model <id>] | send <key> <file> [--ask "<one line>"] [--card <id> | --card-new "<title>"] [--step <id> --again] [--no-wake] [--thinking <level>] [--model <id> [--paid]] | read <key> [n] | need add --title "<title>" --why "<why>" --option "[*]<label, 40 characters at most>[ => <the full answer>]" --option "<label>[ => …]" [--ticket <key>] [--before "<YYYY-MM-DD HH:MM>"] [--again "<why it is back>"] | need add <file.json> | need list [--all] [--json] | need drop <id> [--why "<text>"] | report list [--all] [--json] | report collapse <key> [<key> …] --why obsolete|answered|overtaken [--note "<text>"] | report open <key> [<key> …] | card add --title "<title>" [--link "<kind>|<label>|<href>"] | card step <card> add --label "<label>" --ask "<his words>" [--ticket <key>] | card step <card> <step> --going|--claimed|--done --proof "<check>"|--parked --waits-for "<what>" [--until "<YYYY-MM-DD HH:MM>"]|--needs <pending id>|--again ["<his new words>"] | card say <card> "<one sentence>" [--link "<kind>|<label>|<href>"] | card link <card> "<kind>|<label>|<href>" | card list [--all] [--json] | card drop <card> --why "<text>" | card reopen <card> --why "<text>" | card stuck [<area>] [--send] | stop <key> | model <key> <id|auto> [--paid] | model --idle <id|auto> [--paid] | effort <key> <level|auto> | close <key> | delete <key> --yes | usage [--json]';
 
 // ─── the definition (pure) ───
 
@@ -353,6 +419,8 @@ export function pathsFrom(env = process.env) {
     desk,
     requests: path.join(path.dirname(desk), "chain-requests.json"),
     opened: path.join(stateDir, "ticket-tool", "opened.json"),
+    sessions: path.join(stateDir, "agents", "main", "sessions", "sessions.json"),
+    wakes: wakeRecordDirOf(env),
   };
 }
 
@@ -554,6 +622,53 @@ export function lazyGateway(env = process.env) {
 
 // ─── the wake (as slave-chat.py arm starts it) ───
 
+// FORK 2026-12-11 (bug-log `ticket-wake-dies-with-its-process`): the wake's duty was only a transient systemd unit,
+// so a reboot or a crash lost it and nothing armed it again. It is written down first: one record per unit, the
+// exact systemd-run argv, deleted by the watcher when its wake is delivered or its timeout ends (wake-on-finish.mjs
+// exit codes), or by disarmWake. `rearm` starts every record whose unit is gone.
+
+/** `<state dir>/ticket-wakes`, beside the tool's other files. */
+export function wakeRecordDirOf(env = process.env) {
+  const stateDir = env.OPENCLAW_STATE_DIR || path.join(os.homedir(), ".openclaw");
+  return path.join(stateDir, "ticket-wakes");
+}
+
+export function wakeRecordPathOf(unit, env = process.env) {
+  return path.join(wakeRecordDirOf(env), `${unit}.json`);
+}
+
+function writeWakeRecord(file, record) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(record, null, 2));
+  fs.renameSync(tmp, file);
+}
+
+/** -> [{ file, record } | { file, bad }] in name order. */
+export function readWakeRecords(env = process.env) {
+  const dir = wakeRecordDirOf(env);
+  let names = [];
+  try {
+    names = fs.readdirSync(dir).filter((n) => n.endsWith(".json"));
+  } catch {
+    return [];
+  }
+  return names.toSorted().map((n) => {
+    const file = path.join(dir, n);
+    const r = readJson(file);
+    const ok =
+      isObj(r) &&
+      typeof r.unit === "string" &&
+      Array.isArray(r.argv) &&
+      r.argv.every((a) => typeof a === "string") &&
+      typeof r.armedAt === "number" &&
+      typeof r.timeoutEnd === "number";
+    return ok ? { file, record: r } : { file, bad: true };
+  });
+}
+
+const LIVE_UNIT = new Set(["active", "activating", "reloading", "deactivating"]);
+
 export function wakeUnitOf(ticketKey) {
   const unit = `ticket-wake-${canon(ticketKey)
     .split(":")
@@ -599,6 +714,7 @@ export async function armWake(
     sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
     hours = 6,
     warn = (line) => process.stderr.write(`${line}\n`),
+    now = () => Date.now(),
   } = {},
 ) {
   const { unit, ready, log } = wakeUnitOf(ticketKey);
@@ -615,46 +731,62 @@ export async function armWake(
   }
   run("systemctl", ["--user", "stop", unit], { encoding: "utf8" });
   fs.rmSync(ready, { force: true });
+  const armedAt = now();
+  const timeoutS = Math.round(hours * 3600);
+  const record = wakeRecordPathOf(unit, env);
   // The wake resolves `ws` from this package.json: the checkout's own, where its node_modules are.
   const setenv = [`--setenv=OPENCLAW_WS_REQUIRE_BASE=${path.join(ROOT, "package.json")}`];
   if (env.OPENCLAW_GATEWAY_URL) {
     setenv.push(`--setenv=OPENCLAW_GATEWAY_URL=${env.OPENCLAW_GATEWAY_URL}`);
   }
-  const r = run(
-    "systemd-run",
-    [
-      "--user",
-      `--unit=${unit}`,
-      "--collect",
-      "-p",
-      `StandardOutput=append:${log}`,
-      "-p",
-      `StandardError=append:${log}`,
-      ...setenv,
-      process.execPath,
-      WAKE_SCRIPT,
-      "--watch",
-      canon(ticketKey),
-      "--wake",
-      canon(rootKey),
-      "--ready-file",
-      ready,
-      "--brief",
-      // 2026-12-05: the bubble in the mega-chat carries the ticket's name; without it the watcher read the session
-      // label of a chat the page had not named yet and titled the bubble "New chat".
-      ...(label ? ["--label", label] : []),
-      // FORK 2026-12-06 (report acts, round 2): the task in his words rides on the wake, a second line. The
-      // service manager expands `$` in a unit's arguments, so each one is doubled (checked: systemd 257 keeps
-      // the line break and turns `$$` into `$`).
-      // FORK 2026-12-06 (report open, C7): always a message now, since every wake names its ticket.
-      "--message",
-      wake.message.replace(/\$/g, () => "$$"),
-      "--timeout",
-      String(Math.round(hours * 3600)),
-    ],
-    { encoding: "utf8" },
-  );
+  const argv = [
+    "--user",
+    `--unit=${unit}`,
+    "--collect",
+    "-p",
+    `StandardOutput=append:${log}`,
+    "-p",
+    `StandardError=append:${log}`,
+    ...setenv,
+    process.execPath,
+    WAKE_SCRIPT,
+    "--watch",
+    canon(ticketKey),
+    "--wake",
+    canon(rootKey),
+    "--ready-file",
+    ready,
+    "--brief",
+    // 2026-12-05: the bubble in the mega-chat carries the ticket's name; without it the watcher read the session
+    // label of a chat the page had not named yet and titled the bubble "New chat".
+    ...(label ? ["--label", label] : []),
+    // FORK 2026-12-06 (report acts, round 2): the task in his words rides on the wake, a second line. The
+    // service manager expands `$` in a unit's arguments, so each one is doubled (checked: systemd 257 keeps
+    // the line break and turns `$$` into `$`).
+    // FORK 2026-12-06 (report open, C7): always a message now, since every wake names its ticket.
+    "--message",
+    wake.message.replace(/\$/g, () => "$$"),
+    "--timeout",
+    String(timeoutS),
+    // The arm time and the record ride in the argv, so `rearm` starts the identical command (wake-on-finish.mjs).
+    "--armed-at",
+    String(armedAt),
+    "--record",
+    record,
+  ];
+  // On disk before the unit starts: a watcher that dies at any later point leaves its duty behind.
+  writeWakeRecord(record, {
+    v: 1,
+    unit,
+    argv,
+    ticketKey: canon(ticketKey),
+    rootKey: canon(rootKey),
+    armedAt,
+    timeoutEnd: armedAt + timeoutS * 1000,
+  });
+  const r = run("systemd-run", argv, { encoding: "utf8" });
   if (r?.error || r?.status !== 0) {
+    fs.rmSync(record, { force: true });
     const why = (r?.error?.message ?? r?.stderr ?? r?.stdout ?? "").trim().split("\n").at(-1);
     return { ok: false, unit, log, why: `systemd-run failed: ${why || `exit ${r?.status}`}` };
   }
@@ -669,8 +801,61 @@ export async function armWake(
   return { ok: false, unit, log, why: "the watcher did not reach the gateway within 60 s" };
 }
 
-export function disarmWake(unit, { run = spawnSync } = {}) {
+export function disarmWake(unit, { run = spawnSync, env = process.env } = {}) {
   run("systemctl", ["--user", "stop", unit], { encoding: "utf8" });
+  fs.rmSync(wakeRecordPathOf(unit, env), { force: true });
+}
+
+/**
+ * Start again every recorded wake whose unit is not live and whose timeout has not ended; remove an expired one,
+ * set aside one that does not parse. Safe to run twice: a unit started by the first run is live for the second.
+ * -> lines, one per record.
+ */
+export function rearmWakes({
+  env = process.env,
+  run = spawnSync,
+  now = Date.now(),
+  dryRun = false,
+} = {}) {
+  const lines = [];
+  for (const entry of readWakeRecords(env)) {
+    const name = path.basename(entry.file);
+    if (entry.bad) {
+      if (!dryRun) {
+        fs.renameSync(entry.file, `${entry.file}.bad`);
+      }
+      lines.push(`${name}: unreadable, ${dryRun ? "would be set aside" : "set aside as .bad"}`);
+      continue;
+    }
+    const { unit, argv, ticketKey, timeoutEnd } = entry.record;
+    const out = run("systemctl", ["--user", "is-active", unit], { encoding: "utf8" })?.stdout;
+    const state = typeof out === "string" ? out.trim() : "";
+    if (LIVE_UNIT.has(state)) {
+      lines.push(`${unit}: still live (${ticketKey})`);
+      continue;
+    }
+    if (timeoutEnd <= now) {
+      if (!dryRun) {
+        fs.rmSync(entry.file, { force: true });
+      }
+      lines.push(`${unit}: expired, ${dryRun ? "would be removed" : "removed"} (${ticketKey})`);
+      continue;
+    }
+    if (dryRun) {
+      lines.push(`${unit}: would be re-armed (${ticketKey})`);
+      continue;
+    }
+    // A unit left failed (not collected) keeps its name taken.
+    run("systemctl", ["--user", "reset-failed", unit], { encoding: "utf8" });
+    const r = run("systemd-run", argv, { encoding: "utf8" });
+    if (r?.error || r?.status !== 0) {
+      const why = (r?.error?.message ?? r?.stderr ?? r?.stdout ?? "").trim().split("\n").at(-1);
+      lines.push(`${unit}: re-arm failed, record kept (${why || `exit ${r?.status}`})`);
+      continue;
+    }
+    lines.push(`${unit}: re-armed (${ticketKey})`);
+  }
+  return lines;
 }
 
 // ─── commands ───
@@ -853,29 +1038,8 @@ export function openWorkOf(text) {
   return (under ? `${head} ${flat(under)}` : head).slice(0, 140);
 }
 
-/** Chats with a long job running now: `lj-<id>/state.json` moved in the last 6 h and says running. */
-export function runningJobChats(root, now) {
-  const out = new Set();
-  let names = [];
-  try {
-    names = fs.readdirSync(root).filter((n) => n.startsWith("lj-"));
-  } catch {
-    return out;
-  }
-  for (const n of names) {
-    const file = path.join(root, n, "state.json");
-    try {
-      if (now - fs.statSync(file).mtimeMs > 6 * 3_600_000) {
-        continue;
-      }
-      const st = JSON.parse(fs.readFileSync(file, "utf8"));
-      if (st?.status === "running" && typeof st.session === "string") {
-        out.add(canon(st.session));
-      }
-    } catch {} // a job writing its state right now; the next sweep reads it
-  }
-  return out;
-}
+// FORK 2026-12-11 (tasks panel): runningJobChats moved to lib/task-cards.mjs, shared with the board.
+export { runningJobChats };
 
 async function cmdList(ctx, me, area, flags, deps) {
   const tickets = ticketsOf(ctx, me);
@@ -1001,6 +1165,9 @@ async function cmdSweep(paths, ctx, me, area, deps, all = false) {
   const openFile = path.join(pendingDirFor(paths.desk), "sweep-open.json");
   const openSeen = deps.longjobRoot ? (readJson(openFile) ?? {}) : {};
   const jobs = deps.longjobRoot ? runningJobChats(deps.longjobRoot, now) : new Set();
+  // FORK 2026-12-11 (tasks panel): the board first, before the tickets.
+  const openWork = rows.some((r) => isBusy(r.row) === true || Boolean(openSeen[r.key]?.open));
+  boardSection(paths, area, liveOfRows(live.byKey, jobs, now), previous, now, openWork, deps);
   deps.out(
     `sweep of the area ${area.name}: ${rows.length} tickets active in the last ${SWEEP_DAYS} days (${asleep} asleep)`,
   );
@@ -1014,7 +1181,10 @@ async function cmdSweep(paths, ctx, me, area, deps, all = false) {
     const seen = openSeen[r.key];
     const open = seen && seen.at === r.lastAt ? seen.open : "";
     const stalled =
-      deps.longjobRoot && !running && open && now - r.lastAt > STALL_QUIET_MS && !jobs.has(r.key)
+      deps.longjobRoot &&
+      open &&
+      (quietMs({ busy: running, lastAt: r.lastAt, job: jobs.has(r.key), now }) ?? 0) >
+        STALL_QUIET_MS
         ? ` | ⚠ open work, quiet ${ago(r.lastAt, now).replace(/ ago$/, "")}, no job running: "${open}"`
         : "";
     deps.out(`--- ${r.key} | ${title} | ${busy} | last ${ago(r.lastAt, now)}${marks}${stalled}`);
@@ -1060,6 +1230,7 @@ async function cmdSweep(paths, ctx, me, area, deps, all = false) {
   }
   const since = panelSection(paths, ctx, me, area, now, previous, deps);
   dismissedSection(paths, me, since, deps);
+  summarySection(paths, area, now, deps);
   return 0;
 }
 
@@ -1236,7 +1407,7 @@ function needSpec(args, flags) {
   };
 }
 
-function needAdd(dir, ctx, me, caller, area, args, flags, deps) {
+function needAdd(dir, ctx, me, caller, area, args, flags, deps, cardsDir = null) {
   const now = deps.now();
   const got = needSpec(args, flags);
   if (got.why) {
@@ -1319,14 +1490,37 @@ function needAdd(dir, ctx, me, caller, area, args, flags, deps) {
     deps.out(
       `filed again on the panel of the area ${area.name}: he sees "${r.item.title}" with ${labels}, and why it is back: "${r.item.again}"`,
     );
+    boardLink(cardsDir, area, ticket, r.item.id, now, deps);
     deps.out(r.item.id);
     return 0;
   }
   deps.out(
     `${r.replaced ? "replaced" : "filed"} on the panel of the area ${area.name}: he sees "${r.item.title}" with ${labels}`,
   );
+  boardLink(cardsDir, area, ticket, r.item.id, now, deps);
   deps.out(r.item.id);
   return 0;
+}
+
+/**
+ * FORK 2026-12-14 (Daa live): the decision goes on the Tasks board as the ticket's newest todo or going step
+ * (linkNeed), so he sees it on the card with its Daa box; one line says which, before the id line callers read.
+ */
+function boardLink(cardsDir, area, ticket, needId, now, deps) {
+  if (!cardsDir) {
+    return;
+  }
+  let hit = null;
+  try {
+    hit = linkNeed(cardsDir, area.id, ticket, needId, now);
+  } catch {
+    hit = null;
+  }
+  if (hit) {
+    deps.out(
+      `on the board: card ${hit.card} step ${hit.step} ${hit.already ? "already waits" : "now waits"} for it`,
+    );
+  }
 }
 
 /**
@@ -1435,12 +1629,721 @@ function needDrop(dir, me, caller, area, id, flags, deps) {
 function cmdNeed(paths, ctx, me, caller, area, sub, args, flags, deps) {
   const dir = pendingDirFor(paths.desk);
   if (sub === "add") {
-    return needAdd(dir, ctx, me, caller, area, args, flags, deps);
+    return needAdd(dir, ctx, me, caller, area, args, flags, deps, taskCardsDirFor(paths.desk));
   }
   if (sub === "list") {
     return needList(dir, ctx, me, caller, area, flags, deps);
   }
   return needDrop(dir, me, caller, area, args[0], flags, deps);
+}
+
+// ─── card: the area's Tasks panel (lib/task-cards.mjs) ───
+// FORK 2026-12-11 (tasks panel): the butler files his asks as cards and steps; tickets move their own steps.
+
+const BOARD_WHY = {
+  busy: "the board file stayed locked; try again",
+  unreadable: "the board file cannot be read, so nothing is written over it",
+  "bad-area": "the area id is not a slug",
+  "bad-link":
+    'the link must be "<kind>|<label>|<href or path>": kind doc, page, app, picture, draft or answer; href an http(s) URL, a /path or a ~/path',
+  "too-long": "a text is longer than the board takes (title and label 60, sentence 140, proof 300)",
+  full: "the board is full of open cards",
+  "no-such": "no such card or step",
+  "no-proof": 'a step is done only with --proof "<what was checked>"',
+  "no-waits-for": 'a parked step needs --waits-for "<what>"',
+  "no-need": "a needs step names the panel item: --needs <pending id>",
+  "no-why": 'say why: --why "<text>"',
+  "nothing-to-reopen":
+    "it is not dismissed, not dropped and has no open step: nothing to reopen (a finished card gets a new step with `card step <card> add`)",
+};
+const boardWhy = (why) => BOARD_WHY[why] ?? why;
+const LABEL_MAX = 60;
+const LINE_MAX = 140;
+
+/** A step's label from his words: one line of 60 characters at most, cut at a word end. */
+const labelOf = (ask) =>
+  oneLine(ask, LABEL_MAX, { wordEnd: true }) ||
+  String(ask ?? "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, LABEL_MAX);
+
+/** The ticket as a step names it: its key and its title (the key when it has none). */
+function ticketRef(ctx, rootKey, key) {
+  const k = canon(key);
+  const title = ticketsOf(ctx, rootKey)
+    .find((t) => t.key === k)
+    ?.title?.trim();
+  return { key: k, title: title || k };
+}
+
+/** Sessions.list rows and running jobs -> the `live` the board reads. */
+function liveOfRows(byKey, jobs, now = Date.now()) {
+  // FORK 2026-12-14: a ticket whose sub-agents run is working, as on the page (busyParents).
+  const parents = busyParents(byKey ? byKey.entries() : [], now);
+  return (key) => {
+    const row = byKey?.get(canon(key));
+    const busy = isBusy(row);
+    return {
+      busy: parents.has(canon(key)) ? true : busy,
+      lastAt: row?.run?.lastActiveAt ?? row?.updatedAt ?? null,
+      job: jobs.has(canon(key)),
+    };
+  };
+}
+
+const holdsStepOf = (card, key) => card.steps.some((st) => st.ticket?.key === canon(key));
+const isOpenCard = (c) =>
+  !c.dropped && !c.dismissedAt && (!c.steps.length || c.steps.some((st) => st.state !== "done"));
+const openSteps = (c) => c.steps.filter((st) => st.state !== "done");
+
+/** The card on this area's board, or null after saying why (`code`: the exit code). */
+function boardCard(dir, area, id, deps, { withDropped = false } = {}) {
+  const hit = findCard(dir, id);
+  if (!hit || (hit.card.dropped && !withDropped)) {
+    deps.err(`no card ${id} on the board of the area ${area.name}: \`card list\` shows the ids`);
+    return { code: 1 };
+  }
+  if (hit.area !== area.id) {
+    deps.err(`${id} is on the board of another area: nothing was written`);
+    return { code: 2 };
+  }
+  return { card: hit.card };
+}
+
+const BUTLER_ONLY = {
+  add: "only the butler makes a card: add your steps to the card your brief is on (`card list`)",
+  say: 'only the butler writes a card\'s sentence; set the link with `card link <card> "<kind>|<label>|<href>"`',
+  drop: "only the butler drops a card",
+  reopen: "only the butler reopens a card",
+  done: "only the butler marks a step done: say `claimed` and what you checked",
+  again: "only the butler counts his asking again",
+};
+
+const STEP_MOVES = ["going", "claimed", "done", "parked", "needs", "again"];
+
+/** The step change the flags ask for -> { change } or { why } (said to him as is). */
+function stepChange(paths, area, flags) {
+  if (flags.going || flags.claimed) {
+    return { change: { state: flags.going ? "going" : "claimed" } };
+  }
+  if (flags.done) {
+    const proof = (flags.proof ?? "").trim();
+    return proof
+      ? { change: { state: "done", proof } }
+      : { why: `refused: ${BOARD_WHY["no-proof"]}; nothing was written` };
+  }
+  if (flags.parked) {
+    const waitsFor = (flags.waitsFor ?? "").trim();
+    if (!waitsFor) {
+      return { why: `refused: ${BOARD_WHY["no-waits-for"]}; nothing was written` };
+    }
+    let until = null;
+    if (flags.until !== null) {
+      until = parseLocalMinute(flags.until);
+      if (until === null) {
+        return {
+          why: `--until "${flags.until}" is not a local time like 2026-12-09 15:00; nothing was written`,
+        };
+      }
+    }
+    return { change: { state: "parked", waitsFor, until } };
+  }
+  if (flags.needs !== null) {
+    const item = readArea(pendingDirFor(paths.desk), area.id).items.find(
+      (i) => i.id === flags.needs,
+    );
+    return item
+      ? { change: { state: "needs-you", need: item.id } }
+      : {
+          why: `no item ${flags.needs} on the panel of the area ${area.name}: file the decision with \`need add\` first; nothing was written`,
+        };
+  }
+  return { change: { again: true, ...(flags.again ? { ask: flags.again } : {}) } };
+}
+
+function cardStep(paths, dir, ctx, me, caller, area, args, flags, deps) {
+  const [cardId, which] = args;
+  const got = boardCard(dir, area, cardId, deps);
+  if (!got.card) {
+    return got.code;
+  }
+  const card = got.card;
+  if (caller.kind === "ticket" && !holdsStepOf(card, me)) {
+    deps.err(
+      `${card.id} holds no step of this ticket: a ticket adds and moves steps only on a card that holds one of its own`,
+    );
+    return 2;
+  }
+  const now = deps.now();
+  if (which === "add") {
+    let ticket = null;
+    if (caller.kind === "ticket") {
+      if (flags.ticket && canon(flags.ticket) !== canon(me)) {
+        deps.err(
+          `a ticket adds steps only for itself: --ticket must be its own key (${canon(me)}) or left out; nothing was written`,
+        );
+        return 2;
+      }
+      ticket = ticketRef(ctx, caller.root, me);
+    } else if (flags.ticket) {
+      const key = canon(ticketKeyOf(ctx, flags.ticket, me));
+      if (!isTicketOf(ctx, key, me)) {
+        deps.err(`${key} is not a ticket of the area ${area.name}: nothing was written`);
+        return 2;
+      }
+      ticket = ticketRef(ctx, me, key);
+    }
+    const r = addStep(
+      dir,
+      area.id,
+      card.id,
+      { label: flags.label, ask: flags.ask, ticket, state: "going", filedBy: caller.kind },
+      now,
+    );
+    if (!r.ok) {
+      deps.err(`nothing was written: ${boardWhy(r.why)}`);
+      return 1;
+    }
+    deps.out(
+      r.reused
+        ? `step "${r.step.label}" already going on "${r.card.title}"; use a distinct --ask for a subtask`
+        : `step "${r.step.label}" added to the card "${r.card.title}", going`,
+    );
+    deps.out(r.step.id);
+    return 0;
+  }
+  const step = card.steps.find((st) => st.id === which);
+  if (!step) {
+    deps.err(`no step ${which} on the card ${card.id}: \`card list --json\` shows its steps`);
+    return 1;
+  }
+  // A ticket moves only its own steps, never another ticket's step on a shared card (DESIGN §8).
+  if (caller.kind === "ticket" && step.ticket?.key !== canon(me)) {
+    deps.err(
+      `step ${step.id} belongs to another ticket: a ticket moves only its own steps; nothing was written`,
+    );
+    return 2;
+  }
+  const move = STEP_MOVES.find((m) =>
+    m === "needs" ? flags.needs !== null : m === "again" ? flags.again !== null : flags[m],
+  );
+  if (caller.kind === "ticket" && (move === "done" || move === "again")) {
+    deps.err(BUTLER_ONLY[move]);
+    return 2;
+  }
+  const want = stepChange(paths, area, flags);
+  if (want.why) {
+    deps.err(want.why);
+    return 1;
+  }
+  const r = setStep(dir, area.id, card.id, step.id, want.change, now);
+  if (!r.ok) {
+    deps.err(`nothing was written: ${boardWhy(r.why)}`);
+    return 1;
+  }
+  deps.out(
+    move === "again"
+      ? `repeat of step ${r.step.id} (asked ${r.step.asked}×), ${r.step.state}`
+      : `step ${r.step.id} of the card ${r.card.id}: ${r.step.state}`,
+  );
+  return 0;
+}
+
+function cardList(dir, area, flags, live, deps, openNeeds = null) {
+  const now = deps.now();
+  const feed = boardFeed({
+    dir,
+    areas: [{ id: area.id, name: area.name }],
+    area: area.id,
+    now,
+    live,
+    familiesOf: () => null,
+    openNeeds,
+  });
+  const cards = flags.all
+    ? feed.cards
+    : feed.cards.filter((c) => c.state !== "done" && !c.dismissedAt);
+  if (flags.json) {
+    deps.out(JSON.stringify({ area: area.id, cards }, null, 2));
+    return 0;
+  }
+  if (!cards.length) {
+    deps.out(`no ${flags.all ? "" : "open "}cards on the board of the area ${area.name}`);
+    return 0;
+  }
+  for (const c of cards) {
+    const open = c.steps.filter((st) => st.state !== "done").length;
+    deps.out(
+      `${c.id} | ${c.dismissedAt ? "dismissed" : c.state} | ${c.title} | ${open} open step${open === 1 ? "" : "s"} | ${c.line || "no line"}`,
+    );
+  }
+  return 0;
+}
+
+/**
+ * FORK 2026-12-14 (stuck guard): `card stuck [<area>]` lists every stuck step of an area (claimed to check, dropped,
+ * overdue, parked by the backfill), all of them, in the reminder's line shape. `--send` sends the same blue ⏰
+ * Reminder sweep into that area's root at once (the owner asked 06:54 for stuck cards in every area to be woken):
+ * from a root only, any area; the area's Auto-remind switch is neither read nor changed.
+ */
+async function cardStuck(paths, dir, ctx, caller, area, target, flags, deps) {
+  const id = target ?? area.id;
+  if (id !== area.id && caller.kind !== "root") {
+    deps.err(`refused: a ticket reads only its own area's board (${area.id})`);
+    return 2;
+  }
+  if (flags.send && caller.kind !== "root") {
+    deps.err("refused: only an area's root chat sends a sweep");
+    return 2;
+  }
+  if (!ctx.book.areas.some((x) => isObj(x) && x.id === id)) {
+    deps.err(`no area ${JSON.stringify(id)} in the area book`);
+    return 2;
+  }
+  const got = await liveFields(deps.gw, []);
+  const jobs = deps.longjobRoot ? runningJobChats(deps.longjobRoot, deps.now()) : new Set();
+  const live = liveOfRows(got.byKey, jobs, deps.now());
+  if (flags.send) {
+    const r = await sweepNow({
+      area: id,
+      deskFile: paths.desk,
+      now: deps.now(),
+      liveness: { at: () => live },
+      callGateway: ({ method, params, timeoutMs }) => deps.gw.call(method, params, timeoutMs),
+      ticketCli: path.join(path.dirname(fileURLToPath(import.meta.url)), "openclaw-ticket.mjs"),
+    });
+    if (!r.ok) {
+      deps.err(`sweep not sent to ${id}: ${r.why}`);
+      return 2;
+    }
+    deps.out(
+      r.sent
+        ? `sweep sent to ${id} (${r.rootKey}): ${r.stuck} stuck steps`
+        : `nothing stuck in ${id}; no sweep sent`,
+    );
+    return 0;
+  }
+  const areas = ctx.book.areas.filter((x) => isObj(x) && typeof x.id === "string");
+  const feed = boardFeed({
+    dir,
+    areas,
+    area: id,
+    now: deps.now(),
+    live,
+    familiesOf: () => null,
+    openNeeds: openNeedSet(pendingDirFor(paths.desk)),
+  });
+  const g = stuckGroups(feed);
+  deps.out(
+    `${id}: ${stuckCount(g)} stuck · ${g.check.length} to check · ${g.stopped.length} stopped · ${g.overdue.length} overdue · ${g.backfill.length} backfill`,
+  );
+  for (const line of stuckLines(g, Number.POSITIVE_INFINITY)) {
+    deps.out(line);
+  }
+  return 0;
+}
+
+async function cmdCard(paths, ctx, me, caller, area, args, flags, deps) {
+  const dir = taskCardsDirFor(paths.desk);
+  const [sub, ...rest] = args;
+  if (caller.kind === "ticket" && Object.hasOwn(BUTLER_ONLY, sub)) {
+    deps.err(BUTLER_ONLY[sub]);
+    return 2;
+  }
+  if (sub === "list") {
+    const got = await liveFields(deps.gw, []);
+    const jobs = deps.longjobRoot ? runningJobChats(deps.longjobRoot, deps.now()) : new Set();
+    return cardList(
+      dir,
+      area,
+      flags,
+      liveOfRows(got.byKey, jobs, deps.now()),
+      deps,
+      openNeedSet(pendingDirFor(paths.desk)),
+    );
+  }
+  if (sub === "step") {
+    return cardStep(paths, dir, ctx, me, caller, area, rest, flags, deps);
+  }
+  if (sub === "stuck") {
+    return cardStuck(paths, dir, ctx, caller, area, rest[0], flags, deps);
+  }
+  const now = deps.now();
+  let link = null;
+  const linkSpec = sub === "link" ? rest[1] : flags.link;
+  if (linkSpec !== null && linkSpec !== undefined) {
+    link = parseLink(linkSpec);
+    if (!link) {
+      deps.err(`refused: ${BOARD_WHY["bad-link"]}; nothing was written`);
+      return 1;
+    }
+  }
+  if (sub === "add") {
+    const r = addCard(dir, area.id, { title: flags.title, link, by: canon(me) }, now);
+    if (!r.ok) {
+      deps.err(`nothing was written: ${boardWhy(r.why)}`);
+      return 1;
+    }
+    deps.out(`card "${r.card.title}" is on the board of the area ${area.name}`);
+    deps.out(r.card.id);
+    return 0;
+  }
+  // FORK 2026-12-14: reopen also reaches a card dropped by mistake, which every other verb treats as gone.
+  const got = boardCard(dir, area, rest[0], deps, { withDropped: sub === "reopen" });
+  if (!got.card) {
+    return got.code;
+  }
+  const card = got.card;
+  let r;
+  if (sub === "link") {
+    if (caller.kind === "ticket" && !holdsStepOf(card, me)) {
+      deps.err(
+        `${card.id} holds no step of this ticket: a ticket sets the link only on a card that holds one of its own steps`,
+      );
+      return 2;
+    }
+    r = setLink(dir, area.id, card.id, link, now);
+  } else if (sub === "say") {
+    const line = rest[1].replace(/\s+/g, " ").trim();
+    if (line.length > LINE_MAX) {
+      deps.err(
+        `refused: the sentence is ${line.length} characters, ${LINE_MAX} at most; nothing was written`,
+      );
+      return 1;
+    }
+    r = sayCard(dir, area.id, card.id, { line, ...(link ? { link } : {}) }, now);
+  } else if (sub === "drop") {
+    r = dropCard(dir, area.id, card.id, flags.why.trim(), now);
+  } else {
+    r = reopenCard(dir, area.id, card.id, flags.why.trim(), now);
+  }
+  if (!r.ok) {
+    deps.err(`nothing was written: ${boardWhy(r.why)}`);
+    return 1;
+  }
+  deps.out(
+    sub === "link"
+      ? `card ${card.id}: link "${link.label}"`
+      : sub === "say"
+        ? `card ${card.id} says: ${r.card.line}`
+        : sub === "drop"
+          ? `dropped card ${card.id}: "${card.title}" left the board`
+          : `reopened card ${card.id}: "${card.title}" is back on the board (${reopenedWhat(r.was)})`,
+  );
+  return 0;
+}
+
+/** FORK 2026-12-14: what a reopen undid, in his words for the three ways a card leaves the work. */
+function reopenedWhat(was) {
+  const parts = [];
+  if (was?.dismissed) {
+    parts.push("it was dismissed");
+  }
+  if (was?.dropped) {
+    parts.push("it was dropped by mistake");
+  }
+  if (was?.restarted?.length) {
+    parts.push(`the quiet clock of ${was.restarted.join(", ")} starts again now`);
+  }
+  return parts.join("; ");
+}
+
+/**
+ * `send --ask`: his ask becomes a `going` step of a card (`--card`, `--card-new`, else the ticket's open card,
+ * else a new card titled from the ticket). A repeat counts on its step; a repeat of a card he dismissed reopens
+ * that card. Never fails the send: a failed write prints `board: not written (<why>)`.
+ */
+function attachAsk(paths, ctx, me, area, key, flags, deps) {
+  let why;
+  try {
+    why = attachSteps(paths, ctx, me, area, key, flags, deps);
+  } catch (e) {
+    why = e instanceof Error ? e.message : String(e);
+  }
+  if (why) {
+    deps.out(`board: not written (${why})`);
+  }
+}
+
+/** attachAsk's writes -> null, or why nothing (more) was written. */
+function attachSteps(paths, ctx, me, area, key, flags, deps) {
+  const dir = taskCardsDirFor(paths.desk);
+  const now = deps.now();
+  const ticket = ticketRef(ctx, me, key);
+  const ask = (flags.ask ?? "").trim();
+  const reopen = (card) => {
+    const r = reopenCard(dir, area.id, card.id, "he asked again", now);
+    if (r.ok) {
+      deps.out(`reopened card ${card.id} (he dismissed it ${hhmm(card.dismissedAt)})`);
+    }
+    return r;
+  };
+  let card = null;
+  if (flags.card !== null) {
+    const hit = findCard(dir, flags.card);
+    if (!hit || hit.card.dropped || hit.area !== area.id) {
+      return `no card ${flags.card} on the board of the area ${area.name}`;
+    }
+    card = hit.card;
+    if (card.dismissedAt) {
+      const r = reopen(card);
+      if (!r.ok) {
+        return boardWhy(r.why);
+      }
+      card = r.card;
+    }
+  } else if (flags.cardNew !== null) {
+    const r = addCard(dir, area.id, { title: flags.cardNew.trim(), by: canon(me) }, now);
+    if (!r.ok) {
+      return boardWhy(r.why);
+    }
+    card = r.card;
+  } else {
+    const gone = ask ? dismissedSimilar(dir, area.id, ask) : null;
+    if (gone) {
+      const r = reopen(gone.card);
+      if (!r.ok) {
+        return boardWhy(r.why);
+      }
+      card = r.card;
+    } else {
+      card = openCardForTicket(dir, area.id, ticket.key);
+    }
+    if (!card) {
+      const title =
+        ticket.title !== ticket.key
+          ? oneLine(ticket.title, LABEL_MAX, { wordEnd: true }) || labelOf(ask)
+          : labelOf(ask);
+      const r = addCard(dir, area.id, { title, by: canon(me) }, now);
+      if (!r.ok) {
+        return boardWhy(r.why);
+      }
+      card = r.card;
+    }
+  }
+  let step = null;
+  if (flags.step !== null) {
+    step = card.steps.find((st) => st.id === flags.step);
+    if (!step) {
+      return `no step ${flags.step} on the card ${card.id}`;
+    }
+  } else if (ask) {
+    step = similarStep(card, ask);
+  }
+  if (step) {
+    const r = setStep(
+      dir,
+      area.id,
+      card.id,
+      step.id,
+      { again: true, ...(ask ? { ask } : {}) },
+      now,
+    );
+    if (!r.ok) {
+      return boardWhy(r.why);
+    }
+    deps.out(`repeat of step ${r.step.id} (asked ${r.step.asked}×)`);
+  } else {
+    const r = addStep(
+      dir,
+      area.id,
+      card.id,
+      { label: labelOf(ask), ask, ticket, state: "going", filedBy: "root" },
+      now,
+    );
+    if (!r.ok) {
+      return boardWhy(r.why);
+    }
+    step = r.step;
+  }
+  deps.out(`card ${card.id} step ${step.id}`);
+  return null;
+}
+
+/**
+ * The sweep's first section: the cards he dismissed (10.1) and discussed (10.2) since the previous sweep, every
+ * dropped step (longest quiet first), then one count line.
+ */
+function boardSection(paths, area, live, previous, now, openWork, deps) {
+  let cards;
+  try {
+    // FORK 2026-12-14: a step whose decision left the panel reads as going, as on the page (readStep).
+    const openNeeds = openNeedSet(pendingDirFor(paths.desk));
+    cards = readBoard(taskCardsDirFor(paths.desk), area.id)
+      .cards.filter((c) => !c.dropped)
+      .map((c) => ({ ...c, steps: c.steps.map((st) => readStep(st, openNeeds)) }));
+  } catch (e) {
+    deps.out(`board: unreadable (${e?.message ?? e})`);
+    return;
+  }
+  const since = previous ?? now - PANEL_FIRST_SWEEP_MS;
+  const open = cards.filter(isOpenCard);
+  const keysOf = (c) => new Set(openSteps(c).flatMap((st) => (st.ticket ? [st.ticket.key] : [])));
+  for (const c of cards
+    .filter((x) => typeof x.dismissedAt === "number" && x.dismissedAt > since)
+    .toSorted((a, b) => a.dismissedAt - b.dismissedAt)) {
+    const elsewhere = new Set();
+    for (const o of open.filter((x) => x.id !== c.id)) {
+      for (const k of keysOf(o)) {
+        elsewhere.add(k);
+      }
+    }
+    const keys = [...keysOf(c)];
+    const stop = keys.filter((k) => !elsewhere.has(k));
+    const keep = keys.filter((k) => elsewhere.has(k));
+    deps.out(
+      `✋ dismissed by him ${hhmm(c.dismissedAt)} | ${c.id} | ${c.title} | stop: ${stop.join(", ") || "none"} | keep: ${keep.join(", ") || "none"}`,
+    );
+  }
+  const talks = cards
+    .flatMap((c) =>
+      (Array.isArray(c.discussed) ? c.discussed : [])
+        .filter((d) => typeof d?.at === "number" && d.at > since)
+        .map((d) => ({ c, d })),
+    )
+    .toSorted((a, b) => a.d.at - b.d.at);
+  for (const { c, d } of talks) {
+    deps.out(
+      `💬 discussed by him ${hhmm(d.at)} | ${c.id}${d.step ? ` step ${d.step}` : ""} | ${c.title}`,
+    );
+  }
+  const dropped = cards
+    .filter((c) => !c.dismissedAt)
+    .flatMap((c) =>
+      c.steps.flatMap((st) => {
+        const d = stepDropped(st, now, live);
+        return d ? [{ c, st, d }] : [];
+      }),
+    )
+    .toSorted((a, b) => b.d.quietMs - a.d.quietMs);
+  for (const { c, st, d } of dropped) {
+    const quiet = ago(now - d.quietMs, now).replace(/ ago$/, "");
+    deps.out(
+      `⚠ dropped ${d.level} ${quiet} | ${c.id} ${c.title} | ${st.id} ${st.label} | ${st.ticket?.key ?? "no ticket"}`,
+    );
+  }
+  if (open.length) {
+    const steps = open.reduce((n, c) => n + openSteps(c).length, 0);
+    deps.out(`board: ${open.length} cards, ${steps} open steps, ${dropped.length} dropped`);
+  } else {
+    deps.out(
+      openWork
+        ? "board: empty while tickets have open work: fill it from this sweep (contract rule 6)"
+        : "board: empty",
+    );
+  }
+}
+
+/**
+ * FORK 2026-12-13 (card summaries): the sweep's last section. The cards whose sentence is missing or older than
+ * their last change, among the checked, not dismissed cards that changed in the last 3 days (finished ones too),
+ * most needed first, at most SUMMARY_MAX. Each carries what the butler needs to write the sentence from the card
+ * alone: the proofs of the done steps, what waits and on what, what changed since the sentence, his repeated
+ * asks. Read only: nothing is rerun and nothing is written. `card say` sets lineAt and changedAt to one instant,
+ * so a card it answers leaves this list (no loop).
+ */
+const SUMMARY_RECENT_MS = 3 * 86_400_000;
+const SUMMARY_MAX = 4;
+const SUMMARY_ROWS = 3;
+const short = (s, n = 80) => {
+  const t = String(s ?? "")
+    .replace(/\s+/g, " ")
+    .trim();
+  return t.length > n ? `${t.slice(0, n - 1)}…` : t;
+};
+
+/** Cards (as readBoard gives them) -> the section's lines, [] when no card needs a sentence. */
+export function summaryLines(cards, now) {
+  const want = cards
+    .filter(
+      (c) =>
+        !c.dropped &&
+        !c.dismissedAt &&
+        !c.unchecked &&
+        c.steps.length > 0 &&
+        now - c.changedAt < SUMMARY_RECENT_MS &&
+        (!c.line || c.lineAt === null || c.changedAt > c.lineAt),
+    )
+    .map((c) => {
+      const waits = c.steps.some((st) => st.state === "needs-you" || st.state === "parked");
+      const again = c.steps.some((st) => st.asked > 1);
+      const rank = c.doneAt !== null ? 0 : waits ? 1 : again ? 2 : 3;
+      return { c, rank, missing: !c.line };
+    })
+    .toSorted(
+      (a, b) =>
+        a.rank - b.rank || Number(b.missing) - Number(a.missing) || b.c.changedAt - a.c.changedAt,
+    );
+  if (!want.length) {
+    return [];
+  }
+  const out = [];
+  for (const { c, missing } of want.slice(0, SUMMARY_MAX)) {
+    const done = c.steps.filter((st) => st.state === "done");
+    const head = missing ? "missing" : `stale (said ${hhmm(c.lineAt)}: "${short(c.line, 60)}")`;
+    out.push(
+      `📝 summary ${head} | ${c.id} | ${c.title} | ${c.doneAt !== null ? "finished" : `done ${done.length}/${c.steps.length}`} | changed ${hhmm(c.changedAt)}`,
+    );
+    const rows = (label, list, fmt) => {
+      for (const st of list.slice(0, SUMMARY_ROWS)) {
+        out.push(`   ${label}: ${fmt(st)}`);
+      }
+      if (list.length > SUMMARY_ROWS) {
+        out.push(`   ${label}: +${list.length - SUMMARY_ROWS} more`);
+      }
+    };
+    rows("done", done, (st) => `${short(st.label, 60)} | proof: ${short(st.proof)}`);
+    rows(
+      "waits",
+      c.steps.filter((st) => st.state === "needs-you" || st.state === "parked"),
+      (st) =>
+        st.state === "needs-you"
+          ? `${short(st.label, 60)} | needs him (${st.need ?? "no item"})`
+          : `${short(st.label, 60)} | parked on ${short(st.waitsFor)}${st.until ? ` until ${localMinute(st.until)}` : ""}`,
+    );
+    rows(
+      "open",
+      c.steps.filter((st) => ["todo", "going", "claimed"].includes(st.state)),
+      (st) => `${short(st.label, 60)} (${st.state})`,
+    );
+    if (!missing) {
+      rows(
+        "changed since",
+        c.steps.filter((st) => st.changedAt > c.lineAt),
+        (st) => `${short(st.label, 60)} -> ${st.state}`,
+      );
+    }
+    rows(
+      "asked again",
+      c.steps.filter((st) => st.asked > 1),
+      (st) => `${short(st.label, 60)} ×${st.asked}: "${short(st.ask)}"`,
+    );
+  }
+  if (want.length > SUMMARY_MAX) {
+    out.push(
+      `📝 +${want.length - SUMMARY_MAX} more cards need a sentence: ${want
+        .slice(SUMMARY_MAX)
+        .map((w) => w.c.id)
+        .join(", ")}`,
+    );
+  }
+  out.push(
+    `→ write each with \`card say <card> "<the outcome first: what now exists or works, then the one blocker or next step>"\` (${LINE_MAX} characters, no history); details belong in step labels and proofs, a repeated ask stays its own step (\`card step … --again\`); write from the lines above, rerun nothing`,
+  );
+  return out;
+}
+
+function summarySection(paths, area, now, deps) {
+  let cards;
+  try {
+    cards = readBoard(taskCardsDirFor(paths.desk), area.id).cards;
+  } catch {
+    return; // boardSection already said the board is unreadable
+  }
+  for (const line of summaryLines(cards, now)) {
+    deps.out(line);
+  }
 }
 
 /**
@@ -1505,8 +2408,20 @@ async function cmdOpen(paths, me, area, title, flags, deps) {
       60_000,
     );
   } catch (e) {
-    deps.err(`the gateway did not create the chat (${e.message}); nothing was filed`);
-    return 4;
+    // FORK 2026-12-13: a request that was SENT and timed out may still have made the chat under `want` (an orphan
+    // chat outside the area, while this line said "nothing was filed"). The key is ours, so look in the session
+    // store: there, the chat is filed as if the gateway had answered; absent, say which key could still appear.
+    const sent = e?.kind === "no-answer" && /^no answer to /.test(e.message ?? "");
+    const store = sent ? readJson(paths.sessions) : null;
+    if (!(isObj(store) && (want in store || canon(want) in store))) {
+      deps.err(
+        sent
+          ? `the gateway did not answer in time (${e.message}); nothing was filed, and the chat may still appear as ${want}, outside the area`
+          : `the gateway did not create the chat (${e.message}); nothing was filed`,
+      );
+      return 4;
+    }
+    deps.err(`the gateway answered late (${e.message}), but it made ${want}: filing it`);
   }
   const key = canon(typeof res?.key === "string" ? res.key : want);
   fileTicketRequest(paths, { rootKey: me, key, title, now: deps.now() });
@@ -1642,6 +2557,10 @@ async function cmdSend(paths, me, area, key, file, flags, deps) {
       ? `wake armed: unit ${wake.unit}, log ${wake.log}; its turn end wakes this chat${wake.task ? ` with the task line "${wake.task}"` : ""} (stop: systemctl --user stop ${wake.unit})`
       : "no wake (--no-wake): read the answer with `read` in this turn",
   );
+  // FORK 2026-12-11 (tasks panel): his ask goes on the board; a failed write never fails the send.
+  if (flags.ask !== null || flags.step !== null) {
+    attachAsk(paths, ctx, me, area, key, flags, deps);
+  }
   deps.out(await busyBesideLine(ctx, me, key, deps));
   const seat = seatRoomLine(deps);
   if (seat) {
@@ -1714,6 +2633,25 @@ function marksOfChat(dir, me) {
   return out;
 }
 
+// FORK 2026-12-13 (response receipts): has HE seen each report? Only his own act on a page writes a receipt; a fold
+// (yours with `report collapse`, or his Dismiss) is a separate mark. Read from the file: no wake, no event.
+const RECEIPT_RANK = { unseen: 0, glimpsed: 1, read: 2 };
+/** The receipts of the caller's own chat, whichever form of its key the page wrote: key -> "glimpsed" | "read". */
+function receiptsOfChat(dir, me) {
+  const out = new Map();
+  for (const [session, byKey] of Object.entries(readReceipts(dir))) {
+    if (canon(session) !== canon(me)) {
+      continue;
+    }
+    for (const [key, r] of Object.entries(byKey)) {
+      if (RECEIPT_RANK[r.state] > RECEIPT_RANK[out.get(key) ?? "unseen"]) {
+        out.set(key, r.state);
+      }
+    }
+  }
+  return out;
+}
+
 const foldedLine = (mark) =>
   mark.by === "butler"
     ? `collapsed by you (${mark.why}) ${hhmm(mark.at)}`
@@ -1730,9 +2668,15 @@ async function chatReports(dir, me, deps) {
   }
   // The caller runs this from its own turn, so its last exchange is still being written.
   const marks = marksOfChat(dir, me);
+  const receipts = receiptsOfChat(dir, me);
   const reports = reportsOf(res?.messages ?? [], { tailInFlight: true })
     .filter((r) => r.key)
-    .map((r) => ({ ...r, mark: marks.get(r.key)?.mark ?? null }));
+    .map((r) => ({
+      ...r,
+      mark: marks.get(r.key)?.mark ?? null,
+      // A Dismiss of his from before receipts existed (an owner's fold, no receipt) was his reading, as on the page.
+      receipt: receipts.get(r.key) ?? (marks.get(r.key)?.mark?.by === "owner" ? "read" : "unseen"),
+    }));
   return { reports, marks };
 }
 
@@ -1760,6 +2704,8 @@ async function reportList(dir, me, flags, deps) {
             title: r.title,
             state: !r.mark ? "open" : r.mark.by === "butler" ? "collapsed" : "dismissed",
             ...(r.mark ? { mark: r.mark } : {}),
+            // FORK 2026-12-13 (response receipts): "unseen", "glimpsed" or "read", by HIS acts only.
+            receipt: r.receipt,
           })),
           folded: folded.length,
         },
@@ -1893,6 +2839,24 @@ const NEED_VALUE_FLAGS = {
   "--again": "again",
   "--task": "task",
 };
+// FORK 2026-12-11 (tasks panel): the flags of `card` and of send's board part.
+const CARD_VALUE_FLAGS = {
+  "--label": "label",
+  "--link": "link",
+  "--proof": "proof",
+  "--waits-for": "waitsFor",
+  "--until": "until",
+  "--needs": "needs",
+  "--card": "card",
+  "--card-new": "cardNew",
+  "--step": "step",
+};
+const STEP_STATE_FLAGS = {
+  "--going": "going",
+  "--claimed": "claimed",
+  "--done": "done",
+  "--parked": "parked",
+};
 /** Which `need` flags each subcommand takes. */
 const NEED_FLAGS = {
   add: ["title", "why", "ticket", "before", "options", "again"],
@@ -1916,8 +2880,23 @@ function parseArgs(argv) {
     again: null,
     task: null,
     options: [],
+    label: null,
+    link: null,
+    proof: null,
+    waitsFor: null,
+    until: null,
+    needs: null,
+    card: null,
+    cardNew: null,
+    step: null,
+    going: false,
+    claimed: false,
+    done: false,
+    parked: false,
     yes: false,
     idle: false,
+    dryRun: false,
+    send: false,
   };
   const pos = [];
   for (let i = 0; i < argv.length; i++) {
@@ -1932,6 +2911,23 @@ function parseArgs(argv) {
         return null;
       }
       flags.options.push(v);
+    } else if (a === "--again" && (argv[0] === "send" || argv[0] === "card")) {
+      // FORK 2026-12-11 (tasks panel): bare on send; on card, his new words are optional.
+      const v = argv[i + 1];
+      if (argv[0] === "card" && v !== undefined && !v.startsWith("--")) {
+        flags.again = v;
+        i++;
+      } else {
+        flags.again = "";
+      }
+    } else if (Object.hasOwn(STEP_STATE_FLAGS, a)) {
+      flags[STEP_STATE_FLAGS[a]] = true;
+    } else if (Object.hasOwn(CARD_VALUE_FLAGS, a)) {
+      const v = argv[++i];
+      if (v === undefined) {
+        return null;
+      }
+      flags[CARD_VALUE_FLAGS[a]] = v;
     } else if (Object.hasOwn(NEED_VALUE_FLAGS, a)) {
       const v = argv[++i];
       if (v === undefined) {
@@ -1944,6 +2940,10 @@ function parseArgs(argv) {
       flags.yes = true;
     } else if (a === "--idle") {
       flags.idle = true;
+    } else if (a === "--dry-run") {
+      flags.dryRun = true;
+    } else if (a === "--send" && argv[0] === "card") {
+      flags.send = true;
     } else if (a === "--thinking") {
       flags.thinking = argv[++i] ?? "";
       if (!flags.thinking) {
@@ -1997,6 +2997,20 @@ function needFlagsSet(flags) {
     again: flags.again !== null,
     task: flags.task !== null,
     idle: flags.idle,
+    label: flags.label !== null,
+    link: flags.link !== null,
+    proof: flags.proof !== null,
+    waitsFor: flags.waitsFor !== null,
+    until: flags.until !== null,
+    needs: flags.needs !== null,
+    card: flags.card !== null,
+    cardNew: flags.cardNew !== null,
+    step: flags.step !== null,
+    going: flags.going,
+    claimed: flags.claimed,
+    done: flags.done,
+    parked: flags.parked,
+    send: flags.send === true,
   })
     .filter(([, on]) => on)
     .map(([k]) => k);
@@ -2020,6 +3034,85 @@ function needUsageOk(args, flags) {
     return rest.length === 0 || (rest.length === 1 && set.length === 0);
   }
   return sub === "list" ? rest.length === 0 : rest.length === 1 && rest[0].trim() !== "";
+}
+
+/** FORK 2026-12-11 (tasks panel): which flags each `card` form takes (`move` = card step <card> <step>). */
+const CARD_FLAGS = {
+  add: ["title", "link"],
+  stepAdd: ["label", "ask", "ticket"],
+  move: ["going", "claimed", "done", "proof", "parked", "waitsFor", "until", "needs", "again"],
+  say: ["link"],
+  link: [],
+  list: ["all", "json"],
+  drop: ["why"],
+  reopen: ["why"],
+  stuck: ["send"],
+};
+const filled = (v) => typeof v === "string" && v.trim() !== "";
+
+/** card add | step add | step move (exactly one move) | say | link | list | drop | reopen, each with its own flags. */
+function cardUsageOk(args, flags) {
+  const [sub, ...rest] = args;
+  if (flags.noWake || flags.thinking || flags.model || flags.paid || flags.yes) {
+    return false;
+  }
+  const form = sub === "step" ? (rest[1] === "add" ? "stepAdd" : "move") : sub;
+  const allowed = CARD_FLAGS[form];
+  if (!allowed) {
+    return false;
+  }
+  const set = needFlagsSet(flags);
+  if (flags.json) {
+    set.push("json");
+  }
+  if (!set.every((k) => allowed.includes(k))) {
+    return false;
+  }
+  switch (form) {
+    case "add":
+      return rest.length === 0 && filled(flags.title);
+    case "stepAdd":
+      return rest.length === 2 && filled(rest[0]) && filled(flags.label) && filled(flags.ask);
+    case "move": {
+      const moves = ["going", "claimed", "done", "parked", "needs", "again"].filter((k) =>
+        set.includes(k),
+      );
+      return (
+        rest.length === 2 &&
+        filled(rest[0]) &&
+        filled(rest[1]) &&
+        moves.length === 1 &&
+        (!set.includes("proof") || moves[0] === "done") &&
+        (!set.some((k) => k === "waitsFor" || k === "until") || moves[0] === "parked")
+      );
+    }
+    case "say":
+    case "link":
+      return rest.length === 2 && filled(rest[0]) && filled(rest[1]);
+    case "list":
+      return rest.length === 0;
+    case "stuck":
+      return rest.length === 0 || (rest.length === 1 && filled(rest[0]));
+    default:
+      return rest.length === 1 && filled(rest[0]) && filled(flags.why);
+  }
+}
+
+/** send's board flags: --card or --card-new (with an --ask), --step only with --card and --again. */
+function sendBoardOk(flags) {
+  if (flags.card !== null && flags.cardNew !== null) {
+    return false;
+  }
+  if ((flags.step !== null) !== (flags.again !== null)) {
+    return false;
+  }
+  if (flags.step !== null && (flags.card === null || !filled(flags.step))) {
+    return false;
+  }
+  if (flags.cardNew !== null && (!filled(flags.cardNew) || flags.ask === null)) {
+    return false;
+  }
+  return flags.card === null || (filled(flags.card) && (flags.ask !== null || flags.step !== null));
 }
 
 /** Which `report` flags each subcommand takes. */
@@ -2349,38 +3442,66 @@ async function cmdUsage(ctx, me, area, flags, deps) {
 export async function main(argv, deps) {
   const p = parseArgs(argv);
   const { cmd, args = [], flags } = p ?? {};
+  // `rearm` needs no caller (the plugin runs it at gateway start), so it answers before the root checks.
+  if (p && cmd === "rearm") {
+    const only =
+      needFlagsSet(flags).length === 0 && !flags.json && !flags.noWake && !flags.thinking;
+    if (args.length > 0 || !only || flags.model || flags.paid || flags.yes) {
+      deps.err(USAGE);
+      return 1;
+    }
+    const lines = (deps.rearmWakes ?? rearmWakes)({
+      env: deps.env,
+      now: deps.now(),
+      dryRun: flags.dryRun,
+      ...(deps.run ? { run: deps.run } : {}),
+    });
+    for (const line of lines) {
+      deps.out(line);
+    }
+    if (lines.length === 0) {
+      deps.out("no wake records");
+    }
+    return 0;
+  }
+  if (p && flags.dryRun) {
+    deps.err(USAGE);
+    return 1;
+  }
   const ok =
     p &&
     (cmd === "need"
       ? needUsageOk(args, flags)
-      : cmd === "report"
-        ? reportUsageOk(args, flags)
-        : needFlagsSet(flags).every(
-            (k) =>
-              (cmd === "send" && k === "ask") ||
-              (cmd === "sweep" && k === "all") ||
-              (cmd === "wake" && k === "task") ||
-              (cmd === "model" && k === "idle"),
-          ) &&
-          ((cmd === "plan" &&
-            args.length === 1 &&
-            !flags.model &&
-            !flags.thinking &&
-            !flags.paid &&
-            !flags.noWake) ||
-            (cmd === "sweep" && args.length === 0) ||
-            (cmd === "wake" &&
-              args.length === 0 &&
-              !flags.json &&
-              !flags.noWake &&
+      : cmd === "card"
+        ? cardUsageOk(args, flags)
+        : cmd === "report"
+          ? reportUsageOk(args, flags)
+          : needFlagsSet(flags).every(
+              (k) =>
+                (cmd === "send" && ["ask", "card", "cardNew", "step", "again"].includes(k)) ||
+                (cmd === "sweep" && k === "all") ||
+                (cmd === "wake" && k === "task") ||
+                (cmd === "model" && k === "idle"),
+            ) &&
+            ((cmd === "plan" &&
+              args.length === 1 &&
+              !flags.model &&
               !flags.thinking &&
-              !flags.model) ||
-            (cmd === "list" && args.length === 0) ||
-            (CONTROL_CMDS.has(cmd) && controlUsageOk(cmd, args, flags)) ||
-            (cmd === "open" && args.length === 1 && args[0].trim()) ||
-            (cmd === "send" && args.length === 2) ||
-            (cmd === "read" &&
-              (args.length === 1 || (args.length === 2 && /^[1-9]\d*$/.test(args[1]))))));
+              !flags.paid &&
+              !flags.noWake) ||
+              (cmd === "sweep" && args.length === 0) ||
+              (cmd === "wake" &&
+                args.length === 0 &&
+                !flags.json &&
+                !flags.noWake &&
+                !flags.thinking &&
+                !flags.model) ||
+              (cmd === "list" && args.length === 0) ||
+              (CONTROL_CMDS.has(cmd) && controlUsageOk(cmd, args, flags)) ||
+              (cmd === "open" && args.length === 1 && args[0].trim()) ||
+              (cmd === "send" && args.length === 2 && sendBoardOk(flags)) ||
+              (cmd === "read" &&
+                (args.length === 1 || (args.length === 2 && /^[1-9]\d*$/.test(args[1]))))));
   if (!ok) {
     deps.err(USAGE);
     return 1;
@@ -2391,7 +3512,7 @@ export async function main(argv, deps) {
   if (cmd === "wake") {
     return cmdWake(ctx, me, flags, deps);
   }
-  if (cmd === "need") {
+  if (cmd === "need" || cmd === "card") {
     const caller = callerOf(ctx, me);
     if (!caller) {
       deps.err(
@@ -2406,6 +3527,9 @@ export async function main(argv, deps) {
       id: caller.areaId,
       name: (typeof a?.name === "string" && a.name.trim()) || caller.areaId,
     };
+    if (cmd === "card") {
+      return cmdCard(paths, ctx, me, caller, area, args, flags, deps);
+    }
     return cmdNeed(paths, ctx, me, caller, area, args[0], args.slice(1), flags, deps);
   }
   const areaId = me && ctx.book ? rootAreaOf(ctx.book, me) : null;

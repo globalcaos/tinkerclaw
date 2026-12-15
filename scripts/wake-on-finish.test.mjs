@@ -4,9 +4,12 @@
 /* oxlint-disable typescript/no-floating-promises -- node:test's describe() and it() return promises the runner awaits itself. */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { WebSocketServer } from "ws";
+import { rearmWakes } from "../extensions/tinkerclaw-megachat/cli/openclaw-ticket.mjs";
 
 const WATCHER = path.resolve(
   import.meta.dirname,
@@ -19,10 +22,24 @@ const SETTLE_MS = 800;
 /**
  * Run the watcher against a mock gateway whose watched chat follows `phases`: [untilMs, status] pairs counted
  * from the watcher's first connection; after the last pair the chat is "done". `message`: the watcher's --message;
- * `reply`: the watched chat's last answer.
- * -> { code, log, wakes: [{ atMs, params }] }
+ * `reply`: the watched chat's last answer; `tailAt`: its timestamp (default: the time of the read). `armedAt`,
+ * `record`, `timeout`: the watcher's --armed-at, --record, --timeout. `sendFails`: every sessions.send is refused.
+ * `killAfterMs`: SIGTERM the watcher then (a stopped unit).
+ * -> { code, signal, log, wakes: [{ atMs, params }] }
  */
-async function watch(phases, { message, reply = "report" } = {}) {
+async function watch(
+  phases,
+  {
+    message,
+    reply = "report",
+    tailAt,
+    armedAt,
+    record,
+    timeout = 60,
+    sendFails = false,
+    killAfterMs,
+  } = {},
+) {
   const wss = new WebSocketServer({ host: "127.0.0.1", port: 0 });
   await new Promise((r) => wss.on("listening", r));
   let t0 = 0;
@@ -53,13 +70,17 @@ async function watch(phases, { message, reply = "report" } = {}) {
       if (f.method === "chat.history") {
         // The watched chat's last line is a finished reply; the master's is its answer to the wake.
         const text = f.params?.sessionKey === MASTER ? "On it." : reply;
+        const at = f.params?.sessionKey === MASTER ? Date.now() : (tailAt ?? Date.now());
         return ok({
-          messages: [
-            { role: "assistant", timestamp: Date.now(), content: [{ type: "text", text }] },
-          ],
+          messages: [{ role: "assistant", timestamp: at, content: [{ type: "text", text }] }],
         });
       }
       if (f.method === "sessions.send") {
+        if (sendFails) {
+          return sock.send(
+            JSON.stringify({ type: "res", id: f.id, ok: false, error: { message: "unavailable" } }),
+          );
+        }
         wakes.push({ atMs: Date.now() - t0, params: f.params });
       }
       return ok({});
@@ -77,8 +98,10 @@ async function watch(phases, { message, reply = "report" } = {}) {
       "--label",
       "Ticket",
       "--timeout",
-      "60",
+      String(timeout),
       ...(message === undefined ? [] : ["--message", message]),
+      ...(armedAt === undefined ? [] : ["--armed-at", String(armedAt)]),
+      ...(record === undefined ? [] : ["--record", record]),
     ],
     {
       env: {
@@ -90,19 +113,25 @@ async function watch(phases, { message, reply = "report" } = {}) {
         WOF_MASTER_CHECK_MS: "50",
         WOF_SETTLE_MS: String(SETTLE_MS),
         WOF_LIMIT_WAIT_MS: "0",
+        WOF_SEND_RETRY_MS: "50",
       },
       stdio: ["ignore", "ignore", "pipe"],
     },
   );
   let log = "";
   child.stderr.on("data", (d) => (log += d));
+  if (killAfterMs !== undefined) {
+    setTimeout(() => child.kill("SIGTERM"), killAfterMs);
+  }
+  let signal = null;
   const code = await new Promise((resolve) => {
     const kill = setTimeout(() => {
       child.kill();
       resolve("killed");
     }, 20_000);
-    child.on("exit", (c) => {
+    child.on("exit", (c, sig) => {
       clearTimeout(kill);
+      signal = sig;
       resolve(c);
     });
   });
@@ -110,7 +139,41 @@ async function watch(phases, { message, reply = "report" } = {}) {
     c.terminate();
   }
   wss.close();
-  return { code, log, wakes, lists };
+  return { code, signal, log, wakes, lists };
+}
+
+/** A wake record as the ticket tool writes it, under a fresh temp state dir (`<state>/ticket-wakes/`). -> its path */
+function recordFile() {
+  const state = fs.mkdtempSync(path.join(os.tmpdir(), "wof-state-"));
+  const file = path.join(state, "ticket-wakes", "ticket-wake-ticket-test.json");
+  fs.mkdirSync(path.dirname(file));
+  const armedAt = Date.now();
+  fs.writeFileSync(
+    file,
+    JSON.stringify({
+      v: 1,
+      unit: "ticket-wake-ticket-test",
+      argv: ["--user", "--unit=ticket-wake-ticket-test"],
+      ticketKey: SLAVE,
+      rootKey: MASTER,
+      armedAt,
+      timeoutEnd: armedAt + 3_600_000,
+    }),
+  );
+  return file;
+}
+const stateOf = (record) => path.dirname(path.dirname(record));
+/** rearm over the record's state dir with every unit dead. -> systemd-run calls */
+function rearmStarts(record) {
+  const starts = [];
+  const run = (cmd, args) => {
+    if (cmd === "systemd-run") {
+      starts.push(args);
+    }
+    return { status: cmd === "systemctl" && args[1] === "is-active" ? 3 : 0, stdout: "inactive\n" };
+  };
+  rearmWakes({ env: { OPENCLAW_STATE_DIR: stateOf(record) }, run, now: Date.now() });
+  return starts;
 }
 
 describe("wake-on-finish.mjs, the watcher behind a ticket's wake", () => {
@@ -184,6 +247,105 @@ describe("wake-on-finish.mjs, the watcher behind a ticket's wake", () => {
     assert.match(
       one.wakes[0].params.message,
       /^⟦AGENT:Ticket⟧ turn finished, continue — but the watched turn was cut/,
+    );
+  });
+});
+
+// 2026-12-11 (bug-log `ticket-wake-dies-with-its-process`): the duty is on disk; the watcher drops it only when the
+// duty is done, and a watcher started again from it reads the transcript against the original arm time.
+describe("wake-on-finish.mjs and its wake record", () => {
+  it("a delivered wake removes the record and exits 0", async () => {
+    const record = recordFile();
+    const { code, log, wakes } = await watch([[400, "running"]], { record });
+    assert.equal(code, 0, log);
+    assert.equal(wakes.length, 1, log);
+    assert.equal(fs.existsSync(record), false, log);
+    // A stop after the delivery: the reported turn is not reported again, nothing is re-armed.
+    assert.deepEqual(rearmStarts(record), []);
+  });
+
+  it("a killed watcher leaves the record", async () => {
+    const record = recordFile();
+    const { code, signal, log, wakes } = await watch([[60_000, "running"]], {
+      record,
+      killAfterMs: 1500,
+    });
+    assert.equal(signal, "SIGTERM", `code ${String(code)}\n${log}`);
+    assert.equal(wakes.length, 0, log);
+    assert.equal(fs.existsSync(record), true, log);
+    assert.equal(rearmStarts(record).length, 1, "the killed watcher's duty is armed again");
+  });
+
+  it("a wake the gateway never acks leaves the record and exits 3, not 0", async () => {
+    const record = recordFile();
+    const { code, log, wakes } = await watch([[400, "running"]], { record, sendFails: true });
+    assert.equal(code, 3, log);
+    assert.equal(wakes.length, 0, log);
+    assert.equal(fs.existsSync(record), true, log);
+    assert.match(log, /the record stays for a re-arm/);
+  });
+
+  it("its own timeout removes the record and exits 4; the timeout counts from --armed-at", async () => {
+    const record = recordFile();
+    const started = Date.now();
+    // Armed 58 s ago with a 60 s timeout: 2 s are left, not 60.
+    const { code, log, wakes } = await watch([[60_000, "running"]], {
+      record,
+      armedAt: started - 58_000,
+      timeout: 60,
+    });
+    assert.equal(code, 4, log);
+    assert.ok(Date.now() - started < 15_000, `ran ${Date.now() - started} ms\n${log}`);
+    assert.equal(wakes.length, 1, log);
+    assert.match(wakes[0].params.message, /no terminal event from the watched session/);
+    assert.equal(fs.existsSync(record), false, log);
+  });
+
+  it("re-armed: a turn that ended before the arm is not reported as a finish", async () => {
+    // The chat is idle throughout; its last reply was written before the original arm (a turn already reported,
+    // or one that is not this wake's). Only the timeout ends this watch.
+    const armedAt = Date.now() - 30_000;
+    const { code, log, wakes } = await watch([], {
+      armedAt,
+      tailAt: armedAt - 60_000,
+      timeout: 33,
+    });
+    assert.equal(code, 4, log);
+    assert.equal(wakes.length, 1, log);
+    assert.match(wakes[0].params.message, /no terminal event/);
+    assert.doesNotMatch(log, /finish seen/);
+  });
+
+  it("re-armed: a turn that ended while no watcher lived is reported once, at once", async () => {
+    // Armed 10 minutes ago; the watcher died; the ticket's reply was written 2 minutes ago; the chat is idle now.
+    const armedAt = Date.now() - 600_000;
+    const record = recordFile();
+    const { code, log, wakes } = await watch([], {
+      armedAt,
+      record,
+      tailAt: Date.now() - 120_000,
+      timeout: 3600,
+    });
+    assert.equal(code, 0, log);
+    assert.equal(wakes.length, 1, log);
+    assert.match(wakes[0].params.message, /^⟦AGENT:Ticket⟧ turn finished, continue/);
+    assert.equal(wakes[0].params.idempotencyKey, `wake-${SLAVE}-${armedAt}`);
+    assert.equal(fs.existsSync(record), false, log);
+  });
+
+  it("re-armed on a turn the stop cut (still `running` until recovery resumes it): wakes once at the resumed end", async () => {
+    // L4b: a run cut by the stop stays `running` in the store; recovery resumes it a little later.
+    const armedAt = Date.now() - 600_000;
+    const { code, log, wakes } = await watch([[2000, "running"]], {
+      armedAt,
+      tailAt: Date.now() - 300_000,
+      timeout: 3600,
+    });
+    assert.equal(code, 0, log);
+    assert.equal(wakes.length, 1, log);
+    assert.ok(
+      wakes[0].atMs >= 2000,
+      `woke at ${wakes[0].atMs} ms, before the resumed turn ended\n${log}`,
     );
   });
 });

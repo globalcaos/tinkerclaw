@@ -46,7 +46,7 @@ describe("app.ts wires the pending panel (source check)", () => {
     expect(tap).toContain("ticket = entry.item.ticket;");
     // FORK 2026-12-08 (needs undo): the same key on a retry, a new one after an Undo reopened the card.
     expect(tap).toContain("idempotencyKey = optionKey(entry.item, option);");
-    expect(tap).toContain("await sendAsTyped(ticket, text, idempotencyKey);");
+    expect(tap).toContain("await sendAsTyped(ticket, markTapped(label, text), idempotencyKey);");
     expect(tap).not.toMatch(
       /\bsend\(|sendFromComposer\(|sendOwnerTap\(|chat-textarea|setComposerText\(/,
     );

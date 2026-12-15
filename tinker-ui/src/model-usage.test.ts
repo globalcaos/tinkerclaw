@@ -335,7 +335,7 @@ describe("getModelUsage", () => {
       NOW,
     );
 
-    expect(usage).toMatchObject({ topPct: 67, bottomPct: 67 });
+    expect(usage).toMatchObject({ topPct: 0, bottomPct: 67 });
     expect(usage?.tooltip).not.toMatch(/5h/);
     expect(usage?.tooltip?.split("\n")[0]).toBe("7d: 67%");
     expect(usage?.resetIso).toBe("2026-08-01T09:00:00.000Z");
@@ -362,7 +362,7 @@ describe("getModelUsage", () => {
     expect(usage?.tooltip).toMatch(/reset: 5d 21h 0m/);
   });
 
-  it("uses 0 for a missing second ChatGPT window", () => {
+  it("puts a Weekly-only ChatGPT meter in the orange bar and leaves the 5h bar empty (the architect, 2026-12-13)", () => {
     const usage = getModelUsage(
       "codex",
       "codex/gpt-5.6-terra",
@@ -372,7 +372,7 @@ describe("getModelUsage", () => {
       NOW,
     );
 
-    expect(usage).toMatchObject({ topPct: 2, bottomPct: 0 });
+    expect(usage).toMatchObject({ topPct: 0, bottomPct: 2 });
   });
 
   it("heads the ChatGPT hover with the plan the meter read (2026-12-08, Pro 500)", () => {
@@ -434,7 +434,7 @@ describe("getModelUsage", () => {
       NOW,
     );
 
-    expect(usage).toMatchObject({ topPct: 79, bottomPct: 79 });
+    expect(usage).toMatchObject({ topPct: 0, bottomPct: 79 });
     // Three lines since b6c6eb959e46 (2026-12-09): the weekly row, the reset row and the
     // on-demand cap row ("unverified" here, the fixture reports no cap). Still no 5h row:
     // the absent 5h window must not render as "5h: 0%".
@@ -656,13 +656,13 @@ describe("getModelUsage with a reserve Claude account", () => {
     const row = usage("claude-code/claude-fable-5-2", one);
     expect(row?.reserve).toBeUndefined();
     expect(row?.tooltip).not.toMatch(/reserve|in use/);
-    expect(row).toMatchObject({ topPct: 67, bottomPct: 67 });
+    expect(row).toMatchObject({ topPct: 0, bottomPct: 67 });
   });
 
   it("draws Fable's own cap for each account: in use 67 %, reserve spent", () => {
     const row = usage("claude-code/claude-fable-5-2");
-    expect(row).toMatchObject({ topPct: 67, bottomPct: 67 });
-    expect(row?.reserve).toMatchObject({ topPct: 100, bottomPct: 100, exhausted: true });
+    expect(row).toMatchObject({ topPct: 0, bottomPct: 67 });
+    expect(row?.reserve).toMatchObject({ topPct: 0, bottomPct: 100, exhausted: true });
     // the picker's cross answers for the account in use only
     expect(row?.exhausted).not.toBe(true);
   });
@@ -681,8 +681,8 @@ describe("getModelUsage with a reserve Claude account", () => {
 
   it("an Opus row shows each account's week, with the reserve reading's age", () => {
     const row = usage("claude-code/claude-opus-5-5");
-    expect(row).toMatchObject({ topPct: 50, bottomPct: 50 });
-    expect(row?.reserve).toMatchObject({ topPct: 66, bottomPct: 66 });
+    expect(row).toMatchObject({ topPct: 0, bottomPct: 50 });
+    expect(row?.reserve).toMatchObject({ topPct: 0, bottomPct: 66 });
     expect(row?.reserve?.exhausted).toBeUndefined();
     expect(row?.tooltip).toMatch(/^orbisvision · in use\n7d: 50%\n/);
     expect(row?.tooltip).toMatch(/\ngmail · reserve\n7d: 66% \(read 23:34\)\n/);
@@ -718,11 +718,11 @@ describe("getModelUsage with a reserve Claude account", () => {
     expect(row?.tooltip).toMatch(
       /\ngmail · reserve\n7d: 66%[^]*\nthird · reserve\n7d: 99%\nreset: /,
     );
-    expect(row?.reserve).toMatchObject({ topPct: 66, bottomPct: 66 });
+    expect(row?.reserve).toMatchObject({ topPct: 0, bottomPct: 66 });
     expect(row?.reserve?.resetIsos).toEqual([RESERVE_RESET, "2026-08-01T06:00:00.000Z"]);
     expect(row?.reserve?.lines).toEqual([
-      { topPct: 66, bottomPct: 66 },
-      { topPct: 99, bottomPct: 99 },
+      { topPct: 0, bottomPct: 66 },
+      { topPct: 0, bottomPct: 99 },
     ]);
   });
 

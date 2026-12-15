@@ -16,7 +16,12 @@
 import { modelKey, normalizeModelRef } from "../agents/model-selection.js";
 import { relCostLookup } from "../shared/rel-cost-table.js";
 import type { thalamusCandidates } from "../shared/thalamus-candidates.js";
-import { frontierRungsFor, peerOf, type RouteSuggestion } from "../shared/thalamus-frontier.js";
+import {
+  frontierRungsFor,
+  isManualOnlyThalamusModel,
+  peerOf,
+  type RouteSuggestion,
+} from "../shared/thalamus-frontier.js";
 import { supplyStates } from "../shared/thalamus-supply.js";
 import { readThalamusTierDefaults, thalamusTierForBias } from "./thalamus-tier-defaults.js";
 import { isIncludedAutoRoute, type BillingRouteView } from "./usage-snapshot-store.js";
@@ -55,7 +60,10 @@ export function thalamusSuggestionFor(
   if (!s) return undefined;
   const slash = s.model.indexOf("/");
   const ref = normalizeModelRef(s.model.slice(0, slash), s.model.slice(slash + 1));
-  return { key: modelKey(ref.provider, ref.model), ...(s.effort ? { effort: s.effort } : {}) };
+  const key = modelKey(ref.provider, ref.model);
+  return isManualOnlyThalamusModel(key)
+    ? undefined
+    : { key, ...(s.effort ? { effort: s.effort } : {}) };
 }
 
 export type ThalamusBoardParts = {
@@ -81,12 +89,15 @@ export function buildThalamusBoardParts(input: {
   nowMs: number;
   allowedModelKeys?: ReadonlySet<string>;
   suggestedModelKey?: string;
+  preferredKey?: string;
   billingForKey: (key: string) => BillingRouteView;
   /** `{provider, id, contextWindow}` rows from the live model catalog. */
   windowRows: Iterable<{ provider: string; id: string; contextWindow?: number }>;
 }): ThalamusBoardParts {
   const catalog = Object.fromEntries(
-    Object.entries(input.catalog).filter(([key]) => isIncludedAutoRoute(input.billingForKey(key))),
+    Object.entries(input.catalog).filter(
+      ([key]) => !isManualOnlyThalamusModel(key) && isIncludedAutoRoute(input.billingForKey(key)),
+    ),
   );
   const reachable = input.thalamusCandidates({
     catalog,
@@ -94,6 +105,7 @@ export function buildThalamusBoardParts(input: {
     nowMs: input.nowMs,
     relCostFor: (key: string) => relCostLookup(key),
     suggestedModelKey: input.suggestedModelKey,
+    preferredKey: input.preferredKey,
     suggestedPeerKey: input.suggestedModelKey ? peerOf(input.suggestedModelKey) : undefined,
     allowedModelKeys: input.allowedModelKeys?.size ? input.allowedModelKeys : undefined,
   });

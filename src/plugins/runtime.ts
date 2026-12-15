@@ -129,6 +129,25 @@ export function setActivePluginRegistry(
   workspaceDir?: string,
 ) {
   const previousRegistry = asPluginRegistry(state.activeRegistry);
+  // FORK 2026-12-14 (diagnostic, spawn effort race): a scoped activating load can replace the
+  // gateway's full registry, and provider hooks read the ACTIVE one (provider-thinking.ts), so a
+  // claude-code spawn asked for max was downgraded to high at 23:38:38 on 12-13. Name the caller.
+  const droppedProviders = previousRegistry
+    ? previousRegistry.providers
+        .map((entry) => entry.provider.id)
+        .filter((id) => !registry.providers.some((entry) => entry.provider.id === id))
+    : [];
+  if (droppedProviders.length > 0) {
+    log.warn(
+      `[registry-swap] active registry now lacks providers ${droppedProviders.join(",")} ` +
+        `(was ${previousRegistry?.providers.length ?? 0}, now ${registry.providers.length}) ` +
+        `cacheKey=${(cacheKey ?? "").slice(0, 80)} caller=${new Error().stack
+          ?.split("\n")
+          .slice(2, 6)
+          .map((l) => l.trim())
+          .join(" < ")}`,
+    );
+  }
   state.activeRegistry = registry;
   state.activeVersion += 1;
   syncTrackedSurface(state.httpRoute, registry, true);

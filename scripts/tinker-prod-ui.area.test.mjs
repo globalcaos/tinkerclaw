@@ -40,6 +40,12 @@ async function boot(t, enabled, hive, enroll = true, doorOptIn = enabled === "1"
     fileURLToPath(new URL("phone-door/", import.meta.url)),
     path.join(root, "scripts/phone-door"),
   );
+  // 2026-12-11: the area handler lives in the mega-chat plugin, which the server loads from its checkout.
+  await fs.mkdir(path.join(root, "extensions"), { recursive: true });
+  await fs.symlink(
+    fileURLToPath(new URL("../extensions/tinkerclaw-megachat/", import.meta.url)),
+    path.join(root, "extensions/tinkerclaw-megachat"),
+  );
   const probe = net.createServer().listen(0, "127.0.0.1");
   await once(probe, "listening");
   const { port } = probe.address();
@@ -93,6 +99,7 @@ async function boot(t, enabled, hive, enroll = true, doorOptIn = enabled === "1"
     devices,
     get: (suffix = "", options = { headers: auth }) =>
       fetch(`http://127.0.0.1:${port}${route}${suffix}`, options),
+    tasks: (suffix = "", options) => fetch(`http://127.0.0.1:${port}/api/tasks${suffix}`, options),
     viaDoor: (headers) => fetch(`http://127.0.0.1:${server.address().port}${route}`, { headers }),
   };
 }
@@ -178,4 +185,28 @@ test("door does not forward owner credentials without its own opt-in", async (t)
   const proxied = await viaDoor(auth);
   assert.equal(proxied.status, 403);
   await proxied.body.cancel();
+});
+
+// 2026-12-11 (tasks panel): the board's routes ride the same plugin switch and page check as the pending ones; a desk
+// with no board yet reads as an empty one, never a 404.
+test("tasks board answers an empty board to its own page while the mega-chat plugin is on", async (t) => {
+  const { tasks } = await boot(t, "0", "0");
+  const empty = await tasks("?area=synthetic");
+  assert.equal(empty.status, 200);
+  const body = await empty.json();
+  assert.equal(body.v, 1);
+  assert.deepEqual(body.cards, []);
+  const seen = await tasks("/seen", { method: "POST", body: "{}" });
+  assert.equal(seen.status, 200);
+  assert.equal((await seen.json()).ok, true);
+  const foreign = await tasks("", { headers: { origin: "https://example.test" } });
+  assert.equal(foreign.status, 403);
+  await foreign.body.cancel();
+});
+
+test("tasks board is off while the mega-chat plugin is off", async (t) => {
+  const { tasks } = await boot(t, "0", "0", true, false, false);
+  const result = await tasks();
+  assert.equal(result.status, 503);
+  await result.body.cancel();
 });

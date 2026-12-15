@@ -26,7 +26,11 @@ import { isEmbeddedMode } from "../../../infra/embedded-mode.js";
 import { formatErrorMessage } from "../../../infra/errors.js";
 import { resolveHeartbeatSummaryForAgent } from "../../../infra/heartbeat-summary.js";
 import { getMachineDisplayName } from "../../../infra/machine-name.js";
-import { isRestartDrainActive } from "../../../infra/restart-drain.js";
+import {
+  isRestartDrainActive,
+  type RestartAwareTimer,
+  setRestartAwareTimeout,
+} from "../../../infra/restart-drain.js";
 import { MAX_IMAGE_BYTES } from "../../../media/constants.js";
 import { listRegisteredPluginAgentPromptGuidance } from "../../../plugins/command-registry-state.js";
 import { getGlobalHookRunner } from "../../../plugins/hook-runner-global.js";
@@ -2521,13 +2525,16 @@ export async function runEmbeddedAttempt(
       const compactionTimeoutMs = resolveCompactionTimeoutMs(params.config);
       const activityGraceMs = resolveAgentActivityGraceMs(params.config);
       const runHardCapMs = resolveAgentMaxRunMs(params.config);
-      let abortTimer: NodeJS.Timeout | undefined;
+      let abortTimer: RestartAwareTimer | undefined;
       let compactionGraceUsed = false;
+      // FORK 2026-12-11 (lifecycles.md L4b; bug-log `drain-waits-then-kills`): the only timer that
+      // can expire a run held at a model-call boundary (the idle watchdog sits inside the gate). It
+      // does not expire while a restart drain is active; a release gives it a full window.
       const scheduleAbortTimer = (
         delayMs: number,
         reason: "initial" | "activity-extend" | "compaction-grace",
       ) => {
-        abortTimer = setTimeout(
+        abortTimer = setRestartAwareTimeout(
           () => {
             // Sliding wall-clock: a run with recent stream/tool activity is still
             // working — extend the deadline (bounded by the hard cap) instead of
@@ -3733,7 +3740,7 @@ export async function runEmbeddedAttempt(
           }
         }
       } finally {
-        clearTimeout(abortTimer);
+        abortTimer?.clear();
         if (abortWarnTimer) {
           clearTimeout(abortWarnTimer);
         }

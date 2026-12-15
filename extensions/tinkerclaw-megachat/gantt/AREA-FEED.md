@@ -48,3 +48,72 @@ until the next run. Colours: skill palette-gap against the Tinker backgrounds, t
 
 **Links**: a ticket prompt marked with its area's name is a `dispatch` from the mega-chat; a
 mega-chat prompt carrying `⟦FROM⟧ <key>` is that ticket's `report`. Both are `evidence: record`.
+
+## Burn queues (`--burn`, 2026-12-11)
+
+With `--burn`, each pass also reads the burners' own queues (`gantt_area_burn.py`, read-only) and adds one
+to-do lane per source that has ready jobs: `burn:gpt`, `burn:grok` (the lanes of `scripts/burn/lanes.py`) and
+`burn:claude` (the token burner's `queue.jsonl` against `state.db`). Ready means what that burner would start
+next: no result yet, or a `bad`/`error` result with fewer than 2 tries; the job a working tick runs is left out.
+A lane is `kind: "ticket"`, `source: "burn-queue"`, no asks, no segments, so the chart draws it as a "Not
+started" row with its jobs in TO DO NEXT. Items are `planned`, `unscheduled`, `estimateMs: null` (the queues hold
+no dates or estimates) and carry `ref`, the job id. Area: the job's repository (`tinkerclaw`, `the-business` →
+`business`); anything else goes to `tinkerclaw`. No lane is added when a queue is empty or unreadable. The
+existing lanes, links and pending items are not touched. Test: `test_gantt_area_burn.py`.
+
+## Additions of 2026-12-11 evening (still `contract: 1`, all additive)
+
+**`asks[].domain`**: the family of that ask, by the same rule as `segments[].domain` (`domain_of`).
+
+**Pieces from the transcript** (`segments[].evidence: "transcript"`): an ask that no timed (anatomy) run covers
+but whose window holds assistant replies gets one piece, ask start to last reply: a Claude-worker turn still
+running (its anatomy row comes only at the end), a turn cut by a gateway restart, an attempt a guard stopped.
+`done` when a final reply (`stop`/`end_turn`) exists (the ask is then done too); `running` (`end: null`) when it is
+the lane's last ask and the last reply is younger than six hours; else `cut` (a later ask came, or it is old).
+Model and summary come from the replies. An ask a run covers gets no extra piece. Timed pieces have no `evidence`.
+Test: `test_gantt_area_pieces.py`.
+
+**`links[].title`** (reports): the report's title as the page folds it (`lib/pending-decisions.mjs` titleOf): the
+first line of the answer's last `points` block, else its first heading, else its first plain line, markup off,
+≤ 120 characters. Reply rows keep these candidates; the chat transcripts are read once more from the start when
+`MESSAGES_VERSION` changes, so old reports get titles too. **`links[].reason`** (dispatches) is never set: no record
+keeps the butler's routing reason (`openclaw-ticket plan` prints it, `send` does not store it). Test:
+`test_gantt_area_links.py`.
+
+**`lanes[].strands`** (present only when not empty): child runs that worked for the lane. `subagent`: a sub-agent
+lane of the area whose parent is this lane (runs.json `requesterSessionKey`, else `chatSessionKey`, else the
+session's `spawnedBy`), timed by its run record (`startedAt`/`createdAt` to `endedAt`, `outcome.status` ok →
+`done`, timeout/killed → `cut`, else `failed`; no end yet → `running`, or `cut` at start + `runTimeoutSeconds`
+once that has passed), because anatomy writes a row only when a turn ends; with no run record, by its own anatomy
+rows; label = the run's label, else the chat title. `longjob`:
+with `--longjobs <dir>` (the owner passes `~/.openclaw/canvas/documents`), each `lj-*/state.json` whose `session`
+is the lane; `done/failed/stopped/running` → `done/failed/cut/running`; a `running` record not updated for six hours
+is shown `cut`. A pass stats each record once and reads only those changed since the area's widest range began,
+each at most once. Strands outside a range are dropped like segments. Test: `test_gantt_area_strands.py`.
+
+`PROJECTION_VERSION` is 4: cached lanes are projected again once so they carry the new fields.
+
+## Context events (`lanes[].contextEvents`, 2026-12-13, still `contract: 1`, additive)
+
+Each chat's compactions and tool evictions, read by `gantt_area_context.py` from the existing events database
+(`~/.openclaw/logs/events.sqlite`, read-only; `--events`/`--salt`, defaults with `--live`). Rows `compaction.run`
+(only `label=completed`) and `context.evict` (only `label=tool-evict`); a lane is joined by `session_hash` (HMAC of its key with
+`events.salt`). Never inferred from a token drop, and the two kinds are never merged. Item:
+`{at, action: compaction|eviction, reason, before, after, beforeScope, afterScope, freed, unit: "tokens", estimated, kept, removed, recoverable}`.
+Scopes: a compaction with `fields.trigger=cli-internal` (whatever its `reason`) has `beforeScope: "prompt"`, `afterScope:
+"messages"` (the CLI's before counts the whole prompt, its after only messages); other compactions have both null. A
+compaction's `freed` is always null: before minus after is not what it freed. An eviction has both scopes `"messages"` and
+keeps its recorded `freed`.
+`reason` is one word from a fixed list (`auto`, `manual`, the compaction triggers, `cache-cold`), else null.
+`before`/`after` and recorded `freed` refer to context size, not billed tokens; `estimated` is their provenance. `kept`: `systemTokens`;
+`removed`: compaction `toolResults` (count), `toolResultTokens`, `conversationTokens`, `injectedTokens` (`shed_injected`); eviction `toolResults`,
+`trimmed`, `cleared` (counts), `tokens`. The `*Tokens`/`tokens` figures in kept/removed are always estimates.
+`recoverable: true` only when the source says the transcript keeps the originals, else null. A missing figure is
+absent or null, never 0. Only these allowlisted fields leave the module: no ids, hashes, labels or text.
+
+Dedupe is by source row (id and time) per lane, so two events at the same time with the same figures stay two.
+Known lanes read only rows above the saved high id; a lane seen for the first time is backfilled once. Presets
+keep the events whose `at` lies in their window; the `all` window starts no later than a lane's first event.
+An absent or unreadable source adds nothing. `PROJECTION_VERSION` is 5. The item shape has its own version
+(`SHAPE`, setting `context_shape`, now 2): on a change every lane is backfilled once and its stored items are
+rewritten in place by source row, so no duplicates; the next pass does nothing. Test: `test_gantt_area_context.py`.

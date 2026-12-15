@@ -103,7 +103,7 @@ describe("the plugin entry", () => {
     }
   });
 
-  it("in shadow registers one loopback route, eleven methods and one hook, and nothing else", () => {
+  it("in shadow registers one loopback route, twelve methods and one hook, and nothing else", () => {
     const r = register({ mode: "shadow" });
     expect(r.routes).toEqual(["plugin exact /plugins/thalamus/shortlist"]);
     expect(r.methods.toSorted()).toEqual([
@@ -117,6 +117,7 @@ describe("the plugin entry", () => {
       "thalamus.panel",
       "thalamus.plan.preview",
       "thalamus.retryPick",
+      "thalamus.roleLedger",
       "thalamus.status",
     ]);
     expect(Object.keys(r.hooks)).toEqual(["before_prompt_build"]);

@@ -54,6 +54,9 @@ export type OutboxDiscussReply = {
   round: number;
 };
 
+// FORK 2026-12-11 (tasks panel): a task card (and step) this prompt discusses; the card hears of it after the ack.
+export type OutboxTaskDiscussed = { area: string; id: string; step: string | null };
+
 export type OutboxEntry = {
   /** The `clientMsgId` of the user bubble AND the gateway `idempotencyKey`. Stable across every
    *  replay: that is what makes a replay safe rather than a duplicate turn. */
@@ -64,6 +67,8 @@ export type OutboxEntry = {
   text: string;
   /** Card revisions explicitly addressed by this composer send. */
   discussReplies?: OutboxDiscussReply[];
+  /** Task cards explicitly discussed by this composer send. */
+  taskDiscussed?: OutboxTaskDiscussed[];
   /** When the user pressed enter (ms epoch). */
   ts: number;
   /** How many times this entry has been handed to the transport. */
@@ -455,7 +460,12 @@ function persistOutbox(
 export function enqueueOutbox(
   store: OutboxStore,
   entry: Pick<OutboxEntry, "id" | "sessionKey" | "text" | "ts"> &
-    Partial<Pick<OutboxEntry, "sentAfterSeq" | "sentEpoch" | "retryOf" | "discussReplies">>,
+    Partial<
+      Pick<
+        OutboxEntry,
+        "sentAfterSeq" | "sentEpoch" | "retryOf" | "discussReplies" | "taskDiscussed"
+      >
+    >,
 ): boolean {
   // FORK 2026-09-24 (U4) — a Resend travels under a NEW key. An entry that names itself as the
   // prompt it re-sends would be the old key going out again, which the gateway's dedupe cache only

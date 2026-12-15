@@ -141,6 +141,32 @@ for (let i = 0; i < 40 && !verdict; i++) await sleep(1000);
 proc.kill();
 fs.rmSync(STORE, { recursive: true, force: true });
 
+// FORK 2026-12-13: the gateway's store guard (extensions/tinkerclaw-whatsapp/src/store-guard.ts)
+// lets a Relink or Logout delete a linked pairing only after a fresh PASS here, and only a test
+// of the binary the gateway runs speaks for it.
+if (!EXPLICIT || EXPLICIT === CONFIGURED) {
+  try {
+    const dir = `${process.env.OPENCLAW_STATE_DIR || `${process.env.HOME}/.openclaw`}/state`;
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(
+      `${dir}/whatsmeow-selftest.json`,
+      JSON.stringify({
+        result: verdict === "OK" ? "pass" : "fail",
+        reason:
+          verdict === "OUTDATED"
+            ? "err-client-outdated"
+            : verdict === "OK"
+              ? "qr"
+              : verdict || "no-qr",
+        binary: BIN,
+        at: Date.now(),
+      }),
+    );
+  } catch (err) {
+    console.error("could not record the self-test result", err);
+  }
+}
+
 console.log();
 if (verdict === "OK") {
   console.log("PASS — WhatsApp issued a QR. This whatsmeow build is accepted.");

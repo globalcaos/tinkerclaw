@@ -19,8 +19,21 @@ import {
   readMarks,
   reportsOf,
   setRead,
+  setReceipt,
   takeSweepMark,
 } from "../lib/pending-decisions.mjs";
+import { nudgeMessage } from "../lib/stuck-guard.mjs";
+import {
+  addCard,
+  addStep,
+  dismissCard,
+  findCard,
+  noteDiscussed,
+  readBoard,
+  sayCard,
+  setStep,
+  taskCardsDirFor,
+} from "../lib/task-cards.mjs";
 import {
   FROM_MARK,
   GatewayError,
@@ -28,6 +41,10 @@ import {
   WAKE_SCRIPT,
   armWake,
   askLineOf,
+  disarmWake,
+  readWakeRecords,
+  rearmWakes,
+  wakeRecordPathOf,
   canon,
   isPayPerTokenModelId,
   isTicketOf,
@@ -40,6 +57,7 @@ import {
   readBook,
   rootAreaOf,
   rootsOf,
+  summaryLines,
   sweepTextOf,
   taskLineOf,
   ticketKeyOf,
@@ -213,8 +231,19 @@ function stubs(env, answers = {}) {
   return s;
 }
 
+/** An env whose state dir is a fresh temp dir, so an armed wake's record never lands in the home folder. */
+const wakeEnv = () => ({
+  OPENCLAW_STATE_DIR: fs.mkdtempSync(path.join(os.tmpdir(), "ticket-wake-state-")),
+});
+
 const sorted = (rows) =>
   rows.toSorted((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
+
+// FORK 2026-12-11 (tasks panel): the sweep prints its board section first; the older tests read what follows.
+const dropBoard = (s) => {
+  assert.match(s.out[0], /^board: /);
+  s.out.shift();
+};
 
 const readRequests = (env) => JSON.parse(fs.readFileSync(pathsFrom(env).requests, "utf8")).requests;
 
@@ -493,6 +522,34 @@ describe("open", () => {
     assert.equal(readRequests(env).length, REQUESTS.length);
   });
 
+  it("files the chat a late gateway made after the 60 s timeout", async () => {
+    const env = world();
+    let made = "";
+    const s = stubs(env, {
+      "sessions.create": (p) => {
+        made = p.key;
+        const store = path.join(env.OPENCLAW_STATE_DIR, "agents", "main", "sessions");
+        fs.mkdirSync(store, { recursive: true });
+        fs.writeFileSync(path.join(store, "sessions.json"), JSON.stringify({ [p.key]: {} }));
+        return new GatewayError("no-answer", "no answer to sessions.create after 60 s");
+      },
+    });
+    assert.equal(await main(["open", "Late"], s.deps), 0);
+    assert.equal(s.out.at(-1), made);
+    assert.match(s.err[0], /answered late/);
+    assert.equal(readRequests(env).at(-1).slaveKey, made);
+  });
+
+  it("names the key that may still appear when a timed-out chat is not in the store", async () => {
+    const env = world();
+    const s = stubs(env, {
+      "sessions.create": new GatewayError("no-answer", "no answer to sessions.create after 60 s"),
+    });
+    assert.equal(await main(["open", "Gone"], s.deps), 4);
+    assert.match(s.err[0], /may still appear as agent:main:tinker:[0-9a-z]+, outside the area/);
+    assert.equal(readRequests(env).length, REQUESTS.length);
+  });
+
   it("is refused for a caller that is no root", async () => {
     const s = stubs(world({ caller: "agent:main:tinker:oth" }));
     assert.equal(await main(["open", "X"], s.deps), 2);
@@ -762,6 +819,82 @@ describe("send", () => {
 });
 
 // 2026-12-06: contract rule 0 cost one `list` and one `read` per ticket on every turn; sweep is one call.
+describe("summaryLines", () => {
+  const step = (id, x = {}) => ({
+    id,
+    label: `Step ${id}`,
+    ask: `do ${id}`,
+    asked: 1,
+    state: "going",
+    waitsFor: null,
+    until: null,
+    need: null,
+    ticket: null,
+    proof: null,
+    changedAt: NOW - 1000,
+    ...x,
+  });
+  const card = (id, x = {}) => ({
+    id,
+    title: `Card ${id}`,
+    line: "",
+    lineAt: null,
+    steps: [step("s1")],
+    changedAt: NOW - 1000,
+    doneAt: null,
+    dismissedAt: null,
+    unchecked: false,
+    dropped: null,
+    ...x,
+  });
+
+  it("skips dismissed, unchecked, dropped, empty, old and current cards", () => {
+    assert.deepEqual(
+      summaryLines(
+        [
+          card("d", { dismissedAt: NOW - 5 }),
+          card("u", { unchecked: true }),
+          card("x", { dropped: { at: NOW } }),
+          card("e", { steps: [] }),
+          card("o", { changedAt: NOW - 4 * 86_400_000 }),
+          card("k", { line: "Done.", lineAt: NOW - 1000 }),
+        ],
+        NOW,
+      ),
+      [],
+    );
+  });
+
+  it("puts finished first, then waits, then repeats; bounds cards and rows", () => {
+    const out = summaryLines(
+      [
+        card("plain", { changedAt: NOW - 10 }),
+        card("rep", { steps: [step("s1", { asked: 3, ask: "the same ask again" })] }),
+        card("wait", {
+          steps: [
+            step("s1", { state: "parked", waitsFor: "the parts" }),
+            step("s2", { state: "needs-you", need: "n-1" }),
+          ],
+        }),
+        card("fin", {
+          doneAt: NOW - 100,
+          steps: ["a", "b", "c", "d"].map((i) => step(i, { state: "done", proof: `seen ${i}` })),
+        }),
+        card("more"),
+      ],
+      NOW,
+    );
+    const heads = out.filter((l) => l.startsWith("📝 summary")).map((l) => l.split(" | ")[1]);
+    assert.deepEqual(heads, ["fin", "wait", "rep", "plain"]);
+    assert.ok(out.includes("   done: +1 more"));
+    assert.ok(out.includes("   waits: Step s1 | parked on the parts"));
+    assert.ok(out.includes("   waits: Step s2 | needs him (n-1)"));
+    assert.ok(out.includes('   asked again: Step s1 ×3: "the same ask again"'));
+    assert.ok(out.includes("📝 +1 more cards need a sentence: more"));
+    assert.match(out.at(-1), /^→ write each/);
+  });
+});
+
 describe("sweepTextOf", () => {
   it("leaves out the spoken line and every html-render card, and keeps a choices block", () => {
     const raw = [
@@ -824,6 +957,7 @@ describe("sweep", () => {
       "chat.history": history,
     });
     assert.equal(await main(["sweep"], s.deps), 0);
+    dropBoard(s);
     assert.equal(
       s.out[0],
       "sweep of the area Garden: 3 tickets active in the last 7 days (1 asleep)",
@@ -854,6 +988,7 @@ describe("sweep", () => {
           : history(p),
     });
     assert.equal(await main(["sweep"], s.deps), 0);
+    dropBoard(s);
     assert.match(
       s.out[1],
       /^--- agent:main:tinker:asleep \| .* \| idle \| last 1 min ago \| asleep$/,
@@ -869,6 +1004,7 @@ describe("sweep", () => {
     takeSweepMark(pendingDirFor(env.TINKER_UI_STATE), ROOT1, NOW - 45_000);
     const s = stubs(env, { "sessions.list": sessions(NOW - 600_000), "chat.history": history });
     assert.equal(await main(["sweep"], s.deps), 0);
+    dropBoard(s);
     assert.match(
       s.out[1],
       /^--- agent:main:tinker:asleep \| .* \| idle \| last 1 min ago \| asleep \| new$/,
@@ -895,6 +1031,7 @@ describe("sweep", () => {
           : history(p),
     });
     assert.equal(await main(["sweep"], s.deps), 0);
+    dropBoard(s);
     assert.match(
       s.out[2],
       /^a{4000}\n\[… 2000 characters cut; `read agent:main:tinker:asleep` gives all …\]\nb{8000}$/,
@@ -907,6 +1044,7 @@ describe("sweep", () => {
       "chat.history": history,
     });
     assert.equal(await main(["sweep"], s.deps), 0);
+    dropBoard(s);
     assert.equal(
       s.out[0],
       "sweep of the area Garden: 2 tickets active in the last 7 days (1 asleep)",
@@ -921,6 +1059,7 @@ describe("sweep", () => {
     takeSweepMark(pendingDirFor(env.TINKER_UI_STATE), ROOT1, NOW - 300_000); // the previous sweep, 5 min ago
     const s = stubs(env, { "sessions.list": sessions(NOW - 600_000), "chat.history": history });
     assert.equal(await main(["sweep"], s.deps), 0);
+    dropBoard(s);
     // The two tickets that moved after that sweep are marked new (the new-answer rule, same day).
     assert.match(
       s.out[1],
@@ -945,6 +1084,7 @@ describe("sweep", () => {
     takeSweepMark(pendingDirFor(env.TINKER_UI_STATE), ROOT1, NOW - 10_000);
     const s = stubs(env, { "sessions.list": sessions(NOW - 600_000), "chat.history": history });
     assert.equal(await main(["sweep"], s.deps), 0);
+    dropBoard(s);
     assert.match(s.out[1], / \| asleep \| unchanged$/);
     assert.equal(s.out[2], "--- agent:main:tinker:tkb | Tools | busy | last 1 min ago");
     assert.match(s.out[3], /^a{600}\n/);
@@ -958,6 +1098,7 @@ describe("sweep", () => {
     takeSweepMark(pendingDirFor(env.TINKER_UI_STATE), ROOT1, NOW - 10_000);
     const s = stubs(env, { "sessions.list": sessions(NOW - 600_000), "chat.history": history });
     assert.equal(await main(["sweep", "--all"], s.deps), 0);
+    dropBoard(s);
     assert.equal(s.out[6], "Which compost do you want?");
     assert.equal(s.out.length, 8);
     assert.ok(!s.out.some((l) => l.includes("unchanged")));
@@ -986,6 +1127,7 @@ describe("sweep", () => {
           : history(p),
     });
     assert.equal(await main(["sweep"], s.deps), 0);
+    dropBoard(s);
     assert.match(
       s.out[2],
       /^a{600}\n\[… \d+ characters cut; `read agent:main:tinker:asleep` gives all …\]\nb+\n\nStill open: one test\.$/,
@@ -1101,7 +1243,7 @@ describe("the wake unit", () => {
     };
     try {
       const got = await armWake(
-        { ticketKey: "tinker:tka", rootKey: "tinker:root1", label: "Beds", env: {} },
+        { ticketKey: "tinker:tka", rootKey: "tinker:root1", label: "Beds", env: wakeEnv() },
         { run, sleep: async () => {} },
       );
       assert.deepEqual(got, { ok: true, unit, log });
@@ -1125,7 +1267,7 @@ describe("the wake unit", () => {
         ? { status: 1, stdout: "", stderr: "Failed to connect to bus" }
         : { status: 0 };
     const got = await armWake(
-      { ticketKey: "tinker:tka", rootKey: ROOT1, env: {} },
+      { ticketKey: "tinker:tka", rootKey: ROOT1, env: wakeEnv() },
       { run, sleep: async () => {} },
     );
     assert.equal(got.ok, false);
@@ -1175,6 +1317,36 @@ describe("need add", () => {
       { label: "Wait a week", text: "Wait a week" },
     ]);
     assert.deepEqual(s.calls, []);
+  });
+
+  it("FORK 2026-12-14 (Daa live): the ticket's going step waits for the decision on the board", async () => {
+    const env = world();
+    const dir = taskCardsDirFor(env.TINKER_UI_STATE);
+    const c = addCard(dir, "garden", { title: "Shed parts", by: ROOT1 }, NOW - 60_000);
+    addStep(
+      dir,
+      "garden",
+      c.card.id,
+      {
+        label: "Order the parts",
+        ask: "order the parts for the shed",
+        ticket: { key: TKA, title: "Parts" },
+      },
+      NOW - 60_000,
+    );
+    let s = stubs(env);
+    assert.equal(await main(addArgs("--ticket", "tinker:tka"), s.deps), 0, s.err.join("\n"));
+    const [item] = panelOf(env);
+    assert.equal(s.out[1], `on the board: card ${c.card.id} step s1 now waits for it`);
+    assert.equal(s.out.at(-1), item.id);
+    const st = readBoard(dir, "garden").cards[0].steps[0];
+    assert.equal(st.state, "needs-you");
+    assert.equal(st.need, item.id);
+    // Filed again (same title, same id): the same step, nothing new.
+    s = stubs(env);
+    assert.equal(await main(addArgs("--ticket", "tinker:tka"), s.deps), 0, s.err.join("\n"));
+    assert.equal(s.out[1], `on the board: card ${c.card.id} step s1 already waits for it`);
+    assert.equal(s.out.at(-1), item.id);
   });
 
   it("a root must name the ticket, and only one of its own area", async () => {
@@ -1344,6 +1516,28 @@ describe("need add", () => {
   });
 });
 
+describe("the stuck guard's suggested commands", () => {
+  // FORK 2026-12-14: the guard told every ticket `card step <card> <s> --claimed --proof "…"`, which this CLI refuses
+  // with its usage line (`--proof` goes with `--done` only), so a finished ticket could not follow its own wake.
+  it("passes the CLI's own usage check", async () => {
+    const lines = nudgeMessage([{ card: "t-a", step: "s1", label: "do s1" }], "/x/t.mjs").split(
+      "\n",
+    );
+    const cmds = lines
+      .map((l) => /`node \S+ (card step [^`]*)`|`… (--parked[^`]*)`/.exec(l))
+      .filter(Boolean);
+    assert.equal(cmds.length, 2);
+    for (const m of cmds) {
+      const text = m[1] ?? `card step <card> <s> ${m[2]}`;
+      const argv = [...text.matchAll(/"([^"]*)"|(\S+)/g)].map((x) => x[1] ?? x[2]);
+      const filled = argv.map((a) => (a === "<card>" ? "t-a" : a === "<s>" ? "s1" : a));
+      const s = stubs(world());
+      await main(filled, s.deps);
+      assert.doesNotMatch(String(s.err[0] ?? ""), /^usage: /, filled.join(" "));
+    }
+  });
+});
+
 describe("need list and need drop", () => {
   /** root1's area with two items for tka (one answered) and one for tkb; garage with one item for oth. */
   function filed() {
@@ -1487,6 +1681,7 @@ describe("the sweep's panel section", () => {
 
     let s = stubs(env, { "sessions.list": sessions, "chat.history": history });
     assert.equal(await main(["sweep"], s.deps), 0);
+    dropBoard(s);
     assert.deepEqual(s.out.slice(3), [
       "Panel: 1 waiting",
       `- ${open.id} | Beds | Beds first | 1 h ago`,
@@ -1498,6 +1693,7 @@ describe("the sweep's panel section", () => {
     s = stubs(env, { "sessions.list": sessions, "chat.history": history });
     s.deps.now = () => NOW + 600_000;
     assert.equal(await main(["sweep"], s.deps), 0);
+    dropBoard(s);
     assert.deepEqual(s.out.slice(3), [
       "Panel: 1 waiting",
       `- ${open.id} | Beds | Beds first | 1 h ago`,
@@ -1508,6 +1704,7 @@ describe("the sweep's panel section", () => {
     s = stubs(env, { "sessions.list": sessions, "chat.history": history });
     s.deps.now = () => NOW + 900_000;
     assert.equal(await main(["sweep"], s.deps), 0);
+    dropBoard(s);
     assert.deepEqual(s.out.slice(3), [
       "Panel: nothing waits",
       "Answered since your last sweep:",
@@ -1520,6 +1717,7 @@ describe("the sweep's panel section", () => {
     const pdir = pendingDirFor(env.TINKER_UI_STATE);
     let s = stubs(env, { "sessions.list": sessions, "chat.history": history });
     assert.equal(await main(["sweep"], s.deps), 0);
+    dropBoard(s);
     const marks = JSON.parse(fs.readFileSync(path.join(pdir, "_sweeps.json"), "utf8"));
     assert.deepEqual(marks, { v: 1, roots: { [ROOT1]: new Date(NOW).toISOString() } });
     s = stubs(
@@ -1528,6 +1726,7 @@ describe("the sweep's panel section", () => {
     );
     s.deps.now = () => NOW + 1000;
     assert.equal(await main(["sweep"], s.deps), 0);
+    dropBoard(s);
     assert.deepEqual(
       Object.keys(JSON.parse(fs.readFileSync(path.join(pdir, "_sweeps.json"), "utf8")).roots),
       [ROOT1, GROOT],
@@ -1653,7 +1852,7 @@ describe("the task line", () => {
       ran.length = 0;
       try {
         const got = await armWake(
-          { ticketKey, rootKey: ROOT1, label: "Beds", task, env: {} },
+          { ticketKey, rootKey: ROOT1, label: "Beds", task, env: wakeEnv() },
           { run, sleep: async () => {}, warn: (line) => warned.push(line) },
         );
         assert.equal(got.ok, true);
@@ -1724,10 +1923,41 @@ describe("report", () => {
       .filter(Boolean);
   const marksDir = (env) => pendingDirFor(env.TINKER_UI_STATE);
 
+  // FORK 2026-12-13 (response receipts): each report says whether HE has seen it, from the file, no wake.
+  it("list --json: receipt unseen, glimpsed or read, his acts only; a butler fold stays unseen", async () => {
+    const env = world();
+    const [kWeek, kBeds, kTools, kSys] = keys();
+    const pdir = marksDir(env);
+    setReceipt(pdir, "tinker:root1", kWeek, "glimpsed", NOW - 900_000);
+    setReceipt(pdir, ROOT1, kTools, "read", NOW - 600_000);
+    setReceipt(pdir, "tinker:root1", kTools, "glimpsed", NOW - 500_000); // the other key form: read still wins
+    setRead(pdir, ROOT1, kSys, true, NOW - 300_000, { by: "butler", why: "obsolete" });
+    setReceipt(pdir, "agent:main:tinker:tka", kBeds, "read", NOW); // another chat's receipt: not this one
+    // an owner's Dismiss from before receipts (a fold mark, no receipt) reads as his reading
+    setRead(pdir, ROOT1, kBeds, true, NOW - 100_000, { title: "Beds" });
+    const s = stubs(env, history);
+    assert.equal(await main(["report", "list", "--all", "--json"], s.deps), 0);
+    assert.deepEqual(
+      JSON.parse(s.out.join("\n")).reports.map((r) => [r.key, r.state, r.receipt]),
+      [
+        [kWeek, "open", "glimpsed"],
+        [kBeds, "dismissed", "read"],
+        [kTools, "open", "read"],
+        [kSys, "collapsed", "unseen"],
+      ],
+    );
+    assert.deepEqual(
+      s.calls.map((c) => c.method),
+      ["chat.history"],
+      "no wake, no event",
+    );
+  });
+
   it("list: the open reports, oldest first, then the count of the folded; --all every one", async () => {
     const env = world();
-    const [kBeds, kTools, kSys] = keys();
-    assert.equal(keys().length, 3, "the report still being written is not listed");
+    const [kWeek, kBeds, kTools, kSys] = keys();
+    // 2026-12-11: the answer to his own prompt is listed too; the report still being written is not
+    assert.equal(keys().length, 4, "the report still being written is not listed");
     const pdir = marksDir(env);
     // the page may name the chat in its short form; the tool reads both
     setRead(pdir, "tinker:root1", kTools, true, NOW - 600_000, {
@@ -1743,12 +1973,14 @@ describe("report", () => {
     ]);
     const t = rows();
     assert.deepEqual(s.out, [
+      `${kWeek}  ${hm(t[1].timestamp)}  He asked: Plan the week · Here is the week.  —  open`,
       `${kBeds}  ${hm(t[3].timestamp)}  Beds · Dig the north beds  —  open`,
-      "1 open; 2 folded (report list --all shows them)",
+      "2 open; 2 folded (report list --all shows them)",
     ]);
     s = stubs(env, history);
     assert.equal(await main(["report", "list", "--all"], s.deps), 0);
     assert.deepEqual(s.out, [
+      `${kWeek}  ${hm(t[1].timestamp)}  He asked: Plan the week · Here is the week.  —  open`,
       `${kBeds}  ${hm(t[3].timestamp)}  Beds · Dig the north beds  —  open`,
       `${kTools}  ${hm(t[5].timestamp)}  Tools · The shed is sorted: rakes left, spades right.  —  dismissed by him ${hm(NOW - 600_000)}`,
       `${kSys}  ${hm(t[7].timestamp)}  System · Nothing was lost in the restart.  —  collapsed by you (obsolete) ${hm(NOW - 300_000)}`,
@@ -1759,7 +1991,10 @@ describe("report", () => {
     assert.equal(j.chat, ROOT1);
     assert.deepEqual(
       j.reports.map((r) => [r.key, r.state, r.title]),
-      [[kBeds, "open", "North beds dug"]],
+      [
+        [kWeek, "open", "Here is the week."],
+        [kBeds, "open", "North beds dug"],
+      ],
     );
     assert.equal(j.folded, 2);
     // C7: `from` is the ticket's key on the wake, or null; `label` is who opened the report
@@ -1768,6 +2003,7 @@ describe("report", () => {
     assert.deepEqual(
       JSON.parse(s.out.join("\n")).reports.map((r) => [r.key, r.from, r.label, r.task]),
       [
+        [kWeek, null, "He asked: Plan the week", ""],
         [kBeds, "agent:main:tinker:tka", "Beds", "Dig the north beds"],
         [kTools, null, "Tools", ""],
         [kSys, null, "System", ""],
@@ -1777,7 +2013,7 @@ describe("report", () => {
 
   it("collapse: a butler's mark with the report's name and task; refuses an unknown key and folds nothing", async () => {
     const env = world();
-    const [kBeds, kTools, kSys] = keys();
+    const [kWeek, kBeds, kTools, kSys] = keys();
     let s = stubs(env, history);
     assert.equal(
       await main(["report", "collapse", kBeds, "rp:nope.1.1", "--why", "answered"], s.deps),
@@ -1821,6 +2057,19 @@ describe("report", () => {
     assert.equal(await main(["report", "collapse", kSys, "--why", "obsolete"], s.deps), 0);
     assert.deepEqual(s.out, [`${kSys} is already folded: dismissed by him ${hm(NOW - 60_000)}`]);
     assert.equal(readMarkInfo(marksDir(env))[ROOT1][kSys].by, "owner");
+    // 2026-12-11: an obsolete answer to his own prompt folds the same way, named by his words
+    s = stubs(env, history);
+    assert.equal(await main(["report", "collapse", kWeek, "--why", "overtaken"], s.deps), 0);
+    assert.deepEqual(s.out, [
+      `collapsed ${kWeek}: He asked: Plan the week · Here is the week. (overtaken); he opens it with a tap`,
+    ]);
+    assert.deepEqual(readMarkInfo(marksDir(env))[ROOT1][kWeek], {
+      at: NOW,
+      by: "butler",
+      why: "overtaken",
+      title: "He asked: Plan the week",
+      task: "Here is the week.",
+    });
   });
 
   it("collapse checks its reason; the gateway's silence is exit 4 and folds nothing", async () => {
@@ -1905,6 +2154,7 @@ describe("the sweep's dismissed section", () => {
     setRead(pdir, GROOT, "rp:d.1.1", true, NOW - 100_000, { title: "Another area" });
     let s = stubs(env, { "sessions.list": sessions });
     assert.equal(await main(["sweep"], s.deps), 0);
+    dropBoard(s);
     assert.deepEqual(s.out.slice(1), [
       "Panel: nothing waits",
       "He dismissed since your last sweep (seen: raise again only what blocks work or has a closing time):",
@@ -1915,6 +2165,7 @@ describe("the sweep's dismissed section", () => {
     s = stubs(env, { "sessions.list": sessions });
     s.deps.now = () => NOW + 60_000;
     assert.equal(await main(["sweep"], s.deps), 0);
+    dropBoard(s);
     assert.deepEqual(s.out.slice(1), ["Panel: nothing waits"]);
   });
 });
@@ -2153,6 +2404,7 @@ describe("the sweep's section on dismissed cards (C8)", () => {
 
     let s = stubs(env, { "sessions.list": sessions });
     assert.equal(await main(["sweep"], s.deps), 0);
+    dropBoard(s);
     assert.deepEqual(s.out.slice(1), [
       "Panel: nothing waits",
       HEAD,
@@ -2165,6 +2417,7 @@ describe("the sweep's section on dismissed cards (C8)", () => {
     s = stubs(env, { "sessions.list": sessions });
     s.deps.now = () => NOW + 60_000;
     assert.equal(await main(["sweep"], s.deps), 0);
+    dropBoard(s);
     assert.deepEqual(s.out.slice(1), ["Panel: nothing waits"]);
   });
 
@@ -2182,6 +2435,7 @@ describe("the sweep's section on dismissed cards (C8)", () => {
     setRead(pdir, ROOT1, "rp:a.1.1", true, NOW - 200_000, { title: "A report" });
     const s = stubs(env, { "sessions.list": sessions });
     assert.equal(await main(["sweep"], s.deps), 0);
+    dropBoard(s);
     assert.deepEqual(s.out.slice(1), [
       "Panel: nothing waits",
       "Answered since your last sweep:",
@@ -2523,6 +2777,7 @@ describe("open work and the seat (butler flow study)", () => {
     });
     s.deps.longjobRoot = root;
     assert.equal(await main(["sweep"], s.deps), 0);
+    dropBoard(s);
     // The first sweep reads the answer and keeps its open line; the second shows the mark on the unchanged row.
     const again = stubs(env, {
       "sessions.list": {
@@ -2575,5 +2830,847 @@ describe("open work and the seat (butler flow study)", () => {
     assert.equal(await main(["send", "tka", f], room.deps), 0);
     assert.equal(room.out.at(-1), "Claude seat: room for new Claude lanes");
     assert.equal(readSeatRoom(path.join(dir, "no-such-keeper.py")), null);
+  });
+});
+
+// ─── the wake record (2026-12-11, bug-log `ticket-wake-dies-with-its-process`) ───
+
+/** A systemd stub: `live` is the set of active unit names; systemd-run makes its unit live. */
+function systemdStub(live = new Set()) {
+  const ran = [];
+  const run = (cmd, args) => {
+    ran.push([cmd, ...args]);
+    if (cmd === "systemctl" && args[1] === "is-active") {
+      return {
+        status: live.has(args[2]) ? 0 : 3,
+        stdout: live.has(args[2]) ? "active\n" : "inactive\n",
+      };
+    }
+    if (cmd === "systemd-run") {
+      const unit = args.find((a) => a.startsWith("--unit="))?.slice(7);
+      live.add(unit);
+      const at = args.indexOf("--ready-file");
+      const ready = at >= 0 ? args[at + 1] : null;
+      if (ready) {
+        fs.writeFileSync(ready, "1");
+      }
+    }
+    return { status: 0, stdout: "", stderr: "" };
+  };
+  return { run, ran, live, starts: () => ran.filter((r) => r[0] === "systemd-run") };
+}
+
+const putRecord = (env, unit, { armedAt = NOW - 60_000, timeoutEnd = NOW + 3_600_000 } = {}) => {
+  const file = wakeRecordPathOf(unit, env);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const argv = [
+    "--user",
+    `--unit=${unit}`,
+    "--collect",
+    process.execPath,
+    "wake.mjs",
+    "--armed-at",
+    String(armedAt),
+  ];
+  fs.writeFileSync(
+    file,
+    JSON.stringify({
+      v: 1,
+      unit,
+      argv,
+      ticketKey: `agent:main:tinker:${unit}`,
+      rootKey: ROOT1,
+      armedAt,
+      timeoutEnd,
+    }),
+  );
+  return { file, argv };
+};
+
+describe("the wake record", () => {
+  it("arm writes the record before the unit starts: the unit, its exact argv, the keys, the arm time, the timeout's end", async () => {
+    const env = wakeEnv();
+    const sd = systemdStub();
+    let atStart = null;
+    const run = (cmd, args, o) => {
+      if (cmd === "systemd-run") {
+        atStart = readWakeRecords(env);
+      }
+      return sd.run(cmd, args, o);
+    };
+    const { unit, ready } = wakeUnitOf("tinker:tka");
+    try {
+      const got = await armWake(
+        { ticketKey: "tinker:tka", rootKey: ROOT1, label: "Beds", env },
+        { run, sleep: async () => {}, now: () => NOW, hours: 2 },
+      );
+      assert.equal(got.ok, true);
+    } finally {
+      fs.rmSync(ready, { force: true });
+    }
+    assert.equal(atStart?.length, 1, "no record when systemd-run ran");
+    const { record, file } = atStart[0];
+    assert.equal(file, wakeRecordPathOf(unit, env));
+    assert.equal(path.dirname(file), path.join(env.OPENCLAW_STATE_DIR, "ticket-wakes"));
+    const started = sd.starts()[0].slice(1);
+    assert.deepEqual(record, {
+      v: 1,
+      unit,
+      argv: started,
+      ticketKey: "agent:main:tinker:tka",
+      rootKey: ROOT1,
+      armedAt: NOW,
+      timeoutEnd: NOW + 2 * 3_600_000,
+    });
+    // The watcher gets the arm time and the record, so a re-arm runs the identical command.
+    assert.equal(started[started.indexOf("--armed-at") + 1], String(NOW));
+    assert.equal(started[started.indexOf("--record") + 1], file);
+    assert.deepEqual(
+      fs.readdirSync(path.dirname(file)),
+      [path.basename(file)],
+      "the tmp file of the write is gone",
+    );
+  });
+
+  it("a unit systemd would not start leaves no record; disarmWake removes the record", async () => {
+    const env = wakeEnv();
+    const fail = (cmd) =>
+      cmd === "systemd-run"
+        ? { status: 1, stdout: "", stderr: "Failed to connect to bus" }
+        : { status: 0 };
+    const got = await armWake(
+      { ticketKey: "tinker:tka", rootKey: ROOT1, env },
+      { run: fail, sleep: async () => {} },
+    );
+    assert.equal(got.ok, false);
+    assert.deepEqual(readWakeRecords(env), []);
+    const { file } = putRecord(env, "ticket-wake-tkb");
+    const sd = systemdStub();
+    disarmWake("ticket-wake-tkb", { run: sd.run, env });
+    assert.equal(fs.existsSync(file), false);
+    assert.deepEqual(sd.ran, [["systemctl", "--user", "stop", "ticket-wake-tkb"]]);
+  });
+
+  it("rearm starts only the records with no live unit, with their argv; a second rearm starts nothing", () => {
+    const env = wakeEnv();
+    const dead = putRecord(env, "ticket-wake-dead");
+    putRecord(env, "ticket-wake-live");
+    const sd = systemdStub(new Set(["ticket-wake-live"]));
+    const lines = rearmWakes({ env, run: sd.run, now: NOW });
+    assert.deepEqual(lines, [
+      "ticket-wake-dead: re-armed (agent:main:tinker:ticket-wake-dead)",
+      "ticket-wake-live: still live (agent:main:tinker:ticket-wake-live)",
+    ]);
+    assert.deepEqual(
+      sd.starts().map((r) => r.slice(1)),
+      [dead.argv],
+    );
+    const again = rearmWakes({ env, run: sd.run, now: NOW });
+    assert.equal(sd.starts().length, 1, again.join("\n"));
+    assert.ok(
+      again.every((l) => l.includes(" still live ")),
+      again.join("\n"),
+    );
+    assert.equal(readWakeRecords(env).length, 2, "rearm deletes no live duty");
+  });
+
+  it("rearm removes an expired record and starts nothing for it; a record that does not parse is set aside", () => {
+    const env = wakeEnv();
+    const old = putRecord(env, "ticket-wake-old", { timeoutEnd: NOW - 1 });
+    const badFile = wakeRecordPathOf("ticket-wake-bad", env);
+    fs.writeFileSync(badFile, "{ not json");
+    const sd = systemdStub();
+    const lines = rearmWakes({ env, run: sd.run, now: NOW });
+    assert.deepEqual(lines, [
+      "ticket-wake-bad.json: unreadable, set aside as .bad",
+      "ticket-wake-old: expired, removed (agent:main:tinker:ticket-wake-old)",
+    ]);
+    assert.equal(sd.starts().length, 0);
+    assert.equal(fs.existsSync(old.file), false);
+    assert.equal(fs.existsSync(`${badFile}.bad`), true);
+    assert.deepEqual(rearmWakes({ env, run: sd.run, now: NOW }), []);
+  });
+
+  it("`rearm` runs from any caller (no TC_SESSION_KEY); --dry-run starts and removes nothing", async () => {
+    const env = wakeEnv();
+    putRecord(env, "ticket-wake-dead");
+    const old = putRecord(env, "ticket-wake-old", { timeoutEnd: NOW - 1 });
+    const sd = systemdStub();
+    const s = stubs(env);
+    s.deps.run = sd.run;
+    assert.equal(await main(["rearm", "--dry-run"], s.deps), 0, s.err.join("\n"));
+    assert.deepEqual(s.out, [
+      "ticket-wake-dead: would be re-armed (agent:main:tinker:ticket-wake-dead)",
+      "ticket-wake-old: expired, would be removed (agent:main:tinker:ticket-wake-old)",
+    ]);
+    assert.equal(sd.starts().length, 0);
+    assert.equal(fs.existsSync(old.file), true);
+    s.out.length = 0;
+    assert.equal(await main(["rearm"], s.deps), 0, s.err.join("\n"));
+    assert.deepEqual(s.out, [
+      "ticket-wake-dead: re-armed (agent:main:tinker:ticket-wake-dead)",
+      "ticket-wake-old: expired, removed (agent:main:tinker:ticket-wake-old)",
+    ]);
+    assert.equal(sd.starts().length, 1);
+    assert.equal(await main(["rearm", "extra"], s.deps), 1);
+    assert.equal(await main(["list", "--dry-run"], s.deps), 1);
+  });
+});
+
+// FORK 2026-12-11 (tasks panel): the board's verbs, send --ask on the board, and the sweep's board section.
+describe("the Tasks panel board", () => {
+  const TKA_KEY = "agent:main:tinker:tka";
+  const TKB_KEY = "agent:main:tinker:tkb";
+  const boardOf = (env) => taskCardsDirFor(env.TINKER_UI_STATE);
+  const cardsOf = (env) => readBoard(boardOf(env), "garden").cards;
+  const run = async (env, argv, answers) => {
+    const s = stubs(env, answers);
+    const code = await main(argv, s.deps);
+    return { s, code };
+  };
+  /** A garden card with one going step of tka, made `ago` ms before NOW. */
+  const seeded = (
+    env,
+    { ago = 0, ticket = { key: TKA_KEY, title: "Beds" }, title = "North beds" } = {},
+  ) => {
+    const dir = boardOf(env);
+    const c = addCard(dir, "garden", { title, by: ROOT1 }, NOW - ago);
+    const st = addStep(
+      dir,
+      "garden",
+      c.card.id,
+      { label: "Dig the north beds", ask: "dig the north beds before the frost comes", ticket },
+      NOW - ago,
+    );
+    return { dir, id: c.card.id, step: st.step.id };
+  };
+  const brief = () => {
+    const f = path.join(dir, "brief.md");
+    fs.writeFileSync(f, "Dig the beds.");
+    return f;
+  };
+  const sent = { "sessions.send": { runId: "r1" } };
+
+  it("card add: the root makes a card, its id last; a ticket is refused; a bad link writes nothing", async () => {
+    const env = world();
+    const { s, code } = await run(env, [
+      "card",
+      "add",
+      "--title",
+      "North beds",
+      "--link",
+      "doc|The plan|/srv/plan.pdf",
+    ]);
+    assert.equal(code, 0);
+    assert.equal(s.out[0], 'card "North beds" is on the board of the area Garden');
+    const card = cardsOf(env)[0];
+    assert.equal(s.out[1], card.id);
+    assert.deepEqual(card.link, { kind: "doc", label: "The plan", href: "/srv/plan.pdf" });
+    assert.equal(card.by, ROOT1);
+    assert.equal(s.calls.length, 0);
+    const t = await run(world({ caller: "tinker:tka" }), ["card", "add", "--title", "Mine"]);
+    assert.equal(t.code, 2);
+    assert.match(t.s.err[0], /^only the butler makes a card/);
+    const bad = await run(env, ["card", "add", "--title", "X", "--link", "doc|x|javascript:1"]);
+    assert.equal(bad.code, 1);
+    assert.match(bad.s.err[0], /^refused: the link must be/);
+    assert.equal(cardsOf(env).length, 1);
+    for (const argv of [
+      ["card", "add"],
+      ["card", "add", "--title", "X", "--ask", "y"],
+      ["card", "nope"],
+      ["card", "list", "--title", "x"],
+      ["list", "--label", "x"],
+    ]) {
+      assert.equal((await run(env, argv)).code, 1, argv.join(" "));
+    }
+  });
+
+  it("card step add: the root names any ticket of its area; a ticket adds only for itself, on its own card", async () => {
+    const env = world();
+    const { id } = seeded(env);
+    let r = await run(env, [
+      "card",
+      "step",
+      id,
+      "add",
+      "--label",
+      "Rake",
+      "--ask",
+      "rake it",
+      "--ticket",
+      "tinker:tkb",
+    ]);
+    assert.equal(r.code, 0);
+    assert.equal(r.s.out[1], "s2");
+    assert.deepEqual(cardsOf(env)[0].steps[1].ticket, { key: TKB_KEY, title: "Tools" });
+    r = await run(env, [
+      "card",
+      "step",
+      id,
+      "add",
+      "--label",
+      "X",
+      "--ask",
+      "x",
+      "--ticket",
+      "tinker:oth",
+    ]);
+    assert.equal(r.code, 2);
+    const tka = world({ caller: "tinker:tka" });
+    r = await run(tka, ["card", "step", id, "add", "--label", "Water", "--ask", "water the beds"]);
+    assert.equal(r.code, 0);
+    assert.deepEqual(cardsOf(env)[0].steps[2].ticket, { key: TKA_KEY, title: "Beds" });
+    r = await run(tka, [
+      "card",
+      "step",
+      id,
+      "add",
+      "--label",
+      "X",
+      "--ask",
+      "x",
+      "--ticket",
+      TKB_KEY,
+    ]);
+    assert.equal(r.code, 2);
+    const other = seeded(env, { ticket: null, title: "Shed" });
+    r = await run(tka, ["card", "step", other.id, "add", "--label", "X", "--ask", "x"]);
+    assert.equal(r.code, 2);
+    assert.match(r.s.err[0], /holds no step of this ticket/);
+    r = await run(env, ["card", "step", "t-none", "add", "--label", "X", "--ask", "x"]);
+    assert.equal(r.code, 1);
+    assert.match(r.s.err[0], /^no card t-none on the board of the area Garden/);
+  });
+
+  it("card step add: a root and ticket filing one handoff get one id in either order", async () => {
+    const env = world();
+    const worker = { ...env, TC_SESSION_KEY: TKA_KEY };
+    for (const rootFirst of [true, false]) {
+      const { id } = seeded(env);
+      const file = (root) =>
+        run(root ? env : worker, [
+          "card",
+          "step",
+          id,
+          "add",
+          "--ticket",
+          TKA_KEY,
+          "--ask",
+          "Go ahead.",
+          "--label",
+          root ? "Build the shed" : "Assemble the garden shed",
+        ]);
+      const first = await file(rootFirst);
+      assert.equal(first.code, 0);
+      const before = cardsOf(env);
+      const second = await file(!rootFirst);
+      assert.equal(second.code, 0);
+      assert.equal(second.s.out.at(-1), first.s.out.at(-1));
+      assert.match(second.s.out[0], /already going/);
+      assert.deepEqual(cardsOf(env), before);
+    }
+  });
+
+  it("send --ask: a ticket adopts its handoff, not another ticket's or a closed step", async () => {
+    const env = world();
+    const { id } = seeded(env);
+    const ask = "Start now.";
+    const r = await run(env, ["send", TKA_KEY, brief(), "--ask", ask, "--card", id], sent);
+    assert.equal(r.code, 0);
+    assert.ok(r.s.out.includes(`card ${id} step s2`));
+    assert.ok(r.s.out.some((line) => line.startsWith("wake armed:")));
+    const worker = { ...env, TC_SESSION_KEY: TKA_KEY };
+    const add = (caller, ticket, label, words = ask) =>
+      run(caller, [
+        "card",
+        "step",
+        id,
+        "add",
+        "--ticket",
+        ticket,
+        "--label",
+        label,
+        "--ask",
+        words,
+      ]);
+    assert.equal((await add(worker, TKA_KEY, "Build it")).s.out.at(-1), "s2");
+    assert.equal((await add(env, TKB_KEY, "Buy tools")).s.out.at(-1), "s3");
+    assert.equal((await add(worker, TKA_KEY, "Inspect", "Inspect the roof")).s.out.at(-1), "s4");
+    assert.equal((await add(worker, TKA_KEY, "Report", "Inspect the roof")).s.out.at(-1), "s5");
+    assert.equal((await add(worker, TKA_KEY, "x".repeat(61))).code, 1);
+    assert.equal((await add(worker, TKB_KEY, "Buy tools")).code, 2);
+    assert.equal(
+      (await run(env, ["card", "step", id, "s2", "--done", "--proof", "Inspected"])).code,
+      0,
+    );
+    assert.equal((await add(worker, TKA_KEY, "Next shed")).s.out.at(-1), "s6");
+    // Two real subtasks share the brief; do not silently select the first.
+    assert.equal((await add(env, TKA_KEY, "Roof", "Inspect the roof")).s.out.at(-1), "s7");
+    assert.equal(cardsOf(env)[0].steps[1].asked, 1);
+  });
+
+  it("card step moves: a ticket moves only its own steps on a shared card", async () => {
+    const env = world();
+    const { id } = seeded(env);
+    let r = await run(env, [
+      "card",
+      "step",
+      id,
+      "add",
+      "--label",
+      "Rake",
+      "--ask",
+      "rake it",
+      "--ticket",
+      "tinker:tkb",
+    ]);
+    assert.equal(r.code, 0);
+    const tka = world({ caller: "tinker:tka" });
+    r = await run(tka, ["card", "step", id, "s2", "--claimed"]);
+    assert.equal(r.code, 2);
+    assert.match(r.s.err[0], /^step s2 belongs to another ticket/);
+    assert.equal(cardsOf(env)[0].steps[1].state, "going");
+    r = await run(tka, ["card", "step", id, "s1", "--claimed"]);
+    assert.equal(r.code, 0);
+  });
+
+  it("card step moves: a ticket goes, claims, parks and needs; only the butler marks done (with proof) and counts again", async () => {
+    const env = world();
+    const { id, step } = seeded(env);
+    const tka = world({ caller: "tinker:tka" });
+    const stepNow = () => cardsOf(env)[0].steps[0];
+    let r = await run(tka, ["card", "step", id, step, "--claimed"]);
+    assert.equal(r.code, 0);
+    assert.equal(r.s.out[0], `step s1 of the card ${id}: claimed`);
+    r = await run(tka, ["card", "step", id, step, "--done", "--proof", "dug"]);
+    assert.equal(r.code, 2);
+    assert.deepEqual(r.s.err, [
+      "only the butler marks a step done: say `claimed` and what you checked",
+    ]);
+    r = await run(tka, ["card", "step", id, step, "--again"]);
+    assert.equal(r.code, 2);
+    r = await run(tka, [
+      "card",
+      "step",
+      id,
+      step,
+      "--parked",
+      "--waits-for",
+      "the frost to pass",
+      "--until",
+      "2026-12-06 09:00",
+    ]);
+    assert.equal(r.code, 0);
+    assert.equal(stepNow().waitsFor, "the frost to pass");
+    assert.equal(stepNow().until, new Date(2026, 11, 6, 9, 0).getTime());
+    r = await run(tka, ["card", "step", id, step, "--parked"]);
+    assert.equal(r.code, 1);
+    r = await run(tka, ["card", "step", id, step, "--needs", "n-none"]);
+    assert.equal(r.code, 1);
+    assert.match(r.s.err[0], /^no item n-none on the panel of the area Garden/);
+    const item = addItem(
+      pendingDirFor(env.TINKER_UI_STATE),
+      {
+        area: "garden",
+        ticket: TKA_KEY,
+        title: "Which compost",
+        why: "Two kinds are at hand.",
+        options: [
+          { label: "Leaf", text: "Leaf" },
+          { label: "Horse", text: "Horse" },
+        ],
+        recommended: null,
+        by: TKA_KEY,
+      },
+      NOW,
+    ).item;
+    r = await run(tka, ["card", "step", id, step, "--needs", item.id]);
+    assert.equal(r.code, 0);
+    assert.equal(stepNow().state, "needs-you");
+    assert.equal(stepNow().need, item.id);
+    r = await run(env, ["card", "step", id, step, "--done"]);
+    assert.equal(r.code, 1);
+    assert.match(r.s.err[0], /^refused: a step is done only with --proof/);
+    r = await run(env, [
+      "card",
+      "step",
+      id,
+      step,
+      "--done",
+      "--proof",
+      "the beds are dug, seen on the photo",
+    ]);
+    assert.equal(r.code, 0);
+    assert.equal(stepNow().state, "done");
+    assert.equal(typeof cardsOf(env)[0].doneAt, "number");
+    r = await run(env, ["card", "step", id, step, "--again", "dig the north beds again, deeper"]);
+    assert.equal(r.code, 0);
+    assert.equal(r.s.out[0], "repeat of step s1 (asked 2×), going");
+    assert.equal(stepNow().ask, "dig the north beds again, deeper");
+    assert.equal(cardsOf(env)[0].doneAt, null);
+    for (const argv of [
+      ["card", "step", id, step],
+      ["card", "step", id, step, "--going", "--claimed"],
+      ["card", "step", id, step, "--going", "--proof", "x"],
+      ["card", "step", id, step, "--claimed", "--waits-for", "x"],
+    ]) {
+      assert.equal((await run(env, argv)).code, 1, argv.join(" "));
+    }
+  });
+
+  it("card say, link, drop and reopen: the butler's; a ticket sets only the link of its own card", async () => {
+    const env = world();
+    const { id } = seeded(env);
+    const tka = world({ caller: "tinker:tka" });
+    let r = await run(env, [
+      "card",
+      "say",
+      id,
+      "The beds are half dug.",
+      "--link",
+      "picture|Photo|https://x.example/p.jpg",
+    ]);
+    assert.equal(r.code, 0);
+    assert.equal(cardsOf(env)[0].line, "The beds are half dug.");
+    assert.equal(cardsOf(env)[0].link.kind, "picture");
+    r = await run(env, ["card", "say", id, "a".repeat(141)]);
+    assert.equal(r.code, 1);
+    assert.match(r.s.err[0], /the sentence is 141 characters, 140 at most/);
+    for (const argv of [
+      ["card", "say", id, "Mine."],
+      ["card", "drop", id, "--why", "x"],
+      ["card", "reopen", id, "--why", "x"],
+    ]) {
+      r = await run(tka, argv);
+      assert.equal(r.code, 2, argv.join(" "));
+      assert.match(r.s.err[0], /^only the butler/);
+    }
+    r = await run(tka, ["card", "link", id, "doc|Bed plan|~/plans/beds.pdf"]);
+    assert.equal(r.code, 0);
+    assert.equal(cardsOf(env)[0].link.href, "~/plans/beds.pdf");
+    const other = seeded(env, { ticket: null, title: "Shed" });
+    r = await run(tka, ["card", "link", other.id, "doc|x|/x"]);
+    assert.equal(r.code, 2);
+    // FORK 2026-12-14: a card on the board with an open step is reopened by restarting that step's quiet clock.
+    setStep(boardOf(env), "garden", id, "s1", { state: "going" }, NOW - 3_600_000);
+    assert.equal(cardsOf(env)[0].steps[0].changedAt, NOW - 3_600_000);
+    r = await run(env, ["card", "reopen", id, "--why", "he wants it"]);
+    assert.equal(r.code, 0);
+    assert.match(r.s.out.at(-1), /the quiet clock of s1 starts again now\)$/);
+    assert.equal(cardsOf(env)[0].steps[0].changedAt, NOW);
+    dismissCard(boardOf(env), "garden", id, NOW - 60_000);
+    r = await run(env, ["card", "reopen", id, "--why", "the frost date moved"]);
+    assert.equal(r.code, 0);
+    assert.match(r.s.out.at(-1), /\(it was dismissed; the quiet clock of s1 starts again now\)$/);
+    assert.equal(cardsOf(env)[0].dismissedAt, null);
+    assert.deepEqual(cardsOf(env)[0].reopened.at(-1).why, "the frost date moved");
+    r = await run(env, ["card", "drop", other.id, "--why", "made twice"]);
+    assert.equal(r.code, 0);
+    assert.equal(findCard(boardOf(env), other.id).card.dropped.why, "made twice");
+    assert.equal((await run(env, ["card", "drop", other.id])).code, 1);
+    // A card dropped by mistake comes back with reopen; a finished card on the board has nothing to reopen.
+    r = await run(env, ["card", "reopen", other.id, "--why", "it was not a mistake"]);
+    assert.equal(r.code, 0);
+    assert.match(
+      r.s.out.at(-1),
+      /\(it was dropped by mistake; the quiet clock of s1 starts again now\)$/,
+    );
+    assert.equal(findCard(boardOf(env), other.id).card.dropped, null);
+    setStep(boardOf(env), "garden", other.id, "s1", { state: "done", proof: "seen" }, NOW);
+    r = await run(env, ["card", "reopen", other.id, "--why", "again"]);
+    assert.equal(r.code, 1);
+    assert.match(r.s.err[0], /nothing to reopen/);
+  });
+
+  it("card list: one line per open card; --all adds done and dismissed; --json gives the feed cards", async () => {
+    const env = world();
+    const a = seeded(env);
+    const b = seeded(env, { title: "Shed" });
+    setStep(boardOf(env), "garden", b.id, b.step, { state: "done", proof: "built" }, NOW);
+    const c = seeded(env, { title: "Pond" });
+    dismissCard(boardOf(env), "garden", c.id, NOW);
+    let r = await run(env, ["card", "list"]);
+    assert.deepEqual(r.s.out, [`${a.id} | going | North beds | 1 open step | no line`]);
+    r = await run(env, ["card", "list", "--all"]);
+    assert.equal(r.s.out.length, 3);
+    assert.ok(r.s.out.includes(`${b.id} | done | Shed | 0 open steps | no line`));
+    assert.ok(r.s.out.includes(`${c.id} | dismissed | Pond | 1 open step | no line`));
+    r = await run(env, ["card", "list", "--json"]);
+    const doc = JSON.parse(r.s.out[0]);
+    assert.equal(doc.area, "garden");
+    assert.deepEqual(
+      doc.cards.map((x) => x.id),
+      [a.id],
+    );
+    assert.equal(doc.cards[0].steps[0].dropped, null);
+    r = await run(world({ caller: "tinker:tka" }), ["card", "list"]);
+    assert.equal(r.code, 0);
+  });
+
+  // FORK 2026-12-14 (stuck guard): every stuck step of an area, and the blue sweep into any area's root.
+  it("card stuck: lists the claimed step; a ticket reads only its own area; --send goes from the root", async () => {
+    const env = world();
+    const a = seeded(env);
+    setStep(boardOf(env), "garden", a.id, a.step, { state: "claimed" }, NOW);
+    let r = await run(env, ["card", "stuck"]);
+    assert.equal(r.code, 0);
+    assert.match(r.s.out[0], /^garden: 1 stuck · 1 to check · 0 stopped · 0 overdue · 0 backfill$/);
+    assert.match(r.s.out[1], new RegExp(`^- ${a.id} · ${a.step} · check · `));
+    r = await run(world({ caller: "tinker:tka" }), ["card", "stuck", "garage"]);
+    assert.equal(r.code, 2);
+    r = await run(world({ caller: "tinker:tka" }), ["card", "stuck", "--send"]);
+    assert.equal(r.code, 2);
+    r = await run(env, ["card", "stuck", "--send"]);
+    assert.equal(r.code, 0);
+    const sends = r.s.calls.filter((c) => c.method === "sessions.send");
+    assert.equal(sends.length, 1);
+    assert.equal(sends[0].params.key, ROOT1);
+    assert.equal(sends[0].params.fromSessionKey, ROOT1);
+    assert.match(sends[0].params.message, /^⟦AGENT:⏰ Reminder⟧ stuck sweep: 1 to check/);
+    assert.equal((await run(env, ["list", "--send"])).code, 1);
+  });
+
+  it("send --ask on a new ticket makes a card titled from the ticket and a going step", async () => {
+    const env = world();
+    const { s, code } = await run(
+      env,
+      ["send", "tinker:tka", brief(), "--ask", "dig the north beds before the frost comes"],
+      sent,
+    );
+    assert.equal(code, 0);
+    const card = cardsOf(env)[0];
+    assert.equal(card.title, "Beds");
+    assert.equal(card.steps[0].state, "going");
+    assert.equal(card.steps[0].label, "dig the north beds before the frost comes");
+    assert.deepEqual(card.steps[0].ticket, { key: TKA_KEY, title: "Beds" });
+    assert.ok(s.out.includes(`card ${card.id} step s1`));
+    assert.equal(s.out.at(-1), "busy beside it: none");
+  });
+
+  it("send --ask goes on the ticket's open card, a named card, or a new card", async () => {
+    const env = world();
+    const a = seeded(env);
+    let r = await run(
+      env,
+      ["send", "tinker:tka", brief(), "--ask", "water the south lawn tonight"],
+      sent,
+    );
+    assert.ok(r.s.out.includes(`card ${a.id} step s2`));
+    const b = seeded(env, { ticket: null, title: "Shed" });
+    r = await run(
+      env,
+      ["send", "tinker:tka", brief(), "--ask", "paint the shed door green", "--card", b.id],
+      sent,
+    );
+    assert.ok(r.s.out.includes(`card ${b.id} step s2`));
+    r = await run(
+      env,
+      ["send", "tinker:tka", brief(), "--ask", "order seeds for spring", "--card-new", "Seeds"],
+      sent,
+    );
+    const c = cardsOf(env).find((x) => x.title === "Seeds");
+    assert.ok(r.s.out.includes(`card ${c.id} step s1`));
+    assert.equal(c.steps[0].ticket.key, TKA_KEY);
+    for (const argv of [
+      ["send", "tinker:tka", brief(), "--ask", "x", "--card", b.id, "--card-new", "Y"],
+      ["send", "tinker:tka", brief(), "--step", "s1", "--card", b.id],
+      ["send", "tinker:tka", brief(), "--again"],
+      ["send", "tinker:tka", brief(), "--card-new", "Y"],
+      ["send", "tinker:tka", brief(), "--card", b.id],
+    ]) {
+      assert.equal((await run(env, argv, sent)).code, 1, argv.join(" "));
+    }
+  });
+
+  it("a repeat counts on its step: --step --again, and an ask that shares most of its words", async () => {
+    const env = world();
+    const a = seeded(env);
+    setStep(boardOf(env), "garden", a.id, a.step, { state: "done", proof: "dug" }, NOW);
+    let r = await run(
+      env,
+      ["send", "tinker:tka", brief(), "--card", a.id, "--step", a.step, "--again"],
+      sent,
+    );
+    assert.equal(r.code, 0);
+    assert.ok(r.s.out.includes("repeat of step s1 (asked 2×)"));
+    assert.equal(cardsOf(env)[0].steps[0].state, "going");
+    r = await run(
+      env,
+      ["send", "tinker:tka", brief(), "--ask", "please dig those north beds before frost"],
+      sent,
+    );
+    assert.ok(r.s.out.includes("repeat of step s1 (asked 3×)"));
+    assert.ok(r.s.out.includes(`card ${a.id} step s1`));
+    assert.equal(cardsOf(env)[0].steps.length, 1);
+  });
+
+  it("an ask for a card he dismissed reopens that same card, then attaches", async () => {
+    const env = world();
+    const a = seeded(env);
+    dismissCard(boardOf(env), "garden", a.id, NOW - 600_000);
+    let r = await run(
+      env,
+      ["send", "tinker:tka", brief(), "--ask", "dig the north beds, before the frost"],
+      sent,
+    );
+    assert.ok(r.s.out.includes(`reopened card ${a.id} (he dismissed it ${hm(NOW - 600_000)})`));
+    assert.ok(r.s.out.includes("repeat of step s1 (asked 2×)"));
+    assert.equal(cardsOf(env).length, 1);
+    assert.equal(cardsOf(env)[0].reopened.at(-1).why, "he asked again");
+    dismissCard(boardOf(env), "garden", a.id, NOW - 60_000);
+    r = await run(
+      env,
+      ["send", "tinker:tka", brief(), "--ask", "plant tulips", "--card", a.id],
+      sent,
+    );
+    assert.ok(r.s.out.includes(`reopened card ${a.id} (he dismissed it ${hm(NOW - 60_000)})`));
+    assert.ok(r.s.out.includes(`card ${a.id} step s2`));
+  });
+
+  it("a board that cannot be written never fails the send", async () => {
+    const env = world();
+    fs.writeFileSync(boardOf(env), "not a dir");
+    const { s, code } = await run(
+      env,
+      ["send", "tinker:tka", brief(), "--ask", "dig the beds"],
+      sent,
+    );
+    assert.equal(code, 0);
+    assert.match(s.out[0], /^sent to agent:main:tinker:tka/);
+    assert.ok(s.out.some((l) => /^board: not written \(.+\)$/.test(l)));
+    assert.equal(s.out.at(-1), "busy beside it: none");
+    assert.equal(s.calls.filter((c) => c.method === "sessions.send").length, 1);
+  });
+
+  describe("the sweep's board section", () => {
+    const rowOf = (updatedAt, live = false) => ({
+      "sessions.list": { sessions: [{ key: TKA_KEY, updatedAt, run: { live } }] },
+      "chat.history": { messages: [{ role: "assistant", content: "Digging." }] },
+    });
+    const sweep = async (env, answers, longjobRoot) => {
+      const s = stubs(env, answers);
+      if (longjobRoot) {
+        s.deps.longjobRoot = longjobRoot;
+      }
+      assert.equal(await main(["sweep"], s.deps), 0);
+      return s.out;
+    };
+
+    it("prints a dropped step first: amber at 31 min, red at 2 h, none while busy or a job runs", async () => {
+      const env = world();
+      const a = seeded(env, { ago: 5 * 3_600_000 });
+      let out = await sweep(env, rowOf(NOW - 31 * 60_000));
+      assert.deepEqual(out.slice(0, 2), [
+        `⚠ dropped amber 31 min | ${a.id} North beds | s1 Dig the north beds | ${TKA_KEY}`,
+        "board: 1 cards, 1 open steps, 1 dropped",
+      ]);
+      assert.match(out[2], /^sweep of the area Garden/);
+      out = await sweep(env, rowOf(NOW - 2 * 3_600_000));
+      assert.equal(
+        out[0],
+        `⚠ dropped red 2 h | ${a.id} North beds | s1 Dig the north beds | ${TKA_KEY}`,
+      );
+      out = await sweep(env, rowOf(NOW - 3 * 3_600_000, true));
+      assert.equal(out[0], "board: 1 cards, 1 open steps, 0 dropped");
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), "lj-board-"));
+      fs.mkdirSync(path.join(root, "lj-y"));
+      fs.writeFileSync(
+        path.join(root, "lj-y", "state.json"),
+        JSON.stringify({ status: "running", session: TKA_KEY }),
+      );
+      out = await sweep(env, rowOf(NOW - 3 * 3_600_000), root);
+      assert.equal(out[0], "board: 1 cards, 1 open steps, 0 dropped");
+      fs.rmSync(root, { recursive: true });
+    });
+
+    it("lists the longest quiet first", async () => {
+      const env = world();
+      const a = seeded(env, { ago: 5 * 3_600_000 });
+      const b = seeded(env, { ago: 4 * 3_600_000, ticket: null, title: "Shed" });
+      const out = await sweep(env, rowOf(NOW - 40 * 60_000));
+      assert.deepEqual(out.slice(0, 3), [
+        `⚠ dropped red 4 h | ${b.id} Shed | s1 Dig the north beds | no ticket`,
+        `⚠ dropped amber 40 min | ${a.id} North beds | s1 Dig the north beds | ${TKA_KEY}`,
+        "board: 2 cards, 2 open steps, 2 dropped",
+      ]);
+    });
+
+    it("says an empty board while a ticket works is to be filled", async () => {
+      const out = await sweep(world(), rowOf(NOW - 60_000, true));
+      assert.equal(
+        out[0],
+        "board: empty while tickets have open work: fill it from this sweep (contract rule 6)",
+      );
+    });
+
+    it("prints what he dismissed and discussed since the previous sweep, once", async () => {
+      const env = world();
+      const dir = boardOf(env);
+      const gone = seeded(env, { title: "Pond" });
+      addStep(
+        dir,
+        "garden",
+        gone.id,
+        { label: "Pump", ask: "fix the pump", ticket: { key: TKB_KEY, title: "Tools" } },
+        NOW,
+      );
+      const kept = seeded(env, { ticket: { key: TKB_KEY, title: "Tools" }, title: "Shed" });
+      dismissCard(dir, "garden", gone.id, NOW - 10 * 60_000);
+      noteDiscussed(dir, "garden", kept.id, "s1", NOW - 5 * 60_000);
+      noteDiscussed(dir, "garden", kept.id, null, NOW - 4 * 60_000);
+      const busy = {
+        "sessions.list": { sessions: [{ key: TKB_KEY, updatedAt: NOW, run: { live: true } }] },
+      };
+      let out = await sweep(env, busy);
+      assert.deepEqual(out.slice(0, 4), [
+        `✋ dismissed by him ${hm(NOW - 10 * 60_000)} | ${gone.id} | Pond | stop: ${TKA_KEY} | keep: ${TKB_KEY}`,
+        `💬 discussed by him ${hm(NOW - 5 * 60_000)} | ${kept.id} step s1 | Shed`,
+        `💬 discussed by him ${hm(NOW - 4 * 60_000)} | ${kept.id} | Shed`,
+        "board: 1 cards, 1 open steps, 0 dropped",
+      ]);
+      out = await sweep(env, busy);
+      assert.equal(out[0], "board: 1 cards, 1 open steps, 0 dropped");
+    });
+
+    it("ends with the cards that need a sentence: missing, then stale after a change, gone once said", async () => {
+      const env = world();
+      const dir = boardOf(env);
+      const a = seeded(env, { ago: 60 * 60_000 });
+      const busy = {
+        "sessions.list": { sessions: [{ key: TKA_KEY, updatedAt: NOW, run: { live: true } }] },
+      };
+      let out = await sweep(env, busy);
+      const at = out.findIndex((l) => l.startsWith("📝"));
+      assert.deepEqual(out.slice(at), [
+        `📝 summary missing | ${a.id} | North beds | done 0/1 | changed ${hm(NOW - 60 * 60_000)}`,
+        "   open: Dig the north beds (going)",
+        out.at(-1),
+      ]);
+      assert.match(out.at(-1), /^→ write each with `card say <card> "<the outcome first/);
+      sayCard(dir, "garden", a.id, { line: "Digging the north beds." }, NOW - 30 * 60_000);
+      out = await sweep(env, busy);
+      assert.equal(
+        out.some((l) => l.startsWith("📝") || l.startsWith("→ write")),
+        false,
+      );
+      setStep(
+        dir,
+        "garden",
+        a.id,
+        a.step,
+        { state: "done", proof: "photo of the dug beds" },
+        NOW - 10 * 60_000,
+      );
+      out = await sweep(env, busy);
+      assert.deepEqual(
+        out.filter((l) => l.startsWith("📝") || l.startsWith("   ")),
+        [
+          `📝 summary stale (said ${hm(NOW - 30 * 60_000)}: "Digging the north beds.") | ${a.id} | North beds | finished | changed ${hm(NOW - 10 * 60_000)}`,
+          "   done: Dig the north beds | proof: photo of the dug beds",
+          "   changed since: Dig the north beds -> done",
+        ],
+      );
+    });
   });
 });

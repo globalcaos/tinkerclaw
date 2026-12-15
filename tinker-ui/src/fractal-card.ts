@@ -14,6 +14,8 @@
  * Pure: no DOM, no network. app.ts owns the state map, the fetch and the event feed.
  */
 
+import { fractalRestartLabel, type FractalRestartNote } from "./fractal-prompt-state.js";
+
 export type FractalCardStatus = "running" | "done" | "failed" | "saved";
 
 /**
@@ -57,6 +59,8 @@ export type FractalCard = {
   endedAt?: number;
   /** The bridge's ledger row for this run (stream `fractal-check`, or `fractal.ledger` after a reload). */
   check?: FractalCheck;
+  /** FORK 2026-12-13 — what a gateway restart did to it (`fractal.promptStates`, fractal-prompt-state.ts). */
+  restart?: FractalRestartNote;
 };
 
 export type FractalCardDeps = {
@@ -191,10 +195,12 @@ function summaryText(card: FractalCard, deps: FractalCardDeps): string {
   // FORK 2026-10-09 — a claim the bridge could not find shows on the FOLDED card too: the fold is
   // all the owner sees unless he opens it, and a phantom claim is the one thing he must not miss.
   const missing = card.check ? fractalCheckMissing(card.check).length : 0;
-  const flag = missing > 0 ? ` · ✗ ${missing} not found` : "";
+  // FORK 2026-12-13 — a restart that cut the run says so on the fold, never a bare "Fractal".
+  const cut = fractalRestartLabel(card.restart);
+  const flag = (missing > 0 ? ` · ✗ ${missing} not found` : "") + (cut ? ` · ${cut}` : "");
   switch (card.status) {
     case "running":
-      return "🌿 Fractal · reflecting in the background…";
+      return `🌿 Fractal · reflecting in the background…${cut ? ` · ${cut}` : ""}`;
     case "done": {
       const changed = fractalChangedLabel(card.check);
       return changed ? `🌿 Fractal · ${changed}${flag}` : `🌿 Fractal · done${took}${flag}`;
@@ -224,6 +230,10 @@ function bodyHtml(card: FractalCard, deps: FractalCardDeps): string {
   }
   if (card.status === "done") {
     return "<em>The reflection ended without a text block.</em>";
+  }
+  const cut = fractalRestartLabel(card.restart);
+  if (cut) {
+    return `<em>${deps.esc(`This reflection was ${cut}.`)}</em>`;
   }
   if (card.checked) {
     return "<em>No reflection text yet. It may still be running.</em>";

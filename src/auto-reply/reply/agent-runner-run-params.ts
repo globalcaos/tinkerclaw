@@ -37,6 +37,7 @@ export function resolveModelFallbackOptions(
     model: run.model,
     agentDir: run.agentDir,
     ...(run.thalamusStrictFallback ? { strictSubscription: true } : {}),
+    ...(run.thalamusAutoChat ? { autoChat: true } : {}),
     fallbacksOverride: run.thalamusStrictFallback
       ? (run.thalamusChain ?? [])
       : resolveEffectiveModelFallbacks({

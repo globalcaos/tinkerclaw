@@ -2,6 +2,7 @@
 // turn runs, Yes/No buttons and a notice when a long answer is ready. app.ts starts it unless the install switches it off; with
 // nothing chosen it puts no class and no color on the page. Its menu hangs from the ⚙ (settings-button.ts), its styles are
 // styles/look.css.
+import { markTapped } from "../../src/shared/tap-marker.js";
 import {
   LOOK_PALETTES,
   LOOK_THEMES,
@@ -19,6 +20,7 @@ import {
   saveLookChoices,
   splitEclipseSign,
 } from "./look-settings.js";
+import { startNavPeek } from "./nav-peek.js";
 
 /** The chat on screen, as app.ts knows it. */
 export type LookedAt = {
@@ -273,6 +275,7 @@ export function startLook(setting: LookSetting, send: (text: string) => void): L
     }
     box.placeholder = t(box.placeholder);
     mountMore(sidebar);
+    startNavPeek();
     mountWelcome(chatArea, box);
     box.addEventListener("input", () => last && refreshYesNo(last));
   }
@@ -302,7 +305,8 @@ export function startLook(setting: LookSetting, send: (text: string) => void): L
         next.remove();
         // The question goes along: a "yes" must not be read as the answer to anything else.
         const quoted = lang === "es" ? `«${question}»` : `“${question}”`;
-        send(`${t(reply)} (${t("to")}: ${quoted})`);
+        // FORK 2026-12-13 (tap marker): the prompt says a tap sent it, with the label the button showed.
+        send(markTapped(t(reply), `${t(reply)} (${t("to")}: ${quoted})`));
       });
       next.append(button);
     }

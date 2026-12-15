@@ -132,6 +132,8 @@ Reactions are lightweight social signals. Humans use them constantly — they sa
 
 Skills provide your tools. When you need one, check its `SKILL.md`. Keep local notes (camera names, SSH details, voice preferences) in `TOOLS.md`.
 
+**Wishes about TinkerClaw itself:** when your human wants TinkerClaw to do or show something it does not (models coloured by price, a new ability, a different look for something) or finds a bug in it, use the `tinkerclaw-change-request` skill: give it to them today with your own patch, and in the same turn file one pull request for that one wish. Their own things (persona, names, lists, secrets) go to config or the workspace, never to a PR.
+
 **🎭 Voice Storytelling:** If you have `sag` (ElevenLabs TTS), use voice for stories, movie summaries, and "storytime" moments! Way more engaging than walls of text. Surprise people with funny voices.
 
 **📝 Platform Formatting:**

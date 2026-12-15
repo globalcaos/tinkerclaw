@@ -87,6 +87,21 @@ describe("sendMessage", () => {
     mocks.deliverOutboundPayloads.mockResolvedValue([{ channel: "forum", messageId: "m1" }]);
   });
 
+  it.each(["direct", "gateway"])("marks %s previews as sender not validated", async (via) => {
+    mocks.getChannelPlugin.mockReturnValue({ outbound: { deliveryMode: via } });
+    const preview = await sendMessage({
+      cfg: {},
+      channel: "forum",
+      to: "123456",
+      content: "hi",
+      dryRun: true,
+    });
+
+    expect(preview).toMatchObject({ via, dryRun: true, senderValidated: false });
+    expect(preview.result).toBeUndefined();
+    expect(mocks.deliverOutboundPayloads).not.toHaveBeenCalled();
+  });
+
   it("passes explicit agentId to outbound delivery for scoped media roots", async () => {
     await sendMessage({
       cfg: {},

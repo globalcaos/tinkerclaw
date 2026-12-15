@@ -7,6 +7,7 @@ import {
   PREPARING_PARTICIPANT_ID,
   registerRestartDrainParticipant,
   releaseRestartDrain,
+  setRestartAwareTimeout,
   type RestartDrainReport,
   type RestartDrainResult,
 } from "./restart-drain.js";
@@ -249,5 +250,201 @@ describe("restart drain: prompts still preparing", () => {
     });
     await vi.advanceTimersByTimeAsync(1_000);
     expect(late).toEqual({ held: [], ended: [], unfinished: ["stuck"] });
+  });
+});
+
+// FORK 2026-12-11 (lifecycles.md L4b; bug-log `drain-waits-then-kills`): three restarts on 12-11
+// each drained 600 s, the whole budget, for prompts acked behind a turn the same drain had frozen.
+// The prompt ledger keeps every accepted prompt on disk, so `preparing` no longer waits for one:
+// it settles a short grace after every other participant has settled.
+describe("restart drain: `preparing` settles a grace after the others", () => {
+  const capture = () => {
+    const warned: string[] = [];
+    return { warned, log: { warn: (line: string) => void warned.push(line) } };
+  };
+  const otherSettlingAfter = (ms: number) => ({
+    drain: () =>
+      new Promise<RestartDrainReport>((resolve) => {
+        setTimeout(() => resolve({ held: ["turn"], ended: [], unfinished: [] }), ms);
+      }),
+    release: () => {},
+  });
+
+  afterEach(() => {
+    delete process.env.OPENCLAW_RESTART_DRAIN_PREPARING_MS;
+  });
+
+  it("a prompt that never leaves preparation ends the drain 5 s after the others, reported and logged once", async () => {
+    vi.useFakeTimers();
+    const { warned, log } = capture();
+    const tracker = createPreparingPromptTracker();
+    registerRestartDrainParticipant(PREPARING_PARTICIPANT_ID, tracker.participant);
+    registerRestartDrainParticipant("cc-bridge", otherSettlingAfter(20_000));
+    // Acked behind the turn the drain froze: it never leaves preparation.
+    tracker.track({ promptKey: "k-behind", sessionKey: "agent:main:tinker:t1", log });
+
+    let result: RestartDrainResult | undefined;
+    void drainForRestart(600_000).then((r) => {
+      result = r;
+    });
+    await vi.advanceTimersByTimeAsync(24_999);
+    expect(result).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(1);
+
+    expect(result?.ms).toBe(25_000);
+    expect(result?.byParticipant[PREPARING_PARTICIPANT_ID]).toEqual({
+      held: [],
+      ended: [],
+      unfinished: ["k-behind"],
+    });
+    expect(warned).toHaveLength(1);
+    expect(warned[0]).toMatch(
+      /^restart drain \(preparing\): UNFINISHED key=k-behind sessionKey=agent:main:tinker:t1 preparingMs=25000 /,
+    );
+    expect(warned[0]).toMatch(
+      / — acked, its run never started; the prompt ledger dispatches it again after the restart$/,
+    );
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(warned).toHaveLength(1);
+  });
+
+  it("with nothing preparing the drain ends when the others end, and every participant is told when the others settled", async () => {
+    vi.useFakeTimers();
+    const tracker = createPreparingPromptTracker();
+    const drainArgs: unknown[][] = [];
+    registerRestartDrainParticipant(PREPARING_PARTICIPANT_ID, {
+      drain: (...args: Parameters<typeof tracker.drain>) => {
+        drainArgs.push(args);
+        return tracker.drain(...args);
+      },
+      release: () => {},
+    });
+    registerRestartDrainParticipant("cc-bridge", otherSettlingAfter(20_000));
+
+    let result: RestartDrainResult | undefined;
+    void drainForRestart(600_000).then((r) => {
+      result = r;
+    });
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(result?.ms).toBe(20_000);
+    expect(result?.unfinished).toBe(0);
+    expect(drainArgs).toHaveLength(1);
+    expect(drainArgs[0]?.[1]).toBeInstanceOf(Promise);
+  });
+
+  it("a prompt that leaves preparation inside the grace is reported ended", async () => {
+    vi.useFakeTimers();
+    const { warned, log } = capture();
+    const tracker = createPreparingPromptTracker();
+    registerRestartDrainParticipant(PREPARING_PARTICIPANT_ID, tracker.participant);
+    registerRestartDrainParticipant("embedded", otherSettlingAfter(1_000));
+    const release = tracker.track({ promptKey: "k-late", sessionKey: "s", log });
+    setTimeout(release, 3_000);
+
+    let result: RestartDrainResult | undefined;
+    void drainForRestart(600_000).then((r) => {
+      result = r;
+    });
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(result?.byParticipant[PREPARING_PARTICIPANT_ID]).toEqual({
+      held: [],
+      ended: ["k-late"],
+      unfinished: [],
+    });
+    expect(warned).toEqual([]);
+  });
+
+  it("OPENCLAW_RESTART_DRAIN_PREPARING_MS sets the grace", async () => {
+    vi.useFakeTimers();
+    process.env.OPENCLAW_RESTART_DRAIN_PREPARING_MS = "1500";
+    const { log } = capture();
+    const tracker = createPreparingPromptTracker();
+    tracker.track({ promptKey: "k", sessionKey: "s", log });
+    let report: RestartDrainReport | undefined;
+    void tracker.drain(600_000, Promise.resolve()).then((r) => {
+      report = r;
+    });
+    await vi.advanceTimersByTimeAsync(1_499);
+    expect(report).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(report?.unfinished).toEqual(["k"]);
+  });
+
+  it("the budget still bounds the grace", async () => {
+    vi.useFakeTimers();
+    const { log } = capture();
+    const tracker = createPreparingPromptTracker();
+    tracker.track({ promptKey: "k", sessionKey: "s", log });
+    let report: RestartDrainReport | undefined;
+    void tracker.drain(2_000, Promise.resolve()).then((r) => {
+      report = r;
+    });
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(report?.unfinished).toEqual(["k"]);
+  });
+
+  it("with no second argument (an old caller) it waits the whole budget, as before", async () => {
+    vi.useFakeTimers();
+    const { warned, log } = capture();
+    const tracker = createPreparingPromptTracker();
+    tracker.track({ promptKey: "k-old", sessionKey: "s", log });
+    let report: RestartDrainReport | undefined;
+    void tracker.drain(600_000).then((r) => {
+      report = r;
+    });
+    await vi.advanceTimersByTimeAsync(599_999);
+    expect(report).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(report).toEqual({ held: [], ended: [], unfinished: ["k-old"] });
+    expect(warned).toHaveLength(1);
+  });
+});
+
+// FORK 2026-12-11 (bug-log `drain-waits-then-kills`): a timer that expires a run must not expire one
+// the drain holds; the release gives it a full new window.
+describe("restart drain: setRestartAwareTimeout", () => {
+  it("does not expire while a drain is active, and gives a full window after the release", async () => {
+    vi.useFakeTimers();
+    const expired = vi.fn();
+    await drainForRestart(0);
+    setRestartAwareTimeout(expired, 600_000);
+    await vi.advanceTimersByTimeAsync(700_000);
+    expect(expired).not.toHaveBeenCalled();
+    await releaseRestartDrain();
+    await vi.advanceTimersByTimeAsync(599_999);
+    expect(expired).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(expired).toHaveBeenCalledTimes(1);
+  });
+
+  it("a window that spanned a drain restarts at the release, even if it had not run out", async () => {
+    vi.useFakeTimers();
+    const expired = vi.fn();
+    setRestartAwareTimeout(expired, 600_000);
+    await vi.advanceTimersByTimeAsync(500_000);
+    await drainForRestart(0);
+    await vi.advanceTimersByTimeAsync(50_000);
+    await releaseRestartDrain();
+    await vi.advanceTimersByTimeAsync(599_999);
+    expect(expired).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(expired).toHaveBeenCalledTimes(1);
+  });
+
+  it("outside a drain it fires as a plain timeout; a cleared one never fires", async () => {
+    vi.useFakeTimers();
+    const expired = vi.fn();
+    const cleared = vi.fn();
+    setRestartAwareTimeout(expired, 1_000);
+    setRestartAwareTimeout(cleared, 1_000).clear();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(expired).toHaveBeenCalledTimes(1);
+    expect(cleared).not.toHaveBeenCalled();
+    // A cleared timer is not re-armed by a later release.
+    await drainForRestart(0);
+    await releaseRestartDrain();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(expired).toHaveBeenCalledTimes(1);
+    expect(cleared).not.toHaveBeenCalled();
   });
 });

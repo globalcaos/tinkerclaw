@@ -465,6 +465,41 @@ describe("runPreparedReply media-only handling", () => {
     expect(call?.followupRun.prompt).not.toContain("[Thread starter - for context]");
   });
 
+  // FORK 2026-12-11 (prompt ledger, failure c): a capacity refusal tells the caller, and says the
+  // prompt is kept only when the caller kept it. On the base commit nothing is told.
+  it("reports a capacity refusal to onPromptRefused and says the prompt is kept when it was", async () => {
+    const onPromptRefused = vi.fn().mockReturnValue(true);
+    const params = baseParams({
+      opts: { onPromptRefused },
+      modelState: {
+        resolveDefaultThinkingLevel: async () => "medium",
+        resolveThinkingCatalog: async () => [],
+        thalamusNoCapacity: "opus",
+      } as never,
+    });
+    const kept = await runPreparedReply(params);
+    expect(onPromptRefused).toHaveBeenCalledWith({ reason: "no-capacity", pair: "opus" });
+    expect(kept).toEqual({
+      text: "No subscription model in the opus pair is available right now. This prompt is kept and will run by itself when a model can serve.",
+    });
+    expect(vi.mocked(runReplyAgent)).not.toHaveBeenCalled();
+
+    const notKept = await runPreparedReply(baseParams({ modelState: params.modelState }));
+    expect(notKept).toEqual({
+      text: "No subscription model in the opus pair is available right now. Try again when capacity returns, or select a model explicitly.",
+    });
+
+    // Review 2026-12-11: kept, and the chat was already told at an earlier refusal: no second line.
+    const again = await runPreparedReply(
+      baseParams({
+        opts: { onPromptRefused: vi.fn().mockReturnValue("again") },
+        modelState: params.modelState,
+      }),
+    );
+    expect(again).toBeUndefined();
+    expect(vi.mocked(runReplyAgent)).not.toHaveBeenCalled();
+  });
+
   it("returns the empty-body reply when there is no text and no media", async () => {
     const result = await runPreparedReply(
       baseParams({

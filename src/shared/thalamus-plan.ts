@@ -206,6 +206,8 @@ export type ThalamusPlanParams = {
    * rule (more room against pace, running chats stay). The reply path passes THALAMUS_PEER_FIRST.
    */
   peerFirst?: SupplyId;
+  /** Preferred chat primary, still subject to all feasibility vetoes. */
+  preferredKey?: string;
   /** The `provider/model` this session ran its last turn on, when known: a running chat stays on its peer's seat. */
   incumbentKey?: string;
   /**
@@ -345,13 +347,16 @@ export function thalamusPlan(params: ThalamusPlanParams): ThalamusPlan | undefin
         : undefined;
 
   // ── the peer (2026-12-08): Sol stands in for Opus and Astra for Fable when their seat should carry the turn ──
-  const peer = choosePeer({
-    suggestion: params.suggestion,
-    pricedKeys: new Set(priced.map((r) => r.key)),
-    supplies: params.supplies,
-    incumbentKey: params.incumbentKey,
-    first: params.peerFirst,
-  });
+  const preferred = priced.some((r) => r.key === params.preferredKey);
+  const peer = preferred
+    ? undefined
+    : choosePeer({
+        suggestion: params.suggestion,
+        pricedKeys: new Set(priced.map((r) => r.key)),
+        supplies: params.supplies,
+        incumbentKey: params.incumbentKey,
+        first: params.peerFirst,
+      });
 
   // ── the suggestion: it runs only when its rung survived the vetoes; otherwise say which veto removed it ──
   let suggestion =
@@ -413,6 +418,7 @@ export function thalamusPlan(params: ThalamusPlanParams): ThalamusPlan | undefin
       strengthFor: params.strengthFor,
       allowReserved: reservedReason !== undefined,
       suggestion: sug,
+      preferredKey: params.preferredKey,
     });
     return r ? { route: r, reservedReason } : undefined;
   };
@@ -422,7 +428,7 @@ export function thalamusPlan(params: ThalamusPlanParams): ThalamusPlan | undefin
   const firstSupply = params.peerFirst;
   const pickPool = firstSupply
     ? priced.filter((r) => {
-        if (supplyOfKey(r.key) === firstSupply) return true;
+        if (r.key === params.preferredKey || supplyOfKey(r.key) === firstSupply) return true;
         const p = peerOf(r.key);
         return !(p && supplyOfKey(p) === firstSupply && priced.some((x) => x.key === p));
       })

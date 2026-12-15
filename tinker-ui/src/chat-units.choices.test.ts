@@ -1,5 +1,6 @@
 import MarkdownIt from "markdown-it";
 import { describe, expect, it } from "vitest";
+import { markTapped } from "../../src/shared/tap-marker.js";
 import { buildChatUnits, type ChatUnitDeps } from "./chat-units.js";
 import { drawChoicesBlocks } from "./choices-block.js";
 
@@ -70,6 +71,19 @@ describe("buildChatUnits — choices blocks", () => {
     expect(html).toMatch(
       /choice-btn--rec choice-btn--chosen"[^>]*aria-pressed="true" disabled>Merge now</,
     );
+  });
+
+  // FORK 2026-12-13 (tap marker): the tap's prompt opens with its marker line, and the store keeps the gateway's stamp.
+  it("answered by a tap-marked prompt as stored: the tapped button is chosen", () => {
+    const sent = markTapped("Merge now", "Merge feat/x into develop now");
+    for (const stored of [sent, `[Sun 2026-12-13 14:21 GMT+1] ${sent}`]) {
+      const rows = [user("u1", "can we merge?"), say("a1", ASK), user("u2", stored)];
+      const html = unitOf(rows, "a1");
+      expect(html, stored).toContain("choices--answered");
+      expect(html, stored).toMatch(
+        /choice-btn--rec choice-btn--chosen"[^>]*aria-pressed="true" disabled>Merge now</,
+      );
+    }
   });
 
   it("answered by other typing: all inert, none chosen", () => {

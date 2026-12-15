@@ -25,6 +25,8 @@ const BASE_METHODS = [
   // Listed so the names are reserved: a plugin cannot shadow the core handlers.
   "fractal.gate",
   "fractal.ledger",
+  // FORK 2026-12-13: each owner prompt's Fractal state, classified READ in method-scopes.ts.
+  "fractal.promptStates",
   // FORK 2026-10-25: the page's Fractal decisions into the journal, classified WRITE in method-scopes.ts.
   "fractal.clientLog",
   // FORK 2026-10-25: the chat's live background tasks from the tinker-bridge seam, classified READ in method-scopes.ts.
@@ -40,6 +42,12 @@ const BASE_METHODS = [
   "chatQueue.add",
   "chatQueue.update",
   "chatQueue.remove",
+  // FORK 2026-12-11: the prompt ledger's status (READ in method-scopes.ts).
+  "promptLedger.status",
+  // FORK 2026-12-11: the composer's unsent draft (set/get WRITE, recent READ in method-scopes.ts).
+  "tinker.draft.set",
+  "tinker.draft.get",
+  "tinker.draft.recent",
   "channels.status",
   "channels.start",
   "channels.logout",

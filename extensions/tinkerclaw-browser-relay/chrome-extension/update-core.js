@@ -278,6 +278,7 @@ export async function applyUpdate({ dir, store, files, version }) {
   // New files first, so whatever is written next can already import them.
   const rank = (file) => (file.path === MANIFEST ? 2 : file.bytes === null ? 0 : 1);
   replaced.sort((a, b) => rank(a) - rank(b));
+  importsFirst(replaced, files);
   if (replaced.length === 0) {
     return;
   }
@@ -291,6 +292,57 @@ export async function applyUpdate({ dir, store, files, version }) {
     throw new UpdateError("write", String(err));
   }
   await store.delete("backup");
+}
+
+/** The relative modules a new file imports, as paths in the extension folder. */
+function importsOf(path, bytes) {
+  const text = new TextDecoder().decode(bytes);
+  const base = path.split("/").slice(0, -1);
+  const found = [];
+  for (const [, spec] of text.matchAll(/(?:\bfrom|\bimport)\s*\(?\s*["'](\.{1,2}\/[^"']+)["']/g)) {
+    const parts = [...base];
+    for (const part of spec.split("/")) {
+      if (part === "..") {
+        parts.pop();
+      } else if (part !== ".") {
+        parts.push(part);
+      }
+    }
+    found.push(parts.join("/"));
+  }
+  return found;
+}
+
+/**
+ * Reorder changed files, in place, so a module is written after every changed module it imports.
+ * Chrome closed half-way then leaves new modules under old importers, which still find the exports
+ * they use (README: exports are never renamed or removed), and never a new importer over an old
+ * module that lacks an export it needs: such a worker cannot start, and with it the undo.
+ * Keeps the given order otherwise; manifest.json stays last.
+ */
+function importsFirst(replaced, files) {
+  const pending = new Map(replaced.map((file) => [file.path, file]));
+  const ordered = [];
+  const visit = (file, trail) => {
+    if (!pending.has(file.path) || trail.has(file.path)) {
+      return; // already placed, or an import cycle: keep the given order there
+    }
+    trail.add(file.path);
+    if (file.path !== MANIFEST) {
+      for (const dep of importsOf(file.path, files.get(file.path))) {
+        const target = pending.get(dep);
+        if (target && target.path !== MANIFEST) {
+          visit(target, trail);
+        }
+      }
+    }
+    pending.delete(file.path);
+    ordered.push(file);
+  };
+  for (const file of replaced) {
+    visit(file, new Set());
+  }
+  replaced.splice(0, replaced.length, ...ordered);
 }
 
 /** Put back the files an unfinished update replaced. Returns whether there was one. */

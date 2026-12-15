@@ -21,6 +21,7 @@ import {
   fractalSessionKeyFor,
   isFractalRunId,
   takeFractalArm,
+  scopeWithResumedTurn,
   takeFractalArmForTerminal,
   trailDigestLines,
 } from "./fractal-turn.js";
@@ -83,6 +84,24 @@ describe("fractal turn — arming", () => {
     expect(takeFractalArmForTerminal(st, "follow-1", linked, 2_000)?.prompt).toBe(
       "first\n\nthat's wrong",
     );
+  });
+
+  // 2026-12-13, IT chat 15:10: a restart froze run 9f4d092a; run 79701b88 took the turn and ended. The prompt's arm
+  // waited for 9f4d092a's end, which never came, so the prompt showed no Fractal.
+  it("hands a run that took a frozen turn that turn's arm", () => {
+    const st = memoryStorage();
+    armFractalTurn(st, "frozen", "s", 1_000, "the AI analysis post is wrong");
+    const scope = scopeWithResumedTurn({ kind: "session" }, "taker", "frozen");
+    expect(scope).toEqual({ kind: "linked", keys: ["frozen"] });
+    const fire = takeFractalArmForTerminal(st, "taker", scope, 2_000);
+    expect(fire).toMatchObject({ sessionKey: "s", promptKeys: ["frozen"], armedAt: 1_000 });
+    expect(fire?.prompt).toBe("the AI analysis post is wrong");
+    // A run that names no frozen turn, a folded prompt's final, and a repeat are left as they were.
+    expect(scopeWithResumedTurn(null, "r", undefined)).toBeNull();
+    const steered = { kind: "prompt", key: "k", disposition: "steered" } as const;
+    expect(scopeWithResumedTurn(steered, "k", "frozen")).toBe(steered);
+    const linked = { kind: "linked", keys: ["q1", "frozen"] } as const;
+    expect(scopeWithResumedTurn(linked, "taker", "frozen")).toBe(linked);
   });
 
   it("drops an arm older than the TTL", () => {

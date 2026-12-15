@@ -29,6 +29,11 @@ import {
   rowText,
   seenByReads,
   stripTaskLine,
+  higherReceipt,
+  parseReceipts,
+  receiptHintHtml,
+  receiptsFor,
+  shownReceipt,
 } from "./report-acts.js";
 import { plainFirstLine, promptWords } from "./tickets-rail.js";
 
@@ -247,12 +252,20 @@ describe("where it came from, and when", () => {
   });
 });
 
+// FORK 2026-12-13 (response receipts): the Read tick first, the receipt hint last (CSS puts it at the row's left).
+const TICK = (checked = false) =>
+  '<label class="report-tick" title="Mark read, on every device; it stays in view">' +
+  `<input type="checkbox" data-report-tick${checked ? " checked" : ""}>Read</label>`;
+const HINT_UNSEEN =
+  '<span class="report-receipt" data-receipt="unseen" title="You have not looked at this yet">' +
+  '<span class="report-receipt-icon">○</span> <span class="report-receipt-word">unseen</span></span>';
+
 describe("the markup", () => {
-  it("the two buttons, exactly the contract, under their key", () => {
+  it("the tick and the two buttons, exactly the contract, under their key", () => {
     expect(reportActsHtml("rp:a.b.c", undefined, esc)).toBe(
       '<div class="report-end" data-report-key="rp:a.b.c">' +
-        '<div class="report-acts"><button type="button" class="report-read" data-report-read>Dismiss</button>' +
-        '<button type="button" class="report-discuss" data-report-discuss>Discuss</button></div></div>',
+        `<div class="report-acts">${TICK()}<button type="button" class="report-read" data-report-read>Dismiss</button>` +
+        `<button type="button" class="report-discuss" data-report-discuss>Discuss</button>${HINT_UNSEEN}</div></div>`,
     );
     expect(reportActsHtml("k", "Not dismissed.", esc)).toContain(
       '<div class="report-err" role="alert">Not dismissed.</div>',
@@ -517,6 +530,16 @@ describe("what Dismiss sends", () => {
       task: "Bolts priced",
     });
     expect(dismissFields("[System] The gateway restarted.", "Back up.").task).toBe("Back up.");
+    // 2026-12-11: an answer to his own prompt names no agent; the butler's sweep reads his first line.
+    expect(
+      dismissFields(
+        "[Fri 2026-12-11 22:02 GMT+1] how is the parts order?\nand the bolts",
+        "Ordered.",
+      ),
+    ).toEqual({
+      title: "He asked: how is the parts order?",
+      task: "Ordered.",
+    });
   });
 
   it("plain text, at most 120 and 140 characters", () => {
@@ -558,9 +581,9 @@ describe("Full answer", () => {
   it("the row of three buttons, exactly the contract", () => {
     expect(reportActsHtml("rp:a.b.c", undefined, esc, KEY)).toBe(
       '<div class="report-end" data-report-key="rp:a.b.c">' +
-        '<div class="report-acts"><button type="button" class="report-read" data-report-read>Dismiss</button>' +
+        `<div class="report-acts">${TICK()}<button type="button" class="report-read" data-report-read>Dismiss</button>` +
         '<button type="button" class="report-discuss" data-report-discuss>Discuss</button>' +
-        `<button type="button" class="report-full" data-report-full="${KEY}" title="Show the whole answer here, over the mega-chat">Full answer</button></div></div>`,
+        `<button type="button" class="report-full" data-report-full="${KEY}" title="Show the whole answer here, over the mega-chat">Full answer</button>${HINT_UNSEEN}</div></div>`,
     );
     // no ticket: the two buttons, byte for byte as before
     expect(reportActsHtml("rp:a.b.c", undefined, esc, "")).toBe(
@@ -633,5 +656,93 @@ describe("the wake row's surfaces with a ⟦FROM⟧ line", () => {
       expect(d).not.toContain("⟦FROM⟧");
       expect(d).not.toContain(KEY);
     }
+  });
+});
+
+// FORK 2026-12-13 (response receipts): unseen < glimpsed < read, his acts only, one hint per report node.
+describe("the receipts", () => {
+  const S = "agent:main:tinker:mega";
+  const same = (a: string, b: string) =>
+    a.replace(/^agent:main:/, "") === b.replace(/^agent:main:/, "");
+  const count = (html: string, needle: string) => html.split(needle).length - 1;
+
+  it("parseReceipts keeps good entries, drops bad ones, and is null for an older server", () => {
+    expect(parseReceipts({})).toBeNull();
+    expect(parseReceipts({ receipts: [] })).toBeNull();
+    expect(
+      parseReceipts({
+        receipts: {
+          [S]: {
+            "rp:a": { state: "read", at: 5 },
+            "rp:b": { state: "glimpsed", at: 6 },
+            "rp:c": { state: "seen", at: 7 },
+            "a/b": { state: "read", at: 8 },
+            "rp:d": { state: "read", at: "9" },
+          },
+          "": { "rp:x": { state: "read", at: 1 } },
+          bad: [],
+        },
+      }),
+    ).toEqual({ [S]: { "rp:a": { state: "read", at: 5 }, "rp:b": { state: "glimpsed", at: 6 } } });
+  });
+
+  it("receiptsFor reads both key forms of the chat and keeps the higher", () => {
+    const r = receiptsFor(
+      {
+        "tinker:mega": { "rp:a": { state: "glimpsed", at: 1 } },
+        [S]: { "rp:a": { state: "read", at: 2 }, "rp:b": { state: "glimpsed", at: 3 } },
+        "agent:main:tinker:other": { "rp:c": { state: "read", at: 4 } },
+      },
+      S,
+      same,
+    );
+    expect([...r]).toEqual([
+      ["rp:a", "read"],
+      ["rp:b", "glimpsed"],
+    ]);
+    expect(higherReceipt("glimpsed", "read")).toBe("read");
+    expect(higherReceipt("read", "unseen")).toBe("read");
+  });
+
+  it("shownReceipt: an owner's fold with no receipt was his reading; a butler's fold never is", () => {
+    expect(shownReceipt(undefined, undefined)).toBe("unseen");
+    expect(shownReceipt(undefined, { at: 1, by: "owner" })).toBe("read");
+    expect(shownReceipt(undefined, { at: 1, by: "butler", why: "obsolete" })).toBe("unseen");
+    expect(shownReceipt("glimpsed", { at: 1, by: "butler", why: "answered" })).toBe("glimpsed");
+  });
+
+  it("the row draws the tick from the receipt and exactly one hint, whatever the state", () => {
+    for (const r of ["unseen", "glimpsed", "read"] as const) {
+      const html = reportActsHtml("rp:k", undefined, esc, "", r);
+      expect(count(html, 'class="report-receipt"')).toBe(1);
+      expect(html).toContain(`data-receipt="${r}"`);
+      expect(html.includes(" checked>")).toBe(r === "read");
+      // drawn twice from the same map: the same bytes, no second unread marker
+      expect(reportActsHtml("rp:k", undefined, esc, "", r)).toBe(html);
+    }
+    expect(reportActsHtml("rp:k", undefined, esc, "", "glimpsed")).toContain(
+      '>👁</span> <span class="report-receipt-word">glimpsed<',
+    );
+    expect(reportActsHtml("rp:k", undefined, esc, "", "read")).toContain(
+      '>✓</span> <span class="report-receipt-word">read<',
+    );
+  });
+
+  it("the folded line: one hint; a butler's fold says not read by you until he reads it", () => {
+    const line = { title: "Bolts", from: "🤖 Parts", time: "11:05" };
+    expect(reportFoldedHtml(line, esc)).not.toContain("report-receipt");
+    const butler = reportFoldedHtml({ ...line, why: "obsolete", receipt: "unseen" }, esc);
+    expect(count(butler, 'class="report-receipt"')).toBe(1);
+    expect(butler).toContain('report-receipt-word">not read by you<');
+    expect(reportFoldedHtml({ ...line, why: "answered", receipt: "glimpsed" }, esc)).toContain(
+      'report-receipt-word">glimpsed, not read by you<',
+    );
+    expect(reportFoldedHtml({ ...line, why: "answered", receipt: "read" }, esc)).toContain(
+      'report-receipt-word">read<',
+    );
+    expect(reportFoldedHtml({ ...line, receipt: "read" }, esc)).toContain(
+      'report-receipt-word">read<',
+    );
+    expect(receiptHintHtml("unseen", false)).toContain('report-receipt-word">unseen<');
   });
 });
