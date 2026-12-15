@@ -108,6 +108,7 @@ vi.mock("../../infra/agent-events.js", () => ({
 
 vi.mock("../../agents/subagent-registry-read.js", () => ({
   getLatestSubagentRunByChildSessionKey: mocks.getLatestSubagentRunByChildSessionKey,
+  getSubagentRunEndedByRestart: () => undefined,
 }));
 
 vi.mock("../session-subagent-reactivation.runtime.js", () => ({

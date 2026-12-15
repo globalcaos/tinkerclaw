@@ -8,6 +8,7 @@ const rate = { v: 1 };
 const holds: string[] = [];
 const voiceless = { on: false };
 vi.mock("./voice-in-browser.js", () => ({
+  lastVoicePath: () => null,
   prepareInBrowser: () => undefined,
   speakableText: (t: string) => t.replace(/\s+/g, " ").trim(),
   speakText: (t: string) => {

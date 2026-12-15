@@ -82,7 +82,7 @@ import { newToken } from "./http.js";
 import { createLeafResolver } from "./leaf-resolver.js";
 import { createLearning, type Learning } from "./learning-run.js";
 import { createLessonSleep, LESSON_WORDS_MAX, type LessonSleep } from "./lesson-sleep.js";
-import { createLiveGrader } from "./live-grade.js";
+import { createLiveGrader, finalTextOf, gradable } from "./live-grade.js";
 import { createSdkModelCaller, type ModelCaller } from "./model-caller.js";
 import { parsePlanRequest } from "./plan-input.js";
 import { createPointerSources, type PointerSources } from "./pointer-sources.js";
@@ -99,6 +99,19 @@ import {
 } from "./reads/routing-reader.js";
 import { seedFromRegistry, type RegistryListing } from "./reads/seed.js";
 import { createRefusalWatcher, type RefusalWatcher } from "./refusal.js";
+import {
+  assembleObjectives,
+  sharedRootTotals,
+  canonKey,
+  createCardsReader,
+  createDeskReader,
+  createRoleRecorder,
+  effortEventOf,
+  type RoleReads,
+  type RoleRecorder,
+  type SessionInfo,
+} from "./role-ledger.js";
+import { createRoleShadowConsumer, ROLE_SHADOW_STREAM } from "./role-shadow-record.js";
 import { createRunStates } from "./run-state.js";
 import { createScheduler, type PlanDecision, type Scheduler } from "./scheduler.js";
 import { createSessionWaker, resolveAskSessionScript, type SessionWaker } from "./session-wake.js";
@@ -138,6 +151,10 @@ export type RuntimeDeps = {
     agentId: string | undefined,
     sessionKey: string | undefined,
   ) => boolean;
+  /** A cron run whose model Thalamus picked by pace before it started (cron.defaultModel: auto). */
+  autoPick?: (
+    sessionKey: string | undefined,
+  ) => { reason: string; kind?: "cron-auto" | "pace-auto" } | undefined;
   listing?: () => RegistryListing[];
   attribute?: (call: { name: string; args?: unknown; toolCallId?: string }) => UsageMark[];
   /** The owner's model at a dial stop (architect.ts). */
@@ -172,6 +189,11 @@ export type RuntimeDeps = {
   waker?: SessionWaker;
   /** The nightly catalogue refresh; injectable for tests. Default: per `anticipate.refreshCatalog`. */
   catalogRefresh?: CatalogRefresh;
+  /**
+   * FORK 2026-12-13 (role ledger): where a session's role, parent and objective are read from. Default: the desk file
+   * and chain-requests.json, the Tasks files, and the session store, all under ~/.openclaw. Injectable for tests.
+   */
+  roleReads?: Partial<RoleReads>;
 };
 
 export type RuntimeStatus = {
@@ -284,6 +306,8 @@ export function createRuntime(deps: RuntimeDeps) {
   let refusals: RefusalWatcher | undefined;
   let tutor: Tutor | undefined;
   let liveGrader: ReturnType<typeof createLiveGrader> | undefined;
+  // FORK 2026-12-13: links each recorded call and run to its role and result (role-ledger.ts). Records only.
+  let roleRec: RoleRecorder | undefined;
   let learning: Learning | undefined;
   let lessons: LessonSleep | undefined;
   let pointerSources: PointerSources | undefined;
@@ -340,12 +364,18 @@ export function createRuntime(deps: RuntimeDeps) {
   });
 
   async function defaults(): Promise<
-    Required<Pick<RuntimeDeps, "readBoard" | "handPicked" | "listing" | "attribute" | "stopModel">>
+    Required<
+      Pick<
+        RuntimeDeps,
+        "readBoard" | "handPicked" | "autoPick" | "listing" | "attribute" | "stopModel"
+      >
+    >
   > {
     const rt = await import("openclaw/plugin-sdk/fork-thalamus-runtime");
     return {
       readBoard: deps.readBoard ?? ((c, n) => rt.readThalamusBoard(c as never, n)),
       handPicked: deps.handPicked ?? ((c, agent, key) => rt.isHandPicked(c as never, agent, key)),
+      autoPick: deps.autoPick ?? ((key) => rt.cronAutoPickFor(key)),
       listing: deps.listing ?? (() => rt.getUsageRegistry().list?.() ?? []),
       attribute: deps.attribute ?? ((call) => rt.attributeToolUsage(call, rt.getUsageRegistry())),
       stopModel: deps.stopModel ?? ((biasIdx) => rt.thalamusSuggestionFor(biasIdx)),
@@ -381,6 +411,11 @@ export function createRuntime(deps: RuntimeDeps) {
       }
       const stopsAtStart = stops;
       const d = await defaults();
+      // FORK 2026-12-13 (role ledger): a sub-agent's spawn depth and parent live in the session store. Without it the
+      // ledger still runs; those two values stay null.
+      const sessionsSdk = deps.roleReads?.entryOf
+        ? undefined
+        : await import("openclaw/plugin-sdk/session-store-runtime").catch(() => undefined);
       if (stops !== stopsAtStart) return;
       stopModel = d.stopModel;
       mkdirSync(cfg.dataDir, { recursive: true, mode: 0o700 });
@@ -589,7 +624,11 @@ export function createRuntime(deps: RuntimeDeps) {
           return [...out];
         },
         mark: (runId, outcome) => store?.gradeRunOutcomes(runId, outcome) ?? 0,
-        log: (line) => deps.logger.info(line),
+        log: (line) => {
+          deps.logger.info(line);
+          // The verdict's reason (empty, unproven, owner correction) reaches the role ledger only through this line.
+          roleRec?.onGradeLine(line);
+        },
         now,
         later: (fn) => {
           const t = setTimeout(() => {
@@ -609,7 +648,13 @@ export function createRuntime(deps: RuntimeDeps) {
           const got = corrections.observe(i);
           if (got) {
             try {
-              grader.onOwnerPrompt(i.sessionKey, ownerWordsOf(i.text), got.read);
+              roleRec?.onOwnerPrompt(i.sessionKey, i.runId);
+            } catch (err) {
+              deps.logger.warn(`[thalamus] role ledger: ${String(err)}`);
+            }
+            try {
+              const words = ownerWordsOf(i.text);
+              if (words) grader.onOwnerPrompt(i.sessionKey, words, got.read);
             } catch (err) {
               deps.logger.warn(`[thalamus] live-grade: ${String(err)}`);
             }
@@ -663,21 +708,29 @@ export function createRuntime(deps: RuntimeDeps) {
           // Join the call's counts to its decision by run and call index.
           try {
             const decisionId = `${e.runId}:${e.callIndex}`;
-            if (!store?.getDecision(decisionId)) return;
-            store.insertOutcome({
-              decisionId,
-              ts: now(),
-              actualModel: e.modelKey,
-              input: e.input,
-              cacheRead: e.cacheRead,
-              cacheWrite: e.cacheWrite,
-              output: e.output,
-              durationMs: 0,
-              ...(e.stopReason ? { stopReason: e.stopReason } : {}),
-              outcome: "done",
-              refused: false,
-              moneyBasis: "list",
-            });
+            const decision = store?.getDecision(decisionId);
+            if (!store || !decision) return;
+            // A bare closing `end` (no counters) never made an outcome row; the learning path stays as it was.
+            if (!e.closeOnly) {
+              store.insertOutcome({
+                decisionId,
+                ts: now(),
+                actualModel: e.modelKey,
+                input: e.input,
+                cacheRead: e.cacheRead,
+                cacheWrite: e.cacheWrite,
+                output: e.output,
+                durationMs: 0,
+                ...(e.stopReason ? { stopReason: e.stopReason } : {}),
+                outcome: "done",
+                refused: false,
+                moneyBasis: "list",
+              });
+            }
+            // FORK 2026-12-13: the real call time and the role go to the role ledger. `durationMs` above stays 0 on
+            // purpose: the nightly learning reads it into rung times that the live router uses (learning.apply), and
+            // this lane may not change routing (PLAN.md shadow rule).
+            roleRec?.onCallEnd(e, decision);
           } catch {
             /* an outcome for a decision that was not recorded is simply dropped */
           }
@@ -687,6 +740,37 @@ export function createRuntime(deps: RuntimeDeps) {
 
       const defer = deps.defer ?? ((fn: () => void) => void setImmediate(fn));
       const onError = (err: unknown) => deps.logger.warn(`[thalamus] ${String(err)}`);
+      // The store path is resolved as the gateway resolves it (`resolveStorePath(cfg.session?.store, { agentId })`,
+      // src/gateway/session-utils.ts), so a custom `session.store` keeps sub-agent depth and parent (review finding 12).
+      const configuredStore = (): string | undefined => {
+        const c = deps.gatewayCfg() as { session?: { store?: unknown } } | null | undefined;
+        return typeof c?.session?.store === "string" ? c.session.store : undefined;
+      };
+      const entryOf = (key: string): SessionInfo | undefined => {
+        const agentId = key.split(":")[1];
+        if (!sessionsSdk || !agentId) return undefined;
+        const e = sessionsSdk.loadSessionStore(
+          sessionsSdk.resolveStorePath(configuredStore(), { agentId }),
+          {
+            clone: false,
+          },
+        )[key];
+        return e
+          ? { spawnDepth: e.spawnDepth, spawnedBy: e.spawnedBy, chatSessionKey: e.chatSessionKey }
+          : undefined;
+      };
+      roleRec = createRoleRecorder({
+        sink: () => store,
+        reads: {
+          desk: deps.roleReads?.desk ?? createDeskReader(),
+          entryOf: deps.roleReads?.entryOf ?? entryOf,
+          cards: deps.roleReads?.cards ?? createCardsReader(),
+        },
+        now,
+        defer,
+        onError: (err) => deps.logger.warn(`[thalamus] role ledger: ${String(err)}`),
+        gradable,
+      });
       const runs = createRunStates();
 
       // The tutors (2026-10-25): a sample of finished runs judged after the fact; records only, never routes.
@@ -822,6 +906,7 @@ export function createRuntime(deps: RuntimeDeps) {
         cfg: () => cfg,
         board: (n) => d.readBoard(deps.gatewayCfg(), n),
         handPicked: (key, agent) => d.handPicked(deps.gatewayCfg(), agent, key),
+        autoPick: d.autoPick,
         holder,
         feed,
         store: () => store,
@@ -998,17 +1083,22 @@ export function createRuntime(deps: RuntimeDeps) {
       };
       cleanups.push(registerWorkerProvider(worker));
 
+      // FORK 2026-12-13 (role policy shadow): the policy's would-pick (src/infra/thalamus-role-shadow.ts, stream
+      // `thalamus-role`) becomes one `role-shadow` fresh point through the same deferred recorder as the others.
+      const roleShadow = createRoleShadowConsumer({ record });
       cleanups.push(
         deps.onAgentEvent((evt) => {
           try {
             feed.handle(evt);
             refusals?.noteEvent(evt as never);
+            if (evt.stream === ROLE_SHADOW_STREAM) roleShadow(evt as never);
             if (evt.stream === "assistant") {
               liveGrader?.onAssistantText(evt.runId, evt.data?.text);
             } else if (evt.stream === "call") {
               tracker.onCall(evt.runId, evt.data);
             } else if (evt.stream === "tool" && evt.data.phase === "start") {
               liveGrader?.onToolStart(evt.runId);
+              roleRec?.onToolStart(evt.runId, evt.data.args, String(evt.data.toolCallId ?? ""));
               tracker.onToolStart(evt.runId, evt.data);
               runs.toolStart(
                 evt.runId,
@@ -1022,6 +1112,7 @@ export function createRuntime(deps: RuntimeDeps) {
               const text = resultText(evt.data.result);
               const isError = evt.data.isError === true;
               runs.toolResult(evt.runId, toolCallId, toolName, text, isError);
+              roleRec?.onToolResult(evt.runId, toolCallId, isError);
               stuck.note(
                 evt.runId,
                 isError ? failureSignature({ toolName, error: text }) : undefined,
@@ -1030,17 +1121,47 @@ export function createRuntime(deps: RuntimeDeps) {
               if (!svc.digest.acts())
                 svc.digest.observe({ runId: evt.runId, toolCallId, toolName, text });
             } else if (evt.stream === "lifecycle") {
+              // FORK 2026-12-13: the turn's effort handshake (lane L2) and the run's start, for the role ledger.
+              const effort = effortEventOf(evt.runId, evt.data);
+              if (effort) roleRec?.onEffort(effort);
+              const busSession = (evt as { sessionKey?: unknown }).sessionKey;
+              if (evt.data.phase === "start")
+                roleRec?.onRunStart(
+                  evt.runId,
+                  typeof busSession === "string" ? busSession : undefined,
+                  evt.ts,
+                  // A producer that names the spawn's parent run (none does yet) is taken at its word.
+                  typeof evt.data.parentRunId === "string" && evt.data.parentRunId
+                    ? evt.data.parentRunId
+                    : undefined,
+                );
+              const finalText = finalTextOf(evt.data);
+              if (finalText !== undefined) {
+                deps.logger.info(
+                  `[thalamus] live-grade final-text run=${evt.runId} len=${finalText.length}`,
+                );
+                liveGrader?.onAssistantText(evt.runId, finalText);
+              }
               const ended = evt.data.phase === "end" || evt.data.phase === "error";
               if (ended) {
                 if (!svc.check.acts()) svc.check.observeEnd(evt.runId);
                 if (!svc.finish.acts()) svc.finish.observeEnd(evt.runId);
               }
               if (ended) {
+                const endSession =
+                  runs.get(evt.runId)?.sessionKey ??
+                  store?.decisionsForRun(evt.runId)[0]?.session ??
+                  (typeof busSession === "string" ? busSession : undefined);
                 liveGrader?.onEnd(
                   evt.runId,
                   runs.get(evt.runId)?.sessionKey ??
                     store?.decisionsForRun(evt.runId)[0]?.session ??
                     undefined,
+                  evt.data.phase === "end" ? "end" : "error",
+                );
+                roleRec?.onRunEnd(
+                  evt.runId,
+                  endSession,
                   evt.data.phase === "end" ? "end" : "error",
                 );
               }
@@ -1131,6 +1252,7 @@ export function createRuntime(deps: RuntimeDeps) {
       }
       store = undefined;
       seam = undefined;
+      roleRec = undefined;
       pointerSources = undefined;
       waker = undefined;
       catalogRefresh = undefined;
@@ -1213,6 +1335,58 @@ export function createRuntime(deps: RuntimeDeps) {
       if (cfg.lessons.mode === "off") return { ok: false as const, error: "lessons-off" };
       if (!lessons) return { ok: false as const, error: "not-running" };
       return lessons.run(o);
+    },
+
+    /**
+     * FORK 2026-12-13 — `thalamus.roleLedger`: per objective (a ticket), the role tree root -> workers -> children with
+     * the models and efforts asked for and run, cached and uncached tokens, measured call time, graded outcomes, checks,
+     * and the owner's wait from his prompt to the root chat's answer; `byRole` sums the whole window per role. The Gantt
+     * reads it. Session keys and ids only: no prompt, answer, card or step text. Default window: the last 72 hours.
+     */
+    roleLedger(p: Record<string, unknown> = {}) {
+      if (!store || !running) return { ok: false as const, error: "not-running" };
+      const sinceTs =
+        typeof p.sinceTs === "number" && Number.isFinite(p.sinceTs)
+          ? p.sinceTs
+          : now() - 72 * 3_600_000;
+      const ticket =
+        typeof p.ticket === "string" && p.ticket.trim() ? canonKey(p.ticket) : undefined;
+      const area = typeof p.area === "string" && p.area.trim() ? p.area.trim() : undefined;
+      const limit =
+        typeof p.limit === "number" && Number.isFinite(p.limit)
+          ? Math.min(200, Math.max(1, Math.floor(p.limit)))
+          : 50;
+      const filter = { sinceTs, ...(ticket ? { ticket } : {}), ...(area ? { area } : {}) };
+      // Grade windows due by now close before the read, so a 6 h old run never reads as still pending.
+      store.settleRoleRunsDue(now());
+      const calls = store.listRoleCalls(filter);
+      const runRows = store.listRoleRuns(filter);
+      // Root runs that named a ticket: all of them, so a run that named several is seen as shared whatever the filter.
+      const links = store.listRoleLinks({ sinceTs });
+      const rootCalls = store.listRoleCallsForRuns([...new Set(links.map((l) => l.runId))]);
+      const roots = [
+        ...new Set([
+          ...[...calls, ...runRows].flatMap((x) => (x.rootSession ? [x.rootSession] : [])),
+          ...links.map((l) => l.session),
+        ]),
+      ];
+      // The owner prompt a ticket serves can predate the window by a while; a day of root runs is read before it.
+      const rootRuns = store.listRootRuns(roots, sinceTs - 24 * 3_600_000);
+      const objectives = assembleObjectives(calls, runRows, rootRuns, {
+        links,
+        calls: rootCalls,
+      }).filter((o) => (!ticket || o.ticket === ticket) && (!area || o.area === area));
+      return {
+        ok: true as const,
+        sinceTs,
+        objectives: objectives.slice(0, limit),
+        // Root runs that named more than one ticket, counted once (and in no objective).
+        sharedRoot: sharedRootTotals(
+          links,
+          area ? rootCalls.filter((c) => c.area === area) : rootCalls,
+        ),
+        byRole: store.roleTotals(sinceTs),
+      };
     },
 
     /**

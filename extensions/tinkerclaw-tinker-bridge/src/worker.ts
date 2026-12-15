@@ -33,6 +33,18 @@ import {
   RESUME_MAX_TRANSCRIPT_BYTES,
   maxOutputTokensFor,
 } from "./defaults.js";
+import {
+  type ControlsGone,
+  controlIdSentAt,
+  type EffortReadBack,
+  type EffortRecord,
+  type EffortSelected,
+  effortJournalLine,
+  LateEffortWatch,
+  readBackFromSettings,
+  TurnEffortHandshake,
+  unchangedEffortRecord,
+} from "./effort-handshake.js";
 import { type FractalGuardMode, fractalGuardEnv } from "./fractal-guard.js";
 import type { FreshStartWhy } from "./fresh-start-recap.js";
 import {
@@ -174,6 +186,37 @@ export function effortToApply(
   }
   return want;
 }
+
+/** FORK 2026-12-13 (Thalamus role review L2): what a turn asked for and who chose it, for its effort record. */
+export function effortSelected(turn: {
+  thinkLevel?: string;
+  ultracode?: boolean;
+  thinkSource?: string;
+}): EffortSelected {
+  return {
+    level: turn.thinkLevel ?? null,
+    ultracode: turn.ultracode === true,
+    source: turn.thinkSource ?? null,
+  };
+}
+
+/**
+ * FORK 2026-12-13 (Thalamus role review, finding 7): at most this many timed-out requests per child are kept to book a
+ * late answer on its own turn, each for at most EFFORT_LATE_WATCH_TTL_MS (effort-handshake.ts LateEffortWatch).
+ */
+export const EFFORT_LATE_WATCH_CAP = 8;
+export const EFFORT_LATE_WATCH_TTL_MS = 120_000;
+
+/** What controlRequest tells the effort telemetry about one request. Telemetry only: it never changes the control. */
+type ControlTrack = {
+  kind: "apply" | "read-back";
+  turnRunId: string | null;
+  written?: (requestId: string) => void;
+  answered?: (response: ControlResponse) => void;
+  timedOut?: () => void;
+  late?: () => void;
+  failed?: () => void;
+};
 
 /** `effort=high +ultracode`, or `effort=host default` for a null level: for the journal. */
 function describeEffort(s: ClaudeEffortSettings): string {
@@ -694,6 +737,13 @@ export type WorkerTurnParams = {
   ultracode?: boolean;
   thinkSource?: string;
   /**
+   * FORK 2026-12-13 (Thalamus role review L2): this turn's effort record (effort-handshake.ts), once when its outcome
+   * is known and once more with outcome "late" if the CLI answers after the control wait ran out. Telemetry only: it
+   * never changes what the worker sends or stores. Only an adaptive-effort worker reports; absent means unknown.
+   * Called after the turn may have ended.
+   */
+  onEffort?: (rec: EffortRecord) => void;
+  /**
    * FORK 2026-11-13 (bug-log.md `fresh-session-no-recap`): builds the chat's last turns as text, for a worker whose
    * resume guard started a NEW Claude session (fresh-start-recap.ts). Called at most once, on the first prose turn
    * of that session, and only then: a session that resumed holds its conversation already.
@@ -791,6 +841,20 @@ export class ClaudeCodeWorker extends EventEmitter {
   private appliedEffort: AppliedEffort = "none";
   /** Our control requests awaiting their `control_response`, by request_id. */
   private pendingControls = new Map<string, (response: ControlResponse | null) => void>();
+  /**
+   * FORK 2026-12-13 (Thalamus role review L2), TELEMETRY ONLY, never read by effortToApply: the CLI's last actual
+   * read-back on this child, for the record of a turn that sends nothing (finding 6: a host-default reset is booked
+   * as `effortLevel: null` in appliedEffort, but the CLI named its level).
+   */
+  private lastReadBack: EffortReadBack | null = null;
+  /** FORK 2026-12-13, telemetry only: apply requests whose turn record is not decided yet (settlePendingControls). */
+  private openHandshakes = new Set<TurnEffortHandshake>();
+  /** FORK 2026-12-13, telemetry only: timed-out requests kept to book a late answer on its own turn (finding 7). */
+  private lateWatch = new LateEffortWatch({
+    cap: EFFORT_LATE_WATCH_CAP,
+    ttlMs: EFFORT_LATE_WATCH_TTL_MS,
+    log: (line) => log.info(`${line} [${this.sessionKey}]`),
+  });
   private controlSeq = 0;
   /**
    * Prompts steered in while this turn's own prompt waits for its effort (send): written right
@@ -1645,7 +1709,9 @@ export class ClaudeCodeWorker extends EventEmitter {
     // FORK 2026-10-09 (effort per turn): a new child (spawned, or adopted from the last gateway)
     // runs no effort this gateway applied: its first turn that names one applies it.
     this.appliedEffort = "none";
-    this.settlePendingControls();
+    this.lastReadBack = null;
+    // Anything still waiting belongs to a child this worker let go of, which may still run (finding 6).
+    this.settlePendingControls("unknown");
     if (spawned) {
       noteWorkerSpawn({
         workerType: "tinker_bridge",
@@ -1663,7 +1729,7 @@ export class ClaudeCodeWorker extends EventEmitter {
       this.currentTurn = null;
       this.running = false;
       this.proc = null;
-      this.settlePendingControls();
+      this.settlePendingControls("child-died");
       if (stale) {
         stale.reject(err as Error);
       }
@@ -1993,7 +2059,7 @@ export class ClaudeCodeWorker extends EventEmitter {
     this.currentTurn = null;
     this.proc = null;
     // FORK 2026-10-09 (effort per turn): nothing will answer a control request any more.
-    this.settlePendingControls();
+    this.settlePendingControls("child-died");
     // FORK 2026-10-01: the child's background tasks and any turn of its own die with it.
     if (this.unprompted) {
       log.warn(
@@ -2229,6 +2295,14 @@ export class ClaudeCodeWorker extends EventEmitter {
         // EFFORT_CONTROL_TIMEOUT_MS). Only a turn that changes the effort waits at all; every other
         // turn is written in the same tick, as before.
         const effort = this.adaptiveEffort ? effortToApply(params, this.appliedEffort) : null;
+        if (this.adaptiveEffort && !effort) {
+          // FORK 2026-12-13 (Thalamus role review L2), telemetry only: nothing is sent; the record names what the CLI
+          // last read back on this child, null when it never did.
+          this.reportEffort(
+            params.onEffort,
+            unchangedEffortRecord(params.runId ?? null, effortSelected(params), this.lastReadBack),
+          );
+        }
         if (effort) {
           const turn = this.currentTurn;
           // A prompt steered in meanwhile must still land AFTER this turn's own (steer()).
@@ -2408,7 +2482,12 @@ export class ClaudeCodeWorker extends EventEmitter {
    */
   private async applyTurnEffort(want: ClaudeEffortSettings, turn: WorkerTurnParams): Promise<void> {
     const asked = describeEffort(want);
-    const res = await this.controlRequest({ subtype: "apply_flag_settings", settings: want });
+    // FORK 2026-12-13 (Thalamus role review L2): the watch only listens (effortWatch); the control below is develop's.
+    const watch = this.effortWatch(turn.runId ?? null, effortSelected(turn), turn.onEffort);
+    const res = await this.controlRequest(
+      { subtype: "apply_flag_settings", settings: want },
+      watch.track,
+    );
     if (!this.proc) {
       return; // the child went away meanwhile: its exit or error handler settles the turn
     }
@@ -2425,7 +2504,7 @@ export class ClaudeCodeWorker extends EventEmitter {
     log.info(
       `[effort] applied ${asked} (level=${turn.thinkLevel ?? "none"} source=${turn.thinkSource ?? "?"}) [${this.sessionKey}]`,
     );
-    this.verifyEffort(want).catch((err: unknown) => {
+    this.verifyEffort(want, watch.handshake).catch((err: unknown) => {
       log.warn(
         `[effort] read-back failed [${this.sessionKey}]: ${err instanceof Error ? err.message : String(err)}`,
       );
@@ -2433,8 +2512,28 @@ export class ClaudeCodeWorker extends EventEmitter {
   }
 
   /** Read back what the CLI runs after a confirmed apply; one warn line when it is not that. */
-  private async verifyEffort(want: ClaudeEffortSettings): Promise<void> {
-    const res = await this.controlRequest({ subtype: "get_settings" });
+  private async verifyEffort(
+    want: ClaudeEffortSettings,
+    handshake: TurnEffortHandshake,
+  ): Promise<void> {
+    const turnRunId = handshake.turnRunId;
+    const res = await this.controlRequest(
+      { subtype: "get_settings" },
+      {
+        kind: "read-back",
+        turnRunId,
+        late: () =>
+          log.info(
+            `[effort] late read-back answer turn=${turnRunId ?? "unknown"}; telemetry only, not adopted [${this.sessionKey}]`,
+          ),
+      },
+    );
+    // FORK 2026-12-13 (Thalamus role review L2), telemetry only: the turn's record and the last actual read-back.
+    const rb = res?.subtype === "success" ? readBackFromSettings(res.response) : null;
+    if (rb) {
+      this.lastReadBack = rb;
+    }
+    handshake.readBack(rb);
     const applied =
       res?.subtype === "success"
         ? (res.response as { applied?: { effort?: unknown; ultracode?: unknown } } | undefined)
@@ -2462,28 +2561,48 @@ export class ClaudeCodeWorker extends EventEmitter {
    * write or the child's end. Never rejects. The id carries a `tc-` prefix and a per-worker counter,
    * so an answer is only ever matched to the request that asked for it.
    */
-  private controlRequest(request: Record<string, unknown>): Promise<ControlResponse | null> {
+  private controlRequest(
+    request: Record<string, unknown>,
+    track?: ControlTrack,
+  ): Promise<ControlResponse | null> {
     const proc = this.proc;
     if (!proc) {
+      track?.failed?.();
       return Promise.resolve(null);
     }
     this.controlSeq += 1;
-    const requestId = `tc-${Date.now().toString(36)}-${this.controlSeq}`;
+    const sentAt = Date.now();
+    const requestId = `tc-${sentAt.toString(36)}-${this.controlSeq}`;
     return new Promise((resolve) => {
       const timer = setTimeout(() => {
         if (this.pendingControls.delete(requestId)) {
+          // FORK 2026-12-13 (Thalamus role review L2), telemetry only: the control drops the request as before; the
+          // late watch keeps its metadata so a later answer is booked "late" on its own turn.
+          if (track) {
+            this.lateWatch.add(requestId, {
+              kind: track.kind,
+              turnRunId: track.turnRunId,
+              sentAt,
+              onLate: track.late ?? (() => undefined),
+            });
+            track.timedOut?.();
+          }
           resolve(null);
         }
       }, EFFORT_CONTROL_TIMEOUT_MS);
       timer.unref?.();
       this.pendingControls.set(requestId, (response) => {
         clearTimeout(timer);
+        if (response) {
+          track?.answered?.(response);
+        }
         resolve(response);
       });
       try {
         proc.stdin.write(
           `${JSON.stringify({ type: "control_request", request_id: requestId, request })}\n`,
         );
+        track?.written?.(requestId);
       } catch (err) {
         // Write-after-end / EPIPE: the stdin guard and the exit handler own the turn's fate.
         log.warn(
@@ -2491,9 +2610,60 @@ export class ClaudeCodeWorker extends EventEmitter {
         );
         clearTimeout(timer);
         this.pendingControls.delete(requestId);
+        track?.failed?.();
         resolve(null);
       }
     });
+  }
+
+  /**
+   * FORK 2026-12-13 (Thalamus role review L2), TELEMETRY ONLY: the handshake that books one turn's apply request, and
+   * the hooks controlRequest calls. Built here, away from the turn's params, so nothing it keeps can reach the prompt
+   * (finding 7): the run id, the selection and the turn's onEffort sink only.
+   */
+  private effortWatch(
+    turnRunId: string | null,
+    selected: EffortSelected,
+    onEffort: ((rec: EffortRecord) => void) | undefined,
+  ): { handshake: TurnEffortHandshake; track: ControlTrack } {
+    const handshake = new TurnEffortHandshake({
+      turnRunId,
+      selected,
+      report: (rec) => this.reportEffort(onEffort, rec),
+    });
+    for (const h of this.openHandshakes) {
+      if (h.settled) {
+        this.openHandshakes.delete(h);
+      }
+    }
+    this.openHandshakes.add(handshake);
+    return {
+      handshake,
+      track: {
+        kind: "apply",
+        turnRunId,
+        written: (id) => handshake.written(id),
+        answered: (res) => handshake.answered(res.subtype === "success" ? "success" : "error"),
+        timedOut: () => handshake.timedOut(),
+        late: () => handshake.late(),
+        failed: () => handshake.gone("unknown"),
+      },
+    };
+  }
+
+  /** One journal line and the turn's lifecycle event (stream.ts); a throwing listener never reaches the worker. */
+  private reportEffort(
+    onEffort: ((rec: EffortRecord) => void) | undefined,
+    rec: EffortRecord,
+  ): void {
+    log.info(effortJournalLine(rec, this.sessionKey));
+    try {
+      onEffort?.(rec);
+    } catch (err) {
+      log.warn(
+        `[effort] event listener failed [${this.sessionKey}]: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
   }
 
   /** Settle the request a `control_response` line answers; request_id is read at either level. */
@@ -2511,8 +2681,16 @@ export class ClaudeCodeWorker extends EventEmitter {
     const settle = id === null ? undefined : this.pendingControls.get(id);
     if (id === null || !settle) {
       // A late answer (its wait timed out) or one replayed after a restart: nobody waits for it.
+      // FORK 2026-12-13 (Thalamus role review L2), telemetry only: a late answer this process still watches is booked
+      // "late" on its own turn; one it has no request for (replayed after a restart, finding 6) is "orphan-late".
+      const late = id === null ? undefined : this.lateWatch.take(id);
+      if (late) {
+        late.onLate();
+        return;
+      }
+      const sentAt = id === null ? null : controlIdSentAt(id);
       log.info(
-        `[effort] control_response ${id ?? "(no id)"} has no request waiting; dropped [${this.sessionKey}]`,
+        `[effort] orphan-late control_response ${id ?? "(no id)"}${sentAt === null ? "" : ` sent ${Date.now() - sentAt} ms ago`}: no request waiting in this process (a replay after a restart, or past its watch); dropped [${this.sessionKey}]`,
       );
       return;
     }
@@ -2520,8 +2698,17 @@ export class ClaudeCodeWorker extends EventEmitter {
     settle(inner);
   }
 
-  /** The child is gone (exit, spawn error, detach) or replaced: nothing will answer what waits. */
-  private settlePendingControls(): void {
+  /**
+   * The child is gone (exit, spawn error, detach) or replaced: nothing will answer what waits. FORK 2026-12-13
+   * (finding 6), telemetry first: an apply still waiting is booked `child-died` only when the child really exited,
+   * `unknown` when this gateway let go of a child that may run on (detach, replace).
+   */
+  private settlePendingControls(why: ControlsGone): void {
+    for (const h of this.openHandshakes) {
+      h.gone(why);
+    }
+    this.openHandshakes.clear();
+    this.lateWatch.clear();
     const waiting = [...this.pendingControls.values()];
     this.pendingControls.clear();
     for (const settle of waiting) {
@@ -2759,7 +2946,8 @@ export class ClaudeCodeWorker extends EventEmitter {
     this.running = false;
     this.proc = null;
     this.flushBoundaryWaiters();
-    this.settlePendingControls();
+    // FORK 2026-12-13 (finding 6): the unit runs on (or sits frozen) for the next gateway; it did not die.
+    this.settlePendingControls("unknown");
   }
 
   /**

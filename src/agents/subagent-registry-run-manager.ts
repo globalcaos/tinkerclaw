@@ -1,6 +1,7 @@
 import { getRuntimeConfig } from "../config/config.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { callGateway } from "../gateway/call.js";
+import { isGatewayShuttingDown } from "../gateway/gateway-shutdown-state.js";
 import { createSubsystemLogger } from "../logging/subsystem.js";
 import { getGlobalHookRunner } from "../plugins/hook-runner-global.js";
 import { createRunningTaskRun } from "../tasks/detached-task-runtime.js";
@@ -160,6 +161,12 @@ export function createSubagentRunManager(params: {
         return;
       }
       if (wait.status === "pending") {
+        return;
+      }
+      // FORK 2026-12-11 (bug-log `subagent-run-killed-by-restart-stays-running`): an answer the
+      // stopping gateway gives is the stop's cut, not the run's end; the next boot ends the run as
+      // cut by the restart (subagent-registry.ts completeSubagentRun).
+      if (isGatewayShuttingDown()) {
         return;
       }
       if (wait.yielded === true) {

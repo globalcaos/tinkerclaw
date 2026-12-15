@@ -149,7 +149,15 @@ body {
   background: var(--surface2);
   box-shadow: 0 0 8px rgba(193, 154, 107, 0.35);
 }
-.sidebar:has(#nav-more .nav-active) #nav-settings {
+/* The pages of #nav-more (app.ts) stand in the column as its own buttons (2026-12-13). Config stays out of sight: the
+   ⚙ at the foot opens it, and lights while it is the open page. */
+.nav-more {
+  display: contents;
+}
+#nav-more > [data-tab="config"] {
+  display: none;
+}
+.sidebar:has(#nav-more [data-tab="config"].nav-active) #nav-settings {
   background: var(--surface2);
   box-shadow: inset 3px 0 0 var(--accent);
 }
@@ -1750,6 +1758,28 @@ code.fs-link.fs-link-error {
 }
 .fractal-card-running > .fractal-summary {
   font-style: italic;
+}
+/* FORK 2026-12-13 — the one line under a prompt with no card of its own (fractal-prompt-state.ts): where its
+   Fractal is, that it waits for the task, or that the gate saw no reason. Quiet, in the card's green. */
+.fractal-state-line {
+  margin: 2px 0 6px;
+  font-size: 11px;
+  color: rgba(107, 142, 35, 0.95);
+  opacity: 0.85;
+}
+.fractal-state-line a.fractal-state-jump {
+  color: inherit;
+  text-decoration: none;
+  border-bottom: 1px dashed rgba(107, 142, 35, 0.5);
+  cursor: pointer;
+}
+.fractal-state-gate-skip,
+.fractal-state-waiting {
+  font-style: italic;
+}
+.fractal-card-flash > .fractal-summary {
+  outline: 2px solid rgba(107, 142, 35, 0.7);
+  outline-offset: 2px;
 }
 /* FORK 2026-10-09 (Fractal v2, charter M4) — the bridge's check of what the reflection says it did:
    one quiet ✓ line, and a red line per claim it could not find on disk. */
@@ -9716,6 +9746,70 @@ body.tab-chain-picking #tab-bar-scroll .tab:not(.tab-chain-master-picking):hover
   margin: 0 0 0 8px;
   font-size: 10px;
 }
+/* FORK 2026-12-12 (mega-chat reminder): the auto-reminder is the system speaking to the butler, so it keeps the
+   longjob line's one row but sits on the right in the blue of the agent family, never the owner's green. */
+.msg.user.msg-agent.msg-longjob-line.msg-recall-line,
+.msg.user.msg-agent.msg-longjob-line.msg-cron-line,
+.msg.user.msg-agent.msg-longjob-line.msg-reminder-line {
+  /* overflow: hidden lets a flex column shrink the row to 0; on the live chat it drew 8 px tall (2026-12-12) */
+  flex-shrink: 0;
+  align-self: flex-end;
+  max-width: min(100%, 640px);
+  padding: 3px 10px;
+  border: 1px solid var(--blue);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--blue) 14%, transparent);
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.msg-reminder-line .msg-system-auto-detail[open],
+.msg-recall-line .msg-system-auto-detail[open],
+.msg-cron-line .msg-system-auto-detail[open] {
+  display: block;
+  margin: 4px 0 0;
+  white-space: normal;
+}
+.msg-reminder-line code.user-prompt-link,
+.msg-recall-line code.user-prompt-link {
+  margin-left: 8px;
+  padding: 0;
+  background: none;
+  color: var(--blue);
+  font-size: 10.5px;
+}
+/* FORK 2026-12-13 (recall line; one Auto-remind): a chat that is not a mega-chat shows the Auto-remind toggle
+   (.area-remind) for its memory recall; the phone header's takes the header's size. */
+body.phone label.area-remind.recall-switch.phone-recall {
+  display: inline-flex;
+}
+body.phone .recall-switch.phone-recall {
+  height: 44px;
+  padding: 0 8px;
+  border-radius: 9px;
+}
+.recall-switch[hidden] {
+  display: none !important;
+}
+/* The phone's 🧠 line keeps one row at 390 px: the link shows 📝 ↗ and the gaps narrow. */
+body.phone .msg-recall-line .recall-src-word {
+  display: none;
+}
+body.phone .msg.user.msg-agent.msg-longjob-line.msg-recall-line {
+  padding: 3px 6px;
+}
+body.phone .msg-recall-line code.user-prompt-link,
+body.phone .msg-recall-line .msg-system-auto-detail {
+  margin-left: 5px;
+}
+body.phone .msg-recall-line .msg-system-auto-detail > summary {
+  margin-left: 0;
+}
+body.phone .msg-recall-line .msg-agent-badge {
+  margin-right: 4px;
+  padding: 1px 6px;
+}
 
 /* FORK 2026-08-24 (the architect: the post-restart wake-up "should be clearly identified as coming
    from an automated system and be encased in blue"). Same blue as .msg-agent — the house colour for
@@ -11564,6 +11658,21 @@ code.fs-link.routing-why-policy:hover {
   white-space: normal;
   overflow-wrap: anywhere;
   text-align: center;
+}
+/* 2026-12-12 (the architect): a spent model's chip says when it comes back ("13:57", "Mon 13:57"), in the
+   cross's red, so the phone (no hover) knows before the tap. The day and the time may wrap onto two
+   lines on a narrow chip. Gone with the cross when the minute tick retires it at the reset. */
+.model-btn .model-btn-back {
+  max-width: 100%;
+  font-size: 8px;
+  line-height: 1.1;
+  font-weight: 600;
+  color: #ef4444;
+  text-align: center;
+  white-space: normal;
+}
+.model-btn:not(.model-btn-exhausted) .model-btn-back {
+  display: none;
 }
 /* FORK 2026-08-28 #2: the trace thickness chip in the model selector must not be
    cut off in height. WIDTH stretches to the column, HEIGHT never does.

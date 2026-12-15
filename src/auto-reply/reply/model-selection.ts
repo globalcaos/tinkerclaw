@@ -23,6 +23,7 @@ import {
   loadChains,
   rootAreaOf,
 } from "../../gateway/tab-chain-contract.js";
+import { forgetAutoPick, noteCronAutoPick } from "../../infra/cron-auto-picks.js";
 import { emitJRouteDecisionFromPlan } from "../../infra/events/j-rows.js";
 import { readOrcaBias } from "../../infra/orca-bias-store.js";
 import { thalamusBillingForKey, thalamusRouteUnavailable } from "../../infra/thalamus-billing.js";
@@ -32,6 +33,15 @@ import {
   thalamusSuggestionFor,
 } from "../../infra/thalamus-board-build.js";
 import { readThalamusCooling } from "../../infra/thalamus-cooling.js";
+import {
+  objectiveForChat,
+  policyCandidatesFromRungs,
+  roleEnforceOn,
+  roleShadowTurnKey,
+  runRoleShadow,
+  type RoleDesk,
+} from "../../infra/thalamus-role-shadow.js";
+import { thalamusTierForBias } from "../../infra/thalamus-tier-defaults.js";
 import {
   buildThalamusTurnDecision,
   emitThalamusTurnDecision,
@@ -47,14 +57,18 @@ import {
 import { relCostLookup } from "../../shared/rel-cost-table.js";
 import { normalizeOptionalString } from "../../shared/string-coerce.js";
 import { stopEffortStands, taskEffort } from "../../shared/thalamus-effort.js";
+import { fitsContext } from "../../shared/thalamus-feasibility.js";
 import {
   classifyTaskDomain,
   frontierRungsFor,
+  isManualOnlyThalamusModel,
+  THALAMUS_CHAT_FIRST_KEY,
   type TaskDomain,
   THALAMUS_BIAS_GAP,
   THALAMUS_DEFAULT_BIAS_IDX,
   resolvePeerFirst,
 } from "../../shared/thalamus-frontier.js";
+import { phaseHold, recordPhasePick } from "../../shared/thalamus-phase-hold.js";
 import {
   thalamusPlan,
   type CompositionMode,
@@ -67,6 +81,8 @@ import {
   type ThalamusRole,
 } from "../../shared/thalamus-role-routing.js";
 import {
+  formatSupplyPace,
+  knownPace,
   SECOND_OPINION_ONLY_SUPPLIES,
   supplyOf,
   supplyStates,
@@ -76,6 +92,7 @@ import {
   type SupplyState,
 } from "../../shared/thalamus-supply.js";
 import { userTaskText } from "../../shared/user-task-text.js";
+import { estimateTokensFromChars } from "../../utils/cjk-chars.js";
 import { formatProviderModelRef } from "../model-runtime.js";
 import type { ThinkLevel } from "./directives.js";
 export {
@@ -243,6 +260,7 @@ type ModelSelectionState = {
    *  see the rung argument in get-reply-directives.ts. */
   thalamusRoute?: ThalamusAutoRoute;
   thalamusStrictFallback?: boolean;
+  thalamusAutoChat?: boolean;
   thalamusNoCapacity?: ThalamusRole;
 };
 
@@ -285,11 +303,27 @@ function loadSessionStoreRuntime() {
   return sessionStoreRuntimePromise;
 }
 
-function resolveChatRole(sessionKey: string): ThalamusRole | undefined {
+/** The desk files, each read at most once per turn and shared by the live role and the role policy shadow. */
+function lazyDesk() {
+  let view: ReturnType<typeof loadAreaView> | undefined;
+  let chains: ReturnType<typeof loadChains> | undefined;
+  const areas = () => (view === undefined ? (view = loadAreaView()) : view);
+  const chainList = () => (chains ??= loadChains());
+  return {
+    areas,
+    chains: chainList,
+    all: (): RoleDesk => ({ view: areas(), chains: chainList() }),
+  };
+}
+
+function resolveChatRole(
+  sessionKey: string,
+  desk: ReturnType<typeof lazyDesk>,
+): ThalamusRole | undefined {
   const key = canonKey(sessionKey);
-  const areas = loadAreaView();
+  const areas = desk.areas();
   if (areas && rootAreaOf(areas, key)) return "megachat";
-  const chains = loadChains();
+  const chains = desk.chains();
   if (chains.some((chain) => chain.slave.sessionKey === key)) return "slave";
   if (
     chains.some((chain) => chain.master.sessionKey === key) ||
@@ -297,6 +331,18 @@ function resolveChatRole(sessionKey: string): ThalamusRole | undefined {
   ) {
     return "worker";
   }
+}
+
+/**
+ * A ticket chat on Auto chooses inside its pair by supply pace (2026-12-13 13:39, the owner extended the cron pace rule
+ * to ticket chats and workers, mega-chats staying on the slider row). A chain master is one of his own tabs, so it
+ * stays on the slider row with the mega-chats.
+ */
+function isPacedTicketChat(sessionKey: string, desk: ReturnType<typeof lazyDesk>): boolean {
+  const key = canonKey(sessionKey);
+  if (desk.chains().some((chain) => chain.master.sessionKey === key)) return false;
+  const areas = desk.areas();
+  return Boolean(areas && [...areas.roots.values()].some((root) => isTicketOf(areas, key, root)));
 }
 
 export async function createModelSelectionState(params: {
@@ -329,6 +375,8 @@ export async function createModelSelectionState(params: {
    *  (`classifyTaskDomain`). Omitted => domain "general", i.e. the plain bias
    *  pick with no expertise switch. Never logged, never persisted. */
   promptText?: string;
+  /** The turn's run id (GetReplyOptions.runId) when the caller has one. The role policy shadow joins its row on it. */
+  runId?: string;
 }): Promise<ModelSelectionState> {
   const timingEnabled = shouldLogModelSelectionTiming();
   const startMs = timingEnabled ? Date.now() : 0;
@@ -544,46 +592,120 @@ export async function createModelSelectionState(params: {
     params.hasResolvedHeartbeatModelOverride === true ||
     (Boolean(storedOverride?.model) && !storedOverrideIsAuto);
   const routingEnabled = process.env.OPENCLAW_THALAMUS_ROUTING !== "off";
+  const desk = lazyDesk();
   const chatRole =
     !hasExplicitModelSelection && routingEnabled && sessionKey
-      ? resolveChatRole(sessionKey)
+      ? resolveChatRole(sessionKey, desk)
       : undefined;
-  // The role pair is a preference, never a dead end (2026-12-08: GPT first, Claude the
-  // fallback, Grok after both). When no model of the pair can serve right now, the chat takes
-  // the ordinary Auto path below, which walks every eligible supply; only that path may say
-  // that nothing has capacity.
-  const roleCandidates = (role: ThalamusRole, nowMs: number) => {
-    const billingForKey = thalamusBillingForKey(cfg, nowMs);
-    const catalog = buildThalamusCatalog(cfg.agents?.defaults?.models);
-    const runtime = resolveGptRuntime(cfg);
+  // 2026-12-13 (the architect 09:00, 09:01): Auto follows the model and effort he set in the picker for the bias in
+  // force (smart / default / budget), for chats and workers alike; nothing hardcoded sits above that row. The
+  // 12-12 "Opus leads Auto chats" rule is now simply the Default row (Opus). The fixed Opus key is used only
+  // when the row names no model Auto may take (unset, or Fable, which is manual-only). The role models stay
+  // the alternatives when the row's model cannot run now. When none can serve, the chat takes the ordinary
+  // Auto path below, which walks every eligible supply; only that path may say that nothing has capacity.
+  const autoBiasIdx = readOrcaBias();
+  const autoRow = thalamusSuggestionFor(autoBiasIdx);
+  const autoTier = thalamusTierForBias(autoBiasIdx);
+  const autoFirstKey = autoRow ? toGptBoardKey(autoRow.key) : THALAMUS_CHAT_FIRST_KEY;
+  const rolePickedAt = Date.now();
+  const roleSupplies = chatRole
+    ? supplyStates(getUsageSnapshot()?.windows, rolePickedAt)
+    : new Map<SupplyId, SupplyState>();
+  // One catalog, one billing view and one candidate list per role for the whole turn: the role policy shadow below
+  // reads the same lists the live pick read, never a second build (review 11).
+  let roleBoard:
+    | {
+        billingForKey: ReturnType<typeof thalamusBillingForKey>;
+        catalog: ReturnType<typeof buildThalamusCatalog>;
+        runtime: ReturnType<typeof resolveGptRuntime>;
+      }
+    | undefined;
+  const roleCandidateCache = new Map<ThalamusRole, ReturnType<typeof buildRoleCandidates>>();
+  const roleCandidates = (role: ThalamusRole) => {
+    const hit = roleCandidateCache.get(role);
+    if (hit) return hit;
+    const built = buildRoleCandidates(role);
+    roleCandidateCache.set(role, built);
+    return built;
+  };
+  function buildRoleCandidates(role: ThalamusRole) {
+    roleBoard ??= {
+      billingForKey: thalamusBillingForKey(cfg, rolePickedAt),
+      catalog: buildThalamusCatalog(cfg.agents?.defaults?.models),
+      runtime: resolveGptRuntime(cfg),
+    };
+    const { billingForKey, catalog, runtime } = roleBoard;
+    const nowMs = rolePickedAt;
     // The pair is the boundary, not the global price frontier: an unrelated
     // model must not change which verified seats can serve this role.
     return Object.entries(catalog).flatMap(([key, entry]) => {
       const boardKey = toGptBoardKey(key);
-      if (!THALAMUS_ROLE_PAIRS[role].includes(boardKey)) return [];
+      if (boardKey !== autoFirstKey && !THALAMUS_ROLE_PAIRS[role].includes(boardKey)) return [];
       const runtimeKey = toGptRuntimeKey(boardKey, runtime);
       if (hasAllowlist && ![boardKey, runtimeKey].some((ref) => allowedModelKeys.has(ref)))
         return [];
       if (thalamusRouteUnavailable(cfg, runtimeKey, true, nowMs)) return [];
+      const window = allowedModelCatalog.find((row) =>
+        [boardKey, runtimeKey].includes(modelKey(row.provider, row.id)),
+      )?.contextWindow;
+      if (!fitsContext(window, estimateTokensFromChars(params.promptText?.length ?? 0))) return [];
       const cost = relCostLookup(boardKey);
       if (cost === undefined) return [];
       const headroom = billingForKey(boardKey).headroom;
+      const pace = knownPace(roleSupplies.get(supplyOfKey(boardKey)));
       return frontierRungsFor(boardKey, entry.intelligenceIndex, cost).map((rung) => ({
         ...rung,
         runtimeKey,
         headroom,
+        ...(pace !== undefined ? { pace } : {}),
       }));
     });
-  };
-  const rolePickedAt = Date.now();
-  const roleRanked = chatRole
+  }
+  const rolePaced =
+    chatRole === "worker" && sessionKey ? isPacedTicketChat(sessionKey, desk) : false;
+  const roleRankedFresh = chatRole
     ? rankRoleRoutes({
         role: chatRole,
         promptText: params.promptText ?? "",
-        candidates: roleCandidates(chatRole, rolePickedAt),
+        candidates: roleCandidates(chatRole),
+        preferredKey: autoFirstKey,
+        preferredEffort: autoRow?.effort,
+        paced: rolePaced,
       })
     : [];
+  // PHASE HOLD (2026-12-13, src/shared/thalamus-phase-hold.ts): a warm chat whose settings did not change keeps
+  // the model it is running on, so a per-prompt re-rank does not re-send the whole context uncached elsewhere.
+  const phaseSettings = { biasIdx: autoBiasIdx, rowKey: autoRow?.key, rowEffort: autoRow?.effort };
+  const phase =
+    chatRole && roleRankedFresh.length > 0
+      ? phaseHold({
+          sessionKey,
+          ranked: roleRankedFresh,
+          incumbentProvider: sessionEntry?.modelProvider,
+          incumbentModel: sessionEntry?.model,
+          lastRunAtMs: sessionEntry?.endedAt,
+          warmTokens:
+            sessionEntry?.totalTokensFresh !== false && sessionEntry?.totalTokens
+              ? sessionEntry.totalTokens
+              : (sessionEntry?.cacheRead ?? 0) + (sessionEntry?.cacheWrite ?? 0),
+          settings: phaseSettings,
+          nowMs: rolePickedAt,
+          enabled: process.env.OPENCLAW_THALAMUS_PHASE_HOLD !== "off",
+        })
+      : undefined;
+  if (phase?.held) {
+    console.log(
+      `[thalamus-phase] session=${sessionKey ?? "(none)"} held=${phase.heldKey} instead=${phase.insteadOf}` +
+        ` warmTokens=${phase.warmTokens} ageS=${Math.round(phase.ageMs / 1000)}`,
+    );
+  } else if (phase && phase.why !== "same-model" && phase.why !== "new-chat") {
+    logStage("thalamus-phase-repick", `why=${phase.why}`);
+  }
+  const roleRanked = phase ? [...phase.ranked] : roleRankedFresh;
   const role = chatRole && roleRanked.length > 0 ? chatRole : undefined;
+  if (!role && sessionKey) {
+    for (const k of new Set([sessionKey, canonKey(sessionKey)])) forgetAutoPick(k, "pace-auto");
+  }
   if (chatRole && !role) {
     logStage("role-pair-no-capacity", `role=${chatRole} falling-through-to-auto`);
   }
@@ -600,6 +722,7 @@ export async function createModelSelectionState(params: {
     const isAutoBlockedKey = (key: string): boolean => {
       const s = supplyOfKey(key);
       return (
+        isManualOnlyThalamusModel(key) ||
         Boolean(unfundedAuto?.has(s) || secondOpinionAuto?.has(s)) ||
         !isIncludedAutoRoute(billingForKey(key))
       );
@@ -718,19 +841,54 @@ export async function createModelSelectionState(params: {
   if (role) {
     const nowMs = rolePickedAt;
     const promptText = params.promptText ?? "";
-    const [pick, peer] = roleRanked;
+    const [pick, ...alternatives] = roleRanked;
     if (pick) {
       const slash = pick.runtimeKey.indexOf("/");
       provider = pick.runtimeKey.slice(0, slash);
       model = pick.runtimeKey.slice(slash + 1);
       const domain = classifyTaskDomain(promptText);
-      const biasIdx = readOrcaBias() ?? THALAMUS_DEFAULT_BIAS_IDX;
-      const reason = `${role} subscription pair`;
+      const biasIdx = autoBiasIdx ?? THALAMUS_DEFAULT_BIAS_IDX;
+      const onRow = toGptBoardKey(pick.key) === autoFirstKey;
+      // Paced tickets name the pace of every supply that had a member in the ranking, the pick's first.
+      const paceIds = [...new Set(roleRanked.map((c) => supplyOfKey(toGptBoardKey(c.key))))];
+      const paceLine = rolePaced ? `pace: ${formatSupplyPace(paceIds, roleSupplies)}` : "";
+      // Pace decided only when every member's pace is known (rankRoleRoutes) and no phase hold kept a warm model.
+      const paceUsed = rolePaced && !phase?.held && roleRanked.every((c) => c.pace !== undefined);
+      const reason = phase?.held
+        ? `${autoTier} row · phase continues on ${phase.heldKey} (warm cache, settings unchanged)`
+        : paceUsed
+          ? `${paceLine} → ${pick.runtimeKey}@${pick.effort} (ticket ${role} pair)`
+          : onRow
+            ? `${autoTier} row · ${role} subscription routes`
+            : `${autoTier} row ${autoFirstKey} cannot run now → ${role} subscription fallback`;
+      if (sessionKey) recordPhasePick(sessionKey, pick.runtimeKey, phaseSettings);
+      console.log(
+        `[thalamus-auto] session=${sessionKey ?? "(none)"} role=${role} bias=${autoBiasIdx ?? "unset"} row=${autoTier}` +
+          ` rowModel=${autoRow?.key ?? "(unset)"} rowEffort=${autoRow?.effort ?? "(unset)"}` +
+          ` chose=${pick.runtimeKey} effort=${pick.effort}` +
+          (phase?.held
+            ? " phase=held"
+            : paceUsed
+              ? ` paced ${paceLine}`
+              : `${onRow ? "" : " fallback=row-model-cannot-run"}${rolePaced ? ` pace-unknown ${paceLine}` : ""}`),
+      );
+      if (sessionKey) {
+        for (const k of new Set([sessionKey, canonKey(sessionKey)])) {
+          if (paceUsed) {
+            noteCronAutoPick(k, {
+              key: pick.runtimeKey,
+              effort: pick.effort,
+              reason,
+              kind: "pace-auto",
+            });
+          } else forgetAutoPick(k, "pace-auto");
+        }
+      }
       thalamusRoute = {
         provider,
         model,
         effort: pick.effort,
-        effortWhy: "task effort",
+        effortWhy: onRow && autoRow?.effort ? `${autoTier} row effort` : "task effort",
         ultracode: false,
         domain,
         smart: pick.smart ?? 0,
@@ -745,7 +903,7 @@ export async function createModelSelectionState(params: {
           effort: pick.effort,
           reason,
         }),
-        chain: peer ? [peer.runtimeKey] : [],
+        chain: alternatives.map((candidate) => candidate.runtimeKey),
         mode: "solo",
         panel: [],
         ballistic: false,
@@ -778,6 +936,7 @@ export async function createModelSelectionState(params: {
             nowMs,
             allowedModelKeys,
             suggestedModelKey: suggestion?.key,
+            preferredKey: autoFirstKey,
             billingForKey: thalamusBillingForKey(cfg, nowMs),
             windowRows: allowedModelCatalog,
           });
@@ -812,6 +971,7 @@ export async function createModelSelectionState(params: {
           // GPT FIRST (2026-12-08 18:27): the OpenAI side of a peer pair runs whenever it can; Claude is the fallback.
           // OPENCLAW_THALAMUS_PEER_FIRST=room restores the seat-with-more-room rule, =anthropic puts Claude first.
           peerFirst: resolvePeerFirst(process.env.OPENCLAW_THALAMUS_PEER_FIRST),
+          preferredKey: autoFirstKey,
           contextWindowFor,
           excluded: reachable.excluded,
           // OPENROUTER IS UNFUNDED BY POLICY (2026-09-03: OpenRouter stays without
@@ -1000,6 +1160,86 @@ export async function createModelSelectionState(params: {
     }
   }
 
+  // FORK 2026-12-13 — ROLE POLICY SHADOW (src/infra/thalamus-role-shadow.ts). The owner approved a role policy that
+  // differs from the live pick in two places (workers do not inherit the bias row; worker or executor by
+  // responsibility), and it runs in shadow first: this computes its pick next to the live one above and records both,
+  // once per run, for turns of a ticket created after `thalamus.rolePolicy.shadowSince` (the ticket's own birth, see
+  // objectiveForChat; a chain slave counts for its master's ticket). In shadow and off nothing below reads the result,
+  // so the state this function returns is the live one, unchanged. Only `enforce` (off by default) replaces the role
+  // pick, and only on the role path, never a pin. A turn with no prompt (the /status read) is not a turn, a turn with
+  // no run id writes no row, and with routing off (the kill switch) there is no live role pick to compare: all three
+  // record nothing. The live effort here is read before get-reply-directives applies pins and the allocator, so the
+  // record labels it `pre-directive` and says nothing about an effort match (review 9).
+  if (params.promptText?.trim() && sessionKey && routingEnabled) {
+    const shadowPrompt = params.promptText;
+    const shadow = runRoleShadow({
+      cfg,
+      site: "chat",
+      sessionKey,
+      objective: () => objectiveForChat(desk.all(), sessionKey),
+      turnKey: params.runId ?? roleShadowTurnKey(shadowPrompt),
+      ...(params.runId ? { runId: params.runId } : {}),
+      hints: () => ({
+        site: "chat",
+        chatRole: chatRole ?? resolveChatRole(sessionKey, desk),
+        task: shadowPrompt,
+      }),
+      pin: hasExplicitModelSelection ? { model: `${provider}/${model}`, effort: null } : null,
+      ownerRow: autoRow ? { key: autoFirstKey, effort: autoRow.effort ?? null } : null,
+      candidatesFor: (pair) =>
+        policyCandidatesFromRungs(
+          roleCandidates(pair),
+          pair,
+          shadowPrompt,
+          pair === "megachat" ? autoFirstKey : undefined,
+        ),
+      live: {
+        model: `${provider}/${model}`,
+        effort: thalamusRoute?.effort ?? null,
+        effortStage: "pre-directive",
+      },
+      // The effort handed back in enforce goes into thalamusRoute, and a pin in get-reply-directives can still
+      // override it there: unknown here.
+      effortApplies: null,
+    });
+    const enforced = shadow.apply?.candidate?.rung;
+    // Enforce and no pin, read again here: the hook's answer alone never moves a pick (review B1).
+    if (
+      enforced &&
+      shadow.apply &&
+      role &&
+      thalamusRoute &&
+      !hasExplicitModelSelection &&
+      roleEnforceOn(cfg)
+    ) {
+      const slash = enforced.runtimeKey.indexOf("/");
+      provider = enforced.runtimeKey.slice(0, slash);
+      model = enforced.runtimeKey.slice(slash + 1);
+      const effort = shadow.apply.effort ?? thalamusRoute.effort;
+      const reason = `role policy · ${shadow.apply.reason}`;
+      thalamusRoute = {
+        ...thalamusRoute,
+        provider,
+        model,
+        effort,
+        effortWhy: "role policy effort",
+        reason,
+        notice: formatThalamusRouteNotice({
+          biasIdx: thalamusRoute.biasIdx,
+          domain: thalamusRoute.domain,
+          provider,
+          model,
+          effort,
+          reason,
+        }),
+      };
+      logStage(
+        "role-policy-enforced",
+        `role=${shadow.role} to=${enforced.runtimeKey} effort=${effort}`,
+      );
+    }
+  }
+
   let thinkingCatalog: ModelCatalog | undefined;
   const resolveThinkingCatalog = async () => {
     if (thinkingCatalog) {
@@ -1078,6 +1318,7 @@ export async function createModelSelectionState(params: {
     needsModelCatalog,
     quotaSubstitution,
     thalamusRoute,
+    ...(!hasExplicitModelSelection ? { thalamusAutoChat: true } : {}),
     ...(role && (thalamusRoute ? { thalamusStrictFallback: true } : { thalamusNoCapacity: role })),
   };
 }

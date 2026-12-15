@@ -711,6 +711,35 @@ describe("regularMayCall and regularMaySee", () => {
     assert.equal(call("bob", "hive:a:main"), false);
   });
 
+  it("the shared Main inside the owner's hive space is open to every seat; the owner's other chats are not", () => {
+    const ids = ["dana", "bob", "carol"];
+    const seat = {
+      ...ctx,
+      operatorId: "bob",
+      hiveIds: ids,
+      sharedMain: "agent:main:hive:dana:main",
+    };
+    for (const sessionKey of [
+      "agent:main:hive:dana:main",
+      "hive:dana:main",
+      "Agent:Main:Hive:Dana:Main",
+    ])
+      assert.deepEqual(regularMayCall("chat.history", { sessionKey }, seat), {
+        ok: true,
+        keys: ["agent:main:hive:dana:main"],
+        shared: ["agent:main:hive:dana:main"],
+      });
+    assert.equal(
+      regularMayCall("chat.send", { sessionKey: "hive:dana:main", message: "hi" }, seat).ok,
+      true,
+    );
+    for (const sessionKey of ["hive:dana:notes", "hive:dana:main:x", "hive:carol:main"])
+      assert.equal(regularMayCall("chat.history", { sessionKey }, seat).ok, false, sessionKey);
+    // No shared Main configured: the owner's Main stays the owner's.
+    const plain = { ...ctx, operatorId: "bob", hiveIds: ids };
+    assert.equal(regularMayCall("chat.history", { sessionKey: "hive:dana:main" }, plain).ok, false);
+  });
+
   it("lets through only the connection's own events and visible chat events", () => {
     const mine = (k) => k === "agent:main:tinker:x";
     assert.equal(regularMaySee("chat", { sessionKey: "agent:main:tinker:x" }, mine), true);

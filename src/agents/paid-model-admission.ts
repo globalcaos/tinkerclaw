@@ -14,7 +14,9 @@ export function paidModelRefusal(ref: ModelRef, approval?: string): string | und
   const { provider, model } = normalizeModelRef(ref.provider, ref.model);
   const key = `${provider}/${model}`;
   if (classifyAccountRoute({ provider, model, auth: ref.auth }) === "metered" && approval !== key) {
-    return `refused: ${key} is pay-per-token; explicit owner approval is required (--paid)`;
+    // 2026-12-14: name the approval a chat can give. A chat cannot send --paid; a tap on the model
+    // in that chat's picker sends sessions.patch{paidModelOk}, which records approvedPaidModel.
+    return `refused: ${key} is pay-per-token; explicit owner approval is required (in a chat: pick it in that chat's model picker; spawn or cron: --paid)`;
   }
 }
 

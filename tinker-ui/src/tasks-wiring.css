@@ -1,0 +1,222 @@
+/* FORK 2026-12-11 (tasks panel): the Tasks button beside the Gantt and the panes it opens (src/tasks-wiring.ts, app.ts
+   openDesktopTasks / openPhoneTasks). The board inside the panes is drawn and styled by src/tasks-panel.ts/.css.
+   Every rule under #desktop-area-tasks, #phone-tasks, the panes or the badge. */
+#desktop-area-tasks {
+  border: 1px solid #aa8055;
+  border-radius: 6px;
+  background: #413023;
+  color: #ffe1ac;
+  padding: 3px 8px;
+  cursor: pointer;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+#desktop-area-tasks:hover,
+#desktop-area-tasks[aria-expanded="true"] {
+  background: #64472e;
+}
+body.phone #desktop-area-tasks {
+  display: none;
+}
+body.phone .phone-tasks {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+}
+body.phone .phone-tasks[hidden] {
+  display: none;
+}
+.tasks-btn-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+.tasks-btn-badge:empty {
+  display: none;
+}
+/* FORK 2026-12-13 (compact head): the button is its number; the bright pill only while some tasks are new. */
+.tasks-btn-count {
+  min-width: 16px;
+  padding: 0 4px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 16px;
+  text-align: center;
+}
+.tasks-btn-count--new {
+  background: var(--tasks-count-bg, #ffe1ac);
+  color: var(--tasks-count-fg, #2a1d12);
+}
+.tasks-btn-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+.tasks-btn-dot--red {
+  background: var(--tasks-dropped, #e5484d);
+}
+.tasks-btn-dot--gold {
+  background: var(--tasks-needs, #f0b429);
+}
+#desktop-area-tasks-pane:not([hidden]),
+#phone-tasks-pane:not([hidden]) {
+  display: block;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+body.phone .chat-area > #phone-tasks-pane:not([hidden]) {
+  position: fixed;
+  inset: var(--phone-top) 0 0 !important;
+  z-index: 980;
+}
+body:not(.phone) #phone-tasks-pane,
+body.phone #desktop-area-tasks-pane {
+  display: none;
+}
+/* FORK 2026-12-12 (mega-chat reminder): the Auto-remind switch right of Tasks (tasks-wiring.ts reminderSwitchHtml): a
+   track and knob, then its word, framed like the Gantt and Tasks buttons so the three stand the same height. Skin
+   variables only. The phone has no word (its header has no room); its ⏰ is the interval button. */
+.area-remind {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  padding: 3px 8px;
+  font: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+}
+.area-remind:hover {
+  background: var(--surface2);
+}
+.area-remind input {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  opacity: 0;
+  cursor: inherit;
+}
+.area-remind input:disabled {
+  cursor: default;
+}
+.area-remind-track {
+  position: relative;
+  flex: none;
+  width: 26px;
+  height: 14px;
+  border-radius: 7px;
+  background: var(--bg);
+  box-shadow: inset 0 0 0 1px var(--muted);
+  transition: background 0.15s;
+}
+.area-remind-track::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--muted);
+  transition:
+    transform 0.15s,
+    background 0.15s;
+}
+.area-remind input:checked + .area-remind-track {
+  background: var(--accent);
+  box-shadow: none;
+}
+.area-remind input:checked + .area-remind-track::after {
+  transform: translateX(12px);
+  background: var(--bg);
+}
+.area-remind input:disabled + .area-remind-track {
+  opacity: 0.5;
+}
+.area-remind input:focus-visible + .area-remind-track {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .area-remind-track,
+  .area-remind-track::after {
+    transition: none;
+  }
+}
+/* FORK 2026-12-13 (compact head): the switch alone, no word, no ⏰; a long press or a right-click opens .area-remind-pop,
+   fixed on <body> under it (tasks-wiring.ts reminderHold). No phone callout or text selection on a long press. */
+.area-remind-group {
+  display: inline-flex;
+  align-items: stretch;
+  vertical-align: middle;
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+.area-remind-pop {
+  position: fixed;
+  z-index: 10050;
+  display: flex;
+  flex-direction: column;
+  min-width: 132px;
+  max-width: calc(100vw - 16px);
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: 0 6px 18px color-mix(in srgb, var(--bg) 70%, transparent);
+}
+.area-remind-pop-head {
+  padding: 4px 8px 6px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.area-remind-pop-opt {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 4px 8px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.area-remind-pop-opt:hover,
+.area-remind-pop-opt:focus-visible {
+  background: var(--surface2);
+  outline: none;
+}
+.area-remind-pop-opt.is-current {
+  color: var(--accent);
+  font-weight: 600;
+}
+.area-remind-pop-mark {
+  width: 1em;
+  text-align: center;
+}
+body.phone .area-remind-group:not(.phone-remind) {
+  display: none;
+}
+body.phone .phone-remind .area-remind {
+  height: 44px;
+  padding: 0 8px;
+  border-radius: 9px;
+}
+body.phone .area-remind-pop-opt {
+  min-height: 44px;
+  font-size: 15px;
+}

@@ -24,6 +24,7 @@
 # clean worktree where `pnpm install` would restore the stale vendored binary.
 # The channel picks it up via OPENCLAW_WHATSMEOW_BINARY (see session-wm.ts).
 set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 UPSTREAM="${WHATSMEOW_NODE_REPO:-https://github.com/nicastelo/whatsmeow-node.git}"
 DEST="${OPENCLAW_WHATSMEOW_BINARY:-$HOME/.openclaw/bin/whatsmeow-node}"
@@ -50,12 +51,22 @@ if grep -q 'SetStatusMessage(a.ctx, args.Message)' cmd/whatsmeow-node/commands_e
     cmd/whatsmeow-node/commands_extra.go
 fi
 
+#   2026-12: GetBlocklist/UpdateBlocklist gained a dhash argument and
+#            Blocklist.JIDs became Blocklist.LIDs() (whatsmeow 2026-12-09)
+if grep -q 'client.GetBlocklist(a.ctx)' cmd/whatsmeow-node/commands_extra.go 2>/dev/null; then
+  echo "[build] patching blocklist calls for the dhash / LIDs() API"
+  sed -i -e 's/client\.GetBlocklist(a\.ctx)/client.GetBlocklist(a.ctx, "")/' \
+    -e 's/client\.UpdateBlocklist(a\.ctx, jid, action)/client.UpdateBlocklist(a.ctx, jid, action, "")/' \
+    -e 's/serializeJIDs(blocklist\.JIDs)/serializeJIDs(blocklist.LIDs())/' \
+    cmd/whatsmeow-node/commands_extra.go
+fi
+
 # FORK 2026-09-05 — HISTORY REPLAY. Upstream's HistorySync handler emits only
 # the sync type and drops Data.Conversations, so on-demand backfill delivers a
 # notification with no payload and recovered messages are lost. Verified live:
 # 44 ON_DEMAND responses produced 0 persisted rows before this patch, 229 after.
 # Without re-applying it here, every rebuild silently reintroduces the data loss.
-PATCH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/whatsmeow-history-replay.patch"
+PATCH="$SCRIPT_DIR/whatsmeow-history-replay.patch"
 if [ -f "$PATCH" ]; then
   if git apply --check "$PATCH" 2>/dev/null; then
     git apply "$PATCH"

@@ -38,15 +38,83 @@ export type CallEnd = {
   output: number;
   stopReason?: string;
   modelKey: string;
+  /** FORK 2026-12-13 (role ledger): the lane's `send` mark for this call, when one was seen (cc-bridge sends one). */
+  startedAt?: number;
+  /** The producer's own time on the `end` event, when it carried one. */
+  endedAt?: number;
+  /**
+   * FORK 2026-12-13 (role ledger, review finding 8): the counters as measured, null where no frame of THIS call carried
+   * one. Prompt parts come from the `end` frame, else from the same call's `usage` frame (cc-bridge sends them at
+   * message start and may close the call with a bare `end`). The numeric fields above keep their old 0 defaults for
+   * the outcome path, which must not change.
+   */
+  usage: {
+    input: number | null;
+    cacheRead: number | null;
+    cacheWrite: number | null;
+    output: number | null;
+  };
+  /** The `end` frame carried none of input, cacheRead, cacheWrite: the old feed dropped such a call. */
+  closeOnly: boolean;
+  /** The model the producer itself named on the `end` frame, when it named one. */
+  observedModel?: string;
 };
 
 const MAX_RUNS = 256;
+const MAX_SENDS = 1024;
 
 const count = (v: unknown): number | undefined =>
   typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : undefined;
 
 export function createCacheFeed(o: { holder: LedgerHolder; onCallEnd?: (e: CallEnd) => void }) {
   const runs = new Map<string, RunModel>();
+  // FORK 2026-12-13: call start times by run and call index, so a call's real duration is end minus send. Kept for any
+  // run, registered or not, because the send can arrive before the router notes the run; bounded like the run table.
+  const sends = new Map<string, number>();
+  // FORK 2026-12-13: each open call's prompt counters from its `usage` frame, joined to its `end` (bounded the same way).
+  const usages = new Map<string, { input?: number; cacheRead?: number; cacheWrite?: number }>();
+
+  const endCall = (
+    evt: AgentEventLike,
+    run: RunModel,
+    input: number | undefined,
+    cacheRead: number | undefined,
+    cacheWrite: number | undefined,
+    closeOnly: boolean,
+  ): void => {
+    const callIndex = count(evt.data.callIndex) ?? -1;
+    const callKey = `${evt.runId}:${callIndex}`;
+    const startedAt = sends.get(callKey);
+    sends.delete(callKey);
+    const frame = usages.get(callKey);
+    usages.delete(callKey);
+    const endedAt = count(evt.data.t);
+    const output = count(evt.data.output);
+    const observedModel =
+      typeof evt.data.model === "string" && evt.data.model.trim()
+        ? evt.data.model.trim()
+        : undefined;
+    o.onCallEnd?.({
+      runId: evt.runId,
+      callIndex,
+      input: input ?? 0,
+      cacheRead: cacheRead ?? 0,
+      cacheWrite: cacheWrite ?? 0,
+      output: output ?? 0,
+      ...(typeof evt.data.stopReason === "string" ? { stopReason: evt.data.stopReason } : {}),
+      modelKey: run.modelKey,
+      ...(startedAt !== undefined ? { startedAt } : {}),
+      ...(endedAt !== undefined ? { endedAt } : {}),
+      usage: {
+        input: input ?? frame?.input ?? null,
+        cacheRead: cacheRead ?? frame?.cacheRead ?? null,
+        cacheWrite: cacheWrite ?? frame?.cacheWrite ?? null,
+        output: output ?? null,
+      },
+      closeOnly,
+      ...(observedModel ? { observedModel } : {}),
+    });
+  };
 
   return {
     noteRun(runId: string, m: RunModel): void {
@@ -63,13 +131,32 @@ export function createCacheFeed(o: { holder: LedgerHolder; onCallEnd?: (e: CallE
     handle(evt: AgentEventLike): void {
       if (evt.stream !== "call") return;
       const phase = evt.data.phase;
+      if (phase === "send") {
+        const idx = count(evt.data.callIndex);
+        if (idx === undefined) return;
+        sends.set(`${evt.runId}:${idx}`, count(evt.data.t) ?? evt.ts);
+        while (sends.size > MAX_SENDS) sends.delete(sends.keys().next().value as string);
+        return;
+      }
       if (phase !== "usage" && phase !== "end") return;
       const run = runs.get(evt.runId);
       if (!run) return;
       const input = count(evt.data.input);
       const cacheRead = count(evt.data.cacheRead);
       const cacheWrite = count(evt.data.cacheWrite);
-      if (input === undefined && cacheRead === undefined && cacheWrite === undefined) return;
+      const closeOnly = input === undefined && cacheRead === undefined && cacheWrite === undefined;
+      const callKey = `${evt.runId}:${count(evt.data.callIndex) ?? -1}`;
+      if (phase === "usage") {
+        if (closeOnly) return;
+        usages.delete(callKey);
+        usages.set(callKey, { input, cacheRead, cacheWrite });
+        while (usages.size > MAX_SENDS) usages.delete(usages.keys().next().value as string);
+      }
+      if (closeOnly) {
+        // The cache ledger and the outcome path never saw a bare `end`; only the role ledger keeps the call now.
+        if (phase === "end") endCall(evt, run, undefined, undefined, undefined, true);
+        return;
+      }
       o.holder.ledger = applyCallUsage(
         o.holder.ledger,
         {
@@ -82,18 +169,7 @@ export function createCacheFeed(o: { holder: LedgerHolder; onCallEnd?: (e: CallE
         },
         cachePolicyFor(run.modelKey),
       );
-      if (phase === "end") {
-        o.onCallEnd?.({
-          runId: evt.runId,
-          callIndex: count(evt.data.callIndex) ?? -1,
-          input: input ?? 0,
-          cacheRead: cacheRead ?? 0,
-          cacheWrite: cacheWrite ?? 0,
-          output: count(evt.data.output) ?? 0,
-          ...(typeof evt.data.stopReason === "string" ? { stopReason: evt.data.stopReason } : {}),
-          modelKey: run.modelKey,
-        });
-      }
+      if (phase === "end") endCall(evt, run, input, cacheRead, cacheWrite, false);
     },
 
     prune(nowMs: number): void {

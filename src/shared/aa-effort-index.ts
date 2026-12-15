@@ -75,144 +75,223 @@ import { AA_EFFORT_ESTIMATE, type AaEstimate } from "./aa-effort-estimate.js";
 export type AaEffort = "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 
 export const AA_EFFORT_INDEX: Record<string, Partial<Record<AaEffort, number>>> = {
-  // FORK 2026-09-02 (the architect) dropped Fable 5.0 from the model PICKER as superseded by
-  // Fable 5.1. Its measured AA rung is KEPT here on purpose: this table is reference
-  // measurement data, not a dot source (that is AA_INTELLIGENCE_INDEX in tinker-ui/src/app.ts,
-  // where the entry WAS removed, alongside openclaw.json). The measurement stayed true when
-  // the model was retired, and smart-cost-chart.test.ts uses it as its documented sample of
-  // the "AA scored one rung, the rest are estimates" shape that 60 of 99 models are in.
   "claude-fable-5": { max: 49.6258 },
-  "claude-fable-5-2": {
-    low: 53.8923,
-    medium: 56.322,
-    high: 61.8724,
-    xhigh: 62.2167,
-    max: 64.7656, // AA headline untagged row = max
-  },
   "claude-fable-5-1": {
-    low: 38.6836,
-    medium: 43.1716,
-    high: 47.175,
-    xhigh: 50.0216,
+    low: 38.68364881,
+    medium: 43.17159783,
+    high: 47.17498825,
+    xhigh: 50.02163842,
     max: 49.1602,
+  },
+  "claude-fable-5-2": {
+    low: 53.89231388,
+    medium: 56.32203566,
+    high: 61.87238359,
+    xhigh: 62.21673924,
+    max: 64.76561596,
+  },
+  "claude-haiku-5-5": {
+    low: 18.61800553,
+    medium: 24.60132543,
+    high: 29.97532557,
+    xhigh: 34.5882709,
+    max: 36.53504864,
   },
   "claude-opus-4-6-adaptive": { max: 31.9457 },
   "claude-opus-4-7": { max: 40.6898 },
   "claude-opus-4-8": { max: 41.7899 },
-  "claude-opus-5": { low: 39.3543, medium: 44.8253, high: 48.1219, xhigh: 49.6774, max: 50.7771 },
-  "claude-opus-5-5": { low: 34.7528, medium: 48.2586, high: 51.7855, xhigh: 57.5154, max: 59.125 },
-  "claude-haiku-5-5": { low: 18.618, medium: 24.6013, high: 29.9753, xhigh: 34.5883, max: 36.535 }, // AA 2026-10-08, headline untagged row = max
-  "claude-sonnet-4-6-adaptive": { max: 30.0576 },
-  "claude-sonnet-5": { low: 24.2638, medium: 28.0531, high: 31.6623, xhigh: 34.3842, max: 38.1639 },
-  "claude-sonnet-5-5": {
-    low: 25.5992,
-    medium: 30.8701,
-    high: 41.4835,
-    xhigh: 49.8735,
-    max: 54.7282,
+  "claude-opus-5": {
+    low: 39.3543358,
+    medium: 44.82532654,
+    high: 48.12191826,
+    xhigh: 49.67735529,
+    max: 50.7771,
   },
-  "deepseek-v4-1-flash-1017": { high: 28.7447, max: 32.4042 }, // 2026-11-15: AA scores the 1017 snapshot at two efforts
-  "muse-wonder": { high: 40.5266, max: 43.7263 }, // 2026-11-15: AA effort tags (max = untagged headline)
-  "muse-spark-open": { xhigh: 24.8816 }, // 2026-11-15
-  "mistral-large-4": { medium: 23.0772, high: 26.125 }, // 2026-11-15: reached from the config id via the alias below
-  "deepseek-v4-1-flash": { max: 39.4562 }, // AA tagged effort.slug=max on 2026-09-17 (was null)
+  "claude-opus-5-5": {
+    low: 34.75278501,
+    medium: 48.25860755,
+    high: 51.78549077,
+    xhigh: 57.51541056,
+    max: 59.12497174,
+  },
+  "claude-sonnet-4-6-adaptive": { max: 30.0576 },
+  "claude-sonnet-5": {
+    low: 24.26383936,
+    medium: 28.05314684,
+    high: 31.66232467,
+    xhigh: 34.38421156,
+    max: 38.1639,
+  },
+  "claude-sonnet-5-5": {
+    low: 25.5991995,
+    medium: 30.87005727,
+    high: 41.48354469,
+    xhigh: 49.87352773,
+    max: 54.7282015,
+  },
+  "deepseek-v4-1-flash": { max: 39.4562 },
+  "deepseek-v4-1-flash-1017": { high: 28.74474926, max: 32.40417723 },
   "deepseek-v4-flash": { max: 34.3305 },
-  "deepseek-v4-flash-0420": { high: 24.384 }, // AA also lists an untagged headline 24.1673, below high — omitted
+  "deepseek-v4-flash-0420": { high: 24.38395692 },
   "deepseek-v4-flash-vision": { max: 34.8391 },
-  "deepseek-v4-pro": { high: 20.7994, max: 23.0633 }, // 2026-11-14: AA now also scores the high tag
-  // AA's 2026-09-07 max sat BELOW its own high, so max was omitted. Today max
-  // (30.8651) is above high (30.1055) again, so both rungs are filed.
-  "deepseek-v4-pro-0424": { high: 30.1055, max: 30.4497 },
-  "gemini-3-5-flash": { minimal: 23.8488, medium: 33.6326, high: 32.5983 },
+  "deepseek-v4-pro": { high: 20.79940963, max: 23.06329815 },
+  "deepseek-v4-pro-0424": { high: 30.10548061, max: 30.4497 },
+  devstral: { medium: 9.00579335 },
+  "gemini-3-1-flash-lite-preview": { high: 15.5543 },
+  "gemini-3-5-flash": { minimal: 23.84879086, medium: 33.63258716, high: 32.5983 },
   "gemini-3-5-flash-lite": { high: 11.6563 },
   "gemini-3-6-flash": { high: 33.9786 },
-  "gemini-3-7-flash": { low: 36.9459, medium: 39.6178, high: 39.0595 },
-  "gemini-3-8-flash": { low: 22.5483, medium: 30.0786, high: 30.8468 },
-  // 2026-10-10: AA scores Argon ONLY at high ("Gemini 4 Argon (high)" on its model page; its leaderboard row
-  // carries no effort tag). Until today 52.56 was read as an effortless headline and drawn flat across every rung.
-  "gemini-4-argon": { medium: 47.7051, high: 50.5132 }, // 2026-11-14: AA now also scores the medium tag
-  // 2026-11-11: Gemini 4 Carbon. AA scores low and medium by tag; the untagged headline row is its high.
-  "gemini-4-carbon": { low: 54.1701, medium: 58.3598, high: 60.1267 },
-  // 2026-11-13: Gemini 4 Hydrogen. AA tags low, medium and high; its untagged headline (53.92) sits ABOVE the tagged
-  // high, so unlike Carbon it is not the high rung and is left out here (no effort tag, no stop).
-  "gemini-4-hydrogen": { low: 26.8937, medium: 41.1319, high: 50.9891, xhigh: 54.0707 }, // 2026-11-15: AA now scores xhigh
-  // 2026-11-19: Gemini 4 Neon. AA files it ONLY by effort tag (no untagged headline row); xhigh 61.3982 is its best.
-  "gemini-4-neon": { low: 44.0832, medium: 54.9128, high: 59.821, xhigh: 61.5498 },
-  "gemini-3-pro": { low: 22.3196, high: 27.958 },
+  "gemini-3-7-flash": { low: 36.94591149, medium: 39.61775184, high: 39.0595 },
+  "gemini-3-8-flash": { low: 22.54830224, medium: 30.07856948, high: 30.846812 },
+  "gemini-3-pro": { low: 22.31961653, high: 27.958 },
+  "gemini-4-argon": { medium: 47.70506993, high: 50.51320369 },
+  "gemini-4-carbon": { low: 54.1701064, medium: 58.3597925, high: 60.12674893 },
+  "gemini-4-hydrogen": {
+    low: 26.89366944,
+    medium: 41.1319466,
+    high: 50.9891029,
+    xhigh: 54.07074388,
+  },
+  "gemini-4-neon": { low: 44.08315062, medium: 54.91279955, high: 59.82096439, xhigh: 61.54976429 },
   "glm-5-2": { max: 33.7055 },
-  "glm-5-3": { low: 23.1079, max: 31.5524 },
-  // FORK 2026-09-02: on the panel since 2026-08-27 with a headline score, but absent
-  // from THIS table until now, so its one rung drew on the dashed cost rail instead of
-  // as a measurement. It was missed because the extractor read the effort out of AA's
-  // DISPLAY NAME, and AA prints this one as plain "GLM-5.3-Flash" with no "(max)"
-  // parenthetical — while the page's own payload tags it `effort.slug: "max"`. Read
-  // the structured field, not the name; see the retrieval note at the top.
-  "glm-5-3-flash": { max: 27.743 },
-  "glm-5-4": { max: 41.6819 },
-  "gpt-5": { minimal: 11.4482, low: 20.7856, medium: 22.8693, high: 22.9828 },
+  "glm-5-3": { low: 23.1079373, max: 31.55237174 },
+  "glm-5-3-flash": { max: 27.74299522 },
+  "glm-5-4": { low: 31.01900711, high: 35.85649678, max: 41.6819478 },
+  "gpt-5": { minimal: 11.44818912, low: 20.78559803, medium: 22.86933585, high: 22.9828 },
   "gpt-5-1": { high: 24.7358 },
   "gpt-5-1-codex": { high: 23.6973 },
   "gpt-5-1-codex-mini": { high: 20.3782 },
-  "gpt-5-2": { medium: 26.501, xhigh: 30.4482 },
+  "gpt-5-2": { medium: 26.50095617, xhigh: 30.4482 },
   "gpt-5-2-codex": { xhigh: 28.5017 },
   "gpt-5-3-codex": { xhigh: 32.5028 },
-  "gpt-5-4": { low: 27.5773, xhigh: 38.9756 },
-  "gpt-5-4-mini": { medium: 19.7484, xhigh: 24.0682 },
-  "gpt-5-4-nano": { medium: 20.0139, xhigh: 20.7197 },
-  "gpt-5-5": { low: 30.7095, medium: 33.8044, high: 36.9794, xhigh: 38.3556 },
-  "gpt-5-6-luna": { low: 21.0125, medium: 25.0359, high: 32.1196, xhigh: 34.5553, max: 37.3244 },
-  "gpt-5-6-sol": { low: 33.4731, medium: 39.2364, high: 42.3461, xhigh: 44.0089, max: 46.9727 },
-  "gpt-5-6-terra": { low: 27.4962, medium: 30.0938, high: 34.2377, xhigh: 37.9513, max: 42.0829 },
-  // GPT-6 Astra on AA (headline 52.6737 after the 2026-09-08 rescale; still between Grok 4.6
-  // and Kimi K3). Effort taken from AA slug suffixes + display-name effort tokens;
-  // the non-reasoning row is excluded.
-  //
-  // ON THE PICKER 2026-09-09 as openai-codex/gpt-6-astra (ChatGPT seat). The $10/$50
-  // list remains the triangle; the circle is the amortised seat unit.
-  "gpt-6-astra": { low: 43.335, medium: 51.5548, high: 54.8498, xhigh: 55.3057, max: 56.8539 },
-  // FORK 2026-09-23: gpt-6-sol + gpt-6-luna launched 2026-09-22 (AA fetched same day).
-  "gpt-6-sol": { low: 34.1549, medium: 39.8119, high: 42.4005, xhigh: 44.2449, max: 47.6305 },
-  "gpt-6-luna": { low: 9.6661, medium: 18.4542, high: 21.4795, xhigh: 23.4509, max: 27.8552 },
-  // FORK 2026-09-30: gpt-6.1-sol, AA fetched 2026-09-30 03:57Z. Seat id openai-codex/gpt-6.1-sol.
-  "gpt-6-1-sol": { low: 34.8029, medium: 46.3469, high: 50.3291, xhigh: 52.4582, max: 54.6087 },
-  // FORK 2026-10-27: gpt-6.1-terra, AA fetched 2026-10-27 04:45Z. Seat id openai-codex/gpt-6.1-terra.
-  "gpt-6-1-terra": { low: 29.4169, medium: 38.1147, high: 42.5355, xhigh: 45.2501, max: 51.3908 },
-  // 2026-11-26: gpt-6-2-astra, measured by AA since 11-18; until today only the estimate table carried it.
-  "gpt-6-2-astra": { low: 45.6504, medium: 57.0491, high: 60.2902, xhigh: 61.7623, max: 62.1893 },
-  // 2026-11-26: gpt-6-2-sol, measured by AA since 11-18; until today only the estimate table carried it.
-  "gpt-6-2-sol": { low: 40.5525, medium: 52.4252, high: 54.8394, xhigh: 55.6341, max: 57.2576 },
-  // 2026-11-26: muse-wonder-full, first max-effort row filed here (fresh AA row).
-  "muse-wonder-full": { max: 49.9257 },
+  "gpt-5-4": { low: 27.57731769, xhigh: 38.9756 },
+  "gpt-5-4-mini": { medium: 19.74842106, xhigh: 24.0682 },
+  "gpt-5-4-nano": { medium: 20.01392767, xhigh: 20.7197 },
+  "gpt-5-5": { low: 30.70951847, medium: 33.80436044, high: 36.97937379, xhigh: 38.3556 },
+  "gpt-5-6-luna": {
+    low: 21.01247834,
+    medium: 25.03587414,
+    high: 32.11964535,
+    xhigh: 34.55534882,
+    max: 37.3244,
+  },
+  "gpt-5-6-sol": {
+    low: 33.47313876,
+    medium: 39.23635859,
+    high: 42.34610104,
+    xhigh: 44.00887637,
+    max: 46.9727,
+  },
+  "gpt-5-6-terra": {
+    low: 27.4962034,
+    medium: 30.09380234,
+    high: 34.23765581,
+    xhigh: 37.95133707,
+    max: 42.0829,
+  },
   "gpt-5-codex": { high: 24.8819 },
-  "gpt-5-mini": { minimal: 9.9062, medium: 20.5992, high: 16.7731 },
-  "gpt-5-nano": { minimal: 7.0888, medium: 12.4803, high: 12.9922 },
-  "gpt-oss-120b": { low: 10.2106, high: 3.8198 }, // 2026-11-15: AA re-scored high (was 11.6028)
-  "gpt-oss-20b": { low: 9.953, high: 8.9675 },
+  "gpt-5-mini": { minimal: 9.906152795, medium: 20.59917783, high: 16.7731 },
+  "gpt-5-nano": { minimal: 7.088793565, medium: 12.48025567, high: 12.9922 },
+  "gpt-6-1-sol": {
+    low: 34.80292443,
+    medium: 46.34687971,
+    high: 50.32912319,
+    xhigh: 52.45821925,
+    max: 54.60873381,
+  },
+  "gpt-6-1-terra": {
+    low: 29.41692808,
+    medium: 38.11470262,
+    high: 42.53546097,
+    xhigh: 45.25005179,
+    max: 51.39078653,
+  },
+  "gpt-6-2-astra": {
+    low: 45.65041749,
+    medium: 57.04913026,
+    high: 60.29024824,
+    xhigh: 61.76225274,
+    max: 62.18930411,
+  },
+  "gpt-6-2-sol": {
+    low: 40.55250894,
+    medium: 52.42520534,
+    high: 54.83936077,
+    xhigh: 55.63409662,
+    max: 57.25762099,
+  },
+  "gpt-6-3-astra": {
+    low: 43.24494274,
+    medium: 57.24150639,
+    high: 61.05197186,
+    xhigh: 62.16554888,
+    max: 64.03013957,
+  },
+  "gpt-6-astra": {
+    low: 43.33498232,
+    medium: 51.55483939,
+    high: 54.84983832,
+    xhigh: 55.30574686,
+    max: 56.85385596,
+  },
+  "gpt-6-luna": {
+    low: 9.666108123,
+    medium: 18.45421562,
+    high: 21.47952214,
+    xhigh: 23.45087281,
+    max: 27.85520049,
+  },
+  "gpt-6-sol": {
+    low: 34.15487556,
+    medium: 39.81189717,
+    high: 42.40045136,
+    xhigh: 44.24489555,
+    max: 47.6305,
+  },
+  "gpt-oss-120b": { low: 10.21056503, high: 3.819811651 },
+  "gpt-oss-20b": { low: 9.952953426, high: 8.9675 },
   "grok-3-mini-reasoning": { high: 14.6213 },
-  "grok-4-3": { low: 24.2959, medium: 24.7817, high: 24.8801 },
+  "grok-4-3": { low: 24.29589986, medium: 24.78169382, high: 24.8801 },
   "grok-4-5": { high: 38.8121 },
-  "grok-4-6": { low: 35.1247, medium: 42.8363, high: 44.3113, xhigh: 44.1998 },
-  "grok-4-7": { low: 31.1321, high: 35.1762, xhigh: 35.3663 }, // grok-4-7-high + untagged headline on xhigh (vendor top; ladder has no max)
+  "grok-4-6": { low: 35.12469535, medium: 42.83632265, high: 44.3113, xhigh: 44.19981044 },
+  "grok-4-7": { low: 31.1320776, high: 35.17616751, xhigh: 35.3663261 },
+  "hypernova-60b": { high: 11.738 },
+  inkling: { high: 11.03164788, xhigh: 12.52867492 },
+  "k2-think-v2": { high: 11.4957 },
+  "k2-v2": { low: 7.311300073, medium: 9.015951665, high: 9.8739 },
+  "kimi-k3": { low: 30.06669875, max: 43.5938 },
+  magistral: { medium: 9.053940622 },
+  "mercury-2": { high: 13.7691 },
   "mimo-v2-6-pro": { max: 29.8898 },
-  inkling: { xhigh: 12.5287, high: 11.0316 }, // 2026-11-15: AA re-scored (was 24.9848)
-  "k2-v2": { low: 7.3113, medium: 9.016, high: 9.8739 },
-  "kimi-k3": { low: 30.0667, max: 43.5938 },
-  "muse-glimmer": { high: 6.3102 },
-  // 2026-11-11: Muse Ember. AA tags xhigh; the untagged headline row is its max, as for Muse Spark 1.3.
-  "muse-ember": { xhigh: 34.1655, max: 36.092 },
-  // 2026-12-09: AA added muse-ember-1-1-max (40.7613); no other rung is scored yet.
-  "muse-ember-1-1": { max: 40.7613 },
+  "minimax-m4": {
+    low: 40.15938471,
+    medium: 41.27438063,
+    high: 40.23385528,
+    xhigh: 41.64756813,
+    max: 46.69827048,
+  },
+  mistral: { medium: 5.491915104 },
+  "mistral-large-4": { medium: 23.07722712, high: 26.12499468 },
+  "mistral-medium-3-5": { high: 4.6451 },
+  "muse-ember": { xhigh: 34.16546591, max: 36.09200586 },
+  "muse-ember-1-1": { max: 40.76129368 },
+  "muse-glimmer": { high: 6.310226643 },
   "muse-spark-1-1": { xhigh: 33.7298 },
   "muse-spark-1-2": { xhigh: 39.5759 },
-  "muse-spark-1-3": { xhigh: 45.0733, max: 48.0923 },
-  "nova-2-0-lite-reasoning": { low: 11.8041, medium: 12.4824, high: 13.3741 },
-  "nova-2-0-omni-reasoning": { low: 11.1141, medium: 13.6465 },
-  "nova-2-0-pro-reasoning": { low: 12.7755, medium: 14.1555 },
-  "o3-mini": { high: 10.9644 },
+  "muse-spark-1-3": { xhigh: 45.07329669, max: 48.0923 },
+  "muse-spark-open": { xhigh: 24.8815869 },
+  "muse-wonder": { high: 40.52660792, max: 43.72633775 },
+  "muse-wonder-full": { max: 49.92569721 },
+  "nex-n3-flash-preview": { max: 30.32129221 },
+  "nova-2-0-lite-reasoning": { low: 11.80412808, medium: 12.48237949, high: 13.3741 },
+  "nova-2-0-omni-reasoning": { low: 11.11406262, medium: 13.64652137 },
+  "nova-2-0-pro-reasoning": { low: 12.77545074, medium: 14.15549489 },
+  "o3-mini": { high: 10.96438665 },
   "o4-mini": { high: 16.6531 },
-  "qwen3-8-27b": { low: 15.6851, medium: 17.5023, xhigh: 20.1069 },
-  "qwen4-35b-a3b": { xhigh: 24.7146 },
-  "quasar-438b": { max: 26.7373 }, // AA-only 2026-09-19; not on OpenRouter
+  "quasar-1-2-358b": { max: 23.0788933 },
+  "quasar-438b": { max: 26.7373 },
+  "qwen3-8-27b": { low: 15.68506124, medium: 17.50234794, xhigh: 20.1068756 },
+  "qwen4-35b-a3b": { low: 22.82596622, high: 22.93785124, xhigh: 24.71461071 },
   "ring-2-6-1t": { xhigh: 16.6172 },
   "sarvam-105b": { high: 8.7906 },
   "sarvam-30b": { high: 6.5597 },
@@ -222,11 +301,6 @@ export const AA_EFFORT_INDEX: Record<string, Partial<Record<AaEffort, number>>> 
   "solar-pro-2-reasoning": { high: 7.4917 },
   "solar-pro-3": { high: 7.8155 },
   "step-3-7-flash": { high: 19.4813 },
-  "gemini-3-1-flash-lite-preview": { high: 15.5543 },
-  "hypernova-60b": { high: 11.738 },
-  "k2-think-v2": { high: 11.4957 },
-  "mercury-2": { high: 13.7691 },
-  "mistral-medium-3-5": { high: 4.6451 },
 };
 
 /** Dated / preview ids that share an AA family slug. Explicit, not guessed. */

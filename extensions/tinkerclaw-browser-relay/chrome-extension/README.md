@@ -125,7 +125,10 @@ Features that exist only here, and are documented in the bible (§5.81):
 
 - **Per-tab consent** — the relay attaches only to tabs you explicitly opt in, never silently.
 - **Tab persistence + auto-reconnect** — survives a service-worker restart (hence the `alarms`
-  permission) instead of dropping the attachment.
+  permission) instead of dropping the attachment. Shared tab ids are kept for the browser session
+  only. After a browser restart, the tabs in the "Tinker Shared" group are shared again, but only
+  in the first minute. Later, a tab that merely lands in the group is not shared. Pressing Cancel
+  on Chrome's debugging bar ends the share.
 - **Cross-site `Page.navigate` blocking on shared tabs** — a background job cannot steer a tab you
   shared for something else.
 - **Visible human-like cursor** — makes relay-driven interaction legible while it happens.
@@ -146,3 +149,7 @@ Then reload the plugin in chrome://extensions (it asks for the new "communicate 
 applications" permission). The helper never opens executables, scripts or launchers; a file that
 exists only on the gateway's machine is copied to ~/.cache/tinkerclaw-local/ (mode 600) first.
 Without the helper the page falls back to showing the file in a browser tab.
+
+Only a Tinker page (path `/tinker/`) served from this machine (`localhost`, `127.x`, `::1`) or from
+the host set as `Relay host` in the options may reach the helper. Tinker opened under another name
+(a tailnet hostname while the relay host is an IP address, say) gets "not from a Tinker page".

@@ -18,6 +18,11 @@
  * each one (deferred / fired / task-over) and this writes it to the journal as one `[fractal-client]` line. WRITE scope,
  * like `logs.ingest`: it is the client writing into the gateway's log.
  *
+ * 2026-12-13: `fractal.clientLog` also writes each decision, with the prompt runs a fire covers, to
+ * `data/fractal/decisions.jsonl`, and `fractal.promptStates` reads that record (with the gate's log) back for the page:
+ * every owner prompt then shows what happened to its Fractal after a reload (infra/fractal/prompt-state.ts). Only the
+ * production handlers write it, like the gate's log.
+ *
  * 2026-10-25: `ccBridge.backgroundTasks`, the chat's live Claude Code background tasks the page waits for and draws
  * as rows. The tinker-bridge plugin first registered it itself, but it activates on the claude-code provider after the
  * gateway built its method table, so the method was never served ("unknown method" live). The bridge now publishes
@@ -44,6 +49,12 @@ import {
   type FractalGateTutor,
 } from "../../infra/fractal/gate-tutor.js";
 import { normalizeFractalLedgerParams, readFractalLedger } from "../../infra/fractal/ledger.js";
+import {
+  noteFractalDecision,
+  normalizeFractalPromptStatesParams,
+  resolveFractalDecisionsPath,
+  readFractalPromptStates,
+} from "../../infra/fractal/prompt-state.js";
 import { jevOn } from "../../infra/jev/availability.js";
 import { createSubsystemLogger } from "../../logging/subsystem.js";
 import { ErrorCodes, errorShape } from "../protocol/index.js";
@@ -59,7 +70,7 @@ export type FractalGateLogDeps = {
   now?: () => number;
 };
 
-export const FRACTAL_CLIENT_DECISIONS = ["deferred", "fired", "task-over"] as const;
+export const FRACTAL_CLIENT_DECISIONS = ["deferred", "fired", "task-over", "refired"] as const;
 export type FractalClientDecision = (typeof FRACTAL_CLIENT_DECISIONS)[number];
 
 /** A value the page sent, as one journal-safe token; "?" when it sent none or the wrong type. */
@@ -118,6 +129,9 @@ export function createFractalHandlers(
     gateLog?: FractalGateLogDeps;
     /** Where `fractal.clientLog` writes; the gateway's journal by default. */
     clientLog?: (line: string) => void;
+    /** 2026-12-13: the decision record (`decisions.jsonl`) and the gate log `fractal.promptStates` reads. Absent: the
+     *  page's decisions are not recorded and the states are read from the default paths. */
+    decisions?: { file: () => string; gateFile?: () => string };
     /** The bridge's background-task lookup; the published slot by default. */
     backgroundTasks?: () => BackgroundTasksLookup | undefined;
   } = {},
@@ -180,7 +194,44 @@ export function createFractalHandlers(
         return;
       }
       (deps.clientLog ?? ((l) => fractalClientLog.info(l)))(line);
+      if (deps.decisions) {
+        const p = (params ?? {}) as Record<string, unknown>;
+        void noteFractalDecision(
+          {
+            decision: p.decision as FractalClientDecision,
+            sessionKey: typeof p.sessionKey === "string" ? p.sessionKey : "",
+            parentRunId: typeof p.parentRunId === "string" ? p.parentRunId : "",
+            ...(Array.isArray(p.aliases) ? { aliases: p.aliases as string[] } : {}),
+            ...(Array.isArray(p.runs) ? { runs: p.runs as string[] } : {}),
+            ...(typeof p.why === "string" ? { why: p.why } : {}),
+            source: "page",
+          },
+          deps.decisions.file(),
+        );
+      }
       respond(true, { ok: true });
+    },
+    "fractal.promptStates": ({ params, respond }) => {
+      const { runIds } = normalizeFractalPromptStatesParams(params);
+      try {
+        respond(
+          true,
+          readFractalPromptStates({
+            runIds,
+            ...(deps.decisions ? { decisionsFile: deps.decisions.file() } : {}),
+            ...(deps.decisions?.gateFile ? { gateFile: deps.decisions.gateFile() } : {}),
+          }),
+        );
+      } catch (err) {
+        respond(
+          false,
+          undefined,
+          errorShape(
+            ErrorCodes.UNAVAILABLE,
+            `fractal prompt states unreadable: ${err instanceof Error ? err.message : String(err)}`,
+          ),
+        );
+      }
     },
     "ccBridge.backgroundTasks": ({ params, respond }) => {
       const sessionKey = (params as { sessionKey?: unknown } | undefined)?.sessionKey;
@@ -195,6 +246,7 @@ export function createFractalHandlers(
 }
 
 export const fractalHandlers: GatewayRequestHandlers = createFractalHandlers({
+  decisions: { file: () => resolveFractalDecisionsPath() },
   gateLog: {
     file: () => resolveFractalGateLogPath(),
     tutor: createFractalGateTutor({

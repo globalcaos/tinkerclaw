@@ -79,14 +79,21 @@ export function namedModel(
   return run && realModel(run.model) ? { model: run.model, provider: run.provider ?? "" } : null;
 }
 
-/** Steps 1 and 2 of `answeringModel`: what the run's own rows prove, or null. */
-function modelTheRunNamed(rows: readonly unknown[], lookups: RailLookups): RailModel | null {
+/** A model named by a real assistant row, without a session/config fallback. */
+export function lastNamedAnswerModel(rows: readonly unknown[]): RailModel | null {
   for (let k = rows.length - 1; k >= 0; k--) {
     const r = (rows[k] ?? {}) as Row;
     if (roleOf(r) === "assistant" && r._isPhaseTiming !== true && realModel(r.model)) {
       return { model: r.model, provider: typeof r.provider === "string" ? r.provider : "" };
     }
   }
+  return null;
+}
+
+/** Steps 1 and 2 of `answeringModel`: what the run's own rows prove, or null. */
+function modelTheRunNamed(rows: readonly unknown[], lookups: RailLookups): RailModel | null {
+  const named = lastNamedAnswerModel(rows);
+  if (named) return named;
   for (let k = rows.length - 1; k >= 0; k--) {
     const r = (rows[k] ?? {}) as Row;
     // A TURN TIMING block names the run it times (`_phaseRunId`); a live bubble its own `_runId`.

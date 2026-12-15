@@ -38,6 +38,8 @@ export type KeeperReading = {
   at?: number;
   /** A keeper that also keeps the 5-hour window writes it here (absent when none is open). */
   fiveHour?: { utilization?: number; resetsAt?: number; status?: string };
+  /** Claude Code's overage fields from the same rate-limit line (keeper, since 2026-12-12). */
+  overage?: { status?: string; disabledReason?: string; using?: boolean };
 };
 
 export type StoredReport = { limits: AccountLimits; fetchedAt: number };
@@ -337,6 +339,74 @@ export function readVault(dir = VAULT_DIR): {
     switchLog = "";
   }
   return { accounts, readings, switchLog };
+}
+
+/** One account's reading in the keeper's readings.json, without the vault's other files. */
+export function readKeeperReading(account: string, dir = VAULT_DIR): KeeperReading | undefined {
+  return readJsonCached<Record<string, KeeperReading>>(join(dir, "readings.json"), {})[account];
+}
+
+/**
+ * Seat evidence for the claude-code route from the keeper's own reading of `account`, for the
+ * minutes after a switch when the panel holds no usage report bound to the live account.
+ *
+ * FORK 2026-12-12: at 16:10 the keeper moved Claude Code to a fresh account and read its week
+ * with that account's own login. The panel refused its next report (the gateway still held the
+ * old token), so the claude-code route stayed unverified and Auto sent a chat to another model
+ * for minutes while the new seat sat at 0 %.
+ *
+ * `account` must be the key the reading is filed under; the caller passes the live account, so a
+ * reading of another account is never used. A reading older than `maxAgeMs`, from the future, or
+ * without its week is no evidence. The spend guard keeps its full force: overage counts as
+ * disabled only when the same line said overage is rejected, gave a reason, and is not in use.
+ */
+export function vaultSeatEvidence(
+  reading: KeeperReading | undefined,
+  account: string,
+  nowMs: number,
+  maxAgeMs: number,
+):
+  | {
+      route: "claude-cli";
+      account: string;
+      fetchedAtMs: number;
+      overageDisabled: boolean;
+      limitReached: boolean;
+      windows: Array<{ usedPercent: number; resetAtMs: number | undefined }>;
+    }
+  | undefined {
+  if (
+    !reading ||
+    typeof reading.utilization !== "number" ||
+    typeof reading.resetsAt !== "number" ||
+    typeof reading.at !== "number"
+  ) {
+    return undefined;
+  }
+  const fetchedAtMs = reading.at * 1000;
+  if (fetchedAtMs > nowMs || nowMs - fetchedAtMs > maxAgeMs) {
+    return undefined;
+  }
+  const five = reading.fiveHour;
+  const windows: Array<{ usedPercent: number; resetAtMs: number | undefined }> = [];
+  // Shortest window first, as claudeSeatWindows orders them.
+  if (five && typeof five.utilization === "number") {
+    windows.push({
+      usedPercent: five.utilization * 100,
+      resetAtMs: typeof five.resetsAt === "number" ? five.resetsAt * 1000 : undefined,
+    });
+  }
+  windows.push({ usedPercent: reading.utilization * 100, resetAtMs: reading.resetsAt * 1000 });
+  const overage = reading.overage;
+  return {
+    route: "claude-cli",
+    account,
+    fetchedAtMs,
+    overageDisabled:
+      overage?.status === "rejected" && !!overage.disabledReason && overage.using === false,
+    limitReached: reading.status === "rejected" || five?.status === "rejected",
+    windows,
+  };
 }
 
 /** Thalamus' cooling file (same default and override as src/infra/thalamus-cooling.ts). */

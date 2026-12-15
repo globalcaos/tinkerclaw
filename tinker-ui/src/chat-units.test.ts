@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 import { PENDING_RAIL } from "./chat-rail.js";
-import { buildChatUnits, chatRowKey, THINKING_UNIT_KEY, type ChatUnitDeps } from "./chat-units.js";
+import {
+  buildChatUnits,
+  chatRowKey,
+  promptAuthorOf,
+  THINKING_UNIT_KEY,
+  type ChatUnitDeps,
+} from "./chat-units.js";
 
 type Row = Record<string, unknown>;
 
@@ -604,5 +610,25 @@ describe("buildChatUnits — the answering model's rail", () => {
       "u:a2",
       THINKING_UNIT_KEY,
     ]);
+  });
+});
+
+describe("promptAuthorOf: cron turns and recall packs (2026-12-13)", () => {
+  const ex = (r: { content?: unknown }) => (typeof r.content === "string" ? r.content : null);
+  it("a cron prompt behind a recall pack is not the owner's", () => {
+    const text =
+      "## Retrieved Memory Context\n\n## Retrieved Context\n[2026-12-06T07:37:17] [agent_message] old line\n\n" +
+      "## Humor: the purple line only\n\nThis turn: plain.\n\n" +
+      "[cron:2f60a494-ee03-45e4-aa73-f9dc54ac816a garden hourly review] Continue the garden review.";
+    expect(promptAuthorOf({ role: "user", content: text }, ex)?.by).toBe("other");
+  });
+  it("a bare cron prompt is not the owner's", () => {
+    const text = "[cron:2f60a494-ee03-45e4-aa73-f9dc54ac816a Morning check] Look at the board.";
+    expect(promptAuthorOf({ role: "user", content: text }, ex)?.by).toBe("other");
+  });
+  it("his stamped words behind a pack stay his", () => {
+    const text =
+      "## Retrieved Memory Context\n\n[2026-12-06T07:37:17] [agent_message] old line\n\n[Sun 2026-12-13 08:51 GMT+1] keep going";
+    expect(promptAuthorOf({ role: "user", content: text }, ex)?.by).toBe("owner");
   });
 });

@@ -24,6 +24,15 @@ describe("paid model admission", () => {
     expect(() => assertPaidModelAdmission(paid, "openai/gpt-6.2-sol")).toThrow(/pay-per-token/);
     expect(() => assertPaidModelAdmission(paid, "openai-codex/gpt-6.2-sol")).not.toThrow();
   });
+  it("tells a chat how to approve, not only the CLI flag", () => {
+    // 2026-12-14: a chat pinned to a DeepInfra model was refused twice with only "(--paid)", a flag
+    // a chat cannot send; the approval a chat can give is a tap on the model in its picker.
+    expect(() =>
+      assertPaidModelAdmission({ provider: "deepinfra", model: "Qwen/Qwen3.8-2.4T-A95B" }),
+    ).toThrow(
+      /^refused: deepinfra\/Qwen\/Qwen3\.8-2\.4T-A95B is pay-per-token;.*model picker.*--paid/,
+    );
+  });
   it("never advertises metered aliases in worker model guidance", () => {
     expect(
       buildModelAliasLines({

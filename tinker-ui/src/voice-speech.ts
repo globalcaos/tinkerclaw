@@ -8,6 +8,7 @@
 //     stop the piece and go on from the word before.
 //   - speak() before the reader's first gesture on the page is refused or ignored: speechAllowed, onFirstGesture.
 
+import { voiceError } from "./voice-log.js";
 import { nextPiece, pieceChars } from "./voice-pick.js";
 
 const AFTER_CANCEL_MS = 120;
@@ -147,7 +148,13 @@ export function speakLine(
       sayIn(0);
     };
     const failed = (why: string) => {
-      console.error("[voice-speech] the browser did not speak", voice?.name ?? opts.lang, why);
+      voiceError(
+        "speech",
+        text.length,
+        "[voice-speech] the browser did not speak",
+        voice?.name ?? opts.lang,
+        why,
+      );
       cancel();
       if (localOnly || voice?.localService !== false) {
         end();

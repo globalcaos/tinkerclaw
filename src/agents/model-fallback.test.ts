@@ -328,6 +328,28 @@ const INSUFFICIENT_QUOTA_PAYLOAD =
   '{"type":"error","error":{"type":"insufficient_quota","message":"Your account has insufficient quota balance to run this request."}}';
 
 describe("runWithModelFallback", () => {
+  it("never attempts a configured Fable fallback on Auto, but permits explicit Fable", async () => {
+    const run = vi.fn().mockResolvedValue("ok");
+    await expect(
+      runWithModelFallback({
+        cfg: undefined,
+        provider: "claude-code",
+        model: "claude-fable-5-2",
+        fallbacksOverride: ["claude-code/claude-fable-5-1"],
+        autoChat: true,
+        run,
+      }),
+    ).rejects.toThrow("Fable requires explicit selection");
+    expect(run).not.toHaveBeenCalled();
+    await runWithModelFallback({
+      cfg: undefined,
+      provider: "claude-code",
+      model: "claude-fable-5-2",
+      run,
+    });
+    expect(run).toHaveBeenCalledWith("claude-code", "claude-fable-5-2");
+  });
+
   it("skips auth store bootstrap when no auth profile sources exist", async () => {
     authSourceCheckMock.hasAnyAuthProfileStoreSource.mockReturnValue(false);
     const run = vi.fn().mockResolvedValueOnce("ok");

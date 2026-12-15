@@ -6,6 +6,7 @@ import type { ThinkLevel } from "../../auto-reply/thinking.js";
 import type { CliDeps } from "../../cli/outbound-send-deps.js";
 import type { AgentDefaultsConfig } from "../../config/types.agent-defaults.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
+import { noteCronAutoPick } from "../../infra/cron-auto-picks.js";
 import { stringifyRouteThreadId } from "../../plugin-sdk/channel-route.js";
 import { normalizeOptionalString } from "../../shared/string-coerce.js";
 import { resolveCronDeliveryPlan, type CronDeliveryPlan } from "../delivery-plan.js";
@@ -575,6 +576,17 @@ async function prepareCronRunContext(params: {
   }
   let provider = resolvedModelSelection.provider;
   let model = resolvedModelSelection.model;
+  const cronAuto = resolvedModelSelection.auto;
+  if (cronAuto) {
+    console.log(
+      `[cron-auto] job=${input.job.id} session=${runSessionKey} chose=${provider}/${model} effort=${cronAuto.effort || "(none)"} reason=${cronAuto.reason}`,
+    );
+    noteCronAutoPick(runSessionKey, {
+      key: `${provider}/${model}`,
+      effort: cronAuto.effort,
+      reason: cronAuto.reason,
+    });
+  }
 
   const preflight = await (
     await loadCronModelPreflightRuntime()
@@ -602,7 +614,16 @@ async function prepareCronRunContext(params: {
   const jobThink = normalizeThinkLevel(
     (input.job.payload.kind === "agentTurn" ? input.job.payload.thinking : undefined) ?? undefined,
   );
-  let thinkLevel: ThinkLevel | undefined = jobThink ?? hooksGmailThinking;
+  // On `auto` the model and its effort are one pick (the AA index of that pair is what sits near the reference), so
+  // the pick's effort wins over the job's own `thinking`, which was written for a fixed model (2026-12-13: Sol picked
+  // at xhigh, AA 44.0, ran at the job's medium).
+  const autoThink = normalizeThinkLevel(cronAuto?.effort || undefined);
+  if (autoThink && jobThink && autoThink !== jobThink) {
+    console.log(
+      `[cron-auto] job=${input.job.id} effort ${autoThink} replaces the job's thinking ${jobThink}`,
+    );
+  }
+  let thinkLevel: ThinkLevel | undefined = autoThink ?? jobThink ?? hooksGmailThinking;
   if (!thinkLevel) {
     const thinkingCatalog = await loadCatalog();
     thinkLevel = resolveThinkingDefault({

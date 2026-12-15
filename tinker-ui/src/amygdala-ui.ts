@@ -1,15 +1,3 @@
-import {
-  type AllowItem,
-  type EffectView,
-  renderAllowBar,
-  renderEffectCards,
-  renderAskCard,
-  renderExceptionalCard,
-  renderHoldCard,
-  renderMarker,
-  renderRefusalStrip,
-  renderRewoundMarker,
-} from "./amygdala-cards.js";
 /**
  * The amygdala UI's glue (design doc §9): one object that owns the client store and turns it into the things app.ts
  * hooks in — a pink Amygdala bubble next to each tool row the hook or Jev acted on (`inlineFor`, FORK 2026-10-15, the architect:
@@ -22,6 +10,19 @@ import {
  * off, or this is a gateway from before it) leaves `available` false and every hook returns "" so today's v3.1 panel and
  * chat are untouched. Nothing here talks to a gateway except through the injected `req`.
  */
+import { markTapped } from "../../src/shared/tap-marker.js";
+import {
+  type AllowItem,
+  type EffectView,
+  renderAllowBar,
+  renderEffectCards,
+  renderAskCard,
+  renderExceptionalCard,
+  renderHoldCard,
+  renderMarker,
+  renderRefusalStrip,
+  renderRewoundMarker,
+} from "./amygdala-cards.js";
 import { esc, type RuleRef } from "./amygdala-html.js";
 import {
   type HookAction,
@@ -1313,7 +1314,8 @@ export function createAmygdalaUi(deps: AmygdalaUiDeps): AmygdalaUi {
             return true;
           }
           try {
-            await deps.sendPrompt(words);
+            // FORK 2026-12-13 (tap marker): the Allow is a tap; the guard still finds `allow <code>` on the next line.
+            await deps.sendPrompt(markTapped("Allow", words));
           } catch (err) {
             console.error("[amygdala-ui] allow send failed", err);
             sentGrants.delete(code);

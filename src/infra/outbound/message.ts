@@ -91,6 +91,8 @@ export type MessageSendResult = {
   mediaUrls?: string[];
   result?: OutboundDeliveryResult | { messageId: string };
   dryRun?: boolean;
+  /** A routing preview does not exercise the sender. */
+  senderValidated?: false;
 };
 
 type MessagePollParams = {
@@ -258,6 +260,7 @@ export async function sendMessage(params: MessageSendParams): Promise<MessageSen
       mediaUrl: primaryMediaUrl,
       mediaUrls: mirrorMediaUrls.length ? mirrorMediaUrls : undefined,
       dryRun: true,
+      senderValidated: false,
     };
   }
 

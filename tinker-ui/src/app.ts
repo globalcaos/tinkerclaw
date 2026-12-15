@@ -1,8 +1,5 @@
 import DOMPurify from "dompurify";
 import MarkdownIt from "markdown-it";
-// FORK 2026-09-03 (the architect): the €/task Pareto frontier THALAMUS routes along — the same
-// module behind the chart's yellow envelope and the reply-path router, so the routing
-// card's "would route" line cannot disagree with either.
 import {
   CONDUCTOR_STORAGE_KEY,
   GATEWAY_TOKEN_STORAGE_KEY,
@@ -12,13 +9,17 @@ import {
   formatAgentBanner,
   parseCookieHeader,
 } from "../../src/shared/hivemind-seats.ts";
-import { ownerWords } from "../../src/shared/prompt-envelope.js";
+import { A2A_ANNOUNCE_PROMPT, ownerWords } from "../../src/shared/prompt-envelope.js";
 import {
   seatRelCost,
   seatValueMultiple,
   SEAT_MEASURED,
   PLAN_UTIL as SEAT_PLAN_UTIL,
 } from "../../src/shared/rel-cost-table.js";
+// FORK 2026-09-03 (the architect): the €/task Pareto frontier THALAMUS routes along — the same
+// module behind the chart's yellow envelope and the reply-path router, so the routing
+// card's "would route" line cannot disagree with either.
+import { markTapped } from "../../src/shared/tap-marker.js";
 // FORK 2026-07-25 (the architect): the "why this routing" card under the MODEL slider — two
 // phrases justifying the model/effort in force and the fan-out count, each with its reason.
 // FORK 2026-10-01: the unset dial is the GATEWAY's constant, so the page and
@@ -29,6 +30,7 @@ import { allowWords, createAmygdalaUi, replyNamesAllow, rowTime } from "./amygda
 // FORK 2026-12-07 (mega-chat only): the ticket's whole answer shown over the mega-chat, never switching chat.
 import { lastAnswerOf, type PeekView, peekHtml } from "./answer-peek.js";
 import { createAskSessionUi } from "./ask-session-card.js";
+import { mountAssistants, writeAssistantName } from "./assistants.js";
 // FORK 2026-08-18. The ATTACHED ACTIVITY strip's pure rules — live age, row
 // order, button verb, and success-vs-refused classification — live in their own unit-tested module
 // (the outbox.ts / queued-sends.ts extraction precedent). app.ts owns only the poll, the markup and
@@ -50,10 +52,13 @@ import {
   touchBackgroundRuns,
   type BackgroundRun,
 } from "./background-runs.js";
+// FORK 2026-12-13 (one butler): the quiet "By the way" line under the mega-chat. bring-up.ts
+import { createBringUp, type BringUp } from "./bring-up.js";
 import { enhanceChatImages } from "./chat-image-zoom";
 // FORK 2026-12-11 (owner 12:14): the Queue button of a mega-chat and the prompts it holds until the chat is idle.
 import { chatQueueStripHtml, itemsFromAnswer, type ChatQueueItem } from "./chat-queue-ui.js";
 import {
+  lastNamedAnswerModel,
   namedModel,
   PENDING_RAIL,
   railTitle,
@@ -165,6 +170,7 @@ import {
   type CoveredRun,
   coveredDigestLines,
   createFractalDeferrer,
+  deferredPromptRunIds,
   type FractalDecisionReport,
   mergeTrails,
 } from "./fractal-defer.js";
@@ -175,6 +181,13 @@ import {
 import { upsertFractalDock, renderTranscriptSection, type FractalDockRow } from "./fractal-dock.js";
 // FORK 2026-10-09 (Fractal v2, charter C4) — generated from the doctrine .md files, never edited here.
 import { FRACTAL_CHAPTERS, FRACTAL_DOCTRINE_CORE } from "./fractal-doctrine.generated.js";
+import {
+  fractalAnchorFor,
+  fractalStateLineHtml,
+  parseFractalPromptStates,
+  shouldRefireLost,
+  type FractalPromptState,
+} from "./fractal-prompt-state.js";
 import {
   carriesFractalDoctrine,
   isGatewayRestartResume,
@@ -194,6 +207,7 @@ import {
   fractalSessionKeyFor,
   parseFractalGateResult,
   replyTextOf,
+  scopeWithResumedTurn,
   takeFractalArmForTerminal,
   trailDigestLines,
   trailFromStore,
@@ -317,10 +331,11 @@ import {
 } from "./local-dictation.js";
 import { localHelperAvailable, openWithLocalApp, prefetchWav } from "./local-helper.js";
 import { processPct } from "./longjob-rows.js";
-import { closingAnswer, readLookSetting } from "./look-settings.js";
+import { closingAnswer, lookText, readLookSetting } from "./look-settings.js";
 import { startLook } from "./look.js";
 import { FS_PATH_CODE_RE, openExternalLinksInNewTab } from "./md-links.js";
 import { drawSecretHandlesAsChips } from "./md-secret-chip.js";
+import { modelPriceAttrs, paintModelPrices } from "./model-price-colors.js";
 // FORK 2026-10-02: models seen live in the last 30 min stay pinned in the collapsed SMART
 // MODELS group, and a row's hover names the tabs running it (or that ran it lately).
 import {
@@ -382,6 +397,7 @@ import {
   reconcileWithHistory,
   removeFromOutbox,
   type OutboxDiscussReply,
+  type OutboxTaskDiscussed,
   type OutboxEntry,
   type OutboxStore,
   markAcked,
@@ -395,6 +411,13 @@ import {
 // rendered as plain answers after a reload because renderMsg read neither field, and 63 more
 // because the text-match list did not carry the gateway's own wording.
 import { answerTextOf, isTurnOutcome, outcomeOf, renderOutcomeBubble } from "./outcome-bubble.js";
+// FORK 2026-12-13 (response receipts): is he at the page, and did he look at a report's head (tinker-ui.md §5.8BM).
+import {
+  feedScreensPerSecond,
+  GlimpseTracker,
+  headVisibleFraction,
+  installFeedSpeed,
+} from "./owner-activity.js";
 // FORK 2026-06-06 — BROCA recipe visibility: shared render module for the
 // single-recipe (recipe-detail) page. renderBrocaProgram turns a parsed recipe
 // into interleaved code+prose; BrocaRecipe is the read DTO shape.
@@ -607,6 +630,11 @@ import {
   type ExchangeMark,
   type MarkInfos,
   type ReadMarks,
+  parseReceipts,
+  receiptsFor,
+  higherReceipt,
+  type Receipt,
+  type Receipts,
 } from "./report-acts.js";
 import {
   exchangeKey,
@@ -621,7 +649,7 @@ import {
   type ExchangeDeps,
 } from "./rewound-exchanges.js";
 import { JOB_CENSUS_STALE_MS, jobIsFresh } from "./run-state.js";
-import { morePages, mountSettingsButton, refreshSettingsSwitches } from "./settings-button.js";
+import { mountSettingsButton, refreshSettingsSwitches } from "./settings-button.js";
 import {
   FRACTAL_SETTINGS_SWITCH,
   fractalOn,
@@ -692,6 +720,8 @@ import {
 } from "./voice-in-browser.js";
 import { readBrowserVoiceSetting } from "./voice-pick.js";
 import { mountVoicePicker } from "./voice-picker.js";
+import { createPresence, type PresenceTracker } from "./voice-presence.js";
+import "./bring-up.css";
 import { initVoiceReader } from "./voice-reader.js";
 import { formatRecordingDuration } from "./voice-recorder.js";
 import { onFirstGesture, speechAllowed } from "./voice-speech.js";
@@ -760,11 +790,9 @@ import {
   GOOGLE_G_LOGO_SVG,
 } from "./panels/provider-logos.js";
 import { mountResponseTreemap } from "./panels/response-treemap.js";
-// FORK 2026-08-29 (the architect: the rail lit a model while the picker said Auto). Which
-// override a session row actually carries, and which model actually served its last turn, are
-// two different facts that three call sites below (both slider derivations + the Auto tooltip)
-// must read identically — factored into its own unit so none of the three can disagree.
-import { serverPinOf, servedLabelIdOf } from "./panels/session-model-pin.js";
+// Both the model picker and the effort control read the declared pin, never a model that served.
+// The Auto readout separately names the configured primary and the observed model.
+import { autoModelPickerSummary, serverPinOf } from "./panels/session-model-pin.js";
 // FORK 2026-08-06 (the architect): SMARTNESS × COST constellation chart — pure SVG
 // renderer lives in its own unit-tested module, same contract as eeg-trace.ts.
 import {
@@ -1016,7 +1044,7 @@ import {
 // FORK 2026-05-30: shared per-subagent identity color (chat sub-bubble + RECIPES
 // panel row + thinking-row all import the SAME function so colors always match).
 import { colorForSubagent, shortSubagentId } from "./subagent-color.js";
-import { detectAgentMessage, detectSystemNotice, stripRecallPack } from "./system-notice.js";
+import { detectAgentMessage, detectSystemNotice } from "./system-notice.js";
 import {
   composeWindowTitle,
   finalStampOf,
@@ -3359,18 +3387,21 @@ function maybeFireFractalTurn(p: any): void {
     }
     // FORK 2026-10-09 — a folded (steered/backlogged) prompt's early final starts nothing; a linked
     // follow-up run fires for the prompts it answers (fractal-turn.ts takeFractalArmForTerminal).
-    const fire = takeFractalArmForTerminal(
-      localStorage,
-      runId,
-      chatTerminalScope(p, followupPromptLinks),
-      Date.now(),
-    );
+    const scope = chatTerminalScope(p, followupPromptLinks);
+    if (scope?.kind === "prompt") {
+      // FORK 2026-12-13 — steered or queued: the gateway recorded the turn it joined; its bubble shows that.
+      refreshFractalPromptStates();
+    }
+    // FORK 2026-12-13 — a run that took a turn a restart froze answers that turn's prompt (fractal-turn.ts).
+    const armScope = scopeWithResumedTurn(scope, runId, resumedTurns.get(runId)?.runId);
+    const fire = takeFractalArmForTerminal(localStorage, runId, armScope, Date.now());
     if (!fire || p.state !== "final") {
       return;
     }
     for (const key of fire.promptKeys) {
       fractalCardAliases.set(key, runId);
     }
+    fractalCoverVersion++;
     const reply = replyTextOf(p.message);
     // FORK 2026-10-25 — fires now unless this chat has a running long job (fractal-defer.ts).
     setTimeout(
@@ -3424,6 +3455,8 @@ function reportFractalDecision(r: FractalDecisionReport): void {
   req("fractal.clientLog", { ...r, pageId: FRACTAL_PAGE_ID }, { timeoutMs: 10_000 }).then(
     () => {
       fractalClientLogFailing = false;
+      // FORK 2026-12-13 — the decision is on the gateway's record now: the prompts it names show it.
+      refreshFractalPromptStates();
     },
     (err) => {
       if (!fractalClientLogFailing) {
@@ -3449,6 +3482,7 @@ const fractalDeferrer = createFractalDeferrer({
     for (const key of f.aliases) {
       fractalCardAliases.set(key, f.parentRunId);
     }
+    fractalCoverVersion++;
     void fireFractalTurn(
       f.parentRunId,
       f.sessionKey,
@@ -3539,6 +3573,8 @@ async function fireFractalTurn(
   said: { prompt?: string; reply?: string } = {},
   // FORK 2026-10-25 — a reflection that waited for its task covers every turn of it (fractal-defer.ts).
   covered?: CoveredRun[],
+  // FORK 2026-12-13 — a Fractal lost to a restart is fired again past the gate: it already said yes once.
+  opts: { skipGate?: boolean } = {},
 ): Promise<void> {
   const store = callTimelineStoreFor(forSessionKey);
   const task = covered && covered.length > 1 ? covered : null;
@@ -3551,15 +3587,19 @@ async function fireFractalTurn(
     prompt: said.prompt,
     reply: said.reply,
   });
-  const gate = await askFractalGate(
-    task
-      ? {
-          ...gateParams,
-          trail: gateTrailOf(mergeTrails(task.map((r) => trailFromStore(store, r.runId)))),
-        }
-      : gateParams,
-  );
+  const gate = opts.skipGate
+    ? null
+    : await askFractalGate(
+        task
+          ? {
+              ...gateParams,
+              trail: gateTrailOf(mergeTrails(task.map((r) => trailFromStore(store, r.runId)))),
+            }
+          : gateParams,
+      );
   if (gate && !gate.fire) {
+    // FORK 2026-12-13 — the gate's log now says why; the prompt shows "🌿 gate: no reason to reflect".
+    refreshFractalPromptStates();
     return;
   }
   // A page loaded after the prompt was sent saw only the end of the turn (a rebuild's reload).
@@ -3709,12 +3749,139 @@ function fractalCardFor(row: unknown): FractalCard | null {
       wantFractalLedgerRow(id);
     }
   }
+  // FORK 2026-12-13 — a prompt covered by another prompt's Fractal (a task Fractal, or the turn it was steered into),
+  // as the gateway recorded it: that Fractal's card, found the same ways.
+  for (const id of [m.idempotencyKey, m._clientMsgId]) {
+    const st = typeof id === "string" && id ? fractalPromptStates.get(id) : undefined;
+    if (st?.state !== "covered") {
+      continue;
+    }
+    const parent = st.parentRunId;
+    const live = fractalCards.get(parent);
+    if (live) {
+      return live;
+    }
+    const sideKey = fractalSideKeysByRun().get(parent);
+    if (sideKey) {
+      const saved: FractalCard = { parentRunId: parent, sideKey, status: "saved" };
+      fractalCards.set(parent, saved);
+      wantFractalLedgerRow(parent);
+      return saved;
+    }
+    wantFractalLedgerRow(parent);
+  }
   return null;
 }
 
-function fractalCardHtmlFor(row: unknown): string {
+/** A prompt row's run ids: the served idempotencyKey and the bubble id this page sent it with. */
+function promptKeysOfRow(row: unknown): string[] {
+  const m = row as Record<string, unknown> | null;
+  if (!m || String(m.role ?? "").toLowerCase() !== "user") {
+    return [];
+  }
+  return [m.idempotencyKey, m._clientMsgId].filter(
+    (x, i, a): x is string => typeof x === "string" && x !== "" && a.indexOf(x) === i,
+  );
+}
+
+/** The Fractal a prompt's card would come from when it is not its own: a live alias, or the gateway's record. */
+function fractalCoverOf(keys: readonly string[]): string | undefined {
+  for (const k of keys) {
+    const alias = fractalCardAliases.get(k);
+    if (alias) {
+      return alias;
+    }
+    const st = fractalPromptStates.get(k);
+    if (st?.state === "covered") {
+      return st.parentRunId;
+    }
+  }
+  return undefined;
+}
+
+/** The prompt rows of a view with their Fractal parent, rebuilt only when the view or a cover changes. */
+let fractalAnchorRows: {
+  view: unknown;
+  version: number;
+  rows: Array<{ keys: string[]; parent?: string; at?: number; index: number }>;
+} | null = null;
+let fractalCoverVersion = 0;
+function fractalRowsOf(view: readonly unknown[]): Array<{
+  keys: string[];
+  parent?: string;
+  at?: number;
+  index: number;
+}> {
+  if (fractalAnchorRows?.view === view && fractalAnchorRows.version === fractalCoverVersion) {
+    return fractalAnchorRows.rows;
+  }
+  const rows: Array<{ keys: string[]; parent?: string; at?: number; index: number }> = [];
+  view.forEach((m, index) => {
+    const keys = promptKeysOfRow(m);
+    if (keys.length === 0) {
+      return;
+    }
+    const parent = fractalCoverOf(keys);
+    const at = rowTime(m);
+    rows.push({ keys, index, ...(parent ? { parent } : {}), ...(at !== undefined ? { at } : {}) });
+  });
+  fractalAnchorRows = { view, version: fractalCoverVersion, rows };
+  return rows;
+}
+
+/**
+ * FORK 2026-12-13 (owner report: some prompts showed no Fractal and no reason) — what goes
+ * after a prompt's run: its own card; the card of the Fractal that covers it, once, under the prompt that carries it;
+ * or one line saying where its Fractal is (fractal-prompt-state.ts).
+ */
+function fractalCardHtmlFor(row: unknown, view?: readonly unknown[]): string {
+  const keys = promptKeysOfRow(row);
+  if (keys.length === 0) {
+    return "";
+  }
+  for (const k of keys) {
+    wantFractalPromptState(k);
+  }
+  const rows = view ? fractalRowsOf(view) : [];
+  const index = rows.find((r) => r.keys.some((k) => keys.includes(k)))?.index ?? -1;
   const card = fractalCardFor(row);
-  return card ? fractalCardHtml(card, { md, esc, foldAttrs, fmtDuration }) : "";
+  if (card) {
+    const anchor = keys.includes(card.parentRunId)
+      ? null
+      : fractalAnchorFor(card.parentRunId, rows);
+    if (!anchor || keys.includes(anchor.key)) {
+      return fractalCardHtml(card, { md, esc, foldAttrs, fmtDuration });
+    }
+    return fractalStateLineHtml({
+      state: { state: "covered", parentRunId: card.parentRunId, via: "task" },
+      anchor,
+      index,
+      esc,
+    });
+  }
+  const st = keys.map((k) => fractalPromptStates.get(k)).find((x) => x !== undefined);
+  if (st?.state !== "own" && keys.some((k) => fractalDeferredNow().has(k))) {
+    return fractalStateLineHtml({ state: { state: "waiting", since: Date.now() }, index, esc });
+  }
+  if (!st) {
+    return "";
+  }
+  return fractalStateLineHtml({
+    state: st,
+    anchor: st.state === "covered" ? fractalAnchorFor(st.parentRunId, rows) : null,
+    index,
+    esc,
+  });
+}
+
+/** The deferral's prompt runs, read from localStorage at most once a second (every render asks). */
+let fractalDeferredCache: { at: number; ids: Set<string> } | null = null;
+function fractalDeferredNow(): Set<string> {
+  const now = Date.now();
+  if (!fractalDeferredCache || now - fractalDeferredCache.at > 1_000) {
+    fractalDeferredCache = { at: now, ids: deferredPromptRunIds(localStorage) };
+  }
+  return fractalDeferredCache.ids;
 }
 
 /** A chat event of a Fractal session moves its card; every other event is left alone. */
@@ -3897,6 +4064,157 @@ async function loadFractalCheckRows(): Promise<void> {
       }
     }
   }
+}
+
+// ─── FORK 2026-12-13 — every prompt's Fractal state (fractal-prompt-state.ts, `fractal.promptStates`) ───
+//
+// Asked once per prompt per page load, in one batch per render, like the ledger rows above. A state that can still
+// change (none yet, waiting, lost) is asked again after the page reports a decision, after a gate answer, and after a
+// prompt is steered into a running turn (refreshFractalPromptStates).
+
+const FRACTAL_STATES_BATCH_MS = 400;
+const FRACTAL_STATES_REFRESH_MS = 2_000;
+const fractalPromptStates = new Map<string, FractalPromptState>();
+const fractalStatesAsked = new Set<string>();
+const fractalStatesWanted = new Set<string>();
+let fractalStatesTimer: ReturnType<typeof setTimeout> | null = null;
+let fractalStatesRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+let fractalStatesUnavailable = false;
+/** Lost Fractals this page fired again (also kept in localStorage, so a reload fires none twice). */
+const FRACTAL_REFIRED_KEY = "tinker.fractal.refired";
+
+function wantFractalPromptState(runId: string): void {
+  if (fractalStatesUnavailable || fractalStatesAsked.has(runId)) {
+    return;
+  }
+  fractalStatesAsked.add(runId);
+  fractalStatesWanted.add(runId);
+  fractalStatesTimer ??= setTimeout(() => {
+    fractalStatesTimer = null;
+    void loadFractalPromptStates();
+  }, FRACTAL_STATES_BATCH_MS);
+}
+
+async function loadFractalPromptStates(): Promise<void> {
+  const runIds = [...fractalStatesWanted];
+  fractalStatesWanted.clear();
+  if (runIds.length === 0) {
+    return;
+  }
+  try {
+    const res = await req<unknown>("fractal.promptStates", { runIds });
+    let changed = false;
+    for (const [runId, st] of parseFractalPromptStates(res)) {
+      const prev = fractalPromptStates.get(runId);
+      if (JSON.stringify(prev) !== JSON.stringify(st)) {
+        fractalPromptStates.set(runId, st);
+        changed = true;
+      }
+      if (st.state === "own" && st.restart) {
+        noteFractalRestart(runId, st);
+      }
+    }
+    if (changed) {
+      fractalCoverVersion++;
+      updateChat();
+    }
+  } catch (err) {
+    if (/unknown method/i.test(String((err as { message?: unknown })?.message ?? err))) {
+      fractalStatesUnavailable = true;
+      console.warn(
+        "[fractal-state] fractal.promptStates unavailable; prompts show no Fractal state",
+        err,
+      );
+      return;
+    }
+    console.warn("[fractal-state] fractal.promptStates failed; asked again on a later paint", err);
+    for (const id of runIds) {
+      fractalStatesAsked.delete(id);
+    }
+  }
+}
+
+/** Ask again, soon, for every prompt whose state can still change. */
+function refreshFractalPromptStates(): void {
+  if (fractalStatesRefreshTimer !== null) {
+    return;
+  }
+  fractalStatesRefreshTimer = setTimeout(() => {
+    fractalStatesRefreshTimer = null;
+    for (const id of [...fractalStatesAsked]) {
+      const st = fractalPromptStates.get(id);
+      const open =
+        !st ||
+        st.state === "waiting" ||
+        (st.state === "own" && st.restart?.refiredAt === undefined);
+      if (open) {
+        fractalStatesAsked.delete(id);
+      }
+    }
+    updateChat();
+  }, FRACTAL_STATES_REFRESH_MS);
+}
+
+/** A restart note goes on the card; a lost Fractal this page can rebuild is fired again, once. */
+function noteFractalRestart(
+  runId: string,
+  st: Extract<FractalPromptState, { state: "own" }>,
+): void {
+  const sideKey =
+    fractalCards.get(runId)?.sideKey ??
+    fractalSideKeysByRun().get(runId) ??
+    fractalSessionKeyFor(st.sessionKey ?? "agent:main", runId);
+  setFractalCard(runId, { sideKey, restart: st.restart });
+  if (!shouldRefireLost(st.restart, Date.now())) {
+    return;
+  }
+  let done: Record<string, number> = {};
+  try {
+    done = JSON.parse(localStorage.getItem(FRACTAL_REFIRED_KEY) ?? "{}") as Record<string, number>;
+  } catch {
+    done = {};
+  }
+  if (done[runId]) {
+    return;
+  }
+  // The prompt row is needed to rebuild it: only a page showing that chat fires it again.
+  const row = (Array.isArray(messages) ? (messages as unknown[]) : []).find((m) =>
+    promptKeysOfRow(m).includes(runId),
+  );
+  const chatKey =
+    st.sessionKey && !st.sessionKey.includes(":fractal:") ? st.sessionKey : sessionKey;
+  if (!row || !chatKey) {
+    return;
+  }
+  done[runId] = Date.now();
+  for (const [k, at] of Object.entries(done)) {
+    if (Date.now() - at > 7 * 24 * 60 * 60_000) {
+      delete done[k];
+    }
+  }
+  try {
+    localStorage.setItem(FRACTAL_REFIRED_KEY, JSON.stringify(done));
+  } catch {
+    /* a full storage: the gateway's `refired` row still stops a second fire */
+  }
+  console.info(`[fractal-turn] firing again a Fractal lost to a restart, parent ${runId}`);
+  reportFractalDecision({
+    decision: "refired",
+    sessionKey: chatKey,
+    parentRunId: runId,
+    longjobs: 0,
+    background: 0,
+  });
+  void fireFractalTurn(
+    runId,
+    chatKey,
+    undefined,
+    { prompt: extractUserText(row) ?? "" },
+    undefined,
+    {
+      skipGate: true,
+    },
+  );
 }
 
 // FORK 2026-10-02 — each session's newest finished run, saved for the next page load
@@ -4776,6 +5094,7 @@ import {
   mergeChildRows,
   newChildRowStore,
 } from "./child-trail.js";
+import { chooseDraft, DraftMirror, parseDraftMeta, type RemoteDraft } from "./draft-mirror.js";
 // FORK 2026-10-05 (the architect: a Gantt tab between a chain's master and slave) — pure rules in gantt-tab.ts.
 import {
   GANTT_VIEW_CHOICE,
@@ -4814,7 +5133,9 @@ import {
 import { AA_DOSSIER_ONLY_IDS, AA_UNROUTED_MODELS } from "./panels/aa-unrouted-models.js";
 import {
   isResellerRoute,
+  isPickerVisibilityHoldout,
   modelCatalogIdsForPickerAndPanel,
+  spentBackLabel,
   latestOfFamily,
   panelIdsDownToCopilot,
   pickerChipLabels,
@@ -4832,7 +5153,21 @@ import {
   unroutableTraceId,
   unroutableModels,
 } from "./panels/unroutable-models.js";
+// FORK 2026-12-13 (recall line): the 🧠 pack line, the ⏱ cron line and the 🧠 Recall switch.
+import {
+  cronLineHtml,
+  parseCronPrompt,
+  recallHint,
+  recallLineHtml,
+  recallRestText,
+  recallSourceLinkHtml,
+  recallSwitchHtml,
+  recallSwitches,
+  splitRecallPack,
+} from "./recall-line.js";
 import { afterForeground, pageReadJoin, reconnectSpreadMs } from "./reconnect-pacing.js";
+// FORK 2026-12-12 (mega-chat reminder): the reminder's one blue line.
+import { lastReminderIdx, parseReminder, reminderLineHtml } from "./reminder-line.js";
 import { pastedSecretRule, scrubDraftHistory, secretPasteWarning } from "./secret-paste.js";
 import { SECRETS_BUTTON_HTML, applySecretsButton, secretsButtonState } from "./secrets-button.js";
 import { type ChainOverlay, createChainOverlay, type TabAnchor } from "./tab-chains-overlay.js";
@@ -4872,6 +5207,16 @@ import {
   turnEndTitleAction,
   type TitleKind,
 } from "./tab-title-policy.js";
+// FORK 2026-12-13 (tasks outcomes): Daa, the step note and the reminder's step links.
+import {
+  daaPlan,
+  isTaskId,
+  openNeedIdsOf,
+  reminderStepRefs,
+  stepNoteHtml,
+  stepTarget,
+  viewForStep,
+} from "./tasks-actions.js";
 import { detailedModelLabel, effortLabel } from "./thinking-model-label.js";
 import { parseZenLink, zenTabHint, zenTitleHtml } from "./zen-link.js";
 
@@ -8656,6 +9001,7 @@ async function applyChainRequests(): Promise<void> {
 }
 
 import { mountAreaGantt } from "./area-gantt-chart.js";
+import { megachatApiHeaders } from "./megachat-api-headers.js";
 let unmountPhoneChart: (() => void) | null = null;
 let phoneChartScroll = 0;
 // Temporary handset trace: only fixed stages, booleans and pane geometry, never desk identifiers.
@@ -8680,10 +9026,18 @@ function openPhoneChart(id: string) {
   if (!tab || !allowed) return;
   const area = areaOfTab(book, tab),
     pane = $("phone-area-chart")!;
-  phoneChartScroll = $("messages")?.scrollTop ?? 0;
+  // FORK 2026-12-11 (tasks panel): the chart takes the Tasks panel's place, and its history entry.
+  const fromTasks = tasksOpen?.where === "phone";
+  if (fromTasks) {
+    phoneChartScroll = tasksPhoneScroll;
+    closePhoneTasks(true, true);
+  } else phoneChartScroll = $("messages")?.scrollTop ?? 0;
   pane.hidden = false;
-  history.pushState({ ...history.state, phoneAreaChart: area }, "");
-  unmountPhoneChart = mountAreaGantt(pane, area, (session, turn) => {
+  if (fromTasks) {
+    const { phoneTasks: _gone, ...rest } = (history.state ?? {}) as Record<string, unknown>;
+    history.replaceState({ ...rest, phoneAreaChart: area }, "");
+  } else history.pushState({ ...history.state, phoneAreaChart: area }, "");
+  unmountPhoneChart = mountAreaGantt(pane, area, houseHeaders, (session, turn) => {
     closePhoneChart();
     openPendingTicket(session);
     if (!turn) return;
@@ -8724,14 +9078,15 @@ function openPhoneChart(id: string) {
     );
   });
 }
-function closePhoneChart() {
+function closePhoneChart(fromBack = false) {
   if (!unmountPhoneChart) return;
   unmountPhoneChart();
   unmountPhoneChart = null;
   const pane = $("phone-area-chart")!;
   pane.hidden = true;
   pane.replaceChildren();
-  if (history.state?.phoneAreaChart) history.back();
+  if (!fromBack && history.state?.phoneAreaChart) history.back();
+  if (fromBack) return; // FORK 2026-12-11 (tasks panel): the Tasks panel takes its place
   if ($("messages")) setChatScrollTop($("messages")!, phoneChartScroll);
   $("phone-gantt")?.focus({ preventScroll: true });
 }
@@ -8750,11 +9105,15 @@ function fitDesktopAreaChart(): void {
   const pane = $("desktop-area-chart");
   const head = $("chat-head");
   if (pane && head && desktopAreaChart) pane.style.top = `${head.offsetTop + head.offsetHeight}px`;
+  fitDesktopTasks(); // FORK 2026-12-11 (tasks panel)
 }
 
 function openDesktopAreaChart(tab: Tab, area: string): void {
   const pane = $("desktop-area-chart")!;
   closeGanttView();
+  // FORK 2026-12-11 (tasks panel): the chart takes the Tasks panel's place, and its history entry.
+  const fromTasks = tasksOpen?.where === "desk";
+  closeDesktopTasks(true, false);
   const close = document.createElement("button");
   close.type = "button";
   close.className = "desktop-area-chart-close";
@@ -8765,12 +9124,12 @@ function openDesktopAreaChart(tab: Tab, area: string): void {
   desktopAreaChart = {
     tabId: tab.id,
     area,
-    unmount: mountAreaGantt(pane, area, (session) => {
+    unmount: mountAreaGantt(pane, area, houseHeaders, (session) => {
       closeDesktopAreaChart();
       openPendingTicket(session);
     }),
   };
-  history.pushState({ ...history.state, desktopAreaChart: true }, "");
+  pushPaneState(fromTasks ? "desktopTasks" : "desktopAreaChart", "desktopAreaChart");
   $("desktop-area-gantt")?.setAttribute("aria-expanded", "true");
   fitDesktopAreaChart();
   close.focus({ preventScroll: true });
@@ -8803,8 +9162,945 @@ window.addEventListener(
   { capture: true },
 );
 
+// FORK 2026-12-11 (tasks panel): the area's board of tasks, beside the Gantt. Desk: the Tasks button in the mega-chat
+// head opens #desktop-area-tasks-pane; phone: #phone-tasks opens #phone-tasks-pane, one column. Opening one closes
+// the Gantt and the reverse; Escape and Back close it (history state). The board is read every 20 s, on focus and
+// on the ui-events `tasks` event, so the button's badge stays true with the panel shut. tasks-panel.ts draws it;
+// the pure parts of this wiring are in tasks-wiring.ts.
+import {
+  DAA_TAP_LABEL,
+  linkTarget,
+  parseTasksFeed,
+  tasksBadge,
+  tasksCardSections,
+  tasksPanelHtml,
+  type TaskCard,
+  type TasksFeed,
+  type TasksView,
+} from "./tasks-panel.js";
+import {
+  feedOfArea,
+  parseTaskDiscussLinks,
+  pendingCardsOf,
+  REMINDER_DEFAULT_EVERY_MIN,
+  reminderEveryPopover,
+  reminderHint,
+  reminderHold,
+  reminderSwitchHtml,
+  reminderToggles,
+  taskDiscussDraft,
+  taskLinksAnsweredBy,
+  tasksBadgeHtml,
+  tasksUrl,
+  tasksViewAfter,
+  TASKS_REREAD_MS,
+  TASKS_UNDO_MS,
+  withTaskDiscussLink,
+  type TaskDiscussLink,
+  type TasksViewAct,
+} from "./tasks-wiring.js";
+
+/** The last read: the root's area it was read for and its feed (null: none yet, or an older server). */
+let tasksRead: { area: string; feed: TasksFeed | null } | null = null;
+let tasksReadSeq = 0;
+/** The read on its way (area and scope), so a burst of head redraws asks once. */
+let tasksReading = "";
+let tasksWarned = false;
+let tasksBadgeLast = "";
+/** The panel on screen, where, and for which root chat and area. */
+let tasksOpen: { where: "desk" | "phone"; tabId: string; area: string } | null = null;
+let tasksPaneLast = "";
+let tasksPhoneScroll = 0;
+let tasksUndoTimer: ReturnType<typeof setTimeout> | null = null;
+/** What he unfolded, per area, for this page's life. */
+const tasksViews = new Map<string, TasksView>();
+/** Where each card sat on the last paint, per area: a card now in another section slides (tasks-panel.ts). */
+const tasksPrevSections = new Map<string, Record<string, string>>();
+const TASKS_DISCUSS_KEY = "tasks:discuss-links";
+
+/** The area of the chat on screen when it is an area's mega-chat (the Gantt button's chats), else null. */
+function tasksRootArea(): string | null {
+  const book = areaBookNow();
+  const tab = tabs.find((t) => t.id === activeTabId);
+  return book.on && tab && isRootTab(tab, book) ? areaOfTab(book, tab) : null;
+}
+
+function tasksViewOf(area: string): TasksView {
+  let v = tasksViews.get(area);
+  if (!v) {
+    v = {
+      filter: null,
+      scope: "area",
+      area,
+      openCard: null,
+      openDone: [],
+      phone: false,
+      now: Date.now(),
+      undo: null,
+    };
+    tasksViews.set(area, v);
+  }
+  return v;
+}
+
+/** The badge of the root's own area, or null (not a root, not read yet, an older server). */
+function tasksBadgeNow(): { count: number; dot: "red" | "gold" | null; total: number } | null {
+  const area = tasksRootArea();
+  if (!area || tasksRead?.area !== area || !tasksRead.feed) {
+    return null;
+  }
+  return tasksBadge(feedOfArea(tasksRead.feed, area));
+}
+
+/** An older server or the vite dev server has no such route: an empty board, no badge, one console line. */
+function tasksUnavailable(why: string): void {
+  if (!tasksWarned) {
+    tasksWarned = true;
+    console.error(`[tasks] the board cannot be read (${why}); the panel stays empty`);
+  }
+}
+
+/** One GET of the board of the root's area (or of every area while the panel shows them all). */
+async function readTasks(): Promise<void> {
+  const area = tasksRootArea();
+  if (!area) {
+    if (tasksRead) {
+      tasksRead = null;
+      paintTasks();
+    }
+    return;
+  }
+  if (typeof document !== "undefined" && document.visibilityState !== "visible") {
+    return;
+  }
+  const scope = tasksViewOf(area).scope;
+  if (tasksReading === `${area}|${scope}`) {
+    return;
+  }
+  tasksReading = `${area}|${scope}`;
+  const mine = ++tasksReadSeq;
+  const kept = tasksRead?.area === area ? tasksRead.feed : null;
+  let feed: TasksFeed | null = null;
+  try {
+    const res = await fetch(tasksUrl(scope === "all" ? "all" : area), {
+      cache: "no-store",
+      headers: { Accept: "application/json", ...pendingSeatHeaders() },
+    });
+    if (res.ok) {
+      feed = parseTasksFeed(await res.json().catch(() => null));
+      if (!feed) {
+        tasksUnavailable("a body of another shape");
+      }
+    } else if (res.status === 404) {
+      tasksUnavailable("404");
+    } else {
+      console.warn(`[tasks] read failed: HTTP ${res.status}`);
+      feed = kept; // the board on screen stays until a good read
+    }
+  } catch (err) {
+    tasksUnavailable(err instanceof Error ? err.message : "network error");
+  }
+  if (mine === tasksReadSeq) {
+    tasksReading = "";
+  }
+  if (mine !== tasksReadSeq || tasksRootArea() !== area) {
+    return;
+  }
+  tasksRead = { area, feed };
+  paintTasks();
+}
+
+/** The badges, then the open panel. */
+function paintTasks(): void {
+  const btn = $("desktop-area-tasks");
+  const badge = btn?.querySelector(".tasks-btn-badge");
+  if (badge) {
+    const html = tasksBadgeHtml(tasksBadgeNow() ?? { count: 0, dot: null });
+    if (badge.innerHTML !== html) {
+      badge.innerHTML = html;
+    }
+  }
+  const key = JSON.stringify(tasksBadgeNow());
+  if (key !== tasksBadgeLast) {
+    tasksBadgeLast = key;
+    phoneTabsChanged(); // the phone's Tasks button draws its badge in its render
+  }
+  drawTasksPane();
+}
+
+function tasksPaneEl(): HTMLElement | null {
+  return tasksOpen
+    ? $(tasksOpen.where === "desk" ? "desktop-area-tasks-pane" : "phone-tasks-pane")
+    : null;
+}
+
+/** A needs-you step's pending item, drawn by the pending panel itself; "" once it is no longer open. */
+function tasksNeedHtml(needId: string): string {
+  for (const area of Object.keys(pendingAreas)) {
+    const entry = pendingEntriesOf(area).find((e) => e.kind === "store" && e.item.id === needId);
+    if (entry) {
+      const cards = pendingCardsOf(
+        panelHtml(
+          {
+            entries: [entry],
+            folded: false,
+            now: Date.now(),
+            look: pendingTicketLook,
+            errors: pendingErrors,
+            sent: null,
+          },
+          escapeHtml,
+        ),
+      );
+      return cards
+        ? `<div class="pd tasks-need" data-area="${escapeHtml(area)}">${cards}</div>`
+        : "";
+    }
+  }
+  return "";
+}
+
+function drawTasksPane(): void {
+  const pane = tasksPaneEl();
+  if (!tasksOpen || !pane) {
+    return;
+  }
+  const area = tasksOpen.area;
+  const now = Date.now();
+  const feed: TasksFeed = (tasksRead?.area === area ? tasksRead.feed : null) ?? {
+    v: 1,
+    now,
+    seenAt: now,
+    areas: [],
+    families: [],
+    cards: [],
+  };
+  const view = {
+    ...tasksViewOf(area),
+    phone: tasksOpen.where === "phone",
+    now,
+    prevSections: tasksPrevSections.get(area) ?? null,
+  };
+  const html = tasksPanelHtml(feed, view, escapeHtml, tasksNeedHtml);
+  tasksPrevSections.set(area, tasksCardSections(feed, view));
+  if (html !== tasksPaneLast || !pane.firstChild) {
+    const top = pane.scrollTop;
+    pane.innerHTML = html;
+    tasksPaneLast = html;
+    pane.scrollTop = top;
+  }
+  markDaaBoxes(pane); // FORK 2026-12-13 (tasks outcomes)
+}
+
+function setTasksView(area: string, next: TasksView): void {
+  const scoped = next.scope !== tasksViewOf(area).scope;
+  tasksViews.set(area, next);
+  drawTasksPane();
+  if (scoped) {
+    void readTasks();
+  }
+}
+
+/** Opening the panel is his look at the board: what changed is no longer new. */
+function markTasksSeen(): void {
+  void fetch("/api/tasks/seen", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...pendingSeatHeaders() },
+    body: "{}",
+  })
+    .then(() => readTasks())
+    .catch((err) => console.error("[tasks] seen", err));
+}
+
+function fitDesktopTasks(): void {
+  const pane = $("desktop-area-tasks-pane");
+  const head = $("chat-head");
+  if (pane && head && tasksOpen?.where === "desk") {
+    pane.style.top = `${head.offsetTop + head.offsetHeight}px`;
+  }
+}
+
+/** A history entry of ours on top: the panel taking the Gantt's place replaces it, so Back still closes in one. */
+function pushPaneState(
+  drop: "desktopAreaChart" | "desktopTasks" | "phoneAreaChart" | "phoneTasks",
+  add: string,
+): void {
+  const swap = !!history.state?.[drop];
+  const { [drop]: _gone, ...rest } = (history.state ?? {}) as Record<string, unknown>;
+  const state = { ...rest, [add]: true };
+  if (swap) history.replaceState(state, "");
+  else history.pushState(state, "");
+}
+
+function openDesktopTasks(tab: Tab, area: string): void {
+  const pane = $("desktop-area-tasks-pane");
+  if (!pane) return;
+  closeGanttView();
+  const swap = !!desktopAreaChart;
+  closeDesktopAreaChart(true, false);
+  tasksOpen = { where: "desk", tabId: tab.id, area };
+  tasksPaneLast = "";
+  pane.dataset.area = area;
+  pane.hidden = false;
+  pushPaneState(swap ? "desktopAreaChart" : "desktopTasks", "desktopTasks");
+  $("desktop-area-tasks")?.setAttribute("aria-expanded", "true");
+  fitDesktopTasks();
+  drawTasksPane();
+  pane.querySelector<HTMLElement>("[data-tasks-back]")?.focus({ preventScroll: true });
+  markTasksSeen();
+}
+
+function closeDesktopTasks(fromBack = false, focus = true): void {
+  if (tasksOpen?.where !== "desk") return;
+  tasksOpen = null;
+  tasksPaneLast = "";
+  const pane = $("desktop-area-tasks-pane");
+  if (pane) {
+    pane.hidden = true;
+    pane.replaceChildren();
+  }
+  const button = $("desktop-area-tasks");
+  button?.setAttribute("aria-expanded", "false");
+  if (focus) button?.focus({ preventScroll: true });
+  if (!fromBack && history.state?.desktopTasks) history.back();
+}
+
+function openPhoneTasks(id: string): void {
+  const tab = tabs.find((t) => t.id === activeTabId);
+  const area = tasksRootArea();
+  const pane = $("phone-tasks-pane");
+  if (!tab || id !== tab.id || !area || !pane || !document.body.classList.contains("phone")) return;
+  const swap = !!unmountPhoneChart;
+  if (swap) {
+    tasksPhoneScroll = phoneChartScroll;
+    closePhoneChart(true);
+  } else tasksPhoneScroll = $("messages")?.scrollTop ?? 0;
+  tasksOpen = { where: "phone", tabId: tab.id, area };
+  tasksPaneLast = "";
+  pane.dataset.area = area;
+  pane.hidden = false;
+  pushPaneState(swap ? "phoneAreaChart" : "phoneTasks", "phoneTasks");
+  drawTasksPane();
+  pane.querySelector<HTMLElement>("[data-tasks-back]")?.focus({ preventScroll: true });
+  markTasksSeen();
+}
+
+/** `swap`: the Gantt takes its place, so the chat's scroll and the focus stay with it. */
+function closePhoneTasks(fromBack = false, swap = false): void {
+  if (tasksOpen?.where !== "phone") return;
+  tasksOpen = null;
+  tasksPaneLast = "";
+  const pane = $("phone-tasks-pane");
+  if (pane) {
+    pane.hidden = true;
+    pane.replaceChildren();
+  }
+  if (!fromBack && history.state?.phoneTasks) history.back();
+  if (swap) return;
+  if ($("messages")) setChatScrollTop($("messages")!, tasksPhoneScroll);
+  $("phone-tasks")?.focus({ preventScroll: true });
+}
+
+function phoneTasksBack(): boolean {
+  if (tasksOpen?.where !== "phone") return false;
+  closePhoneTasks();
+  return true;
+}
+
+function closeTasksPanel(): void {
+  if (tasksOpen?.where === "phone") closePhoneTasks();
+  else closeDesktopTasks(false, false);
+}
+
+window.addEventListener("popstate", () => {
+  if (tasksOpen?.where === "desk" && !history.state?.desktopTasks) closeDesktopTasks(true);
+  if (tasksOpen?.where === "phone" && !history.state?.phoneTasks) closePhoneTasks(true);
+});
+window.addEventListener(
+  "keydown",
+  (ev) => {
+    if (ev.key !== "Escape" || tasksOpen?.where !== "desk" || ev.defaultPrevented) return;
+    // The answer peek lies over the board: Escape is its own first.
+    if ($("answer-peek")?.hidden === false) return;
+    closeDesktopTasks();
+    ev.preventDefault();
+    ev.stopImmediatePropagation();
+  },
+  { capture: true },
+);
+
+/** The panel follows the chat on screen: another chat, or no longer a mega-chat root, closes it. */
+function tasksFollowChat(deskShown: boolean): void {
+  const area = tasksRootArea();
+  if (
+    tasksOpen &&
+    (tasksOpen.tabId !== activeTabId ||
+      tasksOpen.area !== area ||
+      (tasksOpen.where === "desk" && !deskShown))
+  ) {
+    closeTasksPanel();
+  }
+  if ((tasksRead?.area ?? null) !== area) {
+    void readTasks();
+  }
+}
+
+function tasksCardOf(id: string): TaskCard | undefined {
+  return tasksRead?.feed?.cards.find((c) => c.id === id);
+}
+
+// FORK 2026-12-12 (mega-chat reminder): the Auto-remind switch right of Tasks, one state per area, read and changed
+// through tasks-wiring.ts reminderToggles with the Tasks calls' headers.
+const reminders = reminderToggles({
+  headers: pendingSeatHeaders,
+  changed: paintReminder,
+  failed: (why) => showToast(why, true),
+});
+
+/** The switches of the root's area, desk and phone, redrawn from the cache. */
+function paintReminder(area: string): void {
+  if (tasksRootArea() !== area) {
+    return;
+  }
+  const state = reminders.stateOf(area);
+  const input = $("desktop-area-remind") as HTMLInputElement | null;
+  if (input) {
+    input.checked = !!state?.on;
+    input.disabled = !state;
+    input.closest(".area-remind-group")?.setAttribute("data-hint", reminderHint(state));
+  }
+  phoneTabsChanged();
+}
+
+// FORK 2026-12-13 (recall line; one Auto-remind 11:54): memory recall's per-chat state from `recall.switch.get`, read
+// once each time a chat is opened. A mega-chat's one Auto-remind switch is the reminder's (same file entry, written by
+// the page server); any other chat shows the same toggle in its head, drawn from this cache.
+const recallSw = recallSwitches({
+  req: (method, params) => req(method, params),
+  changed: () => paintRecall(),
+  failed: (why) => showToast(why, true),
+});
+
+/** Every drawn recall switch and 🧠 line's link, from the cache. */
+function paintRecall(): void {
+  const state = recallSw.stateOf(sessionKey);
+  for (const id of ["chat-head-recall", "phone-recall"]) {
+    const input = $(id) as HTMLInputElement | null;
+    if (input) {
+      input.checked = !!state?.on;
+      input.disabled = !state || !state.global;
+      input.closest("label")?.setAttribute("data-hint", recallHint(state));
+    }
+  }
+  const source = recallSw.source();
+  if (source) {
+    for (const line of document.querySelectorAll(".msg-recall-line")) {
+      if (!line.querySelector(".user-prompt-link")) {
+        line
+          .querySelector(".msg-system-auto-detail")
+          ?.insertAdjacentHTML("beforebegin", recallSourceLinkHtml(source));
+      }
+    }
+  }
+}
+
+/** The chat on screen: read its switch once per open; the phone header's toggle shows in chats that are not a mega-chat. */
+function recallHeadFollow(): void {
+  recallSw.viewing(sessionKey);
+  const header = $("phone-header");
+  if (header && !$("phone-recall")) {
+    header
+      .querySelector("#phone-trip-btn")
+      ?.insertAdjacentHTML(
+        "beforebegin",
+        recallSwitchHtml({ id: "phone-recall", state: null, phone: true }),
+      );
+  }
+  const label = $("phone-recall")?.closest("label");
+  if (label) {
+    label.hidden = !sessionKey || !!tasksRootArea();
+  }
+  paintRecall();
+}
+
+document.addEventListener("change", (e) => {
+  const input = e.target;
+  if (!(input instanceof HTMLInputElement) || !input.dataset.recallScope) {
+    return;
+  }
+  void recallSw.set(
+    input.dataset.recallScope === "global" ? "global" : "chat",
+    sessionKey,
+    input.checked,
+  );
+});
+
+// FORK 2026-12-13 (compact head: the interval opens on a long press): a long press or a
+// right-click on the Auto-remind switch (desk or phone) opens the interval popover of the root's area.
+const reminderEvery = reminderEveryPopover({
+  setEvery: (area, min) => void reminders.setEvery(area, min),
+});
+reminderHold({
+  open: (group) => {
+    const area = tasksRootArea();
+    if (area) {
+      reminderEvery.show(
+        group,
+        area,
+        reminders.stateOf(area)?.everyMin ?? REMINDER_DEFAULT_EVERY_MIN,
+      );
+    }
+  },
+});
+
+async function postTasks(url: string, body: Record<string, unknown>): Promise<number> {
+  try {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...pendingSeatHeaders() },
+      body: JSON.stringify(body),
+    });
+    return res.status;
+  } catch (err) {
+    console.error(`[tasks] ${url}`, err);
+    return 0;
+  }
+}
+
+async function dismissTask(area: string, id: string): Promise<void> {
+  const status = await postTasks("/api/tasks/dismiss", { id });
+  if (status !== 200) {
+    console.error(`[tasks] dismiss failed: ${status || "no answer"}`);
+    return;
+  }
+  if (tasksUndoTimer) clearTimeout(tasksUndoTimer);
+  setTasksView(area, { ...tasksViewOf(area), undo: id });
+  tasksUndoTimer = setTimeout(() => {
+    tasksUndoTimer = null;
+    if (tasksViewOf(area).undo === id) setTasksView(area, { ...tasksViewOf(area), undo: null });
+  }, TASKS_UNDO_MS);
+  void readTasks();
+}
+
+async function restoreTask(area: string, id: string): Promise<void> {
+  const status = await postTasks("/api/tasks/restore", { id });
+  if (status !== 200) {
+    console.error(`[tasks] restore failed: ${status || "no answer"}`);
+  }
+  if (tasksViewOf(area).undo === id) setTasksView(area, { ...tasksViewOf(area), undo: null });
+  void readTasks();
+}
+
+function taskDiscussLinks(): TaskDiscussLink[] {
+  try {
+    return parseTaskDiscussLinks(sessionStorage.getItem(TASKS_DISCUSS_KEY));
+  } catch {
+    return [];
+  }
+}
+
+function storeTaskDiscussLinks(links: readonly TaskDiscussLink[]): void {
+  try {
+    if (links.length) sessionStorage.setItem(TASKS_DISCUSS_KEY, JSON.stringify(links));
+    else sessionStorage.removeItem(TASKS_DISCUSS_KEY);
+  } catch {
+    // storage refused: the reference is still typed, only the butler's 💬 line is missed
+  }
+}
+
+/** Discuss on a card or one of its steps: the panel closes and the composer names it; the id waits for the send. */
+function discussTask(cardId: string, stepId: string | null): void {
+  const card = tasksCardOf(cardId);
+  const root = tabs.find((t) => t.id === activeTabId)?.sessionKey ?? "";
+  if (!card) return;
+  const step = stepId ? card.steps.find((s) => s.id === stepId) : undefined;
+  closeTasksPanel();
+  const box = $("chat-textarea") as HTMLTextAreaElement | null;
+  const d = taskDiscussDraft(box?.value ?? "", card.title, step?.label ?? null);
+  setComposerText(d.text, d.caret);
+  if (root) {
+    storeTaskDiscussLinks(
+      withTaskDiscussLink(taskDiscussLinks(), {
+        area: card.area,
+        cardId,
+        stepId: step ? step.id : null,
+        root,
+        marker: d.marker,
+      }),
+    );
+  }
+}
+
+/** The cards a composer prompt to `sentKey` discusses, taken before it goes to the outbox. */
+function taskDiscussedBy(sentKey: string, text: string): OutboxTaskDiscussed[] {
+  const { hit } = taskLinksAnsweredBy(taskDiscussLinks(), sentKey, text, sessionKeyMatches);
+  return hit.map((l) => ({ area: l.area, id: l.cardId, step: l.stepId }));
+}
+
+/** After the gateway took the prompt (the send or the outbox replay): the card hears it was discussed. */
+function noteTaskDiscussed(list: readonly OutboxTaskDiscussed[] = []): void {
+  if (!Array.isArray(list)) return;
+  for (const d of list) {
+    void postTasks("/api/tasks/discussed", d.step ? { id: d.id, step: d.step } : { id: d.id }).then(
+      (status) => {
+        if (status === 200 || status === 404) {
+          storeTaskDiscussLinks(
+            taskDiscussLinks().filter((l) => !(l.cardId === d.id && l.stepId === d.step)),
+          );
+        } else {
+          console.error("[tasks] a Discuss was sent but the card did not record it", d.id, status);
+        }
+      },
+    );
+  }
+}
+
+/** The card's link: a URL in a new tab; a file on the gateway's disk read through the socket and shown here. */
+function openTaskLink(card: TaskCard, el: HTMLElement): void {
+  if (!card.link) return;
+  const target = linkTarget(card.link);
+  if (target.open === "url") {
+    window.open(target.url, "_blank", "noopener");
+    return;
+  }
+  const path = target.path;
+  // On the phone a PDF opens in the pdf-review viewer over the chat, as a PDF link in a message does.
+  if (document.body.classList.contains("phone") && isPdfPath(path)) {
+    openPdfReader(path).catch((err: unknown) =>
+      console.error("[tasks] PDF reader open failed", err),
+    );
+    return;
+  }
+  // The tab opens inside the click: one opened after an await is blocked.
+  const tab = window.open("", "_blank");
+  if (tab) tab.opener = null;
+  el.classList.add("fs-link-opening");
+  req<ReadFileReply & { error?: string }>("config.readExternalFile", { path })
+    .then((res) => {
+      el.classList.remove("fs-link-opening");
+      if (!res?.ok) {
+        tab?.close();
+        console.error("[tasks] the file did not open", res?.error ?? "");
+        return;
+      }
+      const url = URL.createObjectURL(viewerBlob(res, renderMarkdown));
+      if (tab) tab.location.href = url;
+      else window.open(url, "_blank");
+      setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    })
+    .catch((err: unknown) => {
+      el.classList.remove("fs-link-opening");
+      tab?.close();
+      console.error("[tasks] the file did not open", err);
+    });
+}
+
+/** A tap that only changes what the board shows. */
+function tasksViewActOf(t: HTMLElement): TasksViewAct | null {
+  const at = (attr: string) => t.closest<HTMLElement>(`[${attr}]`)?.getAttribute(attr) ?? null;
+  let v: string | null;
+  if ((v = at("data-tasks-filter")) !== null) return { kind: "filter", filter: v };
+  if ((v = at("data-tasks-scope")) !== null) return { kind: "scope", scope: v };
+  if ((v = at("data-tasks-done-open")) !== null) return { kind: "done-open", id: v };
+  if (at("data-tasks-earlier") !== null) return { kind: "earlier" };
+  if (at("data-tasks-dismissed-open") !== null) return { kind: "dismissed-open" };
+  if ((v = at("data-tasks-more")) !== null) return { kind: "more", section: v };
+  if ((v = at("data-tasks-steps-more")) !== null) return { kind: "steps-more", id: v };
+  // The card's face: not a button, a link or a pending item inside it.
+  if (t.closest("button, a, .tasks-need")) return null;
+  if ((v = at("data-tasks-card")) !== null) return { kind: "card", id: v };
+  return null;
+}
+
+/** The clicks of one pane, delegated once on its static host. */
+function mountTasksPane(pane: HTMLElement): void {
+  pane.addEventListener("click", (e) => {
+    const t = e.target as HTMLElement;
+    const area = tasksOpen?.area;
+    if (!area) return;
+    const at = (attr: string) => t.closest<HTMLElement>(`[${attr}]`);
+    // The pending item's own buttons go to the pending panel's own handlers.
+    const opt = t.closest<HTMLButtonElement>(
+      ".tasks-need button[data-pending-option], .tasks-need button[data-pending-allow]",
+    );
+    if (opt) {
+      void onPendingAct(opt, opt.closest<HTMLElement>(".tasks-need")).finally(drawTasksPane);
+      drawTasksPane();
+      return;
+    }
+    const peek = at("data-pending-open") ?? at("data-tasks-full");
+    if (peek) {
+      openAnswerPeek(peek.dataset.pendingOpen ?? peek.dataset.tasksFull ?? "");
+      return;
+    }
+    if (t.closest(".tasks-need [data-pending-discuss]")) {
+      const id = t.closest<HTMLElement>("[data-pending-id]")?.dataset.pendingId ?? "";
+      closeTasksPanel();
+      discussPending(id);
+      return;
+    }
+    // FORK 2026-12-13 (tasks outcomes): Daa and the ⏰ note. A tap on the label's text clicks the box itself next.
+    const daa = t.closest<HTMLElement>(".ts-daa");
+    if (daa) {
+      if (t instanceof HTMLInputElement && t.dataset.tasksDaa !== undefined) void tasksDaa(t, area);
+      return;
+    }
+    const noteBtn = at("data-tasks-note");
+    if (noteBtn) {
+      tasksNote(noteBtn, area);
+      return;
+    }
+    if (t.closest(".tasks-note")) return;
+    let el: HTMLElement | null;
+    if (at("data-tasks-back")) {
+      closeTasksPanel();
+    } else if ((el = at("data-tasks-dismiss"))) {
+      void dismissTask(area, el.dataset.tasksDismiss ?? "");
+    } else if ((el = at("data-tasks-undo") ?? at("data-tasks-restore"))) {
+      void restoreTask(area, el.dataset.tasksUndo ?? el.dataset.tasksRestore ?? "");
+    } else if ((el = at("data-tasks-discuss-step"))) {
+      const [cardId, stepId] = (el.dataset.tasksDiscussStep ?? "").split(":");
+      discussTask(cardId ?? "", stepId || null);
+    } else if ((el = at("data-tasks-discuss"))) {
+      discussTask(el.dataset.tasksDiscuss ?? "", null);
+    } else if ((el = at("data-tasks-link"))) {
+      const card = tasksCardOf(el.dataset.tasksLink ?? "");
+      if (card) openTaskLink(card, el);
+    } else {
+      const act = tasksViewActOf(t);
+      if (act) setTasksView(area, tasksViewAfter(tasksViewOf(area), act));
+    }
+  });
+}
+
+function mountTasksPanel(): void {
+  for (const id of ["desktop-area-tasks-pane", "phone-tasks-pane"]) {
+    const pane = $(id);
+    if (pane) mountTasksPane(pane);
+  }
+  onUiEvent("tasks", () => void readTasks());
+  // The pending panel's re-read: every 20 s, on focus and when the page shows again.
+  const reread = () => void readTasks();
+  document.addEventListener("visibilitychange", reread);
+  window.addEventListener("focus", reread);
+  setInterval(reread, TASKS_REREAD_MS);
+  void readTasks();
+}
+
+// FORK 2026-12-13 (tasks outcomes): the step actions (pure parts in tasks-actions.ts).
+// Daa: ONE scoped line to the area's butler (its mega-chat root) through sendAsTyped, the pending panel's route into
+// another chat. Never an answer to the decision, never an approval; the composer and its draft are not touched.
+/** Decisions whose Daa went, or is on its way, from this page. */
+const tasksDaaDone = new Set<string>();
+
+/** A redraw keeps a sent Daa ticked and shut. */
+function markDaaBoxes(pane: HTMLElement): void {
+  for (const box of pane.querySelectorAll<HTMLInputElement>("input[data-tasks-daa]")) {
+    const sent = tasksDaaDone.has(box.dataset.tasksDaa ?? "");
+    box.checked = sent;
+    box.disabled = sent;
+  }
+}
+
+/** The open decision ids of one area, read just now; null when the read failed. */
+async function freshOpenNeedIds(area: string): Promise<string[] | null> {
+  try {
+    const res = await fetch("/api/pending", {
+      cache: "no-store",
+      headers: { Accept: "application/json", ...pendingSeatHeaders() },
+    });
+    if (!res.ok) {
+      console.error("[tasks] Daa: the open decisions were not read", res.status);
+      return null;
+    }
+    return openNeedIdsOf(parsePending(await res.json()), area);
+  } catch (err) {
+    console.error("[tasks] Daa: the open decisions were not read", err);
+    return null;
+  }
+}
+
+async function tasksDaa(box: HTMLInputElement, area: string): Promise<void> {
+  const needId = box.dataset.tasksDaa ?? "";
+  if (!box.checked || tasksDaaDone.has(needId)) {
+    // Unticking takes nothing back; a second tick sends nothing.
+    box.checked = tasksDaaDone.has(needId);
+    return;
+  }
+  box.disabled = true;
+  const cardId = box.dataset.cardId ?? "";
+  const openNeedIds = await freshOpenNeedIds(area);
+  // Everything else is read AFTER the fetch: the card may have been dismissed, or the chat switched, meanwhile.
+  const plan = daaPlan({
+    needId,
+    cardId,
+    stepId: box.dataset.stepId ?? "",
+    rootArea: tasksRootArea(),
+    panelArea: area,
+    card: tasksRead?.area === area ? tasksCardOf(cardId) : undefined,
+    openNeedIds,
+    butlerKey: areaRootKey(areaBookNow(), area),
+    done: tasksDaaDone,
+  });
+  if (!plan.ok) {
+    if (!box.isConnected) {
+      console.error("[tasks] Daa not sent (box redrawn meanwhile):", plan.why);
+    }
+    box.checked = false;
+    box.disabled = false;
+    showToast(plan.why, true, 5000);
+    return;
+  }
+  tasksDaaDone.add(needId);
+  try {
+    // FORK 2026-12-13 (tap marker): a tick is a tap; the butler reads which control sent it.
+    await sendAsTyped(plan.key, markTapped(DAA_TAP_LABEL, plan.text), plan.idempotencyKey);
+    showToast("Sent to the butler: it makes the call and continues.");
+  } catch (err) {
+    tasksDaaDone.delete(needId);
+    box.checked = false;
+    box.disabled = false;
+    console.error("[tasks] Daa was not sent", err);
+    // FORK 2026-12-14: req() rejects with the gateway's plain { code, message }; String() of it read "[object Object]".
+    showToast(`Not sent: ${describeHistoryError(err)}`, true, 5000);
+  }
+}
+
+/** Puts message `idx` of the chat on screen in view, unfolds it and flashes it. False while it is not drawn. */
+function jumpToMessage(idx: number): boolean {
+  const el = $("messages")?.querySelector<HTMLElement>(`[data-msg-idx="${idx}"]`);
+  if (!el) return false;
+  noteUserNavigate();
+  el.querySelector<HTMLDetailsElement>("details")?.setAttribute("open", "");
+  el.scrollIntoView({ block: "center" });
+  el.animate?.([{ outline: "2px solid #3b82f6" }, { outline: "2px solid transparent" }], {
+    duration: 1700,
+  });
+  return true;
+}
+
+/** ⏰ on an unfinished step: the newest reminder that named it, else a short note under the step. Sends nothing. */
+function tasksNote(btn: HTMLElement, area: string): void {
+  const cardId = btn.dataset.tasksNote ?? "";
+  const stepId = btn.dataset.stepId ?? "";
+  const card = isTaskId(cardId) && isTaskId(stepId) ? tasksCardOf(cardId) : undefined;
+  const step = card?.steps.find((s) => s.id === stepId);
+  if (!card || !step) {
+    showToast("This step is no longer on the board.", true);
+    return;
+  }
+  const idx = lastReminderIdx(
+    messages.map((m) =>
+      (m as { role?: string } | null)?.role === "user" ? extractUserText(m) : null,
+    ),
+    cardId,
+    stepId,
+  );
+  if (idx >= 0) {
+    closeTasksPanel();
+    requestAnimationFrame(() => {
+      if (!jumpToMessage(idx)) showToast("That reminder is not drawn in this chat yet.", true);
+    });
+    return;
+  }
+  const row = btn.closest<HTMLElement>("li[data-tasks-step]");
+  const open = row?.querySelector<HTMLElement>(".tasks-note");
+  if (open) {
+    open.remove();
+    return;
+  }
+  row?.insertAdjacentHTML(
+    "beforeend",
+    stepNoteHtml({ card, step, promptFile: reminders.stateOf(area)?.file ?? null }),
+  );
+}
+
+/** A reminder's step link in the chat: the Tasks panel, that card unfolded, that step in view. Sends nothing. */
+function openTaskStep(cardId: string, stepId: string): void {
+  const tab = tabs.find((t) => t.id === activeTabId);
+  const area = tasksRootArea();
+  if (!tab || !area || !isTaskId(cardId) || !isTaskId(stepId)) return;
+  const feed = tasksRead?.area === area ? (tasksRead.feed ?? null) : null;
+  const card = tasksCardOf(cardId);
+  if (!feed || !card || card.area !== area || !card.steps.some((s) => s.id === stepId)) {
+    showToast("That step is not on this area's board now.", true);
+    return;
+  }
+  const where = tasksCardSections(feed, { now: Date.now(), undo: tasksViewOf(area).undo ?? null })[
+    cardId
+  ];
+  if (!where || where === "dismissed") {
+    showToast("That card was dismissed. Open Dismissed on the board to bring it back.", true);
+    return;
+  }
+  if (!tasksOpen) {
+    if (document.body.classList.contains("phone")) openPhoneTasks(tab.id);
+    else openDesktopTasks(tab, area);
+  }
+  const next = viewForStep(tasksViewOf(area), where, cardId);
+  if (next) setTasksView(area, next);
+  // FORK 2026-12-14: the step's row, else its card (a finished single ask draws no row).
+  const target = stepTarget(tasksPaneEl(), cardId, stepId);
+  if (!target) {
+    showToast("That step is not shown on the board now.", true);
+    return;
+  }
+  target.scrollIntoView({ block: "center" });
+  target.animate?.([{ background: "rgba(59,130,246,.25)" }, { background: "transparent" }], {
+    duration: 1700,
+  });
+}
+
+/**
+ * FORK 2026-12-13 (one butler): Open on a "By the way" line about a task card (bring-up.ts). The Tasks panel over the
+ * area's mega-chat, that card unfolded and in view; the chat and the composer stay as they are. Only the area on
+ * screen; a board already read that lacks the card, or has it dismissed, says so and opens nothing.
+ */
+function openBringUpTaskCard(areaId: string, cardId: string): void {
+  const tab = tabs.find((t) => t.id === activeTabId);
+  const area = tasksRootArea();
+  if (!tab || !area || area !== areaId || !isTaskId(cardId)) return;
+  const feed = tasksRead?.area === area ? (tasksRead.feed ?? null) : null;
+  let where: string | undefined;
+  if (feed) {
+    const card = tasksCardOf(cardId);
+    if (!card || card.area !== area) {
+      showToast("That task is not on this area's board now.", true);
+      return;
+    }
+    where = tasksCardSections(feed, { now: Date.now(), undo: tasksViewOf(area).undo ?? null })[
+      cardId
+    ];
+    if (!where || where === "dismissed") {
+      showToast("That card was dismissed. Open Dismissed on the board to bring it back.", true);
+      return;
+    }
+  }
+  if (!tasksOpen) {
+    if (document.body.classList.contains("phone")) openPhoneTasks(tab.id);
+    else openDesktopTasks(tab, area);
+  }
+  const view = tasksViewOf(area);
+  // Not read yet: the card is set open and unfolds when the board arrives.
+  setTasksView(
+    area,
+    viewForStep(view, where, cardId) ?? { ...view, filter: null, openCard: cardId },
+  );
+  tasksPaneEl()
+    ?.querySelector<HTMLElement>(`[data-tasks-card="${CSS.escape(cardId)}"]`)
+    ?.scrollIntoView({ block: "center" });
+}
+
+document.addEventListener("click", (e) => {
+  const link = (e.target as HTMLElement | null)?.closest<HTMLElement>("[data-tasks-open-card]");
+  if (!link || !link.closest("#messages")) return;
+  e.preventDefault();
+  openTaskStep(link.dataset.tasksOpenCard ?? "", link.dataset.tasksOpenStep ?? "");
+});
+
 function openGanttView(masterTabId: string): void {
   closeDesktopAreaChart(false, false);
+  closeDesktopTasks(false, false); // FORK 2026-12-11 (tasks panel)
   const tab = tabs.find((t) => t.id === masterTabId);
   if (!tab?.sessionKey) return;
   // Switch first: applyTabSwitch closes any open chart, including this one.
@@ -10386,14 +11682,109 @@ function loadDraftFor(tabId: string): string {
 }
 /** Write-through a tab's unsent draft to localStorage (or remove it when empty). */
 function saveDraftFor(tabId: string, value: string): void {
+  let changed = true;
   try {
+    changed = (localStorage.getItem(draftStorageKey(tabId)) || "") !== value;
     if (value) {
       localStorage.setItem(draftStorageKey(tabId), value);
     } else {
       localStorage.removeItem(draftStorageKey(tabId));
     }
+    // FORK 2026-12-11: the time of the last real change, beside the text (kept when the text empties, so a
+    // cleared box is newer than an older gateway copy). A tab-switch save of the same text is no change.
+    if (changed) writeDraftMeta(tabId, Date.now(), null);
   } catch {
     /* quota / disabled storage — ignore */
+  }
+  // FORK 2026-12-11: and the gateway's copy, one debounce after the last keystroke (draft-mirror.ts).
+  const sk = changed ? draftSessionKeyFor(tabId) : "";
+  if (sk) draftMirror.schedule(sk, value);
+}
+// FORK 2026-12-11 (a machine restart ended the browser before it flushed localStorage; a nine-minute draft was
+// lost) — the draft is also kept by the gateway, per chat (`tinker.draft.*`, draft-mirror.ts). The local copy
+// carries the time of its last change in `tinker-draft-at:<tabId>` (JSON) so a newer gateway copy can be told
+// from an older one; a draft written before this has no time and reads as older than any gateway copy.
+const DRAFT_META_KEY_PREFIX = "tinker-draft-at:";
+function writeDraftMeta(tabId: string, at: number, ackedUpdatedAt: number | null): void {
+  try {
+    localStorage.setItem(DRAFT_META_KEY_PREFIX + tabId, JSON.stringify({ at, ackedUpdatedAt }));
+  } catch {
+    /* ignore */
+  }
+}
+function loadDraftMetaFor(tabId: string): { at: number | null; ackedUpdatedAt: number | null } {
+  try {
+    return parseDraftMeta(localStorage.getItem(DRAFT_META_KEY_PREFIX + tabId));
+  } catch {
+    return parseDraftMeta(null);
+  }
+}
+/** The chat a tab's draft belongs to in the gateway: the session key, never the tab id. */
+function draftSessionKeyFor(tabId: string): string {
+  return tabs.find((t) => t.id === tabId)?.sessionKey ?? "";
+}
+const draftMirror = new DraftMirror({
+  isConnected: () => connected,
+  send: (sk, text, clientAt) =>
+    req<{ updatedAt: number }>("tinker.draft.set", { sessionKey: sk, text, clientAt }),
+  // The gateway now holds this text: a tab still showing it remembers the record as its own.
+  onAcked: (sk, text, updatedAt) => {
+    for (const t of tabs) {
+      if (t.sessionKey === sk && loadDraftFor(t.id) === text) {
+        writeDraftMeta(t.id, loadDraftMetaFor(t.id).at ?? Date.now(), updatedAt);
+      }
+    }
+  },
+  now: () => Date.now(),
+  setTimer: (fn, ms) => setTimeout(fn, ms),
+  clearTimer: (h) => clearTimeout(h as ReturnType<typeof setTimeout>),
+});
+/**
+ * On page load, reconnect and tab switch: the gateway's copy replaces the local one only when it is newer and
+ * the owner is not typing in the composer; a newer local copy goes up instead.
+ */
+async function restoreDraftFromGateway(tabId: string): Promise<void> {
+  const sk = draftSessionKeyFor(tabId);
+  if (!sk || !connected || !draftMirror.enabled) return;
+  let remote: RemoteDraft;
+  try {
+    remote = await req<RemoteDraft>("tinker.draft.get", { sessionKey: sk });
+  } catch (err) {
+    draftMirror.noteError(err); // an older gateway: quiet, the mirror is off for this connection
+    return;
+  }
+  if (draftSessionKeyFor(tabId) !== sk) return;
+  const ta = document.getElementById("chat-textarea") as HTMLTextAreaElement | null;
+  const isActive = tabId === activeTabId && !!ta;
+  const local = { text: isActive ? ta!.value : loadDraftFor(tabId), ...loadDraftMetaFor(tabId) };
+  const typing = isActive && document.activeElement === ta && ta!.value.trim() !== "";
+  const clientNow = Date.now();
+  if (chooseDraft(local, remote, { typing, clientNow }) === "remote") {
+    const at =
+      typeof remote.now === "number"
+        ? clientNow - (remote.now - remote.updatedAt)
+        : remote.updatedAt;
+    try {
+      // The text being replaced stays recoverable (the gateway's copy may be an emptied one: sent elsewhere).
+      if (local.text.trim()) archiveDraft(tabId, local.text);
+      if (remote.text) localStorage.setItem(draftStorageKey(tabId), remote.text);
+      else localStorage.removeItem(draftStorageKey(tabId));
+    } catch {
+      /* ignore */
+    }
+    writeDraftMeta(tabId, at, remote.updatedAt);
+    draftMirror.noteRemote(sk, remote.text);
+    const st = tabStates.get(tabId);
+    if (st) st.draft = remote.text;
+    if (isActive) {
+      ta!.value = remote.text;
+      ta!.style.height = "auto";
+      ta!.style.height = `${ta!.scrollHeight}px`;
+    }
+  } else if (local.text === remote.text) {
+    draftMirror.noteRemote(sk, remote.text);
+  } else if (local.at !== null || local.text !== "") {
+    draftMirror.sendNow(sk, local.text);
   }
 }
 // FORK 2026-06-07 — recent-drafts ring: a capped backup of drafts so a cleared/sent draft (or one
@@ -10483,13 +11874,18 @@ document.addEventListener(
 /** Clear a tab's persisted draft. ONLY call on a CONFIRMED send — a failed send MUST keep the draft.
  *  Archives the cleared text into the recent-drafts ring first, so even a sent draft stays recoverable. */
 function clearDraftFor(tabId: string): void {
+  let cur = "";
   try {
-    const cur = localStorage.getItem(draftStorageKey(tabId));
+    cur = localStorage.getItem(draftStorageKey(tabId)) || "";
     if (cur) archiveDraft(tabId, cur);
     localStorage.removeItem(draftStorageKey(tabId));
+    writeDraftMeta(tabId, Date.now(), null);
   } catch {
     /* ignore */
   }
+  // FORK 2026-12-11: and the gateway's copy (chat.send already dropped it; a pending mirror must not restore it).
+  const sk = draftSessionKeyFor(tabId);
+  if (sk) draftMirror.sent(sk, cur);
 }
 // Runs restored from sessionStorage that haven't been confirmed by a lifecycle event yet
 const unconfirmedRuns = new Set<string>();
@@ -12371,6 +13767,7 @@ function onFrame(f: unknown) {
             return;
           }
           connected = true;
+          draftMirror.reset(); // FORK 2026-12-11: a new connection may reach a gateway that knows tinker.draft.*
           // FORK 2026-11-29 — everything heavy but the visible chat waits for `paced`: it opens a
           // random 0.5-4 s (this page's own draw) after the visible chat's history settles, so the
           // pages that reconnect together after a gateway restart do not ask in the same second.
@@ -12553,6 +13950,9 @@ function onFrame(f: unknown) {
               draftTa.value = activeState?.draft ?? loadDraftFor(activeTabId);
               draftTa.dispatchEvent(new Event("input")); // auto-resize
             }
+            // FORK 2026-12-11: page load and reconnect ask the gateway for the viewed chat's draft, then send
+            // each chat's latest text the gateway has not acked.
+            void restoreDraftFromGateway(activeTabId).finally(() => draftMirror.resendUnacked());
           }
           // Restore the session key from the active tab
           const activeTab = tabs.find((t) => t.id === activeTabId);
@@ -12848,6 +14248,14 @@ function scheduleUiSnapshotDump(messagesEl: HTMLElement): void {
             focused: document.hasFocus(),
             activated: navigator.userActivation?.hasBeenActive ?? null,
             native: inPhoneApp(),
+            // 2026-12-13 (presence gate): someone active on this page now, since when, and typing.
+            present: voicePresence?.fresh() ?? null,
+            presentSince: voicePresence
+              ? Number.isFinite(voicePresence.presentSince())
+                ? new Date(voicePresence.presentSince()).toISOString()
+                : null
+              : null,
+            typing: voicePresence?.typing() ?? null,
           },
           historyPaging: {
             window: tabWindowOf(activeTabId ? tabStates.get(activeTabId) : undefined, sessionKey),
@@ -13501,6 +14909,9 @@ function onEvent(evt: unknown) {
     if (terminalScope && p.state === "final") {
       buzzIfPhonePrompted(p.sessionKey);
       if (answerLines?.note(p)) nudgeVoice(); // 2026-12-03: this browser speaks the answer's purple line
+      // FORK 2026-12-13 (one butler): the answer on screen ended, a natural pause for one "By the way".
+      const megaKey = megaViewTab()?.sessionKey;
+      if (megaKey && sessionKeyMatches(p.sessionKey, megaKey)) bringUp?.onAnswerEnded(megaKey);
       // 2026-12-01: the Pi used up the watched chat's marker on this answer; arm it for the next one.
       if (phoneWatched && chatTail(p.sessionKey) === phoneWatched) notePhoneAwayTab(true);
     }
@@ -19664,6 +21075,7 @@ async function resendOutboxEntry(entry: OutboxEntry): Promise<boolean> {
     // reads the actual transcript, may retire an entry.
     markAcked(outboxStore, entry.id, Date.now());
     notePendingDiscussSent(entry.discussReplies);
+    noteTaskDiscussed(entry.taskDiscussed); // FORK 2026-12-11 (tasks panel)
     // FORK 2026-09-24 (prompt-queue.md U2) — and the bubble records the same fact: the gateway holds
     // it now, so it is ACCEPTED and no longer browser-only. Before U2 a replayed prompt kept its
     // amber badge until a transcript proof arrived, after the ack had already said otherwise.
@@ -21298,6 +22710,8 @@ async function send(text: string, reuseClientMsgId?: string, resendOf?: string, 
   // ask for the rows after the send instead of the tail (outbox.ts outboxProofRequest).
   const discussReplies =
     fromComposer && !keepDraft ? pendingDiscussReplies(sentSessionKey, text) : [];
+  // FORK 2026-12-11 (tasks panel): a Discuss of a task card rides along the same way.
+  const taskDiscussed = fromComposer && !keepDraft ? taskDiscussedBy(sentSessionKey, text) : [];
   const promptProtected = enqueueOutbox(outboxStore, {
     id: clientMsgId,
     sessionKey: sentSessionKey,
@@ -21305,6 +22719,7 @@ async function send(text: string, reuseClientMsgId?: string, resendOf?: string, 
     ts: typedAt,
     ...outboxSendCursor(sentTabId, sentSessionKey),
     ...(discussReplies.length ? { discussReplies } : {}),
+    ...(taskDiscussed.length ? { taskDiscussed } : {}),
     // FORK 2026-09-24 (U4) — an explicit Resend links the NEW prompt to the LOST one it replaces.
     ...(resendOf ? { retryOf: resendOf } : {}),
   });
@@ -21603,6 +23018,7 @@ async function send(text: string, reuseClientMsgId?: string, resendOf?: string, 
       // FORK 2026-12-08 (needs undo): his own composer prompt, taken by the gateway, may answer a Discuss draft's card.
       if (!isQueued) {
         notePendingDiscussSent(discussReplies);
+        noteTaskDiscussed(taskDiscussed);
       }
       // The gateway has the files; the chip can go.
       if (files) {
@@ -23426,6 +24842,49 @@ function skillNoticesHtmlAfter(
  */
 const inlineUsageByTool = new Map<string, UsageMark[]>();
 
+// FORK 2026-12-13 (recall line): a user turn's leading recall pack becomes the 🧠 line (its fold holds the global switch)
+// and a cron prompt the ⏱ line, both the system's voice; `rest` is what the usual path draws ("" = nothing more).
+function recallLinesHtml(
+  text: string,
+  msg: { _uid?: string },
+  idx: number,
+): { html: string; rest: string } {
+  const split = splitRecallPack(text);
+  let html = "";
+  let rest = text;
+  // FORK 2026-12-13 (standing jobs): a preamble that is not a recall pack ("## Humor…", left once recall is off) gets no
+  // 🧠 line: it folds inside the ⏱ line of a cron turn, and is not drawn on any other turn (the system's note to the
+  // model, never his words; before, it drew as a long green bubble).
+  let context = "";
+  if (split) {
+    if (split.recall) {
+      html = recallLineHtml({
+        idx,
+        uid: msg._uid ?? "",
+        items: split.items,
+        source: recallSw.source(),
+        packHtml: md(split.pack),
+        foldAttrs,
+      });
+    } else {
+      context = split.pack;
+    }
+    rest = recallRestText(split);
+  }
+  const cron = parseCronPrompt(rest);
+  if (cron) {
+    html += cronLineHtml({
+      idx,
+      uid: msg._uid ?? "",
+      job: cron.job,
+      bodyHtml: md(context ? `${cron.body}\n\n---\n\n${context}` : cron.body),
+      foldAttrs,
+    });
+    rest = "";
+  }
+  return { html, rest };
+}
+
 function renderUserBubbleWithPromptToggle(
   userText: string,
   msg: {
@@ -23493,6 +24952,20 @@ function renderUserBubbleWithPromptToggle(
         `</div>`
       );
     }
+    // FORK 2026-12-12 (mega-chat reminder): the gateway's auto-reminder is the system's voice: one blue line on the
+    // right, its headline, a link to its md prompt, the text the model read folded (reminder-line.ts).
+    const reminder = parseReminder(label, body);
+    if (reminder) {
+      return reminderLineHtml({
+        idx,
+        uid: msg._uid ?? "",
+        headline: reminder.headline,
+        path: reminder.path,
+        bodyHtml: md(body),
+        steps: reminderStepRefs(body),
+        foldAttrs,
+      });
+    }
     const doctrineLink = carriesDoctrine
       ? `<code class="fs-link user-prompt-link" data-path="${escapeHtml(FRACTAL_PROMPT_PATH)}" ` +
         `title="Open ${escapeHtml(FRACTAL_PROMPT_PATH)}">🌿 fractal prompt ↗</code>`
@@ -23501,6 +24974,16 @@ function renderUserBubbleWithPromptToggle(
   }
   // FORK 2026-12-06 (report acts, round 2) — a wake whose mark is not at the head (a delivery stamp kept in front)
   // falls through to the plain bubbles below: its `⟦TASK⟧` line still never shows raw.
+  // FORK 2026-12-14 (green announce rows): sessions_send's announce turn is the gateway's fixed line, never his words;
+  // it drew as a small green owner bubble after every agent handoff. One quiet blue line, like a longjob wake.
+  if (userText.trim() === A2A_ANNOUNCE_PROMPT) {
+    return (
+      `<div class="msg user msg-agent msg-longjob-line" data-msg-idx="${idx}">` +
+      `<span class="msg-agent-badge">🤖 Agent</span>` +
+      `<span class="msg-longjob-headline">announce step</span>` +
+      `</div>`
+    );
+  }
   userText = stripTaskLine(userText);
   // FORK 2026-08-24 (the post-restart wake-up is marked as coming
   // from an automated system and drawn in blue). The gateway's restart-recovery injects its
@@ -24167,7 +25650,10 @@ function renderMsg(
       }
       // FORK 2026-10-13 — total-recall's pack rides in front of agent-RPC turns; cut it so every detector below sees the
       // real start (`[System]`, `⟦AGENT⟧`) instead of a 9k green "owner prompt".
-      const userTextRaw = stripRecallPack(userLines.join("\n").trim());
+      // FORK 2026-12-13 (recall line): the pack is drawn as the 🧠 line, a cron prompt as the ⏱ line; the rest as before.
+      const recallCut = recallLinesHtml(userLines.join("\n").trim(), msg, idx);
+      h += recallCut.html;
+      const userTextRaw = recallCut.rest;
       // FORK 2026-09-07 — TWO
       // producer/consumer drifts met at this one branch, and both painted server scaffolding as
       // something the architect had typed.
@@ -24491,7 +25977,10 @@ function renderMsg(
           }
         }
         // Render remaining user text (total-recall's pack cut, as in the main path)
-        const userText = stripRecallPack(userLines.join("\n").trim());
+        // FORK 2026-12-13 (recall line): the 🧠 and ⏱ lines first, as in the main path.
+        const recallCut = recallLinesHtml(userLines.join("\n").trim(), msg, idx);
+        h += recallCut.html;
+        const userText = recallCut.rest;
         if (userText) {
           // FORK: Gateway restart resume — orange centered bubble (not a user message)
           if (
@@ -26523,6 +28012,8 @@ function repaintThinkingIndicator(): void {
 // columns because the branch that would have fixed it existed only in the copy this
 // panel never called. There is now ONE implementation: the tested module owns the
 // logic, and this is the thin binding that hands it the panel's live state.
+/** The crossed chip tapped once (2026-12-12): a second tap on it within 8 s pins it anyway. */
+let spentTapArmed: { id: string; at: number } | null = null;
 function getModelUsage(provider: string, modelId: string, keyId?: string): ModelUsageInfo | null {
   return sharedGetModelUsage(provider, modelId, keyId, budgetUsageData, modelConfigData);
 }
@@ -26658,6 +28149,55 @@ const COST_STROKE_W = 26;
 // cost note). RULES, not a bare map: the flat MODEL_COST table this replaces went
 // stale and silently blanked the column — see the same lesson in SHORT_NAMES.
 const MODEL_PRICE_RULES: { match: RegExp; io: [number | null, number] }[] = [
+  // FORK 2026-12-11: current models that had no row, so the price-coloured panel (look.modelColors) can rank
+  // them. Every number is the list price of that id in OpenRouter's public catalog,
+  // https://openrouter.ai/api/v1/models (read 2026-12-11; Anthropic, OpenAI and Google there match their own
+  // price pages). Specific ids first: the generic rows below would otherwise catch them at an older sticker.
+  { match: /fable-5[.-]2/i, io: [8, 40] },
+  { match: /fable-5[.-]1/i, io: [10, 50] },
+  { match: /opus-5[.-]5/i, io: [4, 20] },
+  { match: /sonnet-5[.-]5/i, io: [2, 10] },
+  { match: /haiku-5[.-]5/i, io: [0.1, 0.5] },
+  { match: /gpt-6\.2-astra/i, io: [8, 40] },
+  { match: /gpt-6\.2-sol/i, io: [2, 10] },
+  { match: /gpt-6\.1-sol/i, io: [2, 10] },
+  { match: /gpt-6\.1-terra/i, io: [1, 5] },
+  { match: /gpt-6-astra/i, io: [10, 50] },
+  { match: /gpt-6-sol/i, io: [2, 10] },
+  { match: /gpt-6-luna/i, io: [0.1, 0.5] },
+  { match: /gemini-4-neon/i, io: [3, 15] },
+  { match: /gemini-4-carbon/i, io: [4, 20] },
+  { match: /gemini-4-argon/i, io: [4, 20] },
+  { match: /gemini-4-hydrogen/i, io: [1.5, 7.5] },
+  { match: /gemini-3\.8-flash/i, io: [0.825, 4.125] },
+  { match: /gemini-3\.[67]-flash/i, io: [0.75, 3.75] },
+  { match: /gemini-3\.5-flash-lite/i, io: [0.3, 2.5] },
+  { match: /gemini-3\.5-flash/i, io: [1.5, 9] },
+  { match: /gemini-3\.1-pro/i, io: [2, 12] },
+  { match: /gemini-3-flash-preview/i, io: [0.5, 3] },
+  { match: /grok-4\.[567]/i, io: [2, 6] },
+  { match: /kimi-k3\.1-pro/i, io: [0.253, 8.1] },
+  { match: /kimi-k3(?![.\d])/i, io: [0.192, 15.9] },
+  { match: /kimi-k2\.7-code/i, io: [0.63, 3.5] },
+  { match: /kimi-k2\.6/i, io: [0.95, 4] },
+  // The -1017 build is served by other hosts at their own price: no row.
+  { match: /deepseek-v4\.1-flash(?!-1017)/i, io: [0.09, 0.36] },
+  { match: /deepseek-v4-flash-0731/i, io: [0.06, 0.18] },
+  { match: /deepseek-v4-flash-vision-exp/i, io: [0.2156, 0.6468] },
+  { match: /deepseek-v4-flash$/i, io: [0.09, 0.18] },
+  { match: /deepseek-v4-pro-0813/i, io: [0.55, 2] },
+  { match: /deepseek-v4-pro$/i, io: [0.6643, 1.551] },
+  { match: /glm-5\.4/i, io: [1.4, 4.4] },
+  { match: /glm-5\.3-flash$/i, io: [0.105, 0.34] },
+  { match: /glm-5\.3$/i, io: [0.0697, 1.4] },
+  { match: /glm-5\.2$/i, io: [0.007, 5.8] },
+  { match: /glm-5\.1$/i, io: [0.9394, 2.9524] },
+  { match: /glm-5$/i, io: [1, 3.2] },
+  { match: /qwen3\.8-max-0902/i, io: [2, 6] },
+  { match: /qwen3\.8-2\.4t-a95b/i, io: [2, 6] },
+  { match: /qwen3\.8-27b/i, io: [0.04, 1.35] },
+  { match: /qwen3\.7-max/i, io: [1.475, 4.425] },
+  { match: /qwen3\.6-plus/i, io: [0.325, 1.95] },
   // Anthropic (platform.claude.com pricing)
   { match: /opus-4-6/i, io: [5, 25] },
   { match: /sonnet-4-6/i, io: [3, 15] },
@@ -26711,10 +28251,17 @@ function modelPrice(name: string): [number | null, number] | null {
 // source for MODELS panel · model slider · EEG paper (the architect 2026-07-30).
 // Human comparison unit = Luna (€1.29); pixel anchor remains haiku (€0.53→1px).
 
+// FORK 2026-12-11: look.modelColors "price" — the row's blended list price and maker, read by paintModelPrices.
+function costColPriceAttrs(modelId: string, provider: string): string {
+  const name = modelId.split("/").slice(1).join("/") || modelId;
+  const io = provider === "ollama" ? null : modelPrice(name);
+  return modelPriceAttrs(lookSetting?.modelColors, modelId, provider, io);
+}
+
 function renderCostCol(modelId: string): string {
   const provider = providerOf(modelId);
   if (!modelId || provider === "ollama") {
-    return '<span class="usage-cost-col"></span>';
+    return `<span class="usage-cost-col"${costColPriceAttrs(modelId, provider)}></span>`;
   }
   const name = modelId.split("/").slice(1).join("/") || modelId;
   // Full ref + provider so Copilot Pro+ rows and native rows match the Luna table.
@@ -26763,7 +28310,7 @@ function renderCostCol(modelId: string): string {
   parts.push(`€${rel.toFixed(2)}/M`);
   const hint = parts.join(" · ");
   return (
-    `<span class="usage-cost-col" data-hint="${esc(hint)}">` +
+    `<span class="usage-cost-col" data-hint="${esc(hint)}"${costColPriceAttrs(modelId, provider)}>` +
     `<svg class="cost-stroke" width="${COST_STROKE_W}" height="${H}" viewBox="0 0 ${COST_STROKE_W} ${H}">` +
     `${defs}<line x1="3" y1="${y}" x2="${COST_STROKE_W - 3}" y2="${y}" stroke="${stroke}"` +
     ` stroke-width="${w.toFixed(1)}" stroke-linecap="butt"/></svg></span>`
@@ -27086,7 +28633,7 @@ function updateChat(skipScroll = false): ChatPositioning | null {
     amygdalaStopBubbles: (userMsg, nextUserMsg) => amyUi.stopBubbles(userMsg, nextUserMsg),
     rowStartedAt: (m) => (m as { _bubbleStartedAt?: number })._bubbleStartedAt ?? rowTime(m),
     sendBackTimes: () => amyUi.sendBackTimes(),
-    fractalAfterRun: fractalCardHtmlFor,
+    fractalAfterRun: (userMsg) => fractalCardHtmlFor(userMsg, view),
     amygdalaTail: () => amyUi.tailHtml(),
     jobTrails: jobTrailUnits,
     askCardsInFold,
@@ -28296,6 +29843,7 @@ function chatTitleHtml(tab: Tab, run: TabActivity | undefined): string {
 
 /** The chat head: area › chat on the left, the chart, menu and close on the right. The middle slot is left alone. */
 function renderChatHead(): void {
+  recallHeadFollow(); // FORK 2026-12-13 (recall line)
   const head = $("chat-head");
   if (!head) {
     return;
@@ -28305,6 +29853,7 @@ function renderChatHead(): void {
   head.hidden = !book.on || !tab;
   if (head.hidden || !tab) {
     closeDesktopAreaChart(false, false);
+    tasksFollowChat(false); // FORK 2026-12-11 (tasks panel)
     chatHeadPartsNow = null;
     paintChatView(undefined, null, null);
     return;
@@ -28324,6 +29873,10 @@ function renderChatHead(): void {
   ) {
     closeDesktopAreaChart(false, false);
   }
+  tasksFollowChat(desktopAreaGantt); // FORK 2026-12-11 (tasks panel)
+  if (desktopAreaGantt) {
+    reminders.refresh(area.id); // FORK 2026-12-12 (mega-chat reminder): at most once per 60 s per area
+  }
   chatHeadPartsNow = parts;
   paintChatView(tab, parts.view, area);
   const classes: string[] = [];
@@ -28336,6 +29889,11 @@ function renderChatHead(): void {
   if (!tab.isAttached) {
     classes.push("tab-unattached");
   }
+  // FORK 2026-12-13 (one Auto-remind): a chat that is not a mega-chat carries the same toggle with its buttons.
+  const recallSwitch = recallSwitchHtml({
+    id: "chat-head-recall",
+    state: recallSw.stateOf(sessionKey),
+  });
   const path = $("chat-head-path");
   if (path) {
     const view = {
@@ -28350,17 +29908,24 @@ function renderChatHead(): void {
         ? megaHeadPathHtml(view, escapeHtml)
         : ticketHeadPathHtml(view, escapeHtml)) +
       (desktopAreaGantt
-        ? `<button type="button" id="desktop-area-gantt" data-head-act="area-gantt" aria-controls="desktop-area-chart" aria-expanded="${!!desktopAreaChart}">Gantt</button>`
+        ? // FORK 2026-12-13 (compact head, the architect 11:49): the Gantt is its icon (the CSS glyph), Tasks its number,
+          // Auto-remind its toggle.
+          `<button type="button" id="desktop-area-gantt" data-head-act="area-gantt" aria-label="Gantt" data-hint="Gantt" aria-controls="desktop-area-chart" aria-expanded="${!!desktopAreaChart}"></button>` +
+          `<button type="button" id="desktop-area-tasks" data-head-act="area-tasks" data-hint="Tasks" aria-controls="desktop-area-tasks-pane" aria-expanded="${tasksOpen?.where === "desk"}"><span class="tasks-btn-badge">${tasksBadgeHtml(tasksBadgeNow() ?? { count: 0, dot: null })}</span></button>` +
+          // FORK 2026-12-12 (mega-chat reminder): the Auto-remind switch right of Tasks, from the per-area cache.
+          reminderSwitchHtml({ id: "desktop-area-remind", state: reminders.stateOf(area.id) })
         : "") +
       // FORK 2026-12-05 (Projects panel lane): ▾ lists the area's chats, so they are at hand with the side panel shut.
       `<button type="button" class="chat-head-pick" data-head-act="pick" aria-label="Chats of this area" data-hint="Chats of this area">▾</button>`;
   }
   const btns = $("chat-head-btns");
   if (btns) {
-    btns.innerHTML = chatHeadButtonsHtml({
-      gantt: parts.gantt ? { open: ganttViewFor === tab.id } : null,
-      canClose: parts.close && tab.id !== "tab-main",
-    });
+    btns.innerHTML =
+      (desktopAreaGantt ? "" : recallSwitch) +
+      chatHeadButtonsHtml({
+        gantt: parts.gantt ? { open: ganttViewFor === tab.id } : null,
+        canClose: parts.close && tab.id !== "tab-main",
+      });
   }
   fitDesktopAreaChart();
   renderSlaveStrip(true);
@@ -28462,14 +30027,15 @@ const DISCUSS_LINKS_KEY = "pending:discuss-links";
 /** FORK 2026-12-07 (mega-chat only): the cards the rail last drew from; a change schedules one rail redraw. */
 let pendingRailSig = "";
 
-/** The seat header the desk's other /api reads send (panels/ui-state.ts). */
+/** The seat header the desk's other /api reads send (panels/ui-state.ts), and the house token for the gateway's routes. */
 function pendingSeatHeaders(): Record<string, string> {
+  let seat: string | null = null;
   try {
-    const seat = sessionStorage.getItem(SEAT_ID_STORAGE_KEY);
-    return seat ? { "X-Tinker-Seat": seat } : {};
+    seat = sessionStorage.getItem(SEAT_ID_STORAGE_KEY);
   } catch {
-    return {};
+    // no storage: no seat
   }
+  return megachatApiHeaders(TOKEN, seat);
 }
 
 /** An older server or the vite dev server has no such route: no items, one console line per page load. */
@@ -28544,6 +30110,8 @@ async function readPendingDecisions(): Promise<void> {
     pendingGone = parseDismissals(body);
     adoptPending(next);
     adoptReadMarks(parseReadMarks(body), parseMarkInfos(body));
+    adoptReceipts(parseReceipts(body));
+    void flushReceipts();
     void absorbReadSeenAway(); // a read that failed before is tried again at the re-read
   } else {
     pendingUnavailable("a body of another shape");
@@ -28581,6 +30149,276 @@ let reportsNow = new Map<string, ReportFound>();
 /** Every exchange of that chat in the last paint (the seen rule reads them). */
 let exchangesNow: ExchangeMark[] = [];
 let readRouteWarned = false;
+
+// ─── His receipts on the reports (FORK 2026-12-13, response receipts; tinker-ui.md §5.8BM) ───
+// A receipt says whether HE has seen a report: glimpsed (the glimpse rule, owner-activity.ts) or read (his Read tick,
+// or his Dismiss, which the page server records with the fold). It lives in the page server's store (`receipts` beside
+// `read` on GET /api/pending and the `pending` event; POST /api/pending/receipt), so a tick on the phone shows on the
+// laptop. A fold is not a receipt: the butler's fold shows "not read by you" until he acts. Opening a tab, the voice
+// reading a report and every automatic fold write nothing.
+/** The server's receipts: session key → report key → { state, at }. */
+let receipts: Receipts = {};
+let receiptsSig = "{}";
+/** This page's receipts the server has not confirmed yet: `session\nkey` → the state he set ("none" = unticked). */
+const receiptLocal = new Map<string, "glimpsed" | "read" | "none">();
+/** A receipt waiting to reach the server, kept in localStorage so a reload or a dead network loses none. */
+type QueuedReceipt = {
+  session: string;
+  key: string;
+  state: "glimpsed" | "read" | "none";
+  id: string;
+  tries: number;
+};
+const RECEIPT_QUEUE_KEY = "report-receipts:queue";
+const RECEIPT_RETRY_MS = 30_000;
+let receiptFlushing = false;
+let receiptRouteWarned = false;
+
+function receiptQueue(): QueuedReceipt[] {
+  try {
+    const raw: unknown = JSON.parse(localStorage.getItem(RECEIPT_QUEUE_KEY) ?? "[]");
+    return Array.isArray(raw)
+      ? raw.filter(
+          (q): q is QueuedReceipt =>
+            !!q &&
+            typeof q.session === "string" &&
+            typeof q.key === "string" &&
+            (q.state === "glimpsed" || q.state === "read" || q.state === "none") &&
+            typeof q.id === "string" &&
+            typeof q.tries === "number",
+        )
+      : [];
+  } catch {
+    return [];
+  }
+}
+function storeReceiptQueue(q: QueuedReceipt[]): void {
+  try {
+    if (q.length) {
+      localStorage.setItem(RECEIPT_QUEUE_KEY, JSON.stringify(q.slice(-200)));
+    } else {
+      localStorage.removeItem(RECEIPT_QUEUE_KEY);
+    }
+  } catch {
+    // no storage: the receipt is tried while this page lives
+  }
+}
+
+/** The receipts of one chat: the server's, with this page's unconfirmed ones over them. */
+function receiptsNow(key: string): Map<string, Receipt> {
+  const out = receiptsFor(receipts, key, keysMatch);
+  for (const [k, st] of receiptLocal) {
+    const cut = k.indexOf("\n");
+    if (!keysMatch(k.slice(0, cut), key)) {
+      continue;
+    }
+    const rk = k.slice(cut + 1);
+    if (st === "none") {
+      // the server goes back to the glimpse a read replaced; this page knows only its own glimpses
+      if (out.get(rk) === "read" || out.get(rk) === undefined) {
+        if (glimpses.has(rk)) {
+          out.set(rk, "glimpsed");
+        } else {
+          out.delete(rk);
+        }
+      }
+    } else {
+      out.set(rk, higherReceipt(out.get(rk) ?? "unseen", st));
+    }
+  }
+  return out;
+}
+
+/** The receipts from the GET or the event; null (an older server) changes nothing. */
+function adoptReceipts(next: Receipts | null): void {
+  if (!next) {
+    return;
+  }
+  const sig = JSON.stringify(next);
+  if (sig === receiptsSig) {
+    return;
+  }
+  receiptsSig = sig;
+  receipts = next;
+  const queued = new Set(receiptQueue().map((q) => `${q.session}\n${q.key}`));
+  // A receipt of this page the server now holds the same way is the server's.
+  for (const [k, st] of [...receiptLocal]) {
+    if (queued.has(k) || receiptRouteWarned) {
+      continue;
+    }
+    const cut = k.indexOf("\n");
+    const server = receiptsFor(next, k.slice(0, cut), keysMatch).get(k.slice(cut + 1)) ?? "unseen";
+    if (st === "none" ? server !== "read" : higherReceipt(server, st) === server) {
+      receiptLocal.delete(k);
+    }
+  }
+  if (megaViewTab()) {
+    updateChat();
+  }
+}
+
+/** One receipt of his: shown at once, then sent (with its id, again until the server answers). */
+function sendReceipt(session: string, key: string, state: "glimpsed" | "read" | "none"): void {
+  receiptLocal.set(`${session}\n${key}`, state);
+  const id = `rc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  storeReceiptQueue([...receiptQueue(), { session, key, state, id, tries: 0 }]);
+  void flushReceipts();
+}
+
+/**
+ * Sends the queued receipts in order, each with its own id (the server writes a repeated id once). A network error or a
+ * 5xx keeps the rest for the next try (online, the next pending event, every 30 s). A 4xx drops that one, takes its
+ * receipt off the page and says so under the report. A server with no such route keeps them on this page for its life.
+ */
+async function flushReceipts(): Promise<void> {
+  if (receiptFlushing) {
+    return;
+  }
+  receiptFlushing = true;
+  try {
+    for (;;) {
+      const q = receiptQueue();
+      const item = q[0];
+      if (!item) {
+        return;
+      }
+      let res: Response;
+      try {
+        res = await fetch("/api/pending/receipt", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...pendingSeatHeaders() },
+          body: JSON.stringify({
+            session: item.session,
+            key: item.key,
+            state: item.state,
+            id: item.id,
+          }),
+        });
+      } catch (err) {
+        console.warn("[report] a receipt waits for the network", err);
+        storeReceiptQueue(
+          receiptQueue().map((x) => (x.id === item.id ? { ...x, tries: x.tries + 1 } : x)),
+        );
+        return;
+      }
+      let ok = false;
+      let json = false;
+      let confirmed: unknown = null;
+      try {
+        const body = (await res.json()) as { ok?: unknown; state?: unknown } | null;
+        json = true;
+        ok = res.ok && body?.ok === true;
+        confirmed = body?.state;
+      } catch {
+        // not JSON: a server with no such route answers with its page
+      }
+      if (!ok && res.status >= 500) {
+        storeReceiptQueue(
+          receiptQueue().map((x) => (x.id === item.id ? { ...x, tries: x.tries + 1 } : x)),
+        );
+        return;
+      }
+      storeReceiptQueue(receiptQueue().filter((x) => x.id !== item.id));
+      if (ok) {
+        // What the server now holds for that key is the truth: its own copy here, and this page's overlay goes once no
+        // later receipt for the same report waits (another device's Undo must show here too).
+        adoptConfirmedReceipt(item.session, item.key, confirmed);
+        continue;
+      }
+      if (res.status === 404 || (res.ok && !json)) {
+        if (!receiptRouteWarned) {
+          receiptRouteWarned = true;
+          console.warn("[report] this server keeps no receipts; they last until the page reloads");
+        }
+        continue;
+      }
+      console.error(`[report] the page server refused a receipt (HTTP ${res.status})`);
+      receiptLocal.delete(`${item.session}\n${item.key}`);
+      if (item.state !== "glimpsed") {
+        reportErrors.set(item.key, "Read not saved: the page server did not take it. Try again.");
+      }
+      if (megaViewTab()) {
+        updateChat();
+      }
+    }
+  } finally {
+    receiptFlushing = false;
+  }
+}
+
+/** The state the server answered for one receipt write: put into this page's copy, the overlay dropped. */
+function adoptConfirmedReceipt(session: string, key: string, state: unknown): void {
+  const local = `${session}\n${key}`;
+  const waiting = receiptQueue().some((q) => q.session === session && q.key === key);
+  if (state === "glimpsed" || state === "read" || state === "unseen") {
+    const byKey = { ...receipts[session] };
+    if (state === "unseen") {
+      delete byKey[key];
+    } else {
+      byKey[key] = { state, at: Date.now() };
+    }
+    receipts = { ...receipts, [session]: byKey };
+    receiptsSig = JSON.stringify(receipts);
+  }
+  if (!waiting) {
+    receiptLocal.delete(local);
+  }
+}
+
+/** His Read tick: on is his reading, off is its Undo. It never folds the report. */
+function setReportTick(key: string, on: boolean): void {
+  const session = sessionKey;
+  if (!session) {
+    return;
+  }
+  reportErrors.delete(key);
+  sendReceipt(session, key, on ? "read" : "none");
+  updateChat();
+}
+
+/** The glimpse rule's clock (owner-activity.ts); a report it fires for, still unseen, gets a `glimpsed` receipt. */
+const glimpses = new GlimpseTracker((key) => {
+  const session = sessionKey;
+  if (!session || !megaViewTab() || (receiptsNow(session).get(key) ?? "unseen") !== "unseen") {
+    return;
+  }
+  sendReceipt(session, key, "glimpsed");
+});
+
+/** Four times a second in the mega view: which unseen reports have their head in view, and is he there. */
+function glimpseTick(): void {
+  const pane = $("messages");
+  const session = sessionKey;
+  const samples: Array<{ key: string; fraction: number }> = [];
+  if (pane && session && megaViewTab()) {
+    const box = pane.getBoundingClientRect();
+    const view = { top: Math.max(box.top, 0), bottom: Math.min(box.bottom, window.innerHeight) };
+    const have = receiptsNow(session);
+    for (const r of reportsNow.values()) {
+      if (r.folded || r.receipt === "read" || (have.get(r.key) ?? "unseen") !== "unseen") {
+        continue;
+      }
+      const el = unitElement(pane, r.answerUnit);
+      if (el) {
+        samples.push({
+          key: r.key,
+          fraction: headVisibleFraction(el.getBoundingClientRect(), view),
+        });
+      }
+    }
+  }
+  glimpses.tick(
+    Date.now(),
+    {
+      visible: document.visibilityState === "visible",
+      focused: document.hasFocus(),
+      // One presence on the page: the voice's tracker (trusted input, blur and a hidden tab end it at once).
+      active: voicePresence?.fresh() ?? false,
+      screensPerSec: feedScreensPerSecond(),
+    },
+    samples,
+  );
+}
 
 /** The mega view is on screen: the area switch on and an area's root chat (Main's home chat counts) is the active tab. */
 function megaViewTab(): Tab | null {
@@ -28628,6 +30466,7 @@ function reportDepsNow(): ReportDeps | undefined {
     tailInFlight: viewedTurnInFlight(),
     errors: reportErrors,
     marks: markInfosFor(markInfos, key, keysMatch),
+    receipts: receiptsNow(key),
     seen: (x) => {
       exchanges.push({ report: x.report, at: x.at });
       if (x.found) {
@@ -28821,6 +30660,9 @@ function adoptReadMarksText(data: string): void {
   try {
     const body: unknown = JSON.parse(data);
     adoptReadMarks(parseReadMarks(body), parseMarkInfos(body));
+    // FORK 2026-12-13 (response receipts): the receipts ride the same event; a queued one is tried again now.
+    adoptReceipts(parseReceipts(body));
+    void flushReceipts();
   } catch {
     // parsePendingJson already took this body; a `read` it cannot hold is no marks
   }
@@ -28871,6 +30713,16 @@ async function setReportRead(key: string, read: boolean): Promise<void> {
   const local = `${session}\n${key}`;
   readLocal.set(local, read);
   reportErrors.delete(key);
+  // FORK 2026-12-13 (response receipts): his Dismiss is his reading (the server writes the receipt with the fold).
+  // Opening the fold keeps the receipt; a Dismiss of his from before receipts existed becomes one now.
+  if (read) {
+    receiptLocal.set(local, "read");
+  } else if (
+    markInfosFor(markInfos, session, keysMatch).get(key)?.by === "owner" &&
+    receiptsFor(receipts, session, keysMatch).get(key) !== "read"
+  ) {
+    sendReceipt(session, key, "read");
+  }
   repaintReport(key, read);
   absorbReadSeen();
   // FORK 2026-12-06 (report acts, round 2): a Dismiss tells the butler who opened the report and what it was about.
@@ -28899,6 +30751,9 @@ async function setReportRead(key: string, read: boolean): Promise<void> {
   }
   if (ok) {
     readLocal.delete(local);
+    if (read) {
+      adoptConfirmedReceipt(session, key, "read");
+    }
     const keys = new Set(readMarks[session] ?? []);
     if (read) {
       keys.add(key);
@@ -28930,6 +30785,9 @@ async function setReportRead(key: string, read: boolean): Promise<void> {
 
 function putReportBack(local: string, key: string, read: boolean): void {
   readLocal.delete(local);
+  if (read) {
+    receiptLocal.delete(local);
+  }
   reportErrors.set(
     key,
     read
@@ -29025,6 +30883,7 @@ function pendingFoldsNow(): Record<string, boolean> {
 
 /** Draw the panel for the chat on screen; hidden (no height) outside a mega view or with nothing to show. */
 function renderPendingPanel(): void {
+  drawTasksPane(); // FORK 2026-12-11 (tasks panel): a needs-you step shows the same open items
   const el = $("pending-panel");
   if (!el) {
     return;
@@ -29160,8 +31019,12 @@ async function answerPending(item: PendingItem, option: number, id: string): Pro
 }
 
 /** A tap on an option (or a guard item's Allow) inside the panel. */
-async function onPendingAct(btn: HTMLButtonElement): Promise<void> {
-  const panel = $("pending-panel");
+// FORK 2026-12-11 (tasks panel): `host` is a needs-you step's item in the Tasks pane, holding its area.
+async function onPendingAct(
+  btn: HTMLButtonElement,
+  host: HTMLElement | null = $("pending-panel"),
+): Promise<void> {
+  const panel = host;
   const card = btn.closest<HTMLElement>("[data-pending-id]");
   if (!panel || !card || !panel.contains(card) || btn.disabled) {
     return;
@@ -29176,6 +31039,7 @@ async function onPendingAct(btn: HTMLButtonElement): Promise<void> {
     return;
   }
   let text: string;
+  let label: string;
   let ticket: string;
   let idempotencyKey: string;
   let option = -1;
@@ -29191,6 +31055,7 @@ async function onPendingAct(btn: HTMLButtonElement): Promise<void> {
       return;
     }
     text = words;
+    label = "Allow";
     ticket = entry.guard.ticket;
     idempotencyKey = `pending-allow-${iv.id}`;
   } else {
@@ -29207,6 +31072,7 @@ async function onPendingAct(btn: HTMLButtonElement): Promise<void> {
       return;
     }
     text = opt.text;
+    label = opt.label;
     ticket = entry.item.ticket;
     // FORK 2026-12-08 (needs undo): the same key on a retry; a new one after an Undo reopened the card (optionKey).
     idempotencyKey = optionKey(entry.item, option);
@@ -29221,7 +31087,8 @@ async function onPendingAct(btn: HTMLButtonElement): Promise<void> {
   renderPendingPanel();
   phoneTabsChanged();
   try {
-    await sendAsTyped(ticket, text, idempotencyKey);
+    // FORK 2026-12-13 (tap marker): the ticket reads that a tap sent these words, and which button.
+    await sendAsTyped(ticket, markTapped(label, text), idempotencyKey);
   } catch (err) {
     console.error("[pending] the send failed", err);
     pendingInFlight.delete(id);
@@ -31053,23 +32920,38 @@ async function setTicketModel(key: string, id: string): Promise<void> {
 
 /** The Effort menu: "" is Auto (clears the stored level). */
 async function setTicketEffort(key: string, lvl: string): Promise<void> {
+  let stored: string | undefined;
+  let modelRef = "";
   try {
-    await req(
+    const res = (await req(
       "sessions.patch",
       { key, thinkingLevel: lvl || null },
       { timeoutMs: SESSION_MUTATION_TIMEOUT_MS },
-    );
+    )) as {
+      entry?: { thinkingLevel?: string };
+      resolved?: { modelProvider?: string; model?: string };
+    } | null;
+    stored = res?.entry?.thinkingLevel || undefined;
+    modelRef = [res?.resolved?.modelProvider, res?.resolved?.model].filter(Boolean).join("/");
   } catch (err) {
     console.error("[ticket-effort] sessions.patch failed", key, err);
     showToast(`Effort not changed: ${err instanceof Error ? err.message : String(err)}`, true);
     await loadSessions();
     return;
   }
-  if (lvl) effortPinBySession.set(key, lvl);
+  // FORK 2026-12-13: the server clamps a level the model does not take. Pin and say what was
+  // STORED, never the level asked for, so the label cannot claim an effort the turn will not run.
+  const effective = lvl ? (stored ?? "") : "";
+  if (effective) effortPinBySession.set(key, effective);
   else effortPinBySession.delete(key);
-  saveEffortPin(key, lvl);
+  saveEffortPin(key, effective);
   showToast(
-    lvl ? `Effort: ${lvl}, from the next turn.` : "Effort: Auto. Thalamus sets it each turn.",
+    lvl && effective !== lvl
+      ? `Effort: you asked ${lvl}; ${modelRef || "this model"} does not support it, so it runs at ${effective || "Auto"}.`
+      : lvl
+        ? `Effort: ${lvl}, from the next turn.`
+        : "Effort: Auto. Thalamus sets it each turn.",
+    lvl !== "" && effective !== lvl,
   );
   await loadSessions();
 }
@@ -32252,6 +34134,7 @@ function applyTabSwitch(tab: Tab) {
     notePhoneAwayTab(); // 2026-12-01: the phone watches the chat it shows
     // FORK: Restore per-tab state atomically — no async, no clearing
     loadTabState(tab.id);
+    void restoreDraftFromGateway(tab.id); // FORK 2026-12-11: a newer copy from another tab or device
     voiceReader?.tabChanged(); // 2026-12-01: a selection being read belongs to its own chat
     updateSelect();
     const tmCanvas = $("treemap-canvas");
@@ -32286,6 +34169,9 @@ function applyTabSwitch(tab: Tab) {
 
   renderTabs();
   saveTabs();
+  // FORK 2026-12-13 (one butler): a line from the chat that left goes; back on a settled mega-chat, a pause may ask.
+  bringUp?.sync();
+  bringUp?.onChatSettled();
 }
 
 /**
@@ -33819,13 +35705,16 @@ function updateBudgetPanel() {
       !candidatePool.includes(id) &&
       AA_INTELLIGENCE_INDEX[id] < AA_INTELLIGENCE_INDEX["xai/grok-4.6"];
     const listedBakedIds = bakedIds.filter((id) => !heldOut(id));
-    const latestIds = new Set(
-      latestOfFamily([...candidatePool, ...listedBakedIds, ...unroutableModels().map((m) => m.id)]),
-    );
+    const latestIds = latestPickerIds([...candidatePool, ...listedBakedIds]);
     const isLatest = (id: string): boolean =>
       id === primary || chain.includes(id) || latestIds.has(id);
     const candidateIds = candidatePool.filter(isLatest);
-    const greyed = unroutableModels().filter((m) => latestIds.has(m.id));
+    // 2026-12-12: the no-route rows keep their own one-version contest (over everything this page
+    // can show) and are listed in MORE MODELS only, as reference: SMART MODELS matches the picker.
+    const greyedLatest = new Set(
+      latestOfFamily([...candidatePool, ...listedBakedIds, ...unroutableModels().map((m) => m.id)]),
+    );
+    const greyed = unroutableModels().filter((m) => greyedLatest.has(m.id));
     // FORK 2026-09-25: the PANEL no longer reads the top-23 floor. Once all 47 models were
     // back in config, the top 23 filled SMART MODELS.
     // SMART MODELS is now the picker's own set (panelIdsDownToCopilot); the top-23 floor
@@ -33898,8 +35787,9 @@ function updateBudgetPanel() {
       // export drives through window.__tzOpenDossier.
       html += '<div class="model-group-label">SMART MODELS</div>';
       html += '<div class="model-group-body">';
-      // 2026-11-03: every scored model sits at its rank; the ones nothing routes to are greyed.
-      for (const item of interleaveByScore(allIds, panelScore, greyed, smartFloor)) {
+      // 2026-11-03: every scored model sits at its rank. 2026-12-12: the ones nothing routes to
+      // moved to MORE MODELS, so this list shows only what the picker offers.
+      for (const item of interleaveByScore(allIds, panelScore, [], smartFloor)) {
         if ("entry" in item)
           html += renderUnroutableRow(item.entry, renderCostCol(unroutableTraceId(item.entry)));
         else renderAuthKeyRows(item.id, chainBadge.get(item.id) ?? "");
@@ -33912,7 +35802,7 @@ function updateBudgetPanel() {
     // binding below picks it up with no extra wiring. Default-collapsed (stated in
     // MODEL_SECTION_DEFAULT_COLLAPSED) — the point is that the long tail stays
     // reachable, not that it comes back into view.
-    const moreUnroutable = greyed.filter((m) => m.score < smartFloor);
+    const moreUnroutable = greyed;
     if (moreIds.length || moreUnroutable.length) {
       const open = !isCollapsed(
         "model:more-models",
@@ -33984,6 +35874,7 @@ function updateBudgetPanel() {
 
     html += `</div><div class="budget-updated">Updated ${new Date().toLocaleTimeString()}</div>`;
     el.innerHTML = html;
+    paintModelPrices(lookSetting?.modelColors, el, lookSetting?.lang ?? "en");
     reanchorOpenHint?.();
 
     // FORK 2026-10-01 — the
@@ -35545,7 +37436,14 @@ function allowedEffortLevels(modelId: string | null | undefined): string[] {
   // Auto + coarse budget buckets (estimate; no discrete effort levels upstream).
   if (/gemini|(?:^|\/)gem|gemma/.test(lo)) return ["", "low", "medium", "high"];
   // OpenAI families (mirror openai-reasoning-effort.ts; "none" → "" Auto).
+  // 2026-12-13: gpt-6* (Codex Astra/Sol/Terra/Luna) takes low..max. Probed live on the Codex
+  // backend: xhigh and max echoed back, ultra refused. Mirrors the backend Codex profile.
+  if (/gpt-?6/.test(lo)) return ["", "low", "medium", "high", "xhigh", "max"];
   if (/gpt-?5/.test(lo)) {
+    // GPT-5.6 vendor page 2026-08-27: none/low/medium/high/xhigh/max; the Codex backend takes max
+    // too (probed 2026-12-13). Checked before the /codex/ line, which an `openai-codex/` id
+    // matches by its provider prefix and which hid Max for gpt-5.6 on Codex.
+    if (/gpt-?5\.6/.test(lo)) return ["", "low", "medium", "high", "xhigh", "max"];
     if (/codex-mini/.test(lo)) return ["", "medium"];
     if (/codex-max/.test(lo)) return ["", "medium", "high", "xhigh"];
     if (/codex/.test(lo)) return ["", "low", "medium", "high", "xhigh"];
@@ -35553,8 +37451,6 @@ function allowedEffortLevels(modelId: string | null | undefined): string[] {
       return /gpt-?5-pro/.test(lo) ? ["", "high"] : ["", "medium", "high", "xhigh"];
     }
     if (/gpt-?5\.1\b/.test(lo)) return ["", "low", "medium", "high"];
-    // GPT-5.6 vendor page 2026-08-27: none/low/medium/high/xhigh/max.
-    if (/gpt-?5\.6/.test(lo)) return ["", "low", "medium", "high", "xhigh", "max"];
     // gpt-5.2…5.5 → none/low/medium/high/xhigh.
     if (/gpt-?5\.[2-9]/.test(lo)) return ["", "low", "medium", "high", "xhigh"];
     return ["", "minimal", "low", "medium", "high"]; // gpt-5 base
@@ -35920,8 +37816,11 @@ function renderThinkingSlider(): string {
  * chips compete in one pool, so a newer greyed GPT-6.2 Sol hides a configured 6.1 Sol. The picker
  * stops and the picker's greyed chips both read this set, so the two can never disagree.
  */
+// 2026-12-12 (the architect: remove the models we cannot route to): the picker no longer draws the no-route
+// chips, so they leave this contest too. Otherwise a newer version nobody serves would hide the
+// older one we do route, and the name would vanish. The newest ROUTABLE version wins.
 function latestPickerIds(configured: string[]): Set<string> {
-  return new Set(latestOfFamily([...configured, ...unroutableModels().map((m) => m.id)]));
+  return new Set(latestOfFamily(configured.filter((id) => !isPickerVisibilityHoldout(id))));
 }
 
 /**
@@ -36076,17 +37975,6 @@ function serverModelStopIndex(
   return stops.findIndex((s) => s.id !== null && bareModelTail(s.id) === tail);
 }
 
-// FORK 2026-08-29. Auto is not "no model" and it is not "the router" in the abstract — it is
-// THALAMUS choosing a model per task, and the tooltip is the one place that says so.
-// The served-model suffix is an ANNOTATION, never a selection — bible invariant I5 requires
-// the rail to state what DID serve rather than what config would pick, so this can only ADD
-// to the Auto label; nothing it returns feeds the stop-index computation above or below.
-function autoStopTitle(active?: { model?: string; modelProvider?: string }): string {
-  const served = servedLabelIdOf(active);
-  const suffix = served ? ` (last turn served by ${served})` : "";
-  return "Auto — thalamus picks the model for each task" + suffix;
-}
-
 // FORK 2026-06-13 (eeg): the model-force slider (bible §5.8h q2). Mirrors the
 // thinking slider's read path — the viewed session's CURRENT model override is
 // the session row's `model` field (the same field the Sessions alt-view shows);
@@ -36107,9 +37995,8 @@ function renderModelForceSlider(): string {
   // LAST turn, and under Auto that is whatever THALAMUS happened to route to — comparing the
   // stops against it made the rail report a pin nobody set, and made Auto unreachable in the
   // UI. serverPinOf returns the row's DECLARED override ("" === Auto, net of an in-flight Auto
-  // assertion — see autoAssertedSessions above); the served model survives only as the
-  // tooltip annotation in autoStopTitle. routingSignals below derives `cur`/`idx` through the
-  // identical two calls — one convention, two consumers, or the card and the rail disagree.
+  // assertion — see autoAssertedSessions above); the observed model is separate in the
+  // turn readout only, and isModelPinnedFor below reads the same pin through the same calls.
   const pinnedModel = sessionKey ? modelPinBySession.get(sessionKey) : undefined;
   const srv = serverPinOf(active, sessionKey ? autoAssertedSessions.has(sessionKey) : false);
   // Self-retiring: the marker exists only to outlive the fire-and-forget sessions.patch, so the
@@ -36153,7 +38040,6 @@ function renderModelForceSlider(): string {
     ...stops.filter((s) => s.id !== null).map((s) => chipScore(s.id) ?? Number.POSITIVE_INFINITY),
     Number.POSITIVE_INFINITY,
   );
-  const chipLatest = latestPickerIds(modelCatalogIdsForPickerAndPanel(Object.keys(chipCfg || {})));
   // The chips run weakest to strongest after Auto, so merge strongest-first and flip back.
   const chipItems = [
     ...stops.flatMap((s, i) => (s.id === null ? [{ id: String(i) }] : [])),
@@ -36164,8 +38050,9 @@ function renderModelForceSlider(): string {
         .reverse()
         .map(({ i }) => String(i)),
       (i) => chipScore(stops[Number(i)].id),
-      // 2026-11-18: only the greyed chips that are the newest version of their name.
-      unroutableModels().filter((m) => chipLatest.has(m.id)),
+      // 2026-12-12 (the architect, 10:53): models we cannot route to leave the picker (they stay listed
+      // in MORE MODELS). Was: the greyed chips that are the newest version of their name.
+      [],
       chipFloor,
     ).reverse(),
   ];
@@ -36216,6 +38103,7 @@ function renderModelForceSlider(): string {
     const usage = s.id === null ? null : getModelUsage(s.id.split("/")[0], s.id, undefined);
     const exhausted = usage?.exhausted === true;
     let exhaustedAttrs = "";
+    let backLabel = "";
     const tiers = s.id ? thalamusTiersOf(s.id) : [];
     const tierHint = tiers.length
       ? `\nThalamus suggestion for the ${tiers.map(roleWord).join(" + ")} stop (right-click to change)`
@@ -36225,7 +38113,7 @@ function renderModelForceSlider(): string {
     // 2026-11-13 (the architect): one black hover card for every chip. It names the model; a note
     // follows only with a direction (out of tokens, no service routing it yet).
     const hoverName = s.id === null ? "Auto" : modelFullName(s.id);
-    let hoverNote = s.id === null ? autoStopTitle(active) : "";
+    let hoverNote = s.id === null ? "Thalamus picks the model for each turn." : "";
     void tierHint;
     if (exhausted && usage && s.id) {
       const resetAt =
@@ -36234,7 +38122,9 @@ function renderModelForceSlider(): string {
       exhaustedAttrs =
         ` aria-disabled="true" data-model-id="${esc(s.id)}"` +
         (resetAt ? ` data-reset-at="${esc(resetAt)}"` : "");
-      hoverNote = `Out of tokens. ${usage.tooltip} Click to try anyway.`;
+      hoverNote = `Out of tokens. ${usage.tooltip} Tap twice to try anyway.`;
+      // 2026-12-12 (the architect): the return time is ON the chip, not only in a hover the phone never shows.
+      backLabel = spentBackLabel(resetAt, Date.now());
     }
     // 2026-11-18 (the owner: a red cross on every model we cannot route): a route whose sign-in
     // died reports `disconnected`, the other half of "this row cannot serve" (ModelUsageInfo).
@@ -36242,7 +38132,7 @@ function renderModelForceSlider(): string {
     const dead = !exhausted && usage?.disconnected === true;
     if (dead && usage && s.id) {
       exhaustedAttrs = ` aria-disabled="true" data-model-id="${esc(s.id)}"`;
-      hoverNote = `Cannot route now. ${usage.tooltip} Click to try anyway.`;
+      hoverNote = `Cannot route now. ${usage.tooltip} Tap twice to try anyway.`;
     }
     // 2026-11-05: an OpenRouter-only model with no credit wears the same red cross as a spent
     // token window, and keeps the black hover card with the add-credit link.
@@ -36254,11 +38144,29 @@ function renderModelForceSlider(): string {
       ">" +
       renderModelChip(s.id, i, chipH) +
       `<span class="model-btn-text">${esc(softHyphenate(label))}</span>` +
+      (backLabel ? `<span class="model-btn-back">${esc(backLabel)}</span>` : "") +
       (tiers.length ? `<span class="model-btn-tier">${roleLetters(tiers)}</span>` : "") +
       "</button>";
   }
-  out += "</div></div>";
-  return out;
+  out += "</div>";
+  if (!cur) {
+    // The configured primary is not the next dispatch; neither it nor the last served model
+    // changes which chip is selected for an Auto tab.
+    const primary = (modelConfigData as { primary?: string } | null)?.primary;
+    const usage = primary ? getModelUsage(providerOf(primary), primary) : null;
+    const running = inFlightTurnModel();
+    const observed = running ?? lastNamedAnswerModel(messages);
+    const summary = autoModelPickerSummary(
+      primary,
+      usage,
+      observed && { ...observed, running: !!running },
+      modelFullName,
+    );
+    if (summary) {
+      out += `<div class="thal-sug-line model-auto-summary">${esc(summary)}</div>`;
+    }
+  }
+  return out + "</div>";
 }
 
 // FORK 2026-07-25 (the architect): gather the live inputs the routing card explains. Reads the
@@ -37269,6 +39177,13 @@ async function wavReady(url: string): Promise<void> {
 }
 
 let voiceReadingTry: ReturnType<typeof setTimeout> | null = null;
+/**
+ * FORK 2026-12-13 (the architect: automatic purple lines start only when he is active on Tinker): someone at this device, from
+ * real input on this page (voice-presence.ts). Gates the automatic queue only: ▶, the selection reader and ⏸/⏹ stay his.
+ */
+let voicePresence: PresenceTracker | null = null;
+/** FORK 2026-12-13 (one butler): bring-up.ts, made in init(). */
+let bringUp: BringUp | null = null;
 /** 2026-12-01: the switch that speaks new answers while he is away is kept apart for the phone and the web. */
 function voiceAwayChoice(): string {
   return inPhoneApp() ? "voice:away:phone" : "voice:away:web";
@@ -37463,9 +39378,13 @@ function init() {
   // this machine's own speaker; the in-page <audio> is only the fallback without the plugin.
   // 2026-12-01: the phone app loads Tinker through its own relay on 127.0.0.1, which read as "the gateway's
   // machine", so the phone never polled and stayed silent from 11-30 evening. The app always polls.
+  voicePresence = createPresence();
   const voiceQueue = {
     base: "/tinker",
     activeSession: () => sessionKey,
+    // FORK 2026-12-13: an automatic line starts only while someone is active here; the `away` switch below no longer
+    // speaks to an empty room, and what was written while nobody was here is not read on return.
+    presence: voicePresence,
     onLine: (line: VoiceLine | null) => {
       // 2026-12-01 (a chat froze with a highlighted line and no ⏹): the ⏹ goes up before the highlight, and a
       // failure in the highlight never leaves one without the other.
@@ -37528,6 +39447,31 @@ function init() {
       },
     });
   }
+  // FORK 2026-12-13 (one butler): the owner's private mega-chat only; navigation by validated internal ids.
+  bringUp = createBringUp({
+    host: () => $("bring-up"),
+    chat: () => {
+      const tab = megaViewTab();
+      return tab?.sessionKey && !ganttViewFor
+        ? { sessionKey: tab.sessionKey, area: activeAreaId() }
+        : null;
+    },
+    busy: () => viewedSessionPending(),
+    presence: voicePresence,
+    headers: () => pendingSeatHeaders(),
+    open: {
+      zen: (id) => void window.open(`/zen/?card=${encodeURIComponent(id)}`, "_blank", "noopener"),
+      zenHome: () => void window.open("/zen/", "_blank", "noopener"),
+      task: (area, id) => openBringUpTaskCard(area, id),
+      decision: (area, id) => showPanelCard(area, id),
+      area: (area) => showAreaRoot(area),
+    },
+    canOpenArea: (area) => area !== activeAreaId() && areaHasButler(area),
+    draft: () =>
+      (document.getElementById("chat-textarea") as HTMLTextAreaElement | null)?.value ?? "",
+    setDraft: (text, caret) => setComposerText(text, caret),
+    touch: () => matchMedia("(pointer: coarse)").matches,
+  });
   restoreProviderErrors();
   app.innerHTML = `
     <nav class="sidebar">
@@ -37538,10 +39482,11 @@ function init() {
       <button class="nav-btn" data-tab="token-burner" data-hint="Token burner"><svg viewBox="0 0 24 24" style="stroke:#e8603c"><path d="M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.07-2.14-.22-4.05 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.15.43-2.29 1-3a2.5 2.5 0 0 0 2.5 2.5z"/></svg></button>
       <!-- FORK 2026-12-03: the keeper's own registry page, in a new window on its origin (secrets-button.ts). -->
       ${SECRETS_BUTTON_HTML}
-      <!-- FORK 2026-12-05 (mega-chat v2, bible 5.88): the upstream pages left the column. Their buttons stay here,
-           hidden, so every path that opens them still works (this column click path, switchTab, the page headers that
-           copy their icon, the Users button of multi-user mode); the More pages list of the settings card presses them. -->
-      <div class="nav-more" id="nav-more" hidden>
+      <!-- FORK 2026-12-05 (mega-chat v2, bible 5.88): the upstream pages left the column for the settings card's "More
+           pages". 2026-12-13 (the architect): they stand in the column again; the card lost its list. Config stays out of
+           sight (styles/base.css): the ⚙ at the foot opens it. -->
+      <div class="nav-sep"></div>
+      <div class="nav-more" id="nav-more">
         <button class="nav-btn" data-tab="overview" data-hint="Overview"><svg viewBox="0 0 24 24" style="stroke:#4ade80"><line x1="12" x2="12" y1="20" y2="10"/><line x1="18" x2="18" y1="20" y2="4"/><line x1="6" x2="6" y1="20" y2="16"/></svg></button>
         <button class="nav-btn" data-tab="channels" data-hint="Channels"><svg viewBox="0 0 24 24" style="stroke:#60a5fa"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg></button>
         <button class="nav-btn" data-tab="sessions" data-hint="Sessions"><svg viewBox="0 0 24 24" style="stroke:#c084fc"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/><line x1="16" x2="8" y1="13" y2="13"/><line x1="16" x2="8" y1="17" y2="17"/></svg></button>
@@ -37644,10 +39589,16 @@ function init() {
            it, so its scroll and its stream are untouched. openGanttView / closeGanttView. -->
       <section class="gantt-view" id="desktop-area-chart" aria-label="Area Gantt chart" hidden></section>
       <div class="gantt-view" id="phone-area-chart" hidden></div>
+      <!-- FORK 2026-12-11 (tasks panel): the area's board of tasks, beside the Gantt; desk and phone (openDesktopTasks,
+           openPhoneTasks). Static hosts, their clicks delegated once (mountTasksPanel). -->
+      <section class="gantt-view tasks-view" id="desktop-area-tasks-pane" aria-label="Tasks" hidden></section>
+      <section class="gantt-view tasks-view" id="phone-tasks-pane" aria-label="Tasks" hidden></section>
       <div class="gantt-view" id="gantt-view" hidden><iframe title="Gantt chart" src="about:blank"></iframe></div>
       <!-- FORK 2026-10-06: the pane starts empty; "Connecting to the gateway" is the moving indicator
            (history-loading.ts), painted over it until the socket connects. -->
       <div class="messages" id="messages"></div>
+      <!-- FORK 2026-12-13 (one butler): one quiet line at a natural pause (bring-up.ts). Static host, hidden when empty. -->
+      <div class="bring-up-host" id="bring-up" hidden></div>
       <!-- FORK 2026-06-11 — tinkerui-slider: the per-tab thinking slider was
            RELOCATED from this chat-area strip into the Models side panel
            (#budget-panel), rendered directly under the active tab's model row by
@@ -37870,6 +39821,7 @@ function init() {
   // and the live tab re-sync (resyncTabsFromFile) on visible, on focus and every 20 s.
   const phoneMode = initPhoneMode({
     getTabs: () => tabs,
+    execPanel: () => ensureExecPanel(),
     getActiveTabId: () => activeTabId,
     isZenTab,
     isRunning: (id) => tabsRunningNow().has(id),
@@ -37904,6 +39856,28 @@ function init() {
       } else openPhoneChart(id);
     },
     closeChart: phoneChartBack,
+    // FORK 2026-12-11 (tasks panel): Tasks beside the Gantt, the same chats; Back closes it first.
+    toggleTasks: (id) => {
+      if (tasksOpen?.where === "phone") closePhoneTasks();
+      else openPhoneTasks(id);
+    },
+    closeTasks: phoneTasksBack,
+    tasksBadge: tasksBadgeNow,
+    // FORK 2026-12-12 (mega-chat reminder): the Auto-remind switch right of Tasks, the root's area.
+    reminder: () => {
+      const area = tasksRootArea();
+      if (!area) {
+        return null;
+      }
+      reminders.refresh(area);
+      return reminders.stateOf(area);
+    },
+    setReminder: (on) => {
+      const area = tasksRootArea();
+      if (area) {
+        void reminders.set(area, on);
+      }
+    },
     reportChartVisibility: (detail) => reportPhoneChart("phone-gantt-visibility", detail),
     reportChartTap: (detail) => reportPhoneChart("phone-gantt-tap", detail),
     areaGroups: () => {
@@ -38132,8 +40106,13 @@ function init() {
   };
   window.addEventListener("beforeunload", flushDraftNow);
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "hidden") flushDraftNow();
+    if (document.visibilityState === "hidden") {
+      flushDraftNow();
+      draftMirror.flush(); // FORK 2026-12-11: the gateway's copy goes now, not after the debounce
+    }
   });
+  window.addEventListener("pagehide", () => draftMirror.flush());
+  ta.addEventListener("blur", () => draftMirror.flush());
   // Size to fit restored draft + focus
   if (ta.value) {
     requestAnimationFrame(autoResizeTA);
@@ -38462,6 +40441,30 @@ function init() {
       const stop = readModelStop(e);
       if (!stop) {
         return;
+      }
+      // 2026-12-12 (the architect, after Opus failed at 10:54 on a spent seat): a tap on a crossed chip does
+      // not pin it. The first tap says why and when it comes back; a second tap on the same chip
+      // within 8 s pins it anyway (the usage report can be stale, so this stays a warning).
+      const tapped = (e.target as HTMLElement).closest<HTMLElement>(".model-btn");
+      if (
+        stop.id &&
+        tapped?.classList.contains("model-btn-exhausted") &&
+        !tapped.classList.contains("active")
+      ) {
+        const now = Date.now();
+        if (spentTapArmed?.id !== stop.id || now - spentTapArmed.at > 8000) {
+          spentTapArmed = { id: stop.id, at: now };
+          const back = spentBackLabel(tapped.dataset.resetAt, now);
+          showToast(
+            `${tapped.dataset.hoverName || shortModelLabel(stop.id)} cannot run now` +
+              (back ? `, back ${back}` : "") +
+              ". Tap it again to pin it anyway.",
+            true,
+            5000,
+          );
+          return;
+        }
+        spentTapArmed = null;
       }
       // Press this one, unpress the rest — the whole point of the group.
       const group = (e.target as HTMLElement).closest(".model-btn-group");
@@ -38850,7 +40853,14 @@ function init() {
       }
       btn.classList.remove("choice-btn--chosen");
     };
-    sendOwnerTap(text).then(unlock, (err: unknown) => {
+    // FORK 2026-12-13 (tap marker): the prompt says it came from a tap, with the label the button showed (its own
+    // text nodes; the `.choice-send` line under it is the words, not the label).
+    const label = [...btn.childNodes]
+      .filter((n) => n.nodeType === Node.TEXT_NODE)
+      .map((n) => n.textContent ?? "")
+      .join("")
+      .trim();
+    sendOwnerTap(markTapped(label || text, text)).then(unlock, (err: unknown) => {
       console.error("[choices] tap send failed", err);
       unlock();
     });
@@ -38886,6 +40896,47 @@ function init() {
     }
     void setReportRead(key, btn.hasAttribute("data-report-read"));
   });
+  // FORK 2026-12-13 — "🌿 in the task Fractal under HH:MM ↓": scroll to that card (fractal-prompt-state.ts).
+  document.addEventListener("click", (ev) => {
+    const jump = (ev.target as HTMLElement | null)?.closest(
+      "a.fractal-state-jump",
+    ) as HTMLElement | null;
+    const parent = jump?.dataset.fractalJump;
+    if (!jump || !parent) {
+      return;
+    }
+    ev.preventDefault();
+    const card = [...document.querySelectorAll<HTMLElement>("[data-fractal-card]")].find(
+      (el) => el.dataset.fractalCard === parent,
+    );
+    if (card) {
+      card.scrollIntoView({ block: "center", behavior: "smooth" });
+      card.classList.add("fractal-card-flash");
+      setTimeout(() => card.classList.remove("fractal-card-flash"), 1_600);
+    }
+  });
+  // FORK 2026-12-13 (response receipts): the Read tick under a report, and the glimpse rule's inputs. The same guards as
+  // the buttons: only the page's own markup in the feed, a key the last paint drew.
+  document.addEventListener("change", (ev) => {
+    const box = (ev.target as HTMLElement | null)?.closest<HTMLInputElement>(
+      "input[data-report-tick]",
+    );
+    const key = box?.closest<HTMLElement>("[data-report-key]")?.dataset.reportKey ?? "";
+    if (
+      !box ||
+      !box.closest("#messages") ||
+      box.closest(".chat-html-inline") ||
+      box.closest(".report-body") ||
+      !reportsNow.has(key)
+    ) {
+      return;
+    }
+    setReportTick(key, box.checked);
+  });
+  installFeedSpeed(window, () => $("messages"));
+  setInterval(glimpseTick, 250);
+  setInterval(() => void flushReceipts(), RECEIPT_RETRY_MS);
+  window.addEventListener("online", () => void flushReceipts());
   document.addEventListener("click", (ev) => {
     const target = ev.target as HTMLElement | null;
     const link = target?.closest(".fs-link") as HTMLElement | null;
@@ -39041,6 +41092,7 @@ function init() {
   mountTicketsRail(app);
   // FORK 2026-12-06 (pending decisions, tinker-ui.md §5.8BK): the panel at the top of the mega-chat.
   mountPendingPanel();
+  mountTasksPanel(); // FORK 2026-12-11 (tasks panel)
 
   // FORK 2026-09-10: FE/BE rebuild buttons. Hit tinker-prod-ui on this origin
   // (/api/rebuild/*), not the gateway. FORK 2026-10-03: a success reloads only the page whose
@@ -39494,28 +41546,51 @@ function init() {
   look?.mount();
   projects?.mount(() => switchTab("chat"));
   // Read only layout after the phone handle has finished its slide. Never record desk content.
+  // 2026-12-11: also on an opening by swipe (the flip phone opens Graphs by swipe: only its closing taps were traced),
+  // with the Graphs body's state; the chart count read a class the charts never had (.pg-chart).
+  const reportPhoneExec = (cause: string, before: string | null, delay: number): void => {
+    setTimeout(() => {
+      const p = document.getElementById("exec-panel");
+      const r = p?.getBoundingClientRect();
+      const rect = r ? [r.x, r.y, r.width, r.height].map(Math.round).join(",") : "absent";
+      const hit = document.elementFromPoint(innerWidth / 2, innerHeight / 2);
+      const handle = document.getElementById("phone-tab-exec");
+      const graphs = document.getElementById("exec-graphs-body");
+      const state = !graphs
+        ? "absent"
+        : graphs.querySelector(".exec-kpi-loading")
+          ? "loading"
+          : graphs.dataset.populated === "1"
+            ? "drawn"
+            : "other";
+      const tab = p ? [...p.classList].find((c) => c.startsWith("exec-tab-active-")) : null;
+      const detail = `before=${before} after=${handle?.getAttribute("aria-expanded")} at=${delay}ms chat=${activeTab === "chat"} exec=${app.classList.contains("exec-mode")} tab=${tab?.slice(16) ?? "none"} graphs=${state} bottomCollapsed=${app.classList.contains("bottom-collapsed")} rect=${rect} centerInPanel=${Boolean(hit && p?.contains(hit))} charts=${p?.querySelectorAll(".pg-svg").length ?? 0} scroll=${p?.scrollTop}/${p?.scrollHeight}`;
+      void fetch("/api/page-load", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Tinker-Action": "page-load" },
+        body: JSON.stringify({ cause, bundle: OWN_BUNDLE, detail }),
+      }).catch((err) => console.error(`[${cause}]`, err));
+    }, delay);
+  };
   document.addEventListener(
     "click",
     (event) => {
       if (!phoneMode.isActive() || !(event.target instanceof Element)) return;
       const handle = event.target.closest("#phone-tab-exec");
       if (!handle) return;
-      const before = handle.getAttribute("aria-expanded");
-      setTimeout(() => {
-        const p = document.getElementById("exec-panel");
-        const r = p?.getBoundingClientRect();
-        const rect = r ? [r.x, r.y, r.width, r.height].map(Math.round).join(",") : "absent";
-        const hit = document.elementFromPoint(innerWidth / 2, innerHeight / 2);
-        const detail = `before=${before} after=${handle.getAttribute("aria-expanded")} chat=${activeTab === "chat"} exec=${app.classList.contains("exec-mode")} bottomCollapsed=${app.classList.contains("bottom-collapsed")} rect=${rect} centerInPanel=${Boolean(hit && p?.contains(hit))} charts=${p?.querySelectorAll(".pg-chart").length ?? 0} scroll=${p?.scrollTop}/${p?.scrollHeight}`;
-        void fetch("/api/page-load", {
-          method: "POST",
-          headers: { "Content-Type": "application/json", "X-Tinker-Action": "page-load" },
-          body: JSON.stringify({ cause: "phone-exec-tap", bundle: OWN_BUNDLE, detail }),
-        }).catch((err) => console.error("[phone-exec-tap]", err));
-      }, 350);
+      reportPhoneExec("phone-exec-tap", handle.getAttribute("aria-expanded"), 350);
     },
     true,
   );
+  let phoneExecWasOn = app.classList.contains("exec-mode");
+  new MutationObserver(() => {
+    const on = app.classList.contains("exec-mode");
+    if (on && !phoneExecWasOn && phoneMode.isActive()) {
+      reportPhoneExec("phone-exec-open", "false", 350);
+      reportPhoneExec("phone-exec-open", "false", 4000);
+    }
+    phoneExecWasOn = on;
+  }).observe(app, { attributes: true, attributeFilter: ["class"] });
   // Trace the handset-only Configuration failure without recording chat or settings data.
   document.addEventListener(
     "click",
@@ -39549,7 +41624,6 @@ function init() {
       FRACTAL_SETTINGS_SWITCH,
       areaTabsSettingsSwitch({ on: areaModeOn, set: setAreaMode }),
     ],
-    pages: morePages,
     openConfig: () => {
       if (phoneMode.isActive()) phoneMode.closeAll();
       switchTab("config");
@@ -40174,12 +42248,12 @@ function init() {
     } | null;
     const modelsMeta = cfg?.models;
     if (modelsMeta && Object.keys(modelsMeta).length > 0) {
-      return Object.keys(modelsMeta)
-        .filter((id) => !modelIsHiddenFromModelsPanel(id))
-        .sort((a, b) => {
-          const intel = compareModelIntelligence(a, b, modelsMeta);
-          return intel !== 0 ? intel : a.localeCompare(b);
-        });
+      // 2026-12-12 (the architect: Astra 6.2 out of every list): the cron menu reads the same catalog boundary as the
+      // picker and the MODELS panel, so a model held out there is never offered here either.
+      return modelCatalogIdsForPickerAndPanel(Object.keys(modelsMeta)).sort((a, b) => {
+        const intel = compareModelIntelligence(a, b, modelsMeta);
+        return intel !== 0 ? intel : a.localeCompare(b);
+      });
     }
     return cronPanelModels.map(cronModelRef).sort((a, b) => a.localeCompare(b));
   }
@@ -40201,13 +42275,17 @@ function init() {
   function cronPickerOptionsHtml(selected: string | undefined, emptyLabel: string): string {
     const selectedRef = selected?.trim() ?? "";
     const ids = cronSortedModelRefs();
+    // A pin to a model the menu does not offer (held out, like Astra 6.2) still runs: say "unavailable" only for
+    // a model that is not configured at all.
+    const configuredModels = (modelConfigData as { models?: Record<string, unknown> } | null)
+      ?.models;
     const rows = [
       `<button type="button" class="cron-model-option${selectedRef ? "" : " selected"}" data-value="" role="option">${escapeHtml(emptyLabel)}</button>`,
     ];
     if (selectedRef && !ids.includes(selectedRef)) {
       const visual = cronModelChoiceVisual(selectedRef);
       rows.push(
-        `<button type="button" class="cron-model-option selected" data-value="${escapeHtml(selectedRef)}" role="option">${visual.icon}<span>${escapeHtml(visual.label)}</span><span class="cron-model-option-note">unavailable</span></button>`,
+        `<button type="button" class="cron-model-option selected" data-value="${escapeHtml(selectedRef)}" role="option">${visual.icon}<span>${escapeHtml(visual.label)}</span>${configuredModels?.[selectedRef] ? "" : '<span class="cron-model-option-note">unavailable</span>'}</button>`,
       );
     }
     for (const id of ids) {
@@ -46145,6 +48223,8 @@ function init() {
   let logsAutoFollow = true;
   let logsCursor: number | undefined;
   let logsInterval: ReturnType<typeof setInterval> | null = null;
+  let waStatePoll: ReturnType<typeof setInterval> | null = null;
+  let waLoginSeq = 0;
   let logsLevelFilters = new Set(["info", "warn", "error", "fatal"]);
   let logsFilterText = "";
 
@@ -46153,6 +48233,11 @@ function init() {
     if (logsInterval && tab !== "logs") {
       clearInterval(logsInterval);
       logsInterval = null;
+    }
+    if (waStatePoll && tab !== "channels") {
+      clearInterval(waStatePoll);
+      waStatePoll = null;
+      waLoginSeq++;
     }
 
     const color = TAB_COLORS[tab];
@@ -46188,6 +48273,16 @@ function init() {
           break;
         case "agents":
           await renderAgentsTab(body, sub);
+          // FORK 2026-12-11: plugin config `look.assistants`, a name writes "<Name>, " in the box (assistants.ts).
+          {
+            const assistants = lookSetting?.assistants ?? [];
+            const title = lookText(lookSetting?.lang ?? "en", "My assistants");
+            mountAssistants(body, assistants, title, (name) => {
+              switchTab("chat");
+              const box = document.getElementById("chat-textarea") as HTMLTextAreaElement | null;
+              if (box) writeAssistantName(box, name, assistants);
+            });
+          }
           break;
         case "skills":
           await renderSkillsTab(body, sub);
@@ -46365,9 +48460,9 @@ function init() {
           ${accts.length ? renderChannelAccounts(accts, ch) : ""}
           ${
             ch === "whatsapp"
-              ? `<div style="margin-top:8px;display:flex;gap:4px;flex-wrap:wrap">
-            <button class="alt-wa-btn" data-action="qr" style="background:var(--surface2);border:1px solid var(--border);color:var(--accent);border-radius:4px;padding:3px 10px;font-size:10px;cursor:pointer">Show QR</button>
-            <button class="alt-wa-btn" data-action="relink" style="background:var(--surface2);border:1px solid var(--border);color:var(--muted);border-radius:4px;padding:3px 10px;font-size:10px;cursor:pointer">Relink</button>
+              ? `<div id="wa-state">${renderWaState(data)}</div>
+          <div style="margin-top:8px;display:flex;gap:4px;flex-wrap:wrap">
+            <button class="alt-wa-btn" data-action="relink" style="background:var(--accent);border:1px solid var(--accent);color:var(--bg);border-radius:4px;padding:4px 14px;font-size:11px;font-weight:600;cursor:pointer">Relink</button>
             <button class="alt-wa-btn" data-action="probe" style="background:var(--surface2);border:1px solid var(--border);color:var(--muted);border-radius:4px;padding:3px 10px;font-size:10px;cursor:pointer">Probe</button>
             <button class="alt-wa-btn" data-action="logout" style="background:rgba(239,68,68,0.15);border:1px solid rgba(239,68,68,0.3);color:var(--red);border-radius:4px;padding:3px 10px;font-size:10px;cursor:pointer">Logout</button>
           </div>
@@ -46391,27 +48486,27 @@ function init() {
         e.stopPropagation();
         const action = (btn as HTMLElement).dataset.action;
         const qrArea = document.getElementById("wa-qr-area");
-        if (action === "qr" || action === "relink") {
-          if (qrArea) {
-            qrArea.innerHTML = `<div style="padding:20px;font-size:10px;color:var(--muted)">Requesting QR…</div>`;
-          }
-          const r = (await req("web.login.start", { force: action === "relink" }).catch((err) => ({
-            message: (err as Error).message,
-          }))) as unknown;
-          if (qrArea) {
-            if (r?.qrDataUrl) {
-              qrArea.innerHTML = `<div style="margin-top:8px;text-align:center"><img src="${r.qrDataUrl}" alt="WhatsApp QR" style="max-width:200px;border-radius:8px;border:2px solid var(--border)"><div style="font-size:10px;color:var(--muted);margin-top:4px">${altEsc(r.message ?? "Scan with WhatsApp")}</div></div>`;
-            } else {
-              qrArea.innerHTML = `<div style="padding:20px;font-size:10px;color:var(--muted)">${altEsc(r?.message ?? "No QR available")}</div>`;
-            }
-          }
+        if (action === "relink") {
+          await waRelink(snap.channels.whatsapp ?? {});
         } else if (action === "probe") {
           await req("channels.status", { probe: true }).catch(() => null);
           renderAltView("channels");
         } else if (action === "logout") {
           if (confirm("Logout from WhatsApp?")) {
-            await req("channels.logout", { channel: "whatsapp" }).catch(() => null);
-            renderAltView("channels");
+            // FORK 2026-12-13: the gateway refuses while the pairing may still work
+            // (store-guard.ts); show why instead of silently re-rendering.
+            const err = await req("channels.logout", { channel: "whatsapp" }).then(
+              () => null,
+              (e) => (e as Error)?.message ?? String(e),
+            );
+            if (err) {
+              const qrArea = document.getElementById("wa-qr-area");
+              if (qrArea) {
+                qrArea.innerHTML = `<div style="padding:12px;font-size:11px;color:#fca5a5">${altEsc(err)}</div>`;
+              }
+            } else {
+              renderAltView("channels");
+            }
           }
         }
       });
@@ -46423,6 +48518,144 @@ function init() {
         renderAltView("channels");
       });
     });
+    startWaStatePoll();
+  }
+
+  // FORK 2026-12-13 — WhatsApp on the Channels tab: one named state with since-when
+  // and the last real error, refreshed live; Relink shows the QR, keeps it fresh and
+  // waits for the scan, so the state turns Connected with no other step.
+  // Before this, Relink force-deleted a WORKING pairing with no warning and never
+  // waited for the scan (12-13 15:00: link dropped, QR never scanned).
+  const WA_STATES: Record<string, { label: string; color: string; hint?: string }> = {
+    connected: { label: "Connected", color: "var(--green)" },
+    connecting: { label: "Connecting…", color: "#eab308" },
+    "needs-relink": {
+      label: "Needs relink",
+      color: "#eab308",
+      hint: "Press Relink and scan the QR with WhatsApp → Linked devices.",
+    },
+    "client-outdated": {
+      label: "Client outdated",
+      color: "var(--red)",
+      hint: "WhatsApp rejects this client build; relinking will not help. Rebuild it: scripts/build-whatsmeow-node.sh",
+    },
+    disconnected: { label: "Disconnected", color: "var(--red)" },
+  };
+
+  function waStateOf(d: Record<string, unknown>): string {
+    if (typeof d.state === "string") return d.state;
+    if (d.connected === true) return "connected";
+    if (d.linked === false) return "needs-relink";
+    return d.running === true ? "connecting" : "disconnected";
+  }
+
+  function renderWaState(d: Record<string, unknown>): string {
+    const st = waStateOf(d);
+    const meta = WA_STATES[st] ?? WA_STATES.disconnected;
+    const since = typeof d.stateSince === "number" ? altRelTime(d.stateSince) : "";
+    const self = (d.self as { e164?: string | null } | undefined)?.e164;
+    const err =
+      st === "connected"
+        ? ""
+        : String(
+            d.lastRealError ??
+              (d.lastError && d.lastError !== "not linked" ? d.lastError : "") ??
+              "",
+          );
+    const errAt =
+      typeof d.lastRealErrorAt === "number" ? ` · ${altRelTime(d.lastRealErrorAt)}` : "";
+    return `<div style="display:flex;align-items:center;gap:8px;padding:8px 10px;border:1px solid var(--border);border-radius:6px;background:var(--bg);margin:4px 0 6px">
+        <span style="width:10px;height:10px;border-radius:50%;background:${meta.color};flex:none"></span>
+        <div style="flex:1;min-width:0">
+          <div style="font-size:12px;font-weight:600;color:${meta.color}">${altEsc(meta.label)}${self && st === "connected" ? ` <span style="color:var(--muted);font-weight:400">${altEsc(self)}</span>` : ""}</div>
+          <div style="font-size:10px;color:var(--muted)">${since ? `since ${altEsc(since)}` : ""}${meta.hint ? `${since ? " · " : ""}${altEsc(meta.hint)}` : ""}</div>
+        </div>
+      </div>
+      ${err ? `<div style="padding:6px 8px;background:rgba(239,68,68,0.1);border:1px solid rgba(239,68,68,0.3);border-radius:4px;font-size:10px;color:#fca5a5">Last error${altEsc(errAt)}: ${altEsc(err)}</div>` : ""}`;
+  }
+
+  function startWaStatePoll() {
+    if (waStatePoll) clearInterval(waStatePoll);
+    waStatePoll = setInterval(async () => {
+      const box = document.getElementById("wa-state");
+      if (!box) {
+        if (waStatePoll) clearInterval(waStatePoll);
+        waStatePoll = null;
+        return;
+      }
+      if (document.hidden) return;
+      const snap = (await req("channels.status", {}).catch(() => null)) as {
+        channels?: Record<string, Record<string, unknown>>;
+      } | null;
+      const d = snap?.channels?.whatsapp;
+      if (d) box.innerHTML = renderWaState(d);
+    }, 5000);
+  }
+
+  function waQrHtml(qrDataUrl: string, note: string): string {
+    return `<div style="margin-top:8px;text-align:center"><img id="wa-qr-img" src="${qrDataUrl}" alt="WhatsApp QR" style="width:220px;max-width:100%;border-radius:8px;border:2px solid var(--border);background:#fff"><div id="wa-qr-note" style="font-size:10px;color:var(--muted);margin-top:4px">${altEsc(note)}</div></div>`;
+  }
+
+  async function waRelink(d: Record<string, unknown>) {
+    const qrArea = document.getElementById("wa-qr-area");
+    if (!qrArea) return;
+    const st = waStateOf(d);
+    if (
+      d.linked === true &&
+      !confirm(
+        st === "connected"
+          ? "WhatsApp is connected. Relink unlinks this device and needs a new scan. Continue?"
+          : "This device is still linked. Relink discards that link and needs a new scan. Continue?",
+      )
+    ) {
+      return;
+    }
+    const seq = ++waLoginSeq;
+    const say = (msg: string, red = false) => {
+      qrArea.innerHTML = `<div style="padding:12px;font-size:11px;color:${red ? "#fca5a5" : "var(--muted)"}">${altEsc(msg)}</div>`;
+    };
+    say("Requesting QR…");
+    const r = (await req("web.login.start", { force: true }).catch((err) => ({
+      message: (err as Error)?.message ?? String(err),
+    }))) as { qrDataUrl?: string; message?: string; connected?: boolean };
+    if (seq !== waLoginSeq) return;
+    if (!r?.qrDataUrl) {
+      say(r?.message ?? "No QR available", true);
+      return;
+    }
+    qrArea.innerHTML = waQrHtml(
+      r.qrDataUrl,
+      "Scan in WhatsApp → Settings → Linked devices → Link a device",
+    );
+    const started = Date.now();
+    while (seq === waLoginSeq && document.getElementById("wa-qr-area") === qrArea) {
+      const w = (await req("web.login.wait", { timeoutMs: 15000 }, { timeoutMs: 30000 }).catch(
+        (err) => ({
+          connected: false,
+          message: (err as Error)?.message ?? String(err),
+        }),
+      )) as { connected?: boolean; message?: string };
+      if (seq !== waLoginSeq) return;
+      if (w.connected) {
+        qrArea.innerHTML = `<div style="padding:12px;font-size:12px;font-weight:600;color:var(--green)">Linked. WhatsApp is connecting…</div>`;
+        const snap = (await req("channels.status", {}).catch(() => null)) as {
+          channels?: Record<string, Record<string, unknown>>;
+        } | null;
+        const box = document.getElementById("wa-state");
+        if (box && snap?.channels?.whatsapp) box.innerHTML = renderWaState(snap.channels.whatsapp);
+        return;
+      }
+      if (/expired|failed|No active/i.test(w.message ?? "") || Date.now() - started > 170_000) {
+        say(`${w.message ?? "The QR expired."} Press Relink for a new QR.`, true);
+        return;
+      }
+      // WhatsApp rotates the QR about every 20 s; show the current one.
+      const r2 = (await req("web.login.start", { force: false }).catch(() => null)) as {
+        qrDataUrl?: string;
+      } | null;
+      const img = document.getElementById("wa-qr-img") as HTMLImageElement | null;
+      if (img && r2?.qrDataUrl && img.src !== r2.qrDataUrl) img.src = r2.qrDataUrl;
+    }
   }
 
   function renderChannelAccounts(accts: unknown[], _channel: string): string {
@@ -47389,7 +49622,7 @@ function init() {
           <input type="range" id="cfg-voice-volume" min="0" max="100" step="1" value="${voicePct}" aria-label="Voice volume" style="flex:1;accent-color:var(--accent)">
           <span id="cfg-voice-volume-val" style="min-width:36px;text-align:right;font-family:'SF Mono',monospace">${voicePct} %</span>
         </label>
-        <label style="display:flex;align-items:center;gap:10px;font-size:11px;margin-top:8px" title="Off: a new answer waits until you look at its chat. On: the chat left open here speaks a new answer at once, even when you are not looking.">
+        <label style="display:flex;align-items:center;gap:10px;font-size:11px;margin-top:8px" title="Since 2026-12-13 a purple line starts by itself only while you are active on this page (typing, moving the mouse, touching). With nobody here, this switch speaks nothing; on your return only the open chat's newest answer of the last 3 minutes is read.">
           <input type="checkbox" id="cfg-voice-away" ${getChoice(voiceAwayChoice(), "off") === "on" ? "checked" : ""} style="accent-color:var(--accent)">
           <span>Speak new answers while I am away <span style="color:var(--muted)">(${inPhoneApp() ? "phone" : "web"})</span></span>
         </label>${browserVoiceSetting ? `<div id="cfg-voice-picker"></div>` : ""}
@@ -48934,12 +51167,30 @@ function init() {
           if (tab && isRootTab(tab, book) && !isJarvisApp(window))
             openDesktopAreaChart(tab, areaOfTab(book, tab));
         }
+      } else if (act === "area-tasks") {
+        // FORK 2026-12-11 (tasks panel): the same chats as the Gantt.
+        if (tasksOpen?.where === "desk") {
+          closeDesktopTasks();
+        } else {
+          const tab = tabs.find((t) => t.id === activeTabId);
+          const book = areaBookNow();
+          if (tab && isRootTab(tab, book) && !isJarvisApp(window))
+            openDesktopTasks(tab, areaOfTab(book, tab));
+        }
       } else if (act === "gantt") {
         if (ganttViewFor === activeTabId) {
           closeGanttView();
         } else {
           openGanttView(activeTabId);
         }
+      }
+    });
+    // FORK 2026-12-12 (mega-chat reminder): the Auto-remind switch of the root's area.
+    head.addEventListener("change", (e) => {
+      const input = e.target as HTMLInputElement;
+      const area = tasksRootArea();
+      if (input.id === "desktop-area-remind" && area) {
+        void reminders.set(area, input.checked);
       }
     });
     head.addEventListener("dblclick", (e) => {

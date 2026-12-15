@@ -1,0 +1,56 @@
+/* FORK 2026-12-13 (one butler): the quiet "By the way" line under the mega-chat's messages (bring-up.ts).
+   Colours come only from the page's theme variables, so every skin paints it; hidden host = zero height. */
+.bring-up-host[hidden] {
+  display: none;
+}
+.bring-up-host {
+  padding: 0 14px 6px;
+}
+.bring-up {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+  font-size: 0.86em;
+  line-height: 1.4;
+  color: var(--muted, var(--text));
+  border-top: 1px solid var(--border, transparent);
+  padding-top: 6px;
+}
+.bring-up__text {
+  flex: 1 1 18em;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.bring-up__lead {
+  font-style: italic;
+}
+.bring-up__acts {
+  display: inline-flex;
+  gap: 6px;
+}
+.bring-up__btn {
+  font: inherit;
+  color: var(--accent, var(--text));
+  background: none;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  padding: 1px 6px;
+  cursor: pointer;
+}
+.bring-up__btn:hover,
+.bring-up__btn:focus-visible {
+  border-color: var(--border, currentColor);
+  background: var(--surface, transparent);
+  outline: none;
+}
+.bring-up--touch .bring-up__btn {
+  min-height: 36px;
+  padding: 4px 10px;
+}
+@media (max-width: 700px) {
+  .bring-up__acts {
+    width: 100%;
+    justify-content: flex-end;
+  }
+}

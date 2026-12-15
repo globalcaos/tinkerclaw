@@ -269,6 +269,13 @@ export {
   sanitizeChatHistoryMessages,
 } from "../chat-display-projection.js";
 import { driverForGatewayClient, noteSessionDriver } from "../../forensic/llm-ledger.js";
+import { noteFractalDecision } from "../../infra/fractal/prompt-state.js";
+import {
+  getPromptLedger,
+  loadPromptLedgerRuntime,
+  takeLedgerRedispatch,
+} from "../prompt-ledger.js";
+import { getDraftStore } from "../tinker-draft-store.js";
 
 // FORK 2026-10-01 (TINKER_UI_DESIGN_BIBLE/lifecycles.md L4b; bug-log.md [chat-divergence] cause 6):
 // the restart drain's `preparing` participant. chat.send tracks every prompt it acks here until the
@@ -784,6 +791,20 @@ function isAcpBridgeClient(client: GatewayRequestHandlerOptions["client"]): bool
     info?.displayName === "ACP" &&
     info?.version === "acp"
   );
+}
+
+/** A human's composer: the Tinker page and the Control UI. Not the CLI, a backend loopback, a node or a probe. */
+function isComposerClient(client: GatewayRequestHandlerOptions["client"]): boolean {
+  const mode = client?.connect?.client?.mode;
+  return mode === GATEWAY_CLIENT_MODES.WEBCHAT || mode === GATEWAY_CLIENT_MODES.UI;
+}
+
+function clearDraftForSend(sessionKey: string): void {
+  try {
+    getDraftStore().delete(sessionKey);
+  } catch {
+    /* a draft that cannot be deleted is overwritten by the page's own clear; the send goes on */
+  }
 }
 
 function canInjectSystemProvenance(client: GatewayRequestHandlerOptions["client"]): boolean {
@@ -1712,6 +1733,8 @@ function appendAssistantTranscriptMessage(params: {
     origin: AbortOrigin;
     runId: string;
   };
+  /** FORK 2026-12-14 (refused-turn-keeps-prompt): see the pre-run failure branch of chat.send. */
+  precedingUserMessage?: Record<string, unknown>;
 }): TranscriptAppendResult {
   const transcriptPath = resolveTranscriptPath({
     sessionId: params.sessionId,
@@ -1740,6 +1763,14 @@ function appendAssistantTranscriptMessage(params: {
     return { ok: true };
   }
 
+  // A user turn whose key is already on disk was written before (a second pass): not again.
+  const userKey = params.precedingUserMessage?.idempotencyKey;
+  const precedingUserMessage =
+    params.precedingUserMessage &&
+    !(typeof userKey === "string" && transcriptHasIdempotencyKey(transcriptPath, userKey))
+      ? params.precedingUserMessage
+      : undefined;
+
   return appendInjectedAssistantMessageToTranscript({
     transcriptPath,
     message: params.message,
@@ -1747,6 +1778,7 @@ function appendAssistantTranscriptMessage(params: {
     content: params.content,
     idempotencyKey: params.idempotencyKey,
     abortMeta: params.abortMeta,
+    ...(precedingUserMessage ? { precedingUserMessage } : {}),
   });
 }
 
@@ -3164,6 +3196,8 @@ export const chatHandlers: GatewayRequestHandlers = {
         respond(false, undefined, errorShape(ErrorCodes.INVALID_REQUEST, "unauthorized"));
         return;
       }
+      // FORK 2026-12-11 (prompt ledger, decision 4): the owner's Stop settles what it reached.
+      getPromptLedger().ownerAbort({ sessionKey: loadSessionEntry(rawSessionKey).canonicalKey });
       respond(true, { ok: true, aborted: res.aborted, runIds: res.runIds });
       return;
     }
@@ -3192,6 +3226,13 @@ export const chatHandlers: GatewayRequestHandlers = {
       sessionKey: rawSessionKey,
       stopReason: "rpc",
     });
+    if (res.aborted) {
+      // FORK 2026-12-11 (prompt ledger, decision 4): this run's prompt, and what was steered into it.
+      getPromptLedger().ownerAbort({
+        sessionKey: loadSessionEntry(rawSessionKey).canonicalKey,
+        runKeys: [runId],
+      });
+    }
     if (res.aborted && partialText && partialText.trim()) {
       persistAbortedPartials({
         context,
@@ -3366,11 +3407,19 @@ export const chatHandlers: GatewayRequestHandlers = {
         respond(false, undefined, errorShape(ErrorCodes.INVALID_REQUEST, "unauthorized"));
         return;
       }
+      // FORK 2026-12-11 (prompt ledger, decision 4): the owner's Stop settles what it reached.
+      getPromptLedger().ownerAbort({ sessionKey });
       respond(true, { ok: true, aborted: res.aborted, runIds: res.runIds });
       return;
     }
 
-    const cached = context.dedupe.get(`chat:${clientRunId}`);
+    // FORK 2026-12-11 (prompt ledger): a re-dispatch by the ledger itself (prompt-ledger-replay.ts)
+    // passes the cached and durable guards below: the key was accepted before, that is what a
+    // re-dispatch is, and the transcript check already proved it unanswered. The pass is process
+    // memory armed only by the ledger, one use per arm; no wire parameter reaches it. The
+    // in-flight guard still applies.
+    const ledgerRedispatch = takeLedgerRedispatch(clientRunId);
+    const cached = ledgerRedispatch ? undefined : context.dedupe.get(`chat:${clientRunId}`);
     if (cached) {
       logChatSendDuplicate({
         context,
@@ -3413,12 +3462,14 @@ export const chatHandlers: GatewayRequestHandlers = {
     // answer that already exists. This response does NOT retire the outbox entry and must not: only
     // reconcileWithHistory may, off the key readSessionMessages now serves on the user row. Nothing
     // here compares text. Ordered LAST because it is the only guard that touches disk.
-    const durable = findDurablePromptKey({
-      sessionKey,
-      entry,
-      agentId,
-      idempotencyKey: clientRunId,
-    });
+    const durable = ledgerRedispatch
+      ? { found: false as const, ts: undefined }
+      : findDurablePromptKey({
+          sessionKey,
+          entry,
+          agentId,
+          idempotencyKey: clientRunId,
+        });
     if (durable.found) {
       logChatSendDuplicate({
         context,
@@ -3542,6 +3593,12 @@ export const chatHandlers: GatewayRequestHandlers = {
       if (p.dispatchAgent === false) {
         return;
       }
+      // FORK 2026-12-11: a composer's confirmed send replaces its unsent draft, so the gateway's copy goes.
+      // Composer clients only: a loopback wake, a queued delivery or a channel send must not wipe what the
+      // owner is still typing.
+      if (isComposerClient(client)) {
+        clearDraftForSend(sessionKey);
+      }
       // FORK 2026-09-25 (prompt-queue.md §2 ACCEPTED, §7 G5) — until the reply pipeline places this
       // prompt, only its controller holds it: get-reply's media / link understanding and
       // prepared-reply setup run before runReplyAgent creates the reply operation. Mark it, so
@@ -3607,6 +3664,44 @@ export const chatHandlers: GatewayRequestHandlers = {
           `[chat.send] prompt-key marker not written key=${clientRunId} sessionKey=${sessionKey}: ${marked.error ?? "unknown error"}`,
         );
       }
+      // FORK 2026-12-11 (prompt ledger, invariant 1): the debt is on disk before the dispatch starts,
+      // beside the key marker and for the same reasons of position (after the dispatchAgent:false
+      // probe, the attachment failure and the !registered exits). Exempt sessions and keys are not
+      // stored (promptLedgerExemption). Every hook below is a no-op for a key the ledger does not hold.
+      const promptLedger = getPromptLedger();
+      void loadPromptLedgerRuntime().catch(() => {});
+      promptLedger.accept({
+        key: clientRunId,
+        sessionKey,
+        agentId,
+        sessionEntry: entry,
+        params: {
+          message: p.message,
+          ...(p.thinking !== undefined ? { thinking: p.thinking } : {}),
+          ...(p.model !== undefined ? { model: p.model } : {}),
+          ...(p.deliver !== undefined ? { deliver: p.deliver } : {}),
+          ...(p.originatingChannel !== undefined
+            ? { originatingChannel: p.originatingChannel }
+            : {}),
+          ...(p.originatingTo !== undefined ? { originatingTo: p.originatingTo } : {}),
+          ...(p.originatingAccountId !== undefined
+            ? { originatingAccountId: p.originatingAccountId }
+            : {}),
+          ...(p.originatingThreadId !== undefined
+            ? { originatingThreadId: p.originatingThreadId }
+            : {}),
+          ...(p.attachments?.length ? { attachments: p.attachments } : {}),
+          ...(p.timeoutMs !== undefined ? { timeoutMs: p.timeoutMs } : {}),
+          ...(p.systemInputProvenance !== undefined
+            ? { systemInputProvenance: p.systemInputProvenance }
+            : {}),
+          ...(p.systemProvenanceReceipt !== undefined
+            ? { systemProvenanceReceipt: p.systemProvenanceReceipt }
+            : {}),
+        },
+      });
+      // Set by onPromptRefused: the refusal text is not an answer.
+      let ledgerRefused = false;
       const persistedImagesPromise = persistChatSendImages({
         images: parsedImages,
         imageOrder,
@@ -3911,6 +4006,7 @@ export const chatHandlers: GatewayRequestHandlers = {
           imageOrder: imageOrder.length > 0 ? imageOrder : undefined,
           onAgentRunStart: (runId) => {
             agentRunStarted = true;
+            promptLedger.markStarted(clientRunId, runId);
             // Placed: the reply operation reports this prompt RUNNING from here.
             releaseAcceptedChatSend();
             void emitUserTranscriptUpdate();
@@ -3942,8 +4038,34 @@ export const chatHandlers: GatewayRequestHandlers = {
           // run's promptKeys (plan step G3), not this field.
           onPromptDisposition: (disposition) => {
             promptDisposition = disposition;
+            if (disposition === "steered") {
+              const host = replyRunRegistry.get(sessionKey);
+              promptLedger.markSteered(clientRunId, host);
+              const hostKey = host?.promptKey;
+              // FORK 2026-12-13: the turn it joined owns its Fractal; the page shows that after a reload
+              // (infra/fractal/prompt-state.ts). Only the gateway knows the host, so only it can write this.
+              if (hostKey && hostKey !== clientRunId) {
+                void noteFractalDecision({
+                  decision: "joined",
+                  sessionKey,
+                  parentRunId: hostKey,
+                  runId: clientRunId,
+                  how: "steered",
+                });
+              }
+            } else if (disposition === "backlogged") {
+              promptLedger.markBacklogged(clientRunId);
+            } else {
+              promptLedger.settle(clientRunId, "dropped");
+            }
             // Placed: the steer record or the follow-up queue names it now (dropped: nothing does).
             releaseAcceptedChatSend();
+          },
+          // FORK 2026-12-11 (prompt ledger, failure c): refused for capacity is not answered.
+          onPromptRefused: (refusal) => {
+            const receipt = promptLedger.refused(clientRunId, refusal.pair);
+            ledgerRefused = receipt !== false;
+            return receipt === "kept-again" ? "again" : ledgerRefused;
           },
         },
       })
@@ -3972,6 +4094,7 @@ export const chatHandlers: GatewayRequestHandlers = {
                   ts: Date.now(),
                 },
               });
+              promptLedger.runEnded(clientRunId, { ok: true });
               if (!runAlreadyTerminated()) {
                 broadcastChatFinal({
                   context,
@@ -4073,6 +4196,42 @@ export const chatHandlers: GatewayRequestHandlers = {
               const preRunOutcome = preRunSplit.errorText
                 ? outcomeForInjectedText(preRunSplit.errorText, { isError: true })
                 : outcomeForInjectedText(transcriptReply || displayReply || "");
+              // FORK 2026-12-11 (prompt ledger): a prompt that ran no turn of its own. Placed
+              // (steered / backlogged) or refused, the ledger already knows; dropped is settled. A
+              // pre-run failure leaves it waiting; any other pre-run reply (a command ack) answers it.
+              if (!ledgerRefused && promptDisposition === undefined) {
+                if (preRunSplit.errorText || preRunOutcome) {
+                  promptLedger.runEnded(clientRunId, {
+                    ok: false,
+                    error: (preRunSplit.errorText || transcriptReply || "pre-run failure").slice(
+                      0,
+                      500,
+                    ),
+                  });
+                } else {
+                  promptLedger.runEnded(clientRunId, { ok: true });
+                }
+              }
+              // FORK 2026-12-14 (refused-turn-keeps-prompt): the typed prompt of a turn that failed
+              // before any run. No runner wrote it, so a reload showed a red error answering nothing
+              // and the text was gone (two pay-per-token refusals that afternoon, 876 and 783 typed
+              // characters). It travels with its error row, just above it, and only when nothing
+              // else will write it: a recoverable failure is re-sent by the page's retry ladder under
+              // a fresh key, and a prompt the ledger still holds (refused for capacity, placed, or
+              // waiting for a re-run after a restart) gets its row from the run that answers it.
+              const failedPromptTurn =
+                preRunOutcome &&
+                !preRunOutcome.recoverable &&
+                !ledgerRefused &&
+                promptDisposition === undefined &&
+                !promptLedger.get(clientRunId)
+                  ? buildChatSendTranscriptMessage({
+                      message: parsedMessage,
+                      savedImages: await persistedImagesPromise,
+                      timestamp: now,
+                      idempotencyKey: clientRunId,
+                    })
+                  : undefined;
               let message: Record<string, unknown> | undefined;
               if (
                 transcriptReply ||
@@ -4089,6 +4248,7 @@ export const chatHandlers: GatewayRequestHandlers = {
                   sessionFile: latestEntry?.sessionFile,
                   agentId,
                   createIfMissing: true,
+                  ...(failedPromptTurn ? { precedingUserMessage: failedPromptTurn } : {}),
                 });
                 if (appended.ok) {
                   if (appended.messageId && assistantContent?.length) {
@@ -4186,6 +4346,20 @@ export const chatHandlers: GatewayRequestHandlers = {
             // already persisted by the agent runtime, and the old join wrote it a
             // second time, flagged.
             const backstop = buildBackstopFinalMessages(finalPayloads);
+            // FORK 2026-12-11 (prompt ledger, invariant 2): its own run ended. A reply with no error
+            // settles it (and what was steered into it, and what a catch-up quoted). An error, a
+            // failover, or an abort that was not the owner's (the owner's Stop settled it already)
+            // leaves it waiting.
+            if (backstop.persistText) {
+              promptLedger.runEnded(clientRunId, {
+                ok: false,
+                error: backstop.persistText.slice(0, 500),
+              });
+            } else if (activeRunAbort.controller.signal.aborted) {
+              promptLedger.runEnded(clientRunId, { ok: false, error: "aborted" });
+            } else {
+              promptLedger.runEnded(clientRunId, { ok: true });
+            }
             // FORK 2026-07-22 (chat-error-persist): ALSO persist the backstop
             // ERROR text. A mid-run agent death ("⚠️ Agent failed before
             // reply: …") was broadcast-only here, so any tab reload / WS
@@ -4246,6 +4420,8 @@ export const chatHandlers: GatewayRequestHandlers = {
               `webchat user transcript update failed after error: ${formatForLog(transcriptErr)}`,
             );
           });
+          // FORK 2026-12-11 (prompt ledger): a dispatch that threw answered nothing.
+          promptLedger.runEnded(clientRunId, { ok: false, error: String(err).slice(0, 500) });
           const error = errorShape(ErrorCodes.UNAVAILABLE, String(err));
           setGatewayDedupeEntry({
             dedupe: context.dedupe,
@@ -4278,6 +4454,8 @@ export const chatHandlers: GatewayRequestHandlers = {
         });
     } catch (err) {
       releaseAcceptedChatSend();
+      // FORK 2026-12-11 (prompt ledger): a no-op unless the throw came after the accept.
+      getPromptLedger().runEnded(clientRunId, { ok: false, error: String(err).slice(0, 500) });
       context.chatAbortControllers.delete(clientRunId);
       context.removeChatRun(clientRunId, clientRunId, sessionKey);
       const error = errorShape(ErrorCodes.UNAVAILABLE, String(err));

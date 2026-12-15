@@ -280,6 +280,34 @@ describe("applyUpdate and undoUpdate", () => {
     expect(store.values.size).toBe(0);
   });
 
+  it("writes a changed module before the changed modules that import it", async () => {
+    // The relay lists files sorted, so background.js comes before updates.js. If Chrome closes after
+    // background.js is written, the new worker imports an export the old updates.js lacks; it
+    // cannot start, and with it the code that would undo the update.
+    const before = {
+      "background.js": 'import { check } from "./updates.js";',
+      "lib/deep.js": "export const a = 1;",
+      "manifest.json": manifestText("1.3.0"),
+      "updates.js": 'import { a } from "./lib/deep.js";\nexport const check = 1;',
+    };
+    const after = {
+      "background.js": 'import { check, retry } from "./updates.js";',
+      "lib/deep.js": "export const a = 1;\nexport const b = 2;",
+      "manifest.json": manifestText("1.4.0"),
+      "updates.js":
+        'import { a, b } from "./lib/deep.js";\nexport const check = 1;\nexport const retry = 2;',
+    };
+    const folder = new FakeFolder(before);
+    const files = release(after).contents;
+    await core.applyUpdate({ dir: folder, store: fakeStore(), files, version: "1.4.0" });
+    expect(folder.log).toEqual([
+      "write lib/deep.js",
+      "write updates.js",
+      "write background.js",
+      "write manifest.json",
+    ]);
+  });
+
   it("has the replaced files in the store before the first write", async () => {
     const folder = new FakeFolder(OLD);
     const store = fakeStore();

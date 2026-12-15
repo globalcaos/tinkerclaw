@@ -131,6 +131,21 @@ describe("appendTranscriptEntriesAtTail", () => {
     expect(SessionManager.open(file).buildSessionContext().messages).toHaveLength(1);
   });
 
+  it("a header-only file takes a user turn and its assistant message in one batch", () => {
+    // FORK 2026-12-14 (refused-turn-keeps-prompt): pi holds a non-assistant entry back only until an
+    // assistant message arrives, then writes them all (re-writing the header on a header-only file).
+    const file = path.join(dir, "hu.jsonl");
+    fs.writeFileSync(file, `${header()}\n`);
+    const res = appendTranscriptEntriesAtTail(file, [
+      { kind: "message", message: userMsg("typed") },
+      { kind: "message", message: assistantMsg("refused") },
+    ]);
+    expect(res.ok).toBe(true);
+    expect(fs.readFileSync(file, "utf8").trim().split("\n")).toHaveLength(3);
+    const messages = SessionManager.open(file).buildSessionContext().messages;
+    expect(messages.map((m) => m.role)).toEqual(["user", "assistant"]);
+  });
+
   it("hands the file to pi where pi would not write or would rewrite", () => {
     const noAssistant = path.join(dir, "n.jsonl");
     fs.writeFileSync(

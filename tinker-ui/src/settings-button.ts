@@ -2,8 +2,7 @@
 // longer shows.
 // 2026-12-05 (mega-chat v2, bible §5.88): the top bar's ⚙ and the column's Config button became this one button. Its
 // card kept the look's choices and "All settings…", and gained the voice and fractal switches (the 🔊 and 🌿 of the top
-// bar) and "More pages": the upstream pages that left the column, each pressed through its own hidden button, so it
-// opens exactly as it did.
+// bar). Its "More pages" list went back to the column on 2026-12-13 (the architect): the pages stand there as icons again.
 import { toggleTopbarCard } from "./topbar-card.js";
 
 /** An on/off of the card, drawn as a labelled switch that shows its state. */
@@ -31,16 +30,6 @@ export function refreshSettingsSwitches(): void {
   redrawSwitches?.();
 }
 
-/**
- * The pages that left the column, as their hidden buttons in `#nav-more` (app.ts), in order. Config is not among them:
- * "All settings…" opens it. Users only while its button shows (multi-user mode).
- */
-export function morePages(): HTMLElement[] {
-  return [...document.querySelectorAll<HTMLElement>("#nav-more .nav-btn[data-tab]")].filter(
-    (b) => b.dataset.tab !== "config" && b.style.display !== "none",
-  );
-}
-
 export function mountSettingsButton(
   column: HTMLElement,
   page: {
@@ -48,8 +37,6 @@ export function mountSettingsButton(
     /** The look's own choices; none on an install that switched the look off. */
     fillLook?: (card: HTMLElement) => void;
     switches?: readonly SettingsSwitch[];
-    /** The hidden buttons of the pages that left the column, in their order (morePages). */
-    pages?: () => HTMLElement[];
     openConfig: () => void;
   },
 ): void {
@@ -71,11 +58,6 @@ export function mountSettingsButton(
       }
       if (page.switches?.length) {
         fillSwitches(card, page.switches, page.text);
-        card.append(document.createElement("hr"));
-      }
-      const pages = page.pages?.() ?? [];
-      if (pages.length) {
-        fillPages(card, pages, page.text, toggle);
         card.append(document.createElement("hr"));
       }
       const all = document.createElement("button");
@@ -142,40 +124,4 @@ function fillSwitches(
       draw();
     }
   };
-}
-
-function fillPages(
-  card: HTMLElement,
-  pages: readonly HTMLElement[],
-  text: (english: string) => string,
-  close: () => void,
-): void {
-  const head = document.createElement("h6");
-  head.textContent = text("More pages");
-  const grid = document.createElement("div");
-  grid.className = "settings-pages";
-  for (const target of pages) {
-    const hint = target.dataset.hint ?? "";
-    const entry = document.createElement("button");
-    entry.type = "button";
-    entry.setAttribute("role", "menuitem");
-    entry.dataset.page = target.dataset.tab ?? "";
-    // The Users button's hint also names who is signed in; the entry keeps the page's name and shows the rest on hover.
-    entry.title = hint;
-    if (target.classList.contains("nav-active")) {
-      entry.setAttribute("aria-current", "page");
-    }
-    const icon = target.querySelector("svg")?.cloneNode(true);
-    if (icon) {
-      entry.append(icon);
-    }
-    entry.append(hint.split(" · ")[0]);
-    // The page's own button, pressed: the left column's click path opens it, as when the button showed.
-    entry.addEventListener("click", () => {
-      close();
-      target.click();
-    });
-    grid.append(entry);
-  }
-  card.append(head, grid);
 }

@@ -101,3 +101,26 @@ export function servedLabelIdOf(row: PinRow | undefined): string {
   }
   return qualify(model, nonBlank(row?.modelProvider));
 }
+
+/** A preference, a quota reading and an observed turn are separate facts, never a pin. */
+export function autoModelPickerSummary(
+  primary: string | undefined,
+  primaryUsage: { exhausted?: boolean; disconnected?: boolean } | null,
+  observed: { model: string; provider: string; running: boolean } | null,
+  nameOf: (id: string) => string,
+): string {
+  const parts: string[] = [];
+  if (primary) {
+    const status = primaryUsage?.disconnected
+      ? " (sign-in unavailable)"
+      : primaryUsage?.exhausted
+        ? " (route out of quota at last reading)"
+        : "";
+    parts.push(`Configured primary: ${nameOf(primary)}${status}`);
+  }
+  if (observed) {
+    const role = observed.running ? "Running" : "Last named answer";
+    parts.push(`${role}: ${nameOf(qualify(observed.model, observed.provider))}`);
+  }
+  return parts.join(" · ");
+}

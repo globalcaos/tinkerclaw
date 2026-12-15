@@ -585,6 +585,8 @@ export async function resolveReplyDirectives(params: {
         // reads below (when it runs at all), so "what task is this?" cannot be
         // answered two different ways inside one turn.
         promptText: commandText,
+        // The role policy shadow's row joins the turn's run on it (review B3, 2026-12-13).
+        ...(opts?.runId ? { runId: opts.runId } : {}),
       });
   provider = modelState.provider;
   model = modelState.model;

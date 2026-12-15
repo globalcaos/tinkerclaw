@@ -90,6 +90,15 @@ describe("the page's settings", () => {
     }
   });
 
+  it("the projects' files row: told to the page when it is set, nothing extra when it is not", async () => {
+    const files = { url: "https://example.org/files/index.html", label: "Deliverables" };
+    expect(await servedPage({ projects: { enabled: true, files } })).toContain(
+      `<script>window.__TINKER_CONFIG=${JSON.stringify({ token: "t", projects: { files } })}</script>`,
+    );
+    expect(await servedPage({ projects: { enabled: true } })).not.toContain('"files"');
+    expect(await servedPage({ projects: { files } })).toBe(await servedPage({}));
+  });
+
   it("titles in the language of the messages: told to the page only when asked for", async () => {
     expect(await servedPage({ titleLanguage: "messages" })).toContain(
       `<script>window.__TINKER_CONFIG=${JSON.stringify({ token: "t", titleLanguage: "messages" })}</script>`,

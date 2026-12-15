@@ -4,6 +4,7 @@ import {
   logLaneEnqueue,
 } from "../logging/diagnostic-runtime.js";
 import { resolveGlobalSingleton } from "../shared/global-singleton.js";
+import { LanePriority } from "./lane-priority.js";
 import { CommandLane } from "./lanes.js";
 /**
  * Dedicated error type thrown when a queued command is rejected because
@@ -33,6 +34,13 @@ export class GatewayDrainingError extends Error {
 // low-risk parallelism (e.g. cron jobs) without interleaving stdin / logs for
 // the main auto-reply workflow.
 
+// FORK 2026-12-11: the classes live in lane-priority.ts (why there, and the numbers behind them); re-exported here
+// so callers of the queue need one import.
+export { LanePriority };
+
+/** A queued task gains one class per this much waiting, so background work is late, never starved. */
+const PRIORITY_AGE_MS = 5 * 60_000;
+
 type QueueEntry = {
   task: () => Promise<unknown>;
   resolve: (value: unknown) => void;
@@ -40,6 +48,7 @@ type QueueEntry = {
   enqueuedAt: number;
   warnAfterMs: number;
   onWait?: (waitMs: number, queuedAhead: number) => void;
+  priority: number;
 };
 
 type LaneState = {
@@ -49,6 +58,10 @@ type LaneState = {
   maxConcurrent: number;
   draining: boolean;
   generation: number;
+  /** Slots only an Owner task may take (clamped below maxConcurrent). */
+  reserve: number;
+  /** Priority of each active task, for the reserve check. */
+  activePriority: Map<number, number>;
 };
 
 type ActiveTaskWaiter = {
@@ -98,6 +111,9 @@ function getLaneState(lane: string): LaneState {
   const queueState = getQueueState();
   const existing = queueState.lanes.get(lane);
   if (existing) {
+    // A lane made by an older build (SIGUSR1 in-process restart keeps the singleton) lacks the priority fields.
+    existing.reserve ??= 0;
+    existing.activePriority ??= new Map();
     return existing;
   }
   const created: LaneState = {
@@ -107,6 +123,8 @@ function getLaneState(lane: string): LaneState {
     maxConcurrent: 1,
     draining: false,
     generation: 0,
+    reserve: 0,
+    activePriority: new Map(),
   };
   queueState.lanes.set(lane, created);
   return created;
@@ -117,7 +135,46 @@ function completeTask(state: LaneState, taskId: number, taskGeneration: number):
     return false;
   }
   state.activeTaskIds.delete(taskId);
+  state.activePriority.delete(taskId);
   return true;
+}
+
+/**
+ * Index of the queued task that should take the next free slot, or -1 when none may start now. Lowest class first;
+ * a task's class drops by one per PRIORITY_AGE_MS waited (never below Owner). The queue is in enqueue order, so the
+ * first entry with the lowest class is the oldest. Only a true Owner task may use the reserved slots: aging changes
+ * the order, never who may take a reserved slot. With every task at Normal and no reserve this is FIFO.
+ */
+function pickNext(state: LaneState, now: number): number {
+  if (state.activeTaskIds.size >= state.maxConcurrent || state.queue.length === 0) {
+    return -1;
+  }
+  const reserve = Math.max(0, Math.min(state.reserve, state.maxConcurrent - 1));
+  let othersActive = 0;
+  for (const p of state.activePriority.values()) {
+    if (p !== LanePriority.Owner) {
+      othersActive += 1;
+    }
+  }
+  const othersMayStart = othersActive < state.maxConcurrent - reserve;
+  let best = -1;
+  let bestRank = Number.POSITIVE_INFINITY;
+  for (let i = 0; i < state.queue.length; i += 1) {
+    const entry = state.queue[i];
+    if (entry.priority !== LanePriority.Owner && !othersMayStart) {
+      continue;
+    }
+    const aged = Math.floor(Math.max(0, now - entry.enqueuedAt) / PRIORITY_AGE_MS);
+    const rank = Math.max(LanePriority.Owner, entry.priority - aged);
+    if (rank < bestRank) {
+      best = i;
+      bestRank = rank;
+      if (rank === LanePriority.Owner) {
+        break;
+      }
+    }
+  }
+  return best;
 }
 
 function hasPendingActiveTasks(taskIds: Set<number>): boolean {
@@ -166,8 +223,12 @@ function drainLane(lane: string) {
 
   const pump = () => {
     try {
-      while (state.activeTaskIds.size < state.maxConcurrent && state.queue.length > 0) {
-        const entry = state.queue.shift() as QueueEntry;
+      for (;;) {
+        const next = pickNext(state, Date.now());
+        if (next < 0) {
+          break;
+        }
+        const entry = state.queue.splice(next, 1)[0];
         const waitedMs = Date.now() - entry.enqueuedAt;
         if (waitedMs >= entry.warnAfterMs) {
           try {
@@ -176,13 +237,14 @@ function drainLane(lane: string) {
             diag.error(`lane onWait callback failed: lane=${lane} error="${String(err)}"`);
           }
           diag.warn(
-            `lane wait exceeded: lane=${lane} waitedMs=${waitedMs} queueAhead=${state.queue.length}`,
+            `lane wait exceeded: lane=${lane} waitedMs=${waitedMs} queueAhead=${state.queue.length} priority=${entry.priority}`,
           );
         }
         logLaneDequeue(lane, waitedMs, state.queue.length);
         const taskId = getQueueState().nextTaskId++;
         const taskGeneration = state.generation;
         state.activeTaskIds.add(taskId);
+        state.activePriority.set(taskId, entry.priority);
         void (async () => {
           const startTime = Date.now();
           try {
@@ -239,12 +301,22 @@ export function setCommandLaneConcurrency(lane: string, maxConcurrent: number) {
   drainLane(cleaned);
 }
 
+/** FORK 2026-12-11: keep `reserve` of the lane's slots for Owner tasks (clamped to leave one for the rest). */
+export function setCommandLaneReserve(lane: string, reserve: number) {
+  const cleaned = normalizeLane(lane);
+  const state = getLaneState(cleaned);
+  state.reserve = Math.max(0, Math.floor(reserve));
+  drainLane(cleaned);
+}
+
 export function enqueueCommandInLane<T>(
   lane: string,
   task: () => Promise<T>,
   opts?: {
     warnAfterMs?: number;
     onWait?: (waitMs: number, queuedAhead: number) => void;
+    /** LanePriority; Normal when absent. */
+    priority?: number;
   },
 ): Promise<T> {
   const queueState = getQueueState();
@@ -262,6 +334,10 @@ export function enqueueCommandInLane<T>(
       enqueuedAt: Date.now(),
       warnAfterMs,
       onWait: opts?.onWait,
+      priority:
+        typeof opts?.priority === "number" && Number.isFinite(opts.priority)
+          ? Math.max(LanePriority.Owner, Math.min(LanePriority.Side, Math.floor(opts.priority)))
+          : LanePriority.Normal,
     });
     logLaneEnqueue(cleaned, getLaneDepth(state));
     drainLane(cleaned);
@@ -273,6 +349,7 @@ export function enqueueCommand<T>(
   opts?: {
     warnAfterMs?: number;
     onWait?: (waitMs: number, queuedAhead: number) => void;
+    priority?: number;
   },
 ): Promise<T> {
   return enqueueCommandInLane(CommandLane.Main, task, opts);
@@ -345,6 +422,8 @@ export function resetAllLanes(): void {
   for (const state of queueState.lanes.values()) {
     state.generation += 1;
     state.activeTaskIds.clear();
+    // Older singleton lanes may lack it; getLaneState patches them on next use.
+    state.activePriority?.clear();
     state.draining = false;
     if (state.queue.length > 0) {
       lanesToDrain.push(state.lane);

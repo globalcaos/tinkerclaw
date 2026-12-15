@@ -29,6 +29,13 @@ import type {
   CronSortDir,
 } from "./list-page-types.js";
 import { locked } from "./locked.js";
+import {
+  cancelRestartReruns,
+  planRestartReruns,
+  scheduleRestartReruns,
+  type InterruptedAtBoot,
+  type RestartRerunDecision,
+} from "./restart-rerun.js";
 import type { CronServiceState } from "./state.js";
 import { ensureLoaded, persist, warnIfDisabled } from "./store.js";
 import {
@@ -142,12 +149,19 @@ export async function start(state: CronServiceState) {
   const interruptedJobIds = new Set<string>();
   const interruptedRuns: InterruptedStartupRun[] = [];
   let markedAnyInterruptedRun = false;
+  let reruns: Array<Extract<RestartRerunDecision, { rerun: true }>> = [];
   await locked(state, async () => {
     await ensureLoaded(state, { skipRecompute: true });
     const jobs = state.store?.jobs ?? [];
+    const cutAtBoot: InterruptedAtBoot[] = [];
     for (const job of jobs) {
       job.state ??= {};
       if (typeof job.state.runningAtMs === "number") {
+        cutAtBoot.push({
+          job,
+          runAtMs: job.state.runningAtMs,
+          lastRunAtMsBefore: job.state.lastRunAtMs,
+        });
         const nowMs = state.deps.nowMs();
         const interrupted = markInterruptedStartupRun({
           state,
@@ -159,6 +173,12 @@ export async function start(state: CronServiceState) {
         interruptedRuns.push(interrupted);
         markedAnyInterruptedRun = true;
       }
+    }
+    // Markers before the store write: a stop between the two leaves the run owed, not lost.
+    try {
+      reruns = await planRestartReruns(state, cutAtBoot);
+    } catch (err) {
+      state.deps.log.error({ err: String(err) }, "cron: planning restart re-runs failed");
     }
     if (markedAnyInterruptedRun) {
       await persist(state);
@@ -195,6 +215,7 @@ export async function start(state: CronServiceState) {
       });
     }
     armTimer(state);
+    scheduleRestartReruns(state, reruns, (jobId) => enqueueRun(state, jobId, "force"));
     state.deps.log.info(
       {
         enabled: true,
@@ -208,6 +229,7 @@ export async function start(state: CronServiceState) {
 
 export function stop(state: CronServiceState) {
   stopTimer(state);
+  cancelRestartReruns(state);
 }
 
 export async function status(state: CronServiceState) {

@@ -37,10 +37,13 @@ import {
   oneLine,
   readMarkInfo,
   readMarks,
+  readReceipts,
+  RECEIPT_LIMITS,
   reopenItem,
   reportKeyOf,
   reportsOf,
   setRead,
+  setReceipt,
   takeSweepMark,
   TASK_MARK,
 } from "./pending-decisions.mjs";
@@ -646,6 +649,153 @@ describe("the Read marks", () => {
 });
 
 // FORK 2026-12-06 (report acts, round 2): a mark knows who set it and why.
+// FORK 2026-12-13 (response receipts): glimpsed < read, his acts only, tied to the report key.
+describe("the receipts", () => {
+  const S1 = "agent:main:tinker:mega-one";
+  const S2 = "agent:main:tinker:mega-two";
+  const file = () => path.join(dir, "_receipts.json");
+  const disk = () => JSON.parse(fs.readFileSync(file(), "utf8"));
+  const ID = (n) => `id-${String(n).padStart(6, "0")}`;
+
+  it("glimpsed, then read; a glimpse never lowers a read, a second glimpse keeps its first time", () => {
+    assert.deepEqual(readReceipts(dir), {});
+    assert.deepEqual(setReceipt(dir, S1, "rp:a", "glimpsed", NOW), {
+      ok: true,
+      changed: true,
+      state: "glimpsed",
+    });
+    assert.deepEqual(setReceipt(dir, S1, "rp:a", "glimpsed", NOW + 5), {
+      ok: true,
+      changed: false,
+      state: "glimpsed",
+    });
+    assert.deepEqual(readReceipts(dir), { [S1]: { "rp:a": { state: "glimpsed", at: NOW } } });
+    assert.deepEqual(setReceipt(dir, S1, "rp:a", "read", NOW + 10), {
+      ok: true,
+      changed: true,
+      state: "read",
+    });
+    assert.deepEqual(setReceipt(dir, S1, "rp:a", "glimpsed", NOW + 20), {
+      ok: true,
+      changed: false,
+      state: "read",
+    });
+    assert.deepEqual(readReceipts(dir), { [S1]: { "rp:a": { state: "read", at: NOW + 10 } } });
+    assert.deepEqual(disk().receipts[S1]["rp:a"], {
+      state: "read",
+      at: NOW + 10,
+      by: "owner",
+      user: "owner",
+      glimpsedAt: NOW,
+    });
+  });
+
+  it("none takes away only a read: back to the glimpse it replaced, else to nothing; never a glimpse", () => {
+    setReceipt(dir, S1, "rp:a", "glimpsed", NOW);
+    setReceipt(dir, S1, "rp:a", "read", NOW + 10);
+    assert.deepEqual(setReceipt(dir, S1, "rp:a", "none", NOW + 20), {
+      ok: true,
+      changed: true,
+      state: "glimpsed",
+    });
+    assert.deepEqual(readReceipts(dir)[S1]["rp:a"], { state: "glimpsed", at: NOW });
+    // none on a glimpse: nothing
+    assert.deepEqual(setReceipt(dir, S1, "rp:a", "none", NOW + 30), {
+      ok: true,
+      changed: false,
+      state: "glimpsed",
+    });
+    // read with no glimpse before, then none: gone
+    setReceipt(dir, S1, "rp:b", "read", NOW + 40);
+    assert.deepEqual(setReceipt(dir, S1, "rp:b", "none", NOW + 50), {
+      ok: true,
+      changed: true,
+      state: "unseen",
+    });
+    assert.equal(readReceipts(dir)[S1]["rp:b"], undefined);
+    // none on nothing: nothing, and a session with no receipt left leaves the file
+    assert.deepEqual(setReceipt(dir, S2, "rp:z", "none", NOW), {
+      ok: true,
+      changed: false,
+      state: "unseen",
+    });
+    assert.equal(readReceipts(dir)[S2], undefined);
+  });
+
+  it("a new key (the answer's words changed) is unseen whatever the old key holds", () => {
+    setReceipt(dir, S1, "rp:old", "read", NOW);
+    assert.equal(readReceipts(dir)[S1]["rp:new"], undefined);
+    assert.equal(setReceipt(dir, S1, "rp:new", "glimpsed", NOW + 1).state, "glimpsed");
+  });
+
+  it("the same id twice is one write: a resend after an Undo does not tick again", () => {
+    assert.equal(setReceipt(dir, S1, "rp:a", "read", NOW, { id: ID(1) }).changed, true);
+    assert.equal(setReceipt(dir, S1, "rp:a", "none", NOW + 1, { id: ID(2) }).changed, true);
+    assert.deepEqual(setReceipt(dir, S1, "rp:a", "read", NOW + 2, { id: ID(1) }), {
+      ok: true,
+      changed: false,
+      state: "unseen",
+      repeat: true,
+    });
+    assert.equal(readReceipts(dir)[S1], undefined);
+    assert.deepEqual(Object.keys(disk().ids).toSorted(), [ID(1), ID(2)]);
+    // ids are forgotten after 7 days
+    setReceipt(dir, S2, "rp:x", "glimpsed", NOW + RECEIPT_LIMITS.idKeepMs + 10, { id: ID(3) });
+    assert.deepEqual(Object.keys(disk().ids), [ID(3)]);
+  });
+
+  it("keeps the seat as the user, refuses bad input, and keeps a hostile key a plain key", () => {
+    setReceipt(dir, S1, "rp:a", "glimpsed", NOW, { user: "seat-7" });
+    assert.equal(disk().receipts[S1]["rp:a"].user, "seat-7");
+    for (const [session, key, state, opts, why] of [
+      ["", "rp:a", "read", {}, "bad-session"],
+      [S1, "a/b", "read", {}, "bad-key"],
+      [S1, "rp:a", "seen", {}, "bad-state"],
+      [S1, "rp:a", true, {}, "bad-state"],
+      [S1, "rp:a", "read", { id: "short" }, "bad-id"],
+      [S1, "rp:a", "read", { id: "has space in it" }, "bad-id"],
+    ]) {
+      assert.deepEqual(setReceipt(dir, session, key, state, NOW, opts), { ok: false, why });
+    }
+    assert.equal(setReceipt(dir, "__proto__", "__proto__", "read", NOW).changed, true);
+    const own = Object.getOwnPropertyDescriptor(readReceipts(dir), "__proto__")?.value;
+    assert.deepEqual(Object.getOwnPropertyDescriptor(own, "__proto__")?.value, {
+      state: "read",
+      at: NOW,
+    });
+  });
+
+  it("prunes receipts older than 90 days and keeps at most 400 per session, the oldest going", () => {
+    setReceipt(dir, S1, "old", "read", NOW - 91 * DAY);
+    setReceipt(dir, S1, "young", "read", NOW - 89 * DAY);
+    setReceipt(dir, S2, "other", "glimpsed", NOW);
+    assert.deepEqual(Object.keys(readReceipts(dir)[S1]), ["young"]);
+    for (let i = 0; i < RECEIPT_LIMITS.perSession + 5; i++) {
+      setReceipt(dir, S1, `m-${i}`, "glimpsed", NOW + i);
+    }
+    const kept = Object.keys(readReceipts(dir)[S1]);
+    assert.equal(kept.length, RECEIPT_LIMITS.perSession);
+    assert.equal(kept.at(-1), `m-${RECEIPT_LIMITS.perSession + 4}`);
+    assert.ok(!kept.includes("young") && !kept.includes("m-0"));
+    assert.deepEqual(Object.keys(readReceipts(dir)[S2]), ["other"]);
+  });
+
+  it("a malformed file reads as {} and is kept as .bad-<ms> before the first write", () => {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(file(), "{nope");
+    assert.deepEqual(readReceipts(dir), {});
+    assert.equal(setReceipt(dir, S1, "rp:a", "read", NOW).ok, true);
+    assert.ok(fs.existsSync(`${file()}.bad-${NOW}`));
+    assert.equal(disk().v, 1);
+  });
+
+  it("the butler's fold writes no receipt; only the page's Dismiss does (the route test checks that half)", () => {
+    assert.equal(setRead(dir, S1, "rp:a", true, NOW, { by: "butler", why: "obsolete" }).ok, true);
+    assert.deepEqual(readReceipts(dir), {});
+    assert.ok(!fs.existsSync(file()));
+  });
+});
+
 describe("the marks: who folded a report, and why", () => {
   const S1 = "agent:main:tinker:mega-one";
   const readFile = () => path.join(dir, "_read.json");
@@ -858,6 +1008,13 @@ describe("reportKeyOf and reportsOf", () => {
     assert.deepEqual(
       reports.map((r) => [r.label, r.task, r.title, r.key]),
       [
+        // 2026-12-11: his own prompt opens a report too, labelled with his words (report-acts.ts dismissFields)
+        [
+          "He asked: Plan the week for me",
+          "",
+          "Here is the week.",
+          reportKeyOf("Here is the week."),
+        ],
         [
           "🧭 Parts list",
           "Order the parts for the second batch",
@@ -878,15 +1035,16 @@ describe("reportKeyOf and reportsOf", () => {
           "Inbox sorted: 40 mails archived.",
           reportKeyOf("Inbox sorted: 40 mails archived."),
         ],
+        ["He asked: thanks", "", "You're welcome.", reportKeyOf("You're welcome.")],
         ["Late job", "", "Still writing", reportKeyOf("Still writing")],
       ],
     );
     // the keys the page's own grouping gave for this chat (report-acts.ts and chat-units.ts, run on a copy)
     assert.deepEqual(
-      reports.map((r) => r.key),
+      reports.filter((r) => !r.label.startsWith("He asked")).map((r) => r.key),
       ["rp:2f3fto.zk7dze.3w", "rp:1j1vo32.qrbt4i.1f", "rp:1bouvyo.e82mm8.s", "rp:1vcqlf7.nc6vcj.c"],
     );
-    assert.equal(reports[0].at, rows[11].timestamp, "the time of its last answer row");
+    assert.equal(reports[1].at, rows[11].timestamp, "the time of its last answer row");
     assert.ok(reports.every((r) => r.answered));
     assert.ok(
       reports.every((r) => r.from === null),
@@ -908,12 +1066,25 @@ describe("reportKeyOf and reportsOf", () => {
       { key: null, at: null, label: "Next", from: null, task: "", title: "", answered: false },
     );
     assert.deepEqual(reportsOf(null), []);
+    // 2026-12-11: an answer to his own prompt is a report the butler can list and fold, like the page's
     assert.deepEqual(
       reportsOf([
         { role: "user", content: "hello" },
         { role: "assistant", content: "hi" },
-      ]),
-      [],
+      ]).map((r) => [r.label, r.from, r.task, r.title, r.key]),
+      [["He asked: hello", null, "", "hi", reportKeyOf("hi")]],
+    );
+    // his prompt followed by a wake stays an exchange of its own (the page joins only two agent rows)
+    assert.deepEqual(
+      reportsOf([
+        { role: "user", content: "how is it going?" },
+        { role: "user", content: "⟦AGENT:Beds⟧ turn finished, continue" },
+        { role: "assistant", content: "Beds are done." },
+      ]).map((r) => [r.label, r.key]),
+      [
+        ["He asked: how is it going?", null],
+        ["Beds", reportKeyOf("Beds are done.")],
+      ],
     );
   });
 
@@ -1012,7 +1183,12 @@ describe("reportKeyOf and reportsOf", () => {
     ];
     assert.deepEqual(
       reportsOf(rows).map((r) => r.key),
-      [reportKeyOf("The backup runs at 03:15."), reportKeyOf("Watered."), reportKeyOf("Resumed.")],
+      [
+        reportKeyOf("The backup runs at 03:15."),
+        reportKeyOf("Watered."),
+        reportKeyOf("Resumed."),
+        reportKeyOf("Carrying on."), // 2026-12-11: his own prompt opens one too
+      ],
     );
   });
 });
@@ -1784,6 +1960,80 @@ describe("createPendingApi", () => {
     page.close();
   });
 
+  // FORK 2026-12-13 (response receipts): the receipt route, and a Dismiss that is also his read receipt.
+  it("POST receipt: glimpsed, read, none; one event per change; the same id twice writes once", async () => {
+    const S = "agent:main:tinker:mega-rc";
+    const post = (b, h) => request("POST", "/api/pending/receipt", JSON.stringify(b), h);
+    const page = sse();
+    const onConnect = await page.next();
+    assert.ok(onConnect.receipts && typeof onConnect.receipts === "object");
+    assert.deepEqual(await post({ session: S, key: "rp:a", state: "glimpsed", id: "g-00000001" }), {
+      status: 200,
+      body: { ok: true, state: "glimpsed" },
+    });
+    assert.equal((await page.next()).receipts[S]["rp:a"].state, "glimpsed");
+    assert.match(logs.at(-1), /^\[pending\] receipt session=\S+ glimpsed now=glimpsed pages=1$/);
+    // a resend of the same write: ok, nothing changed, no event
+    assert.deepEqual(await post({ session: S, key: "rp:a", state: "glimpsed", id: "g-00000001" }), {
+      status: 200,
+      body: { ok: true, state: "glimpsed" },
+    });
+    assert.match(logs.at(-1), / repeat pages=0$/);
+    await new Promise((r) => setTimeout(r, 600));
+    assert.equal(page.queued(), 0);
+    assert.equal(
+      (await post({ session: S, key: "rp:a", state: "read", id: "r-00000001" })).body.state,
+      "read",
+    );
+    assert.equal((await page.next()).receipts[S]["rp:a"].state, "read");
+    // the Undo of the tick goes back to the glimpse
+    assert.equal(
+      (await post({ session: S, key: "rp:a", state: "none", id: "n-00000001" })).body.state,
+      "glimpsed",
+    );
+    assert.equal((await page.next()).receipts[S]["rp:a"].state, "glimpsed");
+    // the seat that sent it is the receipt's user
+    await post(
+      { session: S, key: "rp:s", state: "read", id: "s-00000001" },
+      { "x-tinker-seat": "seat-9" },
+    );
+    const raw = JSON.parse(fs.readFileSync(path.join(pdir, "_receipts.json"), "utf8"));
+    assert.equal(raw.receipts[S]["rp:s"].user, "seat-9");
+    assert.equal(raw.receipts[S]["rp:s"].by, "owner");
+    await page.next();
+    page.close();
+  });
+
+  it("POST read on (his Dismiss) also writes his read receipt; read off keeps it; a butler fold writes none", async () => {
+    const S = "agent:main:tinker:mega-dm";
+    const read = (b) => request("POST", "/api/pending/read", JSON.stringify(b));
+    setRead(pdir, S, "rp:butler", true, Date.now(), { by: "butler", why: "answered" });
+    assert.equal(readReceipts(pdir)[S], undefined, "the butler's fold is not his receipt");
+    assert.equal((await read({ session: S, key: "rp:d", read: true })).status, 200);
+    assert.equal(readReceipts(pdir)[S]["rp:d"].state, "read");
+    assert.equal((await read({ session: S, key: "rp:d", read: false })).status, 200);
+    assert.equal(readReceipts(pdir)[S]["rp:d"].state, "read", "opening the fold keeps the tick");
+    assert.equal(readMarks(pdir)[S]?.includes("rp:d") ?? false, false, "the fold is gone");
+  });
+
+  it("the receipt route answers 400 on a bad body, 405 on GET", async () => {
+    const post = (b) => request("POST", "/api/pending/receipt", b);
+    for (const bad of [
+      "{nope",
+      "null",
+      JSON.stringify({ session: "agent:main:x", key: "k", state: "read" }),
+      JSON.stringify({ session: "agent:main:x", key: "k", state: "seen", id: "i-00000001" }),
+      JSON.stringify({ session: "", key: "k", state: "read", id: "i-00000001" }),
+      JSON.stringify({ session: "agent:main:x", key: "a/b", state: "read", id: "i-00000001" }),
+      JSON.stringify({ session: "agent:main:x", key: "k", state: "read", id: "bad id!" }),
+    ]) {
+      const r = await post(bad);
+      assert.equal(r.status, 400, bad);
+      assert.deepEqual(r.body, { ok: false, why: "bad-body" });
+    }
+    assert.equal((await request("GET", "/api/pending/receipt")).status, 405);
+  });
+
   it("the read route answers 400 on a bad body, 413 when too large, 405 on GET, and keeps the key out of the log", async () => {
     const post = (b) => request("POST", "/api/pending/read", b);
     const before = readMarks(pdir);
@@ -1873,7 +2123,14 @@ describe("createPendingApi", () => {
     assert.equal(ev2.marks[S]["rp:x2"].by, "butler");
     assert.equal(ev2.marks[S]["rp:x2"].why, "answered");
     const got = (await request("GET", "/api/pending")).body;
-    assert.deepEqual(Object.keys(got), ["areas", "read", "marks", "dismissed", "hidden"]);
+    assert.deepEqual(Object.keys(got), [
+      "areas",
+      "read",
+      "marks",
+      "dismissed",
+      "hidden",
+      "receipts",
+    ]);
     assert.deepEqual(got.marks[S], ev2.marks[S]);
     // a title that is not a string is left out; the mark is still set
     assert.equal(
@@ -2088,7 +2345,7 @@ describe("createPendingApi", () => {
     assert.equal(chunks.length, 1);
     assert.match(
       chunks[0],
-      /^event: pending\ndata: \{"areas":\{\},"read":\{\},"marks":\{\},"dismissed":\{\},"hidden":\{\}\}\n\n$/,
+      /^event: pending\ndata: \{"areas":\{\},"read":\{\},"marks":\{\},"dismissed":\{\},"hidden":\{\},"receipts":\{\}\}\n\n$/,
     );
     addItem(d2, input(), Date.now());
     const t0 = Date.now();

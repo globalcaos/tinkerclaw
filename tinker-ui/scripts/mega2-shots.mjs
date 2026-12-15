@@ -16,7 +16,7 @@
  * left-settings, left-fortune, left-page and left-phone-drawer PNGs, and checks the column's order, the
  * cards' place beside the column, one card at a time, Escape and an outside click, the Voice and Fractal
  * switches against a stand-in of the gateway's mute endpoint (shown state = applied state, kept over a
- * reload), a page opened from More pages, and "All settings…".
+ * reload), a page opened from its column button (2026-12-13), and "All settings…".
  *
  * Lane "phone" (the rim tabs on the phone, 2026-12-05, 412x900): writes phone-default, phone-left-open,
  * phone-right-open, phone-tickets-open, phone-exec-open, phone-swipe-{tickets,panels,nav,exec}, phone-dark-look(-right),
@@ -433,7 +433,8 @@ if (LANE === "left") {
   const cardOpen = (id) => page.$$eval(`#${id}`, (n) => n.length === 1);
   const checked = (id) => page.getAttribute(`#${id}`, "aria-checked");
 
-  // 1. The column: Chat, a line, the owner's pages; the fortune and the ⚙ at its foot.
+  // 1. The column: Chat, a line, the owner's pages, a line, the upstream pages (back since 2026-12-13); the fortune
+  // and the ⚙ at its foot.
   const column = await page.evaluate(() => {
     const nav = document.querySelector("nav.sidebar");
     const shows = (el) => {
@@ -444,20 +445,22 @@ if (LANE === "left") {
       items: [...nav.querySelectorAll(".nav-btn, .nav-sep")]
         .filter(shows)
         .map((el) => el.id || el.dataset.tab || el.className),
-      hidden: [...nav.querySelectorAll("#nav-more .nav-btn")].map((el) => el.dataset.tab),
+      hidden: [...nav.querySelectorAll("#nav-more .nav-btn")]
+        .filter((el) => !shows(el))
+        .map((el) => el.dataset.tab),
       bottom: nav.getBoundingClientRect().bottom,
     };
   });
   check(
     column.items.join(",") ===
-      "chat,nav-sep,recipes,token-burner,nav-secrets,nav-fortune,nav-settings",
-    "the column shows Chat, a line, Recipes, Token burner, Secrets, then 🥠 and ⚙ at the foot",
+      "chat,nav-sep,recipes,token-burner,nav-secrets,nav-sep," +
+        "overview,channels,sessions,usage,cron,agents,skills,nodes,debug,logs,nav-fortune,nav-settings",
+    "the column shows Chat, a line, the owner's pages, a line, the ten upstream pages (Config is the ⚙), 🥠 and ⚙",
     column.items.join(","),
   );
   check(
-    column.hidden.join(",") ===
-      "overview,channels,sessions,usage,cron,agents,skills,nodes,config,debug,logs,users",
-    "the upstream pages are still in the page, hidden",
+    column.hidden.join(",") === "config,users",
+    "only Config (behind the ⚙) and Users (multi-user mode) stay hidden",
     column.hidden.join(","),
   );
   const gear = await box("#nav-settings");
@@ -508,11 +511,9 @@ if (LANE === "left") {
     "the switches show what applies: the gateway says muted, the fractal flag is at its default (on)",
     `voice ${await checked("settings-voice")}, fractal ${await checked("settings-fractal")}`,
   );
-  const pages = await page.$$eval(".settings-pages button", (n) => n.map((b) => b.textContent));
   check(
-    pages.join(",") === "Overview,Channels,Sessions,Usage,Cron,Agents,Skills,Nodes,Debug,Logs",
-    "More pages lists the ten upstream pages (Config is All settings…; Users only in multi-user mode)",
-    pages.join(","),
+    (await page.$$(".settings-pages, #settings-menu h6")).length === 0,
+    "the card lists no pages: they stand in the column since 2026-12-13",
   );
   await page.click("#settings-voice");
   await page.waitForTimeout(300);
@@ -577,9 +578,8 @@ if (LANE === "left") {
   await settle(page);
   check(!(await cardOpen("fortune-card")), "a click elsewhere closes the fortune card");
 
-  // 5. A page from More pages opens through the column's own path; the ⚙ is lit while it shows.
-  await page.click("#nav-settings");
-  await page.click('.settings-pages button:text-is("Logs")');
+  // 5. A page opens from its own column button; the ⚙ is lit only while Config shows.
+  await page.click('.nav-btn[data-tab="logs"]');
   await page.waitForTimeout(800);
   const logs = await page.evaluate(() => ({
     alt: document.getElementById("alt-view").classList.contains("alt-active"),
@@ -589,10 +589,10 @@ if (LANE === "left") {
   }));
   check(
     logs.alt && logs.title.startsWith("Logs") && logs.active && !(await cardOpen("settings-menu")),
-    "Logs from More pages: the Logs page shows, the card closed",
+    "Logs from the column: the Logs page shows, no card open",
     JSON.stringify(logs),
   );
-  check(logs.lit.includes("inset"), "while a hidden page shows, the ⚙ is lit", logs.lit);
+  check(!logs.lit.includes("inset"), "the ⚙ is not lit for a page with its own button", logs.lit);
   await page.mouse.move(800, 500);
   await shot(page, "page");
   await page.click("#nav-settings");
@@ -601,6 +601,10 @@ if (LANE === "left") {
   check(
     (await page.$eval(".alt-view-header h2", (h) => h.textContent.trim())).startsWith("Config"),
     "All settings… opens the Config page",
+  );
+  check(
+    (await page.$eval("#nav-settings", (el) => getComputedStyle(el).boxShadow)).includes("inset"),
+    "while Config shows, the ⚙ is lit",
   );
   await page.click('.nav-btn[data-tab="chat"]');
   await page.waitForTimeout(300);

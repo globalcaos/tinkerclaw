@@ -95,8 +95,13 @@ function guessLang(text) {
 // highlights, turns the page and saves the place. `nat` is what the page knows of the app's reading.
 const QUEUE = Boolean(NATIVE && typeof NATIVE.JarvisNative.readQueue === "function");
 const useQueue = () => QUEUE && usePhone();
-const nat = { active: false };
+const nat = { active: false, healed: false };
 let queueSeq = 0;
+// 2026-12-11 (need: the play button works again): a press that starts nothing left no trace in the client log but the press
+// itself. These lines say which way each ▶ press went (reader-press), how a reading started (reader-start), every NEW
+// state the phone's reading service reports (reader-app) and every error it shows (reader-error).
+const rlog = (ev, d = {}) => window.__clientLog?.(ev, { voice: voiceName(), ...d });
+const natState = () => ({ nat: QUEUE ? { active: nat.active, stale: Boolean(nat.stale), held: Boolean(nat.held) } : null });
 const docTitle = () => (document.title || fileName()).replace(/\.pdf$/i, "");
 // A long book: the lists of pages far from the place being read are dropped; they are rebuilt on demand.
 function forget(page) {
@@ -107,6 +112,7 @@ function forget(page) {
 // left to the app's events meanwhile.
 async function readNative(pos, gate = null, job = null) {
   const gen = gate ? st.gen : ++st.gen;
+  if (!gate) rlog("reader-start", { via: "app", page: pos?.page, idx: pos?.idx, from: pos?.from ?? null, ...natState() });
   if (!gate) {
     nat.held?.cancel();
     st.audio.pause();
@@ -235,7 +241,14 @@ NATIVE?.addEventListener("jarvis-native", async (ev) => {
     following = false;
   }
 });
+let lastApp = "";
 async function onNative(d) {
+  // Every NEW state the service reports, once (a long reading repeats "at" for each sentence).
+  const key = `${d.state}|${d.playing}|${d.active}|${d.doc === st.doc}|${d.message || ""}`;
+  if (key !== lastApp) {
+    lastApp = key;
+    rlog("reader-app", { state: d.state, playing: d.playing, active: d.active, page: d.page, idx: d.idx, sameDoc: d.doc === st.doc || st.alias.has(d.doc), message: d.message ? String(d.message).slice(0, 160) : undefined, ...natState() });
+  }
   // Speed changed on the notification or the cover screen: the menu here shows it.
   if (d.rate && d.rate !== String(speed())) {
     setPref("speed", d.rate);
@@ -251,7 +264,7 @@ async function onNative(d) {
     nat.active = false;
     if (st.playing && !useQueue()) return;
     if (st.mark && !(d.ts > Date.parse(st.mark.at))) {
-      if (useQueue()) { st.playing = false; ui(); }
+      if (useQueue()) { rlog("reader-kept-place", { wasPlaying: st.playing, state: d.state, ts: d.ts }); st.playing = false; ui(); }
       return;
     }
   } else nat.active = true;
@@ -283,7 +296,27 @@ async function onNative(d) {
   }
   st.playing = Boolean(d.playing);
   ui();
-  if (d.state === "error") showError(new Error(d.message || "the phone voice failed"));
+  if (d.playing && d.state === "at") nat.healed = false; // reading: the next failure may be healed again
+  if (d.state === "error") {
+    showError(new Error(d.message || "the phone voice failed"));
+    if (useQueue() && !nat.healed) healApp();
+  }
+}
+
+// 2026-12-11 (need: the play button works again): the phone's reading service keeps the speech engine that failed, and when
+// that engine had died (the phone's speech service updated or restarted under it) every later ▶ failed the same way,
+// the button flipping back to ▶ Read with nothing said, until the app was restarted: his presses at 06:00-06:04 and
+// 14:43 all did, and the service still held the list at its first sentence. Its stop command makes it build a new
+// engine, so after an error the page stops it and starts the list again from the sentence that failed, once per press.
+function healApp() {
+  nat.healed = true;
+  const at = st.cur;
+  rlog("reader-heal", { at: at ? `${at.page}:${at.idx}` : null, ...natState() });
+  NATIVE.JarvisNative.readCtl("stop", "");
+  nat.active = false;
+  if (!at) return;
+  const gen = st.gen;
+  setTimeout(() => { if (st.gen === gen && !st.playing) read(at); }, 500);
 }
 // The page slept behind the lock screen while the app read on: ask where it is now.
 if (QUEUE) document.addEventListener("visibilitychange", () => !document.hidden && NATIVE.JarvisNative.readCtl("state", ""));
@@ -589,10 +622,16 @@ function analyse(page) {
         // with a character card the card's small type is the body size, and the story paragraph after it read as one
         // "title" of 220 characters. A real title is one sentence, so splitting it changes nothing.
         {
+          // A section number ("2.", "3.1.", "(4)") is not a sentence of its own (2026-12-11: "2. From HMAX to DETR"
+          // was read as "2." then the title): it joins the sentence after it.
+          let carry = -1;
           for (const seg of segmenter.segment(text.slice(b.start, b.end))) {
             const start = b.start + seg.index + (seg.segment.length - seg.segment.trimStart().length);
-            pushChunked(start, b.start + seg.index + seg.segment.trimEnd().length);
+            if (/^\(?\d+(\.\d+)*[.)]$/.test(seg.segment.trim())) { if (carry < 0) carry = start; continue; }
+            pushChunked(carry >= 0 ? carry : start, b.start + seg.index + seg.segment.trimEnd().length);
+            carry = -1;
           }
+          if (carry >= 0) pushChunked(carry, b.end);
           // A run-in title ("Persistent Agents and Memory. AutoGen …") is a bold first sentence.
           const lead = list[0];
           if (lead && !b.head && list.length > 1 && lead.text.length < 120 && boldShare(lead.start, lead.end) > 0.9) lead.pause = "head";
@@ -959,6 +998,7 @@ function save() {
 
 async function read(pos) {
   if (pos && useQueue()) return readNative(pos);
+  if (pos) rlog("reader-start", { via: usePhone() ? "page-phone" : NATIVE ? "pi-in-app" : "pi", page: pos.page, idx: pos.idx, from: pos.from ?? null, ...natState() });
   if (QUEUE && nat.active) { // another voice was picked: the app's own reading ends
     nat.active = false;
     NATIVE.JarvisNative.readCtl("stop", "");
@@ -1066,6 +1106,7 @@ async function read(pos) {
 }
 
 function pause() {
+  rlog("reader-pause", natState());
   st.playing = false;
   st.audio.pause();
   if (QUEUE && nat.active) {
@@ -1153,12 +1194,15 @@ async function toggle() {
   // What the mark showed when ⏸/▶ was pressed, and whether Write was drawing over that page (2026-11-22: the mark was
   // reported gone while he typed, and back after a pause and ▶).
   window.__clientLog?.("reader-mark", { on: "toggle", playing: st.playing, ...st.drawn, write: Boolean(st.drawn && writer.shown(st.drawn.page, 0)) });
+  nat.healed = false; // every press gets one heal after an app error
+  const took = (path) => rlog("reader-press", { path, playing: st.playing, cur: st.cur ? `${st.cur.page}:${st.cur.idx}` : null, ...natState() });
   // Selected words win even while it reads: Read jumps there instead of pausing.
   const sel = await fromSelection();
-  if (sel) return read(sel);
-  if (st.playing) return pause();
-  if (QUEUE && nat.active && st.cur && useQueue() && nat.stale) return read(st.cur); // its list holds old words
+  if (sel) { took("selection"); return read(sel); }
+  if (st.playing) { took("pause"); return pause(); }
+  if (QUEUE && nat.active && st.cur && useQueue() && nat.stale) { took("new-list"); return read(st.cur); } // its list holds old words
   if (QUEUE && nat.active && st.cur && useQueue()) { // the app paused on this sentence: it goes on
+    took("app-resume");
     st.playing = true;
     st.follow = true;
     ui();
@@ -1166,6 +1210,7 @@ async function toggle() {
   }
   // 2026-11-09 (need: after a pause, go on from the remembered sentence wherever the view is).
   if (st.cur && !NATIVE && st.audio.src && !st.audio.ended) {
+    took("audio-resume");
     st.playing = true;
     st.follow = true;
     const e = entry(st.cur);
@@ -1177,8 +1222,9 @@ async function toggle() {
     ui();
     return st.audio.play().catch((err) => console.error("[reader] audio play failed", err));
   }
-  if (st.cur) return read(st.cur);
-  if (st.mark) return read(await markPos());
+  if (st.cur) { took("from-place"); return read(st.cur); }
+  if (st.mark) { took("from-saved"); return read(await markPos()); }
+  took("from-page");
   return read(await firstFrom(app.page));
 }
 
@@ -1310,6 +1356,14 @@ function ui() {
 
 function showError(err) {
   const msg = err instanceof Error ? err.message : String(err);
+  rlog("reader-error", { msg: msg.slice(0, 200) });
+  // The red line at the end of a phone's toolbar was easy to miss: a press that fails also says so in a note.
+  document.querySelector(".rdNote")?.remove();
+  const note = document.createElement("div");
+  note.className = "wrNote rdNote";
+  note.textContent = `Reading stopped: ${msg.slice(0, 120)}`;
+  document.body.append(note);
+  setTimeout(() => note.remove(), 6000);
   $("readerError").textContent = `Reading stopped: ${msg} (devtools console has full error)`;
   $("readerError").hidden = false;
 }

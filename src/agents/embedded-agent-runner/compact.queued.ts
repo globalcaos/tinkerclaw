@@ -44,6 +44,7 @@ import { resolveGlobalLane, resolveSessionLane } from "./lanes.js";
 import { log } from "./logger.js";
 import { readPiModelContextTokens } from "./model-context-tokens.js";
 import { resolveModelAsync } from "./model.js";
+import { resolveRunPriority } from "./run-priority.js";
 import type { EmbeddedPiCompactResult } from "./types.js";
 
 /**
@@ -107,8 +108,11 @@ export async function compactEmbeddedPiSession(
   }
   const sessionLane = resolveSessionLane(params.sessionKey?.trim() || params.sessionId);
   const globalLane = resolveGlobalLane(params.lane);
+  // FORK 2026-12-11: a compaction of the owner's chat goes ahead of background work, as its runs do (run-priority.ts).
+  const lanePriority = resolveRunPriority(params.sessionKey);
   const enqueueGlobal =
-    params.enqueue ?? ((task, opts) => enqueueCommandInLane(globalLane, task, opts));
+    params.enqueue ??
+    ((task, opts) => enqueueCommandInLane(globalLane, task, { ...opts, priority: lanePriority }));
   return enqueueCommandInLane(sessionLane, () =>
     enqueueGlobal(async () => {
       let checkpointSnapshot: CapturedCompactionCheckpointSnapshot | null = null;

@@ -20904,7 +20904,22 @@ export const GENERATED_BASE_CONFIG_SCHEMA: BaseConfigSchemaResponse = {
             minLength: 1,
             title: "Cron Default Model",
             description:
-              "Default model for isolated cron agent turns that do not set payload.model. Use a provider/model id or configured alias from the allowed model catalog; per-job payload.model always wins.",
+              "Default model for isolated cron agent turns that do not set payload.model. Use a provider/model id or configured alias from the allowed model catalog, or 'auto' to let Thalamus pick at run time (a model near cron.autoReference on the subscription furthest behind its pace); per-job payload.model always wins.",
+          },
+          autoReference: {
+            type: "string",
+            minLength: 1,
+            title: "Cron Auto Reference Model",
+            description:
+              "Background reference for cron runs on auto: provider/model@effort whose Artificial Analysis intelligence index sets the target (default xai/grok-4.6@high). Thalamus keeps the subscription model+effort rows within cron.autoBand points of it and gives the run to the supply furthest behind an even pace to its reset.",
+          },
+          autoBand: {
+            type: "number",
+            minimum: 0,
+            maximum: 30,
+            title: "Cron Auto Intelligence Band",
+            description:
+              "Width in AA intelligence-index points either side of cron.autoReference that a cron run on auto may use (default 4). Wider admits costlier or weaker rows; if none fall inside, the single closest row is used.",
           },
           retry: {
             type: "object",
@@ -27698,7 +27713,17 @@ export const GENERATED_BASE_CONFIG_SCHEMA: BaseConfigSchemaResponse = {
     },
     "cron.defaultModel": {
       label: "Cron Default Model",
-      help: "Default model for isolated cron agent turns that do not set payload.model. Use a provider/model id or configured alias from the allowed model catalog; per-job payload.model always wins.",
+      help: "Default model for isolated cron agent turns that do not set payload.model. Use a provider/model id or configured alias from the allowed model catalog, or 'auto' to let Thalamus pick at run time (a model near cron.autoReference on the subscription furthest behind its pace); per-job payload.model always wins.",
+      tags: ["automation"],
+    },
+    "cron.autoReference": {
+      label: "Cron Auto Reference Model",
+      help: "Background reference for cron runs on auto: provider/model@effort whose Artificial Analysis intelligence index sets the target (default xai/grok-4.6@high). Thalamus keeps the subscription model+effort rows within cron.autoBand points of it and gives the run to the supply furthest behind an even pace to its reset.",
+      tags: ["automation"],
+    },
+    "cron.autoBand": {
+      label: "Cron Auto Intelligence Band",
+      help: "Width in AA intelligence-index points either side of cron.autoReference that a cron run on auto may use (default 4). Wider admits costlier or weaker rows; if none fall inside, the single closest row is used.",
       tags: ["automation"],
     },
     "cron.retry": {

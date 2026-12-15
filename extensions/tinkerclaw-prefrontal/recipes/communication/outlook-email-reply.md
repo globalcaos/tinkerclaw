@@ -3,9 +3,10 @@ schema: recipe/1.0
 id: outlook-email-reply
 title: Outlook Email Reply (thread + signature safe)
 category: communication
-summary: Draft or revise an Outlook reply from the complete live thread while preserving the configured sender's real HTML signature, inline logo, recipients and quoted-message structure; verify the rendered draft before claiming the formatting is correct.
+summary: "Draft or revise an Outlook reply from the live thread. Match drafts by conversation and message ID, never by subject. Attribute recorded decisions without assuming personal assent. Verify recipients, signature, inline images, quoted thread and rendered appearance."
 triggers:
   [
+    "revisar un esborrany de correu",
     "reply to this email",
     "draft an outlook reply",
     "put this in outlook",
@@ -60,6 +61,8 @@ Probe the token first: `timeout 30 node ~/.openclaw/workspace/skills/outlook-hac
 
 Use the latest relevant inbound message as the reply anchor. Before reply-all, explicitly list expected `To` and `Cc`; do not infer them from prose or from an older turn in the thread.
 
+For revisions, match the saved draft ID to the live conversation and Drafts folder with `isDraft: true`. Never select by subject, age or list position. Stop on missing, ambiguous or changed versions; compare the body, recipients (including Bcc) and attachments. A saved conversation may contain multiple versions. For a replacement, verify the ID returned by creation in step 6 before considering the previous version. Matching text alone does not establish ownership or permission to move it.
+
 ### 2. Read the sender's real sent-mail register
 
 **Tools:** exec, read
@@ -72,6 +75,8 @@ The 2026-08-28 reference case that bought this rule used a natural multi-recipie
 ### 3. Compose only the new message body
 
 **Done when:** The new prose is complete without any copied signature or quoted history.
+
+Check any first-person claim of agreement, approval or signature against the sender’s own statements, not just minutes or an earlier draft. Attribute the record and any conflicting recollection separately. Ask for clarification rather than declaring the decision valid or invalid.
 
 Write the response as an HTML fragment containing only the new body and sign-off line. Match the current Outlook body font/style. A safe paragraph shape observed in Outlook sent mail is:
 
@@ -136,7 +141,7 @@ Never splice at the first `<hr>`. That destroys the current sender's signature w
 With the local CLI this is one call: `outlook.mjs mail check-draft <id> --html-out draft.html` (exit 1 when the sender's signature is missing, doubled or below the quote, or a `cid:` image has no inline attachment); then render `draft.html` and look. Without it, re-fetch the draft from Graph and verify:
 
 - `isDraft: true`;
-- subject, `To`, `Cc`, conversation/thread anchor;
+- exact draft ID, subject, `To`, `Cc`, `Bcc`, conversation and reply anchor;
 - new body appears exactly once;
 - old proposed body is absent;
 - top-level ordering is body → sign-off → `id="Signature"` → quoted boundary;
@@ -163,6 +168,7 @@ Then open the draft in Outlook and look at it. Verify paragraph spacing, the con
 
 ## Failures Overcome
 
+- **2026-12-13:** An earlier snapshot contained two drafts. Selecting the only draft failed; matching subjects could have selected another thread. Step 1 now checks live IDs. Step 3 also prevents a recorded vote becoming personal assent.
 - **2026-08-28 — anonymized compliance-thread case:** a Graph reply was patched at the first `<hr>`, preserving the quote but omitting the sender's Outlook signature. The HTML survived, yet the email was not correctly formatted. The sender repaired it before sending. The cure is a signature-bearing draft, semantic `id="Signature"` splice, CID attachment preservation and rendered Outlook verification.
 - **2026-10-09 — supplier RFQs and replies:** six new outbound mails and five replies were created through Graph with a typed sign-off block (name, title, company, address) in place of the sender's Outlook signature; the six RFQs were sent that way. This recipe was never opened, because the turn read only the Outlook skill. The signature came out wrong. Cure: the skill now points here, and `--signature` clones the real block with its logo in one call.
 - **2026-10-09 (second pass) — the cure was opt-in:** `--signature` had to be remembered on every call, and its lookup took the first `id="Signature"` anywhere in a sent mail, so a reply sent without the sender's own signature, quoting an Outlook user whose block is followed by their own `appendonsend`, would have signed the draft with that person's name. Cure: the CLI adds the signature by default, accepts only a block above the quote (tested), and `mail check-draft` verifies a draft in one call.

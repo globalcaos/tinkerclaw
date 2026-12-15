@@ -18,8 +18,9 @@ CLOCK_MS = 2_000
 
 def millis(value):
     try:
-        return int(datetime.fromisoformat(value).timestamp() * 1000)
-    except (TypeError, ValueError):
+        # A trailing Z is ISO too; Python before 3.11 refuses it.
+        return int(datetime.fromisoformat(value.replace('Z', '+00:00')).timestamp() * 1000)
+    except (AttributeError, TypeError, ValueError):
         return None
 
 
@@ -72,9 +73,29 @@ def attach(segments, cues):
     return lost
 
 
+def plain_line(line):
+    """pending-decisions.mjs plainLine: one line, its markdown and a leading speaker mark off."""
+    line = re.sub(r'^(\*\*|__)[^*_\n]{1,40}?(?::\1|\1:)\s*', '', line.strip())
+    line = re.sub(r'^(#{1,6}\s+|>\s*|[-*+]\s+|\d+[.)]\s+)', '', line)
+    line = re.sub(r'!?\[([^\]]*)\]\([^)]*\)', r'\1', line)
+    line = re.sub(r'(\*\*|__|~~|`+)', '', line)
+    line = re.sub(r'(^|[\s(])[*_]([^*_\s][^*_]*?)[*_](?=[\s.,;:!?)]|$)', r'\1\2', line)
+    return ' '.join(line.split())
+
+
+def report_title(parts):
+    """The report's title from its replies' candidates (see gantt_area_update.title_parts), as the page folds it."""
+    parts = [p for p in parts if p]
+    points = next((p[0] for p in reversed(parts) if p[0]), None)
+    line = points or next((p[1] for p in parts if p[1]), None) or next(
+        (p[2] for p in parts if p[2] and plain_line(p[2])), None)
+    title = plain_line(line or '')[:120].rstrip()
+    return None if not title or title.startswith(('/', '!')) else title
+
+
 def lane(key, data, root, rows, domains=None, now=None):
     now = now or int(__import__('time').time() * 1000)
-    prompts, replies, runs, cues = {}, {}, {}, []
+    prompts, replies, runs, cues, context = {}, {}, {}, [], []
     for row in rows:
         if row[0] == 'message':
             _, _, _, mid, raw_at, role, model, reason, summary, *extras = row
@@ -89,11 +110,16 @@ def lane(key, data, root, rows, domains=None, now=None):
                 if len(extras) > 2 and extras[2]:
                     prompts[(at, mid)]['from'] = extras[2]
             elif role == 'assistant':
-                replies[(at, mid)] = (plain(summary, 30) or None, model, reason)
+                replies[(at, mid)] = (plain(summary, 30) or None, model, reason, extras[0] if extras else None)
         elif row[0] == 'cue':
             _, _, _, _, at, kind, label, ref, extra = row
             if isinstance(at, int):
                 cues.append((at, kind, label, ref, extra))
+        elif row[0] == 'context':
+            # One record per source event (gantt_area_context.py): same time and values stay two events.
+            _, _, _, identity, at, item = row
+            if isinstance(at, int) and isinstance(item, dict):
+                context.append((at, identity, item))
         elif row[0] == 'anatomy':
             _, _, rid, run, turn, at, duration, reason, model, _ = row
             if not isinstance(at, int):
@@ -154,7 +180,46 @@ def lane(key, data, root, rows, domains=None, now=None):
                          'domain': domain_of(domains, key, ask_id, data.get('title')), 'summary': summary,
                          'summarySource': 'record' if summary else 'none', 'model': model,
                          'turns': 1, 'pictures': [], 'open': {'session': key, 'turn': None}})
+    # Turns no timed run covers (a Claude-worker turn still running, a turn cut by a restart, an attempt a
+    # guard stopped): a piece from the transcript, ask to last reply. Asks a run covers keep their run's bars.
+    covered = {bisect.bisect_right(prompt_keys, (start + CLOCK_MS, '\U0010ffff')) - 1 for start, *_ in runs}
+    for pos, ask_key in enumerate(prompt_keys):
+        if pos in covered:
+            continue
+        upper = (prompt_keys[pos + 1][0], '') if pos + 1 < len(prompt_keys) else (float('inf'), '')
+        window = reply_keys[bisect.bisect_left(reply_keys, (ask_key[0], '')):bisect.bisect_left(reply_keys, upper)]
+        if not window:
+            continue
+        ask = prompts[ask_key]
+        last = window[-1][0]
+        final = next((r for r in reversed(window) if replies[r][2] in ('stop', 'end_turn')), None)
+        later = pos + 1 < len(prompt_keys)
+        summary = next((replies[r][0] for r in reversed(window) if replies[r][0]), None)
+        if final:
+            status = 'done'
+            ask.update(end=max(ask['start'], final[0]), state='done', result=summary or '')
+        elif not later and now - max(last, ask['start']) < RUNNING_MAX_MS:
+            status = 'running'  # the lane's last ask, no final reply yet; a later ask means it was cut
+        else:
+            status = 'cut'
+        segments.append({'id': stable(key, 'segment', 'transcript', ask['id']), 'ask': ask['id'],
+                         'start': ask['start'], 'end': None if status == 'running' else last, 'status': status,
+                         'domain': domain_of(domains, key, ask['id'], data.get('title')), 'summary': summary,
+                         'summarySource': 'record' if summary else 'none',
+                         'model': next((replies[r][1] for r in reversed(window) if replies[r][1]), None),
+                         'turns': 1, 'pictures': [], 'open': {'session': key, 'turn': None},
+                         'evidence': 'transcript'})
+    segments.sort(key=lambda s: s['start'])
     asks = [prompts[k] for k in prompt_keys]
+    for pos, ask in enumerate(asks):
+        ask['domain'] = domain_of(domains, key, ask['id'], data.get('title'))
+        if ask.get('from'):
+            # A report: its title from the answers up to the next prompt. snapshots() moves it onto the link.
+            upper = (prompt_keys[pos + 1][0], '') if pos + 1 < len(prompt_keys) else (float('inf'), '')
+            window = reply_keys[bisect.bisect_left(reply_keys, (ask['start'], '')):bisect.bisect_left(reply_keys, upper)]
+            title = report_title([replies[r][3] for r in window])
+            if title:
+                ask['reportTitle'] = title
     attach(segments, cues)
     starts = [item['start'] for item in segments + asks]
     ends = [s['end'] or now for s in segments] + [a['end'] or a['start'] for a in asks]
@@ -169,12 +234,15 @@ def lane(key, data, root, rows, domains=None, now=None):
              'domain': worked.most_common(1)[0][0] if worked else domain_of(domains, key, None, data.get('title')),
              'firstAt': min(starts, default=None), 'lastAt': max(ends, default=None),
              'asks': asks, 'segments': segments, 'pending': []}
+    if context:
+        entry['contextEvents'] = [item for _, _, item in sorted(context, key=lambda c: (c[0], c[1]))]
     if key != root and data['parent']:
         entry.update(kind='child', childKind='subagent', parent=data['parent'])
     return entry, gaps
 
 
-def snapshots(area_id, area, rows, out, now, plans, coverage, recovered, project=None, domains=None):
+def snapshots(area_id, area, rows, out, now, plans, coverage, recovered, project=None, domains=None, extra=(),
+              longjobs=None):
     lanes, gaps = [], []
     for key, info in area['members'].items():
         parent = recovered.get(key, {}).get('parent')
@@ -185,8 +253,25 @@ def snapshots(area_id, area, rows, out, now, plans, coverage, recovered, project
         entry['pending'] = plans.get(key, [])
         lanes.append(entry)
         gaps.extend(observed)
+    # Lanes that are not chats (the burn queues, gantt_area_burn.py): drawn as to-do rows, never part of links.
+    lanes.extend(extra)
     dates = [entry['firstAt'] for entry in lanes if entry['firstAt'] is not None]
+    dates += [entry['contextEvents'][0]['at'] for entry in lanes if entry.get('contextEvents')]
     start = min(dates, default=now)
+    # Strands: the child runs that worked for a lane (sub-agent lanes of this area, long-job records).
+    from gantt_area_strands import subagent_strand
+    by_key = {entry['id']: entry for entry in lanes}
+    strands = longjobs(start) if longjobs else {}
+    for entry in lanes:
+        if ':subagent:' in entry['id'] and entry.get('parent') in by_key:
+            member = area['members'][entry['id']]
+            strand = subagent_strand(entry, member.get('label'), member.get('run'), now)
+            if strand:
+                strands.setdefault(entry['parent'], []).append(strand)
+    for key, found in strands.items():
+        if key in by_key:
+            by_key[key]['strands'] = sorted((dict(x, domain=by_key[key]['domain']) for x in found),
+                                            key=lambda x: x['start'])
     midnight = datetime.fromtimestamp(now / 1000).replace(hour=0, minute=0, second=0, microsecond=0)
     presets = {'all': start, 'today': int(midnight.timestamp() * 1000), '3d': now - 259200000,
                'week': now - 604800000}
@@ -201,6 +286,7 @@ def snapshots(area_id, area, rows, out, now, plans, coverage, recovered, project
     # Splits and merges from the records: a butler-marked prompt in a ticket is a dispatch from the
     # mega-chat; a mega-chat prompt that names its sender (FROM) is that ticket's report coming back.
     recorded = []
+    report_titles = {ask['id']: ask.pop('reportTitle') for entry in lanes for ask in entry['asks'] if 'reportTitle' in ask}
     for entry in lanes:
         for ask in entry['asks']:
             if entry['id'] != root and ask.get('origin') == 'butler':
@@ -211,7 +297,8 @@ def snapshots(area_id, area, rows, out, now, plans, coverage, recovered, project
               'from': {'lane': a, 'at': ask['start']}, 'to': {'lane': b, 'at': ask['start']},
               'group': None, 'note': (('Sent to ' + (titles.get(b) or b)) if kind == 'dispatch'
                                       else ((titles.get(a) or a) + ' reported back')) + (': ' + ask['text'] if ask.get('text') else ''),
-              'evidence': 'record'} for kind, a, b, ask in recorded]
+              'evidence': 'record', **({'title': report_titles[ask['id']]} if kind == 'report' and ask['id'] in report_titles else {})}
+             for kind, a, b, ask in recorded]
     links += [{'id': stable('spawn', parent, key, data['recordId']), 'kind': 'spawn',
               'from': {'lane': parent, 'at': at}, 'to': {'lane': key, 'at': at},
               'group': None, 'note': None, 'evidence': 'record'}
@@ -227,7 +314,16 @@ def snapshots(area_id, area, rows, out, now, plans, coverage, recovered, project
             segments = [s for s in entry['segments'] if (s['end'] or now) >= lower and s['start'] <= now]
             ask_ids = {s['ask'] for s in segments}
             asks = [a for a in entry['asks'] if a['id'] in ask_ids or (a['end'] or now) >= lower]
-            visible.append(dict(entry, segments=segments, asks=asks))
+            shown = dict(entry, segments=segments, asks=asks)
+            shown.pop('strands', None)
+            shown.pop('contextEvents', None)
+            events = [x for x in entry.get('contextEvents', ()) if lower <= x['at'] <= now]
+            if events:
+                shown['contextEvents'] = events
+            strands = [x for x in entry.get('strands', ()) if (x['end'] or now) >= lower and x['start'] <= now]
+            if strands:
+                shown['strands'] = strands
+            visible.append(shown)
         pieces = [s for entry in visible for s in entry['segments']]
         span = lambda s: max(0, min(s['end'] or now, now) - max(s['start'], lower))
         worked = sum(span(s) for s in pieces)

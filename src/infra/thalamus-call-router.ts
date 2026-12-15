@@ -192,6 +192,8 @@ export type LeafModelChoice = {
   model: string;
   /** Effort for the unit; absent keeps the script's own. */
   thinking?: string;
+  /** Why this model, for the feed (`pace: openai -1 pts vs anthropic +5.1 pts → …`); absent on older resolvers. */
+  reason?: string;
 };
 
 export interface LeafModelResolver {

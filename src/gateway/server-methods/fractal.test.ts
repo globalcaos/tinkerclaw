@@ -209,6 +209,73 @@ describe("fractal.clientLog (2026-10-25)", () => {
   });
 });
 
+describe("fractal decision record and fractal.promptStates (2026-12-13)", () => {
+  it("records a page decision with the runs it covers, and answers each prompt's state from it", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "fractal-decisions-"));
+    try {
+      const file = path.join(dir, "decisions.jsonl");
+      const gateFile = path.join(dir, "gate.jsonl");
+      const h = createFractalHandlers({
+        clientLog: () => {},
+        decisions: { file: () => file, gateFile: () => gateFile },
+      });
+      const [ok] = await call(h, "fractal.clientLog", {
+        decision: "task-over",
+        sessionKey: "agent:main:tinker:abc",
+        parentRunId: "p3",
+        longjobs: 0,
+        background: 0,
+        aliases: ["p1"],
+        runs: ["p1", "w1", "p3"],
+        why: "wake-ended",
+      });
+      expect(ok).toBe(true);
+      // The append is fire-and-forget; give it its turn.
+      for (let i = 0; i < 20 && !(await fs.stat(file).catch(() => null)); i++) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      const rows = (await fs.readFile(file, "utf8"))
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l));
+      expect(rows).toEqual([
+        expect.objectContaining({
+          decision: "task-over",
+          parentRunId: "p3",
+          aliases: ["p1"],
+          runs: ["p1", "w1", "p3"],
+          source: "page",
+        }),
+      ]);
+      const [ok2, res] = await call(h, "fractal.promptStates", { runIds: ["p1", "p3", "zz", 7] });
+      expect(ok2).toBe(true);
+      expect(res).toEqual({
+        states: {
+          p1: {
+            state: "covered",
+            parentRunId: "p3",
+            via: "task",
+            sessionKey: "agent:main:tinker:abc",
+          },
+          p3: { state: "own", sessionKey: "agent:main:tinker:abc" },
+        },
+      });
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("writes no record when the handlers were built without one (tests never touch the state folder)", async () => {
+    const h = createFractalHandlers({ clientLog: () => {} });
+    const [ok] = await call(h, "fractal.clientLog", {
+      decision: "refired",
+      sessionKey: "agent:main:tinker:abc",
+      parentRunId: "p1",
+    });
+    expect(ok).toBe(true);
+  });
+});
+
 describe("ccBridge.backgroundTasks (2026-10-25)", () => {
   it("asks the bridge's published lookup for the chat's tasks", async () => {
     const asked: string[] = [];

@@ -532,6 +532,11 @@ export async function applySessionsPatchToStore(params: {
         level: thinkingLevel,
         catalog: thinkingCatalog,
       });
+      // FORK 2026-12-13: say it. The reply's entry carries the stored level for the UI.
+      console.log(
+        `[effort-clamp] session=${storeKey} model=${effectiveProvider}/${effectiveModel} requested=${thinkingLevel}` +
+          ` effective=${next.thinkingLevel ?? "off"} source=patch reason=unsupported-by-model`,
+      );
     }
   }
 

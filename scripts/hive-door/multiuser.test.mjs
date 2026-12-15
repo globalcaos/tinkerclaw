@@ -485,3 +485,69 @@ describe("multi-user door", () => {
     for (const p of [alice, carol]) p.ws.close();
   });
 });
+
+// FORK 2026-12-11: on Goku the shared Main is the owner's own `hive:<owner>:main`. The ACL showed it
+// to every seat, but the door's hive rule refused it to all but the owner ("history could not be
+// loaded" for the whole team). A second door with DOOR_SHARED_MAIN, fresh people, same fake gateway.
+describe("a shared Main that lives in the owner's hive space", () => {
+  const SHARED = "agent:main:hive:alice:main";
+  const T2 = { alice: "alice2-token-aaaaaaaa", carol: "carol2-token-cccccccc" };
+  let door2, port1, carol2;
+  const sent = (method, key) =>
+    upSeen.filter((f) => f.method === method && f.params?.sessionKey === key).length;
+
+  before(async () => {
+    const tmp2 = fs.mkdtempSync(path.join(os.tmpdir(), "door-mu-shared-"));
+    const row = (id, admin) => ({
+      tokenId: `t2_${id}`,
+      operatorId: id,
+      displayName: id,
+      seatId: id,
+      hash: sha256Hex(T2[id]),
+      status: "active",
+      admin,
+    });
+    fs.writeFileSync(
+      path.join(tmp2, "tokens.json"),
+      JSON.stringify([row("alice", true), row("carol", false)]),
+    );
+    const store2 = path.join(tmp2, "sessions.json");
+    fs.writeFileSync(store2, JSON.stringify(gatewayStore()));
+    door2 = createDoor({
+      stateDir: tmp2,
+      upstream: `127.0.0.1:${upPort}`,
+      gatewayToken: GW,
+      gatewayStoreFile: store2,
+      sharedMain: SHARED,
+    });
+    await new Promise((r) => door2.server.listen(0, "127.0.0.1", r));
+    port1 = port;
+    port = door2.server.address().port;
+    carol2 = await connectAs(T2.carol);
+  });
+  after(() => {
+    carol2?.ws.close();
+    door2?.server.close();
+    port = port1;
+  });
+
+  it("a regular person is told the shared chat is their Main, reads it and writes in it", async () => {
+    assert.equal(carol2.hello.payload.snapshot.sessionDefaults.mainSessionKey, SHARED);
+    const before = sent("chat.history", SHARED);
+    const h = await carol2.call("chat.history", { sessionKey: SHARED, limit: 100 });
+    assert.equal(h.ok, true, h.error?.message);
+    assert.equal(sent("chat.history", SHARED), before + 1, "the gateway received the read");
+    const s = await carol2.call("chat.send", { sessionKey: SHARED, message: "hello team" });
+    assert.equal(s.ok, true, s.error?.message);
+    assert.equal(sent("chat.send", SHARED), 1, "the gateway received the message");
+  });
+
+  it("the owner's other chats and other people's Mains stay refused", async () => {
+    for (const sessionKey of ["agent:main:hive:alice:notes", "agent:main:hive:bob:main"]) {
+      const r = await carol2.call("chat.history", { sessionKey });
+      assert.equal(r.ok, false, sessionKey);
+      assert.match(r.error.message, /someone else/);
+      assert.equal(sent("chat.history", sessionKey), 0, `${sessionKey} never reached the gateway`);
+    }
+  });
+});

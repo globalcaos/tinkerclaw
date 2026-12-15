@@ -158,6 +158,10 @@ export type PricedOption = Option & {
 export type SwitchReason =
   | "no-change"
   | "hand-picked"
+  /** A cron run on `auto`: Thalamus picked its model by quota pace before the run (thalamus-cron-auto.ts). Kept. */
+  | "cron-auto"
+  /** A ticket chat or spawned worker on Auto whose pair member was chosen by supply pace (2026-12-13). */
+  | "pace-auto"
   | "fresh-point"
   | "run-exceeds-n-star"
   | "single-step-pays"

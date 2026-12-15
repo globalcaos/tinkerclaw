@@ -17,7 +17,8 @@ const DAY = 24 * 60 * 60 * 1000;
 const OPUS = "claude-code/claude-opus-5-5";
 const SOL = "openai-codex/gpt-6.2-sol";
 const FABLE = "claude-code/claude-fable-5-2";
-const ASTRA = "openai-codex/gpt-6.2-astra";
+// 2026-12-12: the Astra side is 6.3 (the owner, 20:10); Auto must never plan 6.2.
+const ASTRA = "openai-codex/gpt-6.3-astra";
 
 const win = (label: string, usedPercent: number, resetInMs: number): SupplyWindowInput => ({
   label,

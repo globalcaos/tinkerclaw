@@ -6,14 +6,34 @@
 // and stops at once. `gateway.drainRelease` calls the restart off: every held turn goes on as if
 // nothing had happened.
 import { drainForRestart, releaseRestartDrain } from "../../infra/restart-drain.js";
+import { isGatewayShuttingDown } from "../gateway-shutdown-state.js";
 import { noteRestartReason } from "../restart-notice.js";
 import type { GatewayRequestHandlers } from "./types.js";
+
+// FORK 2026-12-11: a drain that no stop follows (the restart script died after `gateway.drain`)
+// is released by itself, so held turns never stay frozen for ever.
+const DEFAULT_HOLD_MAX_MS = 300_000;
+
+function holdMaxMs(): number {
+  const raw = process.env.OPENCLAW_RESTART_DRAIN_HOLD_MAX_MS;
+  const n = raw === undefined || raw.trim() === "" ? Number.NaN : Number(raw);
+  return Number.isFinite(n) && n >= 0 ? n : DEFAULT_HOLD_MAX_MS;
+}
+
+let holdTimer: ReturnType<typeof setTimeout> | undefined;
+
+function clearHoldTimer(): void {
+  if (holdTimer) {
+    clearTimeout(holdTimer);
+    holdTimer = undefined;
+  }
+}
 
 const DEFAULT_BUDGET_MS = 10 * 60_000;
 const MAX_BUDGET_MS = 30 * 60_000;
 
 export const gatewayDrainHandlers: GatewayRequestHandlers = {
-  "gateway.drain": async ({ params, respond }) => {
+  "gateway.drain": async ({ params, respond, context }) => {
     const p = params as { budgetMs?: unknown; reason?: unknown } | undefined;
     const raw = p?.budgetMs;
     const budgetMs =
@@ -25,9 +45,26 @@ export const gatewayDrainHandlers: GatewayRequestHandlers = {
       noteRestartReason(p.reason);
     }
     const result = await drainForRestart(budgetMs);
+    clearHoldTimer();
+    const delayMs = holdMaxMs();
+    holdTimer = setTimeout(() => {
+      holdTimer = undefined;
+      if (isGatewayShuttingDown()) {
+        // The stop did come and the close is running: releasing now would let held turns go on
+        // only to be cut by the exit.
+        return;
+      }
+      noteRestartReason(undefined);
+      void releaseRestartDrain();
+      context.logGateway.warn(
+        `restart drain released: no stop came within ${Math.round(delayMs / 1000)} s of gateway.drain; held turns go on`,
+      );
+    }, delayMs);
+    holdTimer.unref?.();
     respond(true, result, undefined);
   },
   "gateway.drainRelease": async ({ respond }) => {
+    clearHoldTimer();
     noteRestartReason(undefined);
     await releaseRestartDrain();
     respond(true, { released: true }, undefined);

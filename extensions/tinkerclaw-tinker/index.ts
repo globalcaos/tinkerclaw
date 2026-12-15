@@ -117,6 +117,7 @@ export function pageSettings(
           projects: {
             openPhrase: projects.openPhrase,
             longChatMessages: projects.longChatMessages,
+            ...(projects.files ? { files: projects.files } : {}),
           },
         }
       : {}),
@@ -408,10 +409,36 @@ const plugin = {
           bigText: { type: "boolean" as const, default: false },
           layout: { type: "string" as const, enum: ["full", "simple"], default: "full" },
           openAtLatest: { type: "boolean" as const },
+          modelColors: { type: "string" as const, enum: ["brand", "price"], default: "brand" },
           foldSteps: { type: "boolean" as const, default: false },
           yesNo: { type: "boolean" as const, default: false },
           lang: { type: "string" as const, enum: ["en", "es"] },
           emblem: { type: "string" as const, enum: ["none", "eclipse"], default: "none" },
+          assistants: {
+            type: "array" as const,
+            maxItems: 20,
+            items: {
+              type: "object" as const,
+              additionalProperties: false,
+              required: ["items"],
+              properties: {
+                group: { type: "string" as const, maxLength: 60 },
+                items: {
+                  type: "array" as const,
+                  maxItems: 50,
+                  items: {
+                    type: "object" as const,
+                    additionalProperties: false,
+                    required: ["name"],
+                    properties: {
+                      name: { type: "string" as const, minLength: 1, maxLength: 40 },
+                      job: { type: "string" as const, maxLength: 80 },
+                    },
+                  },
+                },
+              },
+            },
+          },
           welcome: {
             type: "object" as const,
             additionalProperties: false,
@@ -463,6 +490,16 @@ const plugin = {
             },
           },
           longChatMessages: { type: "integer" as const, default: 30, minimum: 0 },
+          files: {
+            type: "object" as const,
+            additionalProperties: false,
+            required: ["url"],
+            properties: {
+              label: { type: "string" as const, maxLength: 80 },
+              url: { type: "string" as const, minLength: 1, maxLength: 2000 },
+              icon: { type: "string" as const, maxLength: 20 },
+            },
+          },
         },
       },
     },

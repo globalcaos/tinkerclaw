@@ -1,8 +1,9 @@
 // FORK 2026-12-06 (report acts) — Dismiss and Discuss under a report in the mega-chat (tinker-ui.md §5.8BM).
 //
 // The owner reads only the area's mega-chat, where the butler's reports on the tickets pile up. A REPORT is an
-// exchange there whose opening row he did not type (an agent's `⟦AGENT…⟧` row: a ticket's wake, a long job; or a
-// `[System]` row): chat-units.ts isReportOpener, the same test the choice buttons use for his answers. Its complete
+// exchange there opened by a prompt: his own, an agent's `⟦AGENT…⟧` row (a ticket's wake, a long job) or a `[System]`
+// row (chat-units.ts opensAnswerWithActs). Until 2026-12-11 only the last two counted, so half the answers had no
+// buttons; the chat carries several subjects at once, and Discuss and Dismiss serve each answer whoever opened it. Its complete
 // answer gets two buttons: Dismiss (its mark is still called read) folds the whole exchange to one pale line (a mark
 // kept by the page server, the same on every page; the butler may set one too, with a reason), Discuss types its
 // title and topics into his composer for him to fill in. A ticket's wake may carry a `⟦TASK⟧` line: its gist.
@@ -358,24 +359,135 @@ function errHtml(err: string | undefined, esc: Escape): string {
   return err ? `<div class="report-err" role="alert">${esc(err)}</div>` : "";
 }
 
+// ── His receipts: unseen, glimpsed, read (FORK 2026-12-13, response receipts) ──
+
+/** What he has done with a report: nothing yet, looked at its head (the page's glimpse rule), or read it (his tick). */
+export type Receipt = "unseen" | "glimpsed" | "read";
+const RECEIPT_RANK: Record<Receipt, number> = { unseen: 0, glimpsed: 1, read: 2 };
+
+/** Session key → report key → his receipt (GET /api/pending and `event: pending`, field `receipts`). */
+export type Receipts = Record<string, Record<string, { state: "glimpsed" | "read"; at: number }>>;
+
+/** The `receipts` field of a pending body; null when the body has none (an older server). Bad entries are left out. */
+export function parseReceipts(body: unknown): Receipts | null {
+  const r = (body as { receipts?: unknown } | null)?.receipts;
+  if (!r || typeof r !== "object" || Array.isArray(r)) {
+    return null;
+  }
+  const out: Receipts = {};
+  for (const [session, byKey] of Object.entries(r as Record<string, unknown>)) {
+    if (
+      !session ||
+      session.length > 300 ||
+      !byKey ||
+      typeof byKey !== "object" ||
+      Array.isArray(byKey)
+    ) {
+      continue;
+    }
+    const one: Receipts[string] = {};
+    for (const [key, v] of Object.entries(byKey as Record<string, unknown>)) {
+      const o = v as { state?: unknown; at?: unknown } | null;
+      if (
+        REPORT_KEY_RE.test(key) &&
+        o &&
+        (o.state === "glimpsed" || o.state === "read") &&
+        typeof o.at === "number" &&
+        Number.isFinite(o.at)
+      ) {
+        one[key] = { state: o.state, at: o.at };
+      }
+    }
+    if (Object.keys(one).length > 0) {
+      out[session] = one;
+    }
+  }
+  return out;
+}
+
+/** The higher of two receipts. */
+export function higherReceipt(a: Receipt, b: Receipt): Receipt {
+  return RECEIPT_RANK[a] >= RECEIPT_RANK[b] ? a : b;
+}
+
+/** The receipts of one chat, by report key, the highest when two key forms of the chat both hold one. */
+export function receiptsFor(
+  receipts: Receipts,
+  sessionKey: string,
+  matches: (a: string, b: string) => boolean,
+): Map<string, Receipt> {
+  const out = new Map<string, Receipt>();
+  for (const [session, byKey] of Object.entries(receipts)) {
+    if (matches(session, sessionKey)) {
+      for (const [k, v] of Object.entries(byKey)) {
+        out.set(k, higherReceipt(out.get(k) ?? "unseen", v.state));
+      }
+    }
+  }
+  return out;
+}
+
 /**
- * The buttons under a complete report, in their own unit after the answer: Dismiss, Discuss and, when the page can name
- * the ticket's chat (`ticket`, reportTicketOf; "" for none), Full answer, which shows that answer over the mega-chat.
+ * The receipt a report shows. A Dismiss of his from before receipts existed (an owner's fold mark and no receipt) was
+ * his reading: read. A butler's fold is never his reading.
+ */
+export function shownReceipt(receipt: Receipt | undefined, mark: MarkInfo | undefined): Receipt {
+  const r = receipt ?? "unseen";
+  return r === "unseen" && mark?.by === "owner" ? "read" : r;
+}
+
+/** The small hint under a report and on its folded line. One per report node, drawn from the map alone. */
+export function receiptHintHtml(receipt: Receipt, butlerFolded: boolean): string {
+  // The icon and the word apart: a narrow row with Full answer shows the icon alone (report-acts.css).
+  const icon = receipt === "read" ? "✓" : receipt === "glimpsed" ? "👁" : "○";
+  const word =
+    receipt === "read"
+      ? "read"
+      : butlerFolded
+        ? receipt === "glimpsed"
+          ? "glimpsed, not read by you"
+          : "not read by you"
+        : receipt === "glimpsed"
+          ? "glimpsed"
+          : "unseen";
+  const tip =
+    receipt === "read"
+      ? "You marked this read"
+      : receipt === "glimpsed"
+        ? "You looked at this, but have not marked it read"
+        : "You have not looked at this yet";
+  return (
+    `<span class="report-receipt" data-receipt="${receipt}" title="${tip}">` +
+    `<span class="report-receipt-icon">${icon}</span> <span class="report-receipt-word">${word}</span></span>`
+  );
+}
+
+/**
+ * The buttons under a complete report, in their own unit after the answer: his receipt, the Read tick, Dismiss,
+ * Discuss and, when the page can name the ticket's chat (`ticket`, reportTicketOf; "" for none), Full answer, which
+ * shows that answer over the mega-chat. One row: on the phone it stays compact.
  */
 export function reportActsHtml(
   key: string,
   err: string | undefined,
   esc: Escape,
   ticket = "",
+  receipt: Receipt = "unseen",
 ): string {
   // FORK 2026-12-06 (report open, round 3): the whole answer is in the ticket's own chat; the key rides only here.
   const full = ticket
     ? `<button type="button" class="report-full" data-report-full="${esc(ticket)}" title="Show the whole answer here, over the mega-chat">Full answer</button>`
     : "";
+  // FORK 2026-12-13 (response receipts): the Read tick is his reading; it does not fold. Dismiss reads AND folds.
+  const ticked = receipt === "read" ? " checked" : "";
   return (
     `<div class="report-end" data-report-key="${esc(key)}">` +
-    `<div class="report-acts"><button type="button" class="report-read" data-report-read>Dismiss</button>` +
-    `<button type="button" class="report-discuss" data-report-discuss>Discuss</button>${full}</div>` +
+    `<div class="report-acts">` +
+    `<label class="report-tick" title="Mark read, on every device; it stays in view">` +
+    `<input type="checkbox" data-report-tick${ticked}>Read</label>` +
+    `<button type="button" class="report-read" data-report-read>Dismiss</button>` +
+    `<button type="button" class="report-discuss" data-report-discuss>Discuss</button>${full}` +
+    `${receiptHintHtml(receipt, false)}</div>` +
     `${errHtml(err, esc)}</div>`
   );
 }
@@ -387,6 +499,8 @@ export type FoldedLine = {
   time: string;
   why?: MarkWhy;
   note?: string;
+  /** FORK 2026-12-13 (response receipts): his receipt; absent draws no hint (as before). */
+  receipt?: Receipt;
 };
 
 /**
@@ -396,10 +510,11 @@ export type FoldedLine = {
 export function reportFoldedHtml(r: FoldedLine, esc: Escape): string {
   const tip = r.note ? ` title="${esc(r.note)}"` : "";
   const why = r.why ? `<span class="report-folded-why">${esc(r.why)}</span>` : "";
+  const hint = r.receipt ? receiptHintHtml(r.receipt, !!r.why) : "";
   return (
     `<button type="button" class="report-folded" data-report-open aria-expanded="false"${tip}>` +
     `<span class="report-folded-title">${esc(r.title || "Report")}</span>${why}` +
-    `<span class="report-folded-from">${esc(r.from)}</span>` +
+    `<span class="report-folded-from">${esc(r.from)}</span>${hint}` +
     `<span class="report-folded-time">${esc(r.time)}</span></button>`
   );
 }
@@ -575,6 +690,16 @@ export function markInfosFor(
   return out;
 }
 
+/** "He asked: " and the first line of his prompt's words (stamp and recall pack off); "" when it has none. */
+function ownerLine(openerText: string): string {
+  const first = stripRecallPack(openerText)
+    .replace(STAMP_RE, "")
+    .split("\n")
+    .map((l) => l.trim())
+    .find(Boolean);
+  return first ? `He asked: ${first}` : "";
+}
+
 /**
  * The two fields his Dismiss sends with the mark, for the butler's sweep (lane BACK's contract C1): `title`, who
  * opened the report (its `⟦AGENT:…⟧` label without the robot the page adds, else what reportFrom names), at most 120
@@ -582,7 +707,8 @@ export function markInfosFor(
  */
 export function dismissFields(openerText: string, source: string): { title: string; task: string } {
   const label = agentLabel(openerText);
-  const title = cutTo(label ?? reportFrom(openerText), 120);
+  // FORK 2026-12-11 (acts on every answer): an exchange he opened names no agent; the butler's sweep reads his words.
+  const title = cutTo(label ?? (reportFrom(openerText) || ownerLine(openerText)), 120);
   const task = cutTo(reportTask(openerText) || reportTitle(source), TASK_MAX_CHARS);
   return { title, task };
 }
@@ -594,8 +720,8 @@ export type ExchangeMark = { report: string | null; at?: number };
 
 /**
  * True when the chat may count as seen because of his Read marks: something came after `seenUpTo`, and every
- * exchange that may have (its time is later, or unknown) is a report he marked Read. An answer to his own prompt, a
- * report still being written or one he has not marked keeps the chat unread.
+ * exchange that may have (its time is later, or unknown) is a report he marked Read. A report still being written or
+ * one he has not marked keeps the chat unread; since 2026-12-11 an answer to his own prompt is a report like any other.
  */
 export function seenByReads(
   exchanges: readonly ExchangeMark[],

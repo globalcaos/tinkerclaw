@@ -843,6 +843,201 @@ export function setRead(dir, sessionKey, messageKey, read, now, meta) {
   return done ? done.value : { ok: false, why: "busy" };
 }
 
+// ─── the receipts: has he seen a report, and has he read it (FORK 2026-12-13, response receipts) ───
+
+// FORK 2026-12-13 (response receipts, objective card t-mxltzv1y971s): a fold is not a reading. The butler folds a
+// report it thinks is settled, and his Dismiss folds one he has read; the page could not tell "he has read it" from
+// "it was put away". A receipt is his own act on a page, kept apart from the fold mark: `glimpsed` (the page saw him
+// look at the report's head long enough) or `read` (his Read tick, or his Dismiss). A receipt is tied to the report
+// key, which changes when the answer's words change, so a new answer is unread again. Only a page writes one; the
+// butler's `report collapse` and any other automatic fold never do.
+//
+// `_receipts.json` = { v: 1, receipts: { <session key>: { <report key>: <receipt> } }, ids: { <id>: <ms> } }.
+// A receipt = { state: "glimpsed" | "read", at, by: "owner", user, glimpsedAt? }: `user` is the seat whose store
+// this is ("owner" for the owner's own desk); `glimpsedAt` keeps the glimpse a `read` replaced, so an Undo of the
+// tick goes back to it. `ids` remembers each write's idempotency key, so a page that sends again after a lost answer
+// writes once.
+const RECEIPTS = "_receipts.json";
+export const RECEIPT_LIMITS = Object.freeze({
+  perSession: 400,
+  keepMs: 90 * 86_400_000,
+  ids: 2_000,
+  idKeepMs: 7 * 86_400_000,
+});
+export const RECEIPT_STATES = Object.freeze(["glimpsed", "read"]);
+const RECEIPT_ID_RE = /^[A-Za-z0-9._:-]{8,80}$/;
+const USER_RE = /^[A-Za-z0-9._:@-]{1,120}$/;
+export const isReceiptId = (id) => typeof id === "string" && RECEIPT_ID_RE.test(id);
+
+/** A stored receipt, or null when it is not one. */
+function receiptOf(v) {
+  if (!isObj(v) || !RECEIPT_STATES.includes(v.state) || !Number.isFinite(v.at)) {
+    return null;
+  }
+  const r = {
+    state: v.state,
+    at: v.at,
+    by: "owner",
+    user: typeof v.user === "string" && USER_RE.test(v.user) ? v.user : "owner",
+  };
+  if (v.state === "read" && Number.isFinite(v.glimpsedAt)) {
+    r.glimpsedAt = v.glimpsedAt;
+  }
+  return r;
+}
+
+/** { status, receipts: Map<session, Map<key, receipt>>, ids: Map<id, ms> }, every bad entry left out. */
+function readReceiptsDoc(file) {
+  let raw;
+  try {
+    raw = fs.readFileSync(file, "utf8");
+  } catch (e) {
+    return {
+      status: e?.code === "ENOENT" ? "absent" : "unreadable",
+      receipts: new Map(),
+      ids: new Map(),
+    };
+  }
+  let doc;
+  try {
+    doc = JSON.parse(raw);
+  } catch {}
+  if (!isObj(doc) || doc.v !== 1 || !isObj(doc.receipts)) {
+    return { status: "malformed", receipts: new Map(), ids: new Map() };
+  }
+  const receipts = new Map();
+  for (const [session, byKey] of Object.entries(doc.receipts)) {
+    if (!isSessionKey(session) || !isObj(byKey)) {
+      continue;
+    }
+    const kept = [];
+    for (const [k, v] of Object.entries(byKey)) {
+      const r = isMessageKey(k) ? receiptOf(v) : null;
+      if (r) {
+        kept.push([k, r]);
+      }
+    }
+    if (kept.length) {
+      receipts.set(session, new Map(kept));
+    }
+  }
+  const ids = new Map(
+    Object.entries(isObj(doc.ids) ? doc.ids : {}).filter(
+      ([id, at]) => isReceiptId(id) && Number.isFinite(at),
+    ),
+  );
+  return { status: "ok", receipts, ids };
+}
+
+/**
+ * { <session key>: { <report key>: { state, at } } }, what the page reads (GET /api/pending, `event: pending`,
+ * field `receipts`). A missing or malformed file is {}, never a throw.
+ */
+export function readReceipts(dir) {
+  return Object.fromEntries(
+    [...readReceiptsDoc(path.join(dir, RECEIPTS)).receipts].map(([session, byKey]) => [
+      session,
+      Object.fromEntries(byTime(byKey).map(([k, r]) => [k, { state: r.state, at: r.at }])),
+    ]),
+  );
+}
+
+/**
+ * His receipt on one report. `state`: "glimpsed" (the page saw him look), "read" (his tick or his Dismiss), or
+ * "none" (the Undo of his tick). Rules: a glimpse never lowers a read, and a second glimpse keeps the first one's
+ * time; "none" takes away only a read, back to the glimpse it replaced when there was one, else to nothing; it never
+ * takes away a glimpse. `id`, when given, is the write's idempotency key: an id already taken changes nothing.
+ * `user` is the seat ("owner" for the owner's desk). Each write drops receipts older than 90 days and keeps at most
+ * 400 per session, and forgets ids older than 7 days (2000 at most).
+ * -> { ok: true, changed, state } (state: what the report has now, "unseen" for none) or { ok: false, why }
+ * ("bad-session", "bad-key", "bad-state", "bad-id", "busy", "unreadable").
+ */
+export function setReceipt(dir, sessionKey, messageKey, state, now, { id, user } = {}) {
+  if (!isSessionKey(sessionKey)) {
+    return { ok: false, why: "bad-session" };
+  }
+  if (!isMessageKey(messageKey)) {
+    return { ok: false, why: "bad-key" };
+  }
+  if (state !== "glimpsed" && state !== "read" && state !== "none") {
+    return { ok: false, why: "bad-state" };
+  }
+  if (id !== undefined && id !== null && !isReceiptId(id)) {
+    return { ok: false, why: "bad-id" };
+  }
+  const who = typeof user === "string" && USER_RE.test(user) ? user : "owner";
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, RECEIPTS);
+  const done = withLock(file, () => {
+    const cur = readReceiptsDoc(file);
+    if (cur.status === "unreadable") {
+      return { ok: false, why: "unreadable" };
+    }
+    let pruned = false;
+    const next = new Map();
+    for (const [session, byKey] of cur.receipts) {
+      const kept = [...byKey].filter(([, r]) => now - r.at < RECEIPT_LIMITS.keepMs);
+      pruned ||= kept.length !== byKey.size;
+      if (kept.length) {
+        next.set(session, new Map(kept));
+      }
+    }
+    const ids = new Map([...cur.ids].filter(([, at]) => now - at < RECEIPT_LIMITS.idKeepMs));
+    pruned ||= ids.size !== cur.ids.size;
+    const mine = next.get(sessionKey) ?? new Map();
+    const had = mine.get(messageKey) ?? null;
+    const stateOf = (r) => r?.state ?? "unseen";
+    if (id && ids.has(id)) {
+      return { ok: true, changed: false, state: stateOf(had), repeat: true };
+    }
+    let want = had;
+    if (state === "glimpsed" && !had) {
+      want = { state: "glimpsed", at: now, by: "owner", user: who };
+    } else if (state === "read" && had?.state !== "read") {
+      want = {
+        state: "read",
+        at: now,
+        by: "owner",
+        user: who,
+        ...(had?.state === "glimpsed" ? { glimpsedAt: had.at } : {}),
+      };
+    } else if (state === "none" && had?.state === "read") {
+      want = Number.isFinite(had.glimpsedAt)
+        ? { state: "glimpsed", at: had.glimpsedAt, by: "owner", user: had.user }
+        : null;
+    }
+    const changed = want !== had;
+    if (changed) {
+      mine.delete(messageKey);
+      if (want) {
+        const others = byTime(mine).slice(-(RECEIPT_LIMITS.perSession - 1));
+        next.set(sessionKey, new Map([...others, [messageKey, want]]));
+      } else if (mine.size === 0) {
+        next.delete(sessionKey);
+      } else {
+        next.set(sessionKey, mine);
+      }
+    }
+    if (id) {
+      ids.set(id, now);
+    }
+    if (changed || pruned || id) {
+      if (cur.status === "malformed") {
+        fs.copyFileSync(file, `${file}.bad-${now}`);
+      }
+      const keptIds = [...ids].toSorted((a, b) => a[1] - b[1]).slice(-RECEIPT_LIMITS.ids);
+      const doc = [...next].map(([session, byKey]) => [session, Object.fromEntries(byKey)]);
+      writeJson(file, {
+        v: 1,
+        receipts: Object.fromEntries(doc),
+        ids: Object.fromEntries(keptIds),
+      });
+    }
+    return { ok: true, changed, state: stateOf(want) };
+  });
+  return done ? done.value : { ok: false, why: "busy" };
+}
+
 // ─── the guard cards he hid (C8) ───
 
 // FORK 2026-12-06 (need dismiss, C8): a guard's held step is no store item; the page draws its card from the guard's
@@ -1301,6 +1496,15 @@ export function fromKeyOf(text) {
 }
 
 /** Who opened the report: the label in `⟦AGENT:…⟧`, "Overseer", "System", or "Agent" for another opener. */
+/** report-acts.ts dismissFields for a prompt he typed: "He asked: " and its first line of words. */
+function hisLine(head) {
+  const first = head
+    .split("\n")
+    .map((l) => l.trim())
+    .find(Boolean);
+  return oneLine(first ? `He asked: ${first}` : "He asked", MARK_TEXT_MAX.title);
+}
+
 function fromOf(head) {
   const a = AGENT_LABEL_RE.exec(head);
   if (a) {
@@ -1372,10 +1576,11 @@ function titleOf(source) {
 }
 
 /**
- * The reports of a root chat, oldest first, from its chat.history rows: an exchange whose opening row an agent or
- * the system wrote, and the rows after it up to the next prompt. -> [{ key, at, label, from, task, title, answered }]
+ * The reports of a root chat, oldest first, from its chat.history rows: an exchange opened by a prompt (his own
+ * since 2026-12-11, an agent's or the system's), and the rows after it up to the next prompt. -> [{ key, at, label, from, task, title, answered }]
  *   key: the page's key of its answer (reportKeyOf), null while it has no complete answer;
- *   at: the time of its last answer row (or of its opener), ms or null; label: who opened it (fromOf);
+ *   at: the time of its last answer row (or of its opener), ms or null; label: who opened it (fromOf), or
+ *   "He asked: <first line>" for a prompt he typed (hisLine); his prompt gives no task line;
  *   from: the ticket's key on the opener's `⟦FROM⟧` line (fromKeyOf), or null;
  *   task: the opener's `⟦TASK⟧` line, or ""; title: the answer's first plain line (titleOf), or "";
  *   answered: it has an answer.
@@ -1394,11 +1599,14 @@ export function reportsOf(rows, { tailInFlight = false } = {}) {
   for (let b = 0; b < bounds.length; b++) {
     const at = bounds[b];
     const next = b + 1 < bounds.length ? bounds[b + 1] : view.length;
-    if (!isOpener(view[at])) {
+    // FORK 2026-12-11 (acts on every answer): any prompt opens one, his own too (chat-units.ts opensAnswerWithActs), so
+    // the butler can fold an obsolete answer of either kind.
+    if (roleOf(view[at]) !== "user") {
       continue;
     }
+    const his = !isOpener(view[at]);
     // two openers back to back: the first is answered by the second's exchange (chat-units.ts joinsNext)
-    if (next === at + 1 && next < view.length && isOpener(view[next])) {
+    if (!his && next === at + 1 && next < view.length && isOpener(view[next])) {
       continue;
     }
     const opener = userText(view[at]);
@@ -1407,12 +1615,12 @@ export function reportsOf(rows, { tailInFlight = false } = {}) {
     const source = answers.map(rowWords).join("\n\n");
     const complete = answers.length > 0 && !(last && tailInFlight);
     const head = openerHead(opener);
-    const task = TASK_LINE_RE.exec(opener)?.[1] ?? "";
+    const task = his ? "" : (TASK_LINE_RE.exec(opener)?.[1] ?? "");
     out.push({
       key: complete ? reportKeyOf(source) : null,
       at: rowTime(answers.at(-1) ?? view[at]),
-      label: fromOf(head),
-      from: fromKeyOf(opener),
+      label: his ? hisLine(head) : fromOf(head),
+      from: his ? null : fromKeyOf(opener),
       task: oneLine(task, MARK_TEXT_MAX.task),
       title: answers.length ? titleOf(source) : "",
       answered: answers.length > 0,
@@ -1455,7 +1663,7 @@ function readBody(req, max) {
 /** A cheap fingerprint of the area files, the Read marks and the hidden guards (name, size, mtime): what the 5 s
  *  check compares. */
 function dirStamp(dir) {
-  return [...areaIds(dir).map((id) => `${id}.json`), READ, HIDDEN]
+  return [...areaIds(dir).map((id) => `${id}.json`), READ, HIDDEN, RECEIPTS]
     .map((name) => {
       try {
         const s = fs.statSync(path.join(dir, name));
@@ -1472,7 +1680,7 @@ function dirStamp(dir) {
  *   deskFileForSeat(seat) -> the desk file of that seat (null seat = the owner's), or null when the request
  *     must name a seat (hive mode); seatOf(req) -> the seat or null; log(line).
  *   handle(req, res, url) -> true when it answered (GET /api/pending, POST /api/pending/answer, POST
- *     /api/pending/read, POST /api/pending/dismiss).
+ *     /api/pending/read, POST /api/pending/receipt, POST /api/pending/dismiss).
  *   pageOpened({ res, seat }) -> an open page's event stream: it gets `event: pending` now and on every change
  *     of its desk's store (the server's own write, or a file the tool wrote: fs.watch, 150 ms debounce, and a
  *     check of the files every 5 s because a watch can miss a rename).
@@ -1499,6 +1707,8 @@ export function createPendingApi({
     marks: readMarkInfo(dir),
     dismissed: recentlyDismissed(dir, Date.now()),
     hidden: hiddenGuards(dir),
+    // FORK 2026-12-13 (response receipts): his glimpse and read receipts, the same on every page and device.
+    receipts: readReceipts(dir),
   });
   const eventOf = (dir) => `event: pending\ndata: ${JSON.stringify(bodyOf(dir))}\n\n`;
 
@@ -1615,7 +1825,7 @@ export function createPendingApi({
 
   // FORK 2026-12-06 (report acts): the owner's Read button on a butler's answer, on or off. Round 2: his Dismiss,
   // with the report's title and task when the page sends them (the butler's sweep names what he dismissed).
-  async function markRead(req, res, dir) {
+  async function markRead(req, res, dir, seat) {
     if (req.method !== "POST") {
       return sendJson(res, 405, { ok: false, why: "method" });
     }
@@ -1637,7 +1847,53 @@ export function createPendingApi({
     if (typeof task === "string") {
       meta.task = task;
     }
-    const r = setRead(dir, session, key, read, Date.now(), meta);
+    const now = Date.now();
+    const r = setRead(dir, session, key, read, now, meta);
+    if (!r.ok) {
+      const status = r.why === "busy" ? 503 : r.why === "unreadable" ? 500 : 400;
+      return sendJson(res, status, { ok: false, why: r.why });
+    }
+    // FORK 2026-12-13 (response receipts): his Dismiss is also his read receipt. Opening the fold again takes the
+    // fold away only; the receipt stays until he unticks Read. The butler's folds never come through here.
+    let receipt = { changed: false };
+    if (read) {
+      receipt = setReceipt(dir, session, key, "read", now, { user: seat ?? "owner" });
+      if (!receipt.ok) {
+        log(`[pending] read receipt not written: ${receipt.why}`);
+      }
+    }
+    let n = 0;
+    if (r.changed || receipt.changed) {
+      watch(dir);
+      n = push(dir);
+    }
+    log(`[pending] read session=${session.slice(-12)} ${read ? "on" : "off"} pages=${n}`);
+    return sendJson(res, 200, { ok: true });
+  }
+
+  // FORK 2026-12-13 (response receipts): his receipt on one report, { session, key, state, id }. `state` is
+  // "glimpsed" (the page's glimpse detector), "read" (his Read tick) or "none" (unticking it). `id` makes a resend
+  // after a lost answer write once. Over HTTP a receipt is always the seat's own act (`by: "owner"`).
+  async function markReceipt(req, res, dir, seat) {
+    if (req.method !== "POST") {
+      return sendJson(res, 405, { ok: false, why: "method" });
+    }
+    let body;
+    try {
+      body = JSON.parse((await readBody(req, MAX_BODY)).toString("utf8"));
+    } catch (e) {
+      return sendJson(res, e?.code === "OVERFLOW" ? 413 : 400, { ok: false, why: "bad-body" });
+    }
+    const { session, key, state, id } = isObj(body) ? body : {};
+    if (
+      !isSessionKey(session) ||
+      !isMessageKey(key) ||
+      !["glimpsed", "read", "none"].includes(state) ||
+      !isReceiptId(id)
+    ) {
+      return sendJson(res, 400, { ok: false, why: "bad-body" });
+    }
+    const r = setReceipt(dir, session, key, state, Date.now(), { id, user: seat ?? "owner" });
     if (!r.ok) {
       const status = r.why === "busy" ? 503 : r.why === "unreadable" ? 500 : 400;
       return sendJson(res, status, { ok: false, why: r.why });
@@ -1647,8 +1903,10 @@ export function createPendingApi({
       watch(dir);
       n = push(dir);
     }
-    log(`[pending] read session=${session.slice(-12)} ${read ? "on" : "off"} pages=${n}`);
-    return sendJson(res, 200, { ok: true });
+    log(
+      `[pending] receipt session=${session.slice(-12)} ${state} now=${r.state}${r.repeat ? " repeat" : ""} pages=${n}`,
+    );
+    return sendJson(res, 200, { ok: true, state: r.state });
   }
 
   // FORK 2026-12-06 (need dismiss, C8): his Dismiss on a card of the panel, and its undo. A store item is
@@ -1722,6 +1980,7 @@ export function createPendingApi({
     "/api/pending",
     "/api/pending/answer",
     "/api/pending/read",
+    "/api/pending/receipt",
     "/api/pending/dismiss",
   ]);
 
@@ -1731,7 +1990,8 @@ export function createPendingApi({
       return false;
     }
     try {
-      const dir = dirOfSeat(seatOf(req));
+      const seat = seatOf(req);
+      const dir = dirOfSeat(seat);
       if (!dir) {
         sendJson(res, 400, { error: "X-Tinker-Seat required" });
         return true;
@@ -1741,7 +2001,11 @@ export function createPendingApi({
         return true;
       }
       if (pathname === "/api/pending/read") {
-        await markRead(req, res, dir);
+        await markRead(req, res, dir, seat);
+        return true;
+      }
+      if (pathname === "/api/pending/receipt") {
+        await markReceipt(req, res, dir, seat);
         return true;
       }
       if (pathname === "/api/pending/dismiss") {

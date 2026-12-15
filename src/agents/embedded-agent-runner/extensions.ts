@@ -76,6 +76,7 @@ function resolveContextWindowTokens(params: {
 function buildContextPruningFactory(params: {
   cfg: OpenClawConfig | undefined;
   sessionManager: SessionManager;
+  sessionKey?: string;
   provider: string;
   modelId: string;
   model: Model<Api> | undefined;
@@ -107,6 +108,11 @@ function buildContextPruningFactory(params: {
       provider: params.provider,
       modelId: params.modelId,
     }),
+    sessionKey: params.sessionKey?.trim() || undefined,
+    stickyKey:
+      (params.sessionManager as unknown as { sessionId?: string }).sessionId ||
+      params.sessionKey?.trim() ||
+      undefined,
   });
 
   return contextPruningExtension;

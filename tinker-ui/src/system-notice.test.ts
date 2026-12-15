@@ -180,3 +180,24 @@ it("attributes a replayed crash envelope after a stamped recall pack to the gate
   });
   expect(detectSystemNotice("I saw __ERR_ENV__: in the log")).toBeNull();
 });
+
+// FORK 2026-12-13 (recall line): the cut is the seam rule now (recall-line.ts), so cron turns and nested packs cut too.
+describe("stripRecallPack: the seam rule", () => {
+  const pack =
+    "## Retrieved Memory Context\n\n[2026-12-06T07:37:17] [agent_message] The fern bed was watered.\n" +
+    "[2026-12-12T04:40:49] [user_message] ## Retrieved Memory Context\n" +
+    "[Fri 2026-12-11 08:00 GMT+1] an old prompt quoted in memory\n\n" +
+    '## Humor: the purple line only\n\n- "The kettle sings." → unobserved\n\n';
+  it("cuts at the last stamp, not the quoted one", () => {
+    expect(stripRecallPack(pack + "[Sat 2026-12-12 20:43 GMT+1] where are the tyres?")).toBe(
+      "where are the tyres?",
+    );
+  });
+  it("keeps a cron mark as the rest", () => {
+    const cron = "[cron:0f3c2a9e-1b2d-4c5e-8f70-a1b2c3d4e5f6 Fern check] Look at the ferns.";
+    expect(stripRecallPack(pack + cron)).toBe(cron);
+  });
+  it("is empty when nothing follows the pack", () => {
+    expect(stripRecallPack("## From the Shared Memory Bank\n\n(notes)\n")).toBe("");
+  });
+});

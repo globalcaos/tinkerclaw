@@ -83,6 +83,23 @@ Cover screen > Widgets > TinkerClaw reader) add slower and faster. The page foll
 (`{ev:"reader"}`): it highlights, turns the page and saves the place when it is awake, and asks for the place
 when it wakes. `test/reader-native.mjs` checks the page's half with a stand-in bridge.
 
+**When the app's reading service fails (2026-12-11).** The owner, 14:44, asked for the PDF viewer's play
+button to work again. On his phone (the Jarvis app, the Tinker `/pdf/` layer) every ▶ on ch15 and ch16 flipped back to
+▶ Read with nothing said, from 06:00 on, and the service still held its list at the first sentence 75 minutes later.
+The service (`JarvisReader.kt`) keeps the speech engine that failed, so an engine that had died (the phone's speech
+service updated or restarted under it) failed every later press until the app restarted. Its `stop` command makes it
+build a new engine, so after an error the page now stops the service and hands the list over again from the same
+sentence, once per press (`healApp` in `reader.js`); a second failure stops there, and the next press tries again.
+The error also shows as a note for 6 s (the red line at the end of a phone's toolbar was easy to miss). The client log
+now says what happened: `reader-press` (which way the press went: selection, pause, new-list, app-resume,
+audio-resume, from-place, from-saved, from-page), `reader-start` (through the app, the page's phone voice, or the Pi's),
+`reader-app` (each NEW state the service reports, not every sentence), `reader-error`, `reader-heal`,
+`reader-kept-place` (the page stopped believing it was playing because the service reported a kept place), and
+`reader-pause`. Find a press that did nothing: `grep -a '"reader-\(press\|app\|error\|heal\)"' ~/.local/state/pdf-review.log | tail`.
+The service's own fix (drop the engine in `fail()` as well) needs an app build and is not made yet. Test:
+`node test/reader-heal.mjs` (a stand-in for the service with a dead engine that only `stop` repairs, one that never
+recovers, and a healthy one).
+
 On a phone held sideways the toolbar is a rail on the right edge; with the dark look the pages are dark too, and a picture keeps its own colours (the dark veil has a hole over each picture; `node test/dark-pictures.mjs`).
 
 **Edits, approvals and the rebuilt PDF never stop it (2026-11-20).** A ✏️ Write save, a ✓ Approve or ✓ Approve
@@ -565,7 +582,11 @@ checks the hand-over to the app. On the Pi run it with `PW_CHROMIUM=/usr/bin/chr
 pause, reopening on the marked sentence, resume, start from a selection (toolbar and ▶ under it),
 titles read alone, the paragraph and title pauses (timed), Space to play and pause, text at the page
 edge read while a running footer is not, reading order with margin notes and a sentence cut by the
-page break, and a rebuilt copy finding the same sentence.
+page break, and a rebuilt copy finding the same sentence. Since 2026-12-11 it starts its own server, makes its own
+sample paper (`test/make-sample-paper.py`) and answers the voice with a short silent clip, so it needs no
+`papers/sample-paper.pdf`, no live viewer and no Piper (a real synthesis took 17 s a sentence on a busy Pi).
+`node test/reader-heal.mjs` checks the phone's half when the app's reading service fails (a dead engine that only
+`stop` repairs: one press reads; one that never recovers: two tries, no loop; a healthy one: unchanged; the client log lines).
 
 ## Checking a viewer change reached his window (2026-10-12)
 

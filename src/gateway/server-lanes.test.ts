@@ -1,6 +1,11 @@
 import { afterEach, describe, expect, it } from "vitest";
+import { resolveSessionsMaxConcurrent } from "../config/agent-limits.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
-import { enqueueCommandInLane, resetCommandQueueStateForTest } from "../process/command-queue.js";
+import {
+  enqueueCommandInLane,
+  LanePriority,
+  resetCommandQueueStateForTest,
+} from "../process/command-queue.js";
 import { CommandLane } from "../process/lanes.js";
 import { applyGatewayLaneConcurrency } from "./server-lanes.js";
 
@@ -17,6 +22,38 @@ function createDeferred<T>() {
 describe("applyGatewayLaneConcurrency", () => {
   afterEach(() => {
     resetCommandQueueStateForTest();
+  });
+
+  // FORK 2026-12-11: two slots of the shared sessions lane wait for the owner's chats.
+  it("keeps two sessions-lane slots for owner runs", async () => {
+    applyGatewayLaneConcurrency({} as OpenClawConfig);
+    const cap = resolveSessionsMaxConcurrent({} as OpenClawConfig);
+    const release = createDeferred<void>();
+    let started = 0;
+    let ownerStarted = false;
+    const background = Array.from({ length: cap }, () =>
+      enqueueCommandInLane(
+        CommandLane.Sessions,
+        async () => {
+          started += 1;
+          await release.promise;
+        },
+        { priority: LanePriority.Background, warnAfterMs: 10_000 },
+      ),
+    );
+    expect(started).toBe(cap - 2);
+    const owner = enqueueCommandInLane(
+      CommandLane.Sessions,
+      async () => {
+        ownerStarted = true;
+        await release.promise;
+      },
+      { priority: LanePriority.Owner, warnAfterMs: 10_000 },
+    );
+    expect(ownerStarted).toBe(true);
+    release.resolve();
+    await Promise.all([...background, owner]);
+    expect(started).toBe(cap);
   });
 
   it("applies cron maxConcurrentRuns to the cron-nested lane used by cron agent turns", async () => {

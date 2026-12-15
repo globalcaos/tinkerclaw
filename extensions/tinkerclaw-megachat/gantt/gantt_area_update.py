@@ -18,7 +18,10 @@ import sqlite3
 import time
 
 from gantt_area_feed import lane, snapshots
+from gantt_area_burn import burn_lanes
+from gantt_area_context import default_paths, read as context_read
 from gantt_area_plans import board_plans
+from gantt_area_strands import LongJobs
 
 
 SCHEMA = """
@@ -33,7 +36,11 @@ CREATE TABLE IF NOT EXISTS calls(lane TEXT, id TEXT, body TEXT, PRIMARY KEY(lane
 """
 TIMING_COLUMNS = 'id,run_id,turn,timestamp_ms,duration_ms,stop_reason,model,route'
 AREA_ID = re.compile(r'[a-z0-9][a-z0-9-]{0,63}')
-PROJECTION_VERSION = '3'
+# Version 5: lanes carry `contextEvents` (gantt_area_context.py); older cached lanes are projected again.
+PROJECTION_VERSION = '5'
+# Bumped when a chat transcript row gains a field: the chat transcripts (not the Claude logs) are read again
+# from the start once, so old replies get it too. Version 2: reply rows carry their report-title candidates.
+MESSAGES_VERSION = '2'
 
 # ---- prompts -------------------------------------------------------------------------------
 STAMP = re.compile(r'\[(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) \d{4}-\d\d-\d\d \d\d:\d\d[^\]]*\]\s*')
@@ -109,6 +116,37 @@ def summary(message):
         sentence = re.split(r'(?<=[.!?])\s', ' '.join(para.split()), maxsplit=1)[0]
         return words(sentence, 30)
     return None
+
+
+# ---- report titles -------------------------------------------------------------------------
+# The page's report title (lib/pending-decisions.mjs titleOf): the first line of the answer's last `points`
+# block, else its first heading, else its first plain line outside the fences. One reply keeps its three
+# candidates; the feed joins the replies of a report (gantt_area_feed.report_title).
+FENCE = re.compile(r'^ {0,3}(`{3,}|~{3,})(.*)$')
+FENCE_END = re.compile(r'^ {0,3}(`{3,}|~{3,})\s*$')
+
+
+def title_parts(text):
+    outside, points, fence = [], None, None
+    for line in (text or '').split('\n'):
+        if fence:
+            close = FENCE_END.match(line)
+            if close and close.group(1)[0] == fence[0][0] and len(close.group(1)) >= len(fence[0]):
+                first = next((l for l in fence[2] if l.strip()), None) if fence[1] == 'points' else None
+                if first:
+                    points = re.sub(r'\s*\[(n-[A-Za-z0-9_.:-]{1,80})\]\s*$', '', first)
+                fence = None
+            else:
+                fence[2].append(line)
+            continue
+        start = FENCE.match(line)
+        if start and not (start.group(1)[0] == '`' and '`' in start.group(2)):
+            fence = (start.group(1), start.group(2).strip(), [])
+            continue
+        outside.append(line)
+    heading = next((re.sub(r'\s#+\s*$', '', l) for l in outside if re.match(r'^ {0,3}#{1,6}\s+\S', l)), None)
+    first = next((l for l in outside if l.strip() and not re.fullmatch(r'[-*_=|]{3,}', l.strip())), None)
+    return [points, heading, first] if points or heading or first else None
 
 
 # ---- cues ----------------------------------------------------------------------------------
@@ -208,7 +246,7 @@ def put(db, row):
         identity = json.dumps(row[3:6])
     elif kind == 'anatomy':
         identity = str(row[2])
-    elif kind == 'cue':
+    elif kind in ('cue', 'context'):
         identity = row[3]
     else:
         return
@@ -296,7 +334,8 @@ def follow(db, key, path, area_names):
                                          f'Deploy job finished: {job.group(1).strip()}', None, None]))
         elif role == 'assistant':
             changed |= bool(put(db, ['message', key, None, entry.get('id'), entry.get('timestamp'), role,
-                                     message.get('model'), message.get('stopReason'), summary(message)]))
+                                     message.get('model'), message.get('stopReason'), summary(message),
+                                     title_parts(text_of(message))]))
             for row in pictures_from(entry.get('id'), text_of(message), at):
                 row[1] = key
                 changed |= bool(put(db, row))
@@ -399,6 +438,13 @@ def update(args):
             db.execute('BEGIN IMMEDIATE')
             changed_lanes = set()
             bytes_read, rows_read = 0, 0
+            if (db.execute("SELECT value FROM settings WHERE key='messages'").fetchone() or [None])[0] != MESSAGES_VERSION:
+                for area in areas.values():
+                    for key, member in area['members'].items():
+                        keep = member.get('ccPaths', [])
+                        db.execute(f"DELETE FROM offsets WHERE lane=? AND path NOT IN ({','.join('?' * len(keep))})",
+                                   (key, *keep))
+                db.execute("INSERT OR REPLACE INTO settings VALUES ('messages', ?)", (MESSAGES_VERSION,))
             for area in areas.values():
                 for key, member in area['members'].items():
                     for path in member.get('paths', []):
@@ -415,6 +461,11 @@ def update(args):
                     rows_read += read
                     if read:
                         changed_lanes.add(key)
+            if events := getattr(args, 'events', None) or (getattr(args, 'live', False) and default_paths()[0]):
+                salt = getattr(args, 'salt', None) or default_paths()[1]
+                changed, found = context_read(db, keys, events, salt, put)
+                changed_lanes |= changed
+                print(f'Context events: {found} read, {len(changed)} lanes changed', flush=True)
             now = time.time_ns() // 1_000_000
 
             def project(key, info, root, domains):
@@ -438,19 +489,23 @@ def update(args):
                         if not folder.is_symlink():
                             (folder / f'{preset}.json').unlink(missing_ok=True)
             db.execute("INSERT OR REPLACE INTO settings VALUES ('areas', ?)", (json.dumps(list(areas)),))
+            burn = burn_lanes(areas.keys()) if getattr(args, 'burn', False) else {}
+            longjobs = LongJobs(args.longjobs, now) if getattr(args, 'longjobs', None) else None
             for area_id, area in areas.items():
                 plans, coverage = board_plans(args.boards, area['members']) if args.boards else ({}, None)
                 snapshots(area_id, area, None, args.out, now, plans, coverage, lineage, project,
-                          load_domains(getattr(args, 'domains', None), area_id))
+                          load_domains(getattr(args, 'domains', None), area_id), burn.get(area_id, ()), longjobs)
     print(f'Incremental: {bytes_read} transcript bytes, {rows_read} timing rows', flush=True)
     return bytes_read, rows_read
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ('membership', 'anatomy', 'cache', 'out', 'seed', 'recovered', 'boards', 'domains'):
+    for name in ('membership', 'anatomy', 'cache', 'out', 'seed', 'recovered', 'boards', 'domains', 'longjobs',
+                 'events', 'salt'):
         parser.add_argument('--' + name, type=Path, required=name in ('anatomy', 'cache', 'out'))
     parser.add_argument('--live', action='store_true', help='build the membership from the desk state')
+    parser.add_argument('--burn', action='store_true', help='add the ready burn-queue jobs as planned items')
     args = parser.parse_args()
     if not args.live and not args.membership:
         parser.error('--membership or --live is required')

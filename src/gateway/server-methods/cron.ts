@@ -7,6 +7,7 @@ import {
 import { paidModelKey, paidModelRefusal } from "../../agents/paid-model-admission.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import { resolveCronDeliveryPreviews } from "../../cron/delivery-preview.js";
+import { megaChatRootRefusal } from "../../cron/megachat-root-guard.js";
 import { normalizeCronJobCreate, normalizeCronJobPatch } from "../../cron/normalize.js";
 import {
   readCronRunLogEntriesPage,
@@ -260,6 +261,11 @@ export const cronHandlers: GatewayRequestHandlers = {
       return;
     }
     const jobCreate = normalized as unknown as CronJobCreate;
+    // FORK 2026-12-13 (standing jobs): no cron job runs in a mega-chat root (cron/megachat-root-guard.ts).
+    const rootRefusal = megaChatRootRefusal(jobCreate);
+    if (rootRefusal) {
+      return respond(false, undefined, errorShape(ErrorCodes.INVALID_REQUEST, rootRefusal));
+    }
     const cfg = context.getRuntimeConfig();
     if (jobCreate.payload.kind === "agentTurn") {
       const refusal = authorizeCronModel(
@@ -343,6 +349,22 @@ export const cronHandlers: GatewayRequestHandlers = {
       return;
     }
     const patch = p.patch as unknown as CronJobPatch;
+    // FORK 2026-12-13 (standing jobs): the job as it would be after the patch may not run in a mega-chat root; a
+    // pause (`enabled: false`) always passes.
+    const before = context.cron.getJob(jobId);
+    let after: CronJob | undefined;
+    try {
+      after = before ? structuredClone(before) : undefined;
+      if (after) {
+        applyJobPatch(after, patch, { defaultAgentId: context.cron.getDefaultAgentId() });
+      }
+    } catch {
+      after = undefined; // a bad patch is reported by the checks below
+    }
+    const rootRefusal = after ? megaChatRootRefusal(after) : undefined;
+    if (rootRefusal) {
+      return respond(false, undefined, errorShape(ErrorCodes.INVALID_REQUEST, rootRefusal));
+    }
     const cfg = context.getRuntimeConfig();
     if (patch.payload?.kind === "agentTurn") {
       const refusal = authorizeCronModel(

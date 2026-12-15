@@ -26,6 +26,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { OpenClawConfig } from "../../../config/config.js";
 import {
+  __testing as restartDrainTesting,
+  drainForRestart,
+  releaseRestartDrain,
+} from "../../../infra/restart-drain.js";
+import {
   DEFAULT_LLM_IDLE_TIMEOUT_MS,
   resolveLlmIdleTimeoutMs,
   streamWithIdleTimeout,
@@ -315,5 +320,103 @@ describe("streamWithIdleTimeout", () => {
     const [timeoutError] = onIdleTimeout.mock.calls[0] ?? [];
     expect(timeoutError).toBeInstanceOf(Error);
     expect((timeoutError as Error).message).toMatch(/LLM idle timeout/);
+  });
+});
+
+// FORK 2026-12-11 (lifecycles.md L4b; bug-log `drain-waits-then-kills`). This is the timer that
+// failed every cc-bridge turn a restart drain held: the bridge freezes the worker at the end of an
+// API call, when no content block is open, so its heartbeat pushes nothing; at 600 s (the bridge's
+// `timeoutSeconds`) this watchdog fired, `idleTimedOut` -> `abortRun(true)` -> "LLM request timed
+// out." (assistant-failover.ts). On the base commit the first test fails at 600 s.
+describe("streamWithIdleTimeout while a restart drain holds the run", () => {
+  const WINDOW_MS = 600_000;
+  // A frozen worker: the stream yields nothing until the test lets one event through.
+  function frozenStream() {
+    let push: (() => void) | undefined;
+    const stream: AsyncIterable<unknown> = {
+      [Symbol.asyncIterator]() {
+        return {
+          next: () =>
+            new Promise<IteratorResult<unknown>>((resolve) => {
+              push = () => resolve({ done: false, value: { type: "text_delta" } });
+            }),
+          return: async () => ({ done: true, value: undefined }),
+        };
+      },
+    };
+    return { stream, thaw: () => push?.() };
+  }
+  const start = (stream: AsyncIterable<unknown>, onIdleTimeout: (e: Error) => void) => {
+    const baseFn = vi.fn().mockReturnValue(stream);
+    const wrapped = streamWithIdleTimeout(baseFn, WINDOW_MS, onIdleTimeout);
+    const iterated = wrapped(
+      {} as Parameters<typeof baseFn>[0],
+      {} as Parameters<typeof baseFn>[1],
+      {} as Parameters<typeof baseFn>[2],
+    ) as AsyncIterable<unknown>;
+    let outcome: "pending" | "event" | Error = "pending";
+    void iterated[Symbol.asyncIterator]()
+      .next()
+      .then(
+        () => {
+          outcome = "event";
+        },
+        (err: Error) => {
+          outcome = err;
+        },
+      );
+    return () => outcome;
+  };
+
+  afterEach(() => {
+    vi.useRealTimers();
+    restartDrainTesting.reset();
+  });
+
+  it("a held run survives 700 s of an active drain, then gets a full window after the release", async () => {
+    vi.useFakeTimers();
+    restartDrainTesting.reset();
+    const onIdleTimeout = vi.fn();
+    await drainForRestart(0);
+    const { stream } = frozenStream();
+    const outcome = start(stream, onIdleTimeout);
+
+    await vi.advanceTimersByTimeAsync(700_000);
+    expect(onIdleTimeout).not.toHaveBeenCalled();
+    expect(outcome()).toBe("pending");
+
+    await releaseRestartDrain();
+    await vi.advanceTimersByTimeAsync(WINDOW_MS - 1);
+    expect(onIdleTimeout).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(onIdleTimeout).toHaveBeenCalledTimes(1);
+    expect(outcome()).toBeInstanceOf(Error);
+  });
+
+  it("a held run thawed by the release goes on with its events", async () => {
+    vi.useFakeTimers();
+    restartDrainTesting.reset();
+    const onIdleTimeout = vi.fn();
+    await drainForRestart(0);
+    const { stream, thaw } = frozenStream();
+    const outcome = start(stream, onIdleTimeout);
+    await vi.advanceTimersByTimeAsync(700_000);
+    await releaseRestartDrain();
+    thaw();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(outcome()).toBe("event");
+    await vi.advanceTimersByTimeAsync(WINDOW_MS * 2);
+    expect(onIdleTimeout).not.toHaveBeenCalled();
+  });
+
+  it("outside a drain the 600 s idle timeout still fires as before", async () => {
+    vi.useFakeTimers();
+    restartDrainTesting.reset();
+    const onIdleTimeout = vi.fn();
+    const { stream } = frozenStream();
+    const outcome = start(stream, onIdleTimeout);
+    await vi.advanceTimersByTimeAsync(WINDOW_MS);
+    expect(onIdleTimeout).toHaveBeenCalledTimes(1);
+    expect((outcome() as Error).message).toMatch(/LLM idle timeout \(600s\)/);
   });
 });

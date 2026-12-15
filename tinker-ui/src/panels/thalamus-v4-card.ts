@@ -167,6 +167,8 @@ export const SWITCH_WORDS: Readonly<Record<string, string>> = {
   "cache-cold": "the old model's cache had gone cold anyway",
   "incumbent-vetoed": "the current model is ruled out",
   "kept-below-n-star": "a short run is not worth the move",
+  "cron-auto": "a scheduled job on Auto: the plan furthest behind its pace took it",
+  "pace-auto": "a ticket or worker on Auto: the plan furthest behind its pace took it",
 };
 
 /** The same reasons in a few words, for the one-line row; the full sentence is in the tooltip and the detail. */
@@ -180,6 +182,8 @@ export const SWITCH_SHORT: Readonly<Record<string, string>> = {
   "cache-cold": "cache cold",
   "incumbent-vetoed": "ruled out",
   "kept-below-n-star": "short run",
+  "cron-auto": "cron pace",
+  "pace-auto": "pace",
 };
 
 export const VETO_WORDS: Readonly<Record<string, string>> = {

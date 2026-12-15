@@ -112,6 +112,8 @@ const METHOD_SCOPE_GROUPS: Record<OperatorScope, readonly string[]> = {
     // file read. Both READ, so the page and the bridge call them with the least-privilege client.
     "fractal.gate",
     "fractal.ledger",
+    // FORK 2026-12-13: each owner prompt's Fractal state, a file read (infra/fractal/prompt-state.ts).
+    "fractal.promptStates",
     // FORK 2026-10-25: the chat's live background tasks (a list from the bridge's seam), read-only.
     "ccBridge.backgroundTasks",
     // FORK 2026-11-25: the child runs each chat set running, and a session's root chat; registry reads.
@@ -125,6 +127,10 @@ const METHOD_SCOPE_GROUPS: Record<OperatorScope, readonly string[]> = {
     "askSession.slice",
     // FORK 2026-12-11: the prompts waiting in a chat's queue (chat-queue.ts), a read of one small file.
     "chatQueue.list",
+    // FORK 2026-12-11: the prompts owed a reply (prompt-ledger.ts), counts and open entries.
+    "promptLedger.status",
+    // FORK 2026-12-11: which chats hold a recently changed unsent draft; key, time and length, never the text.
+    "tinker.draft.recent",
     // FORK 2026-05-11: J15 RSC probes (see bible/probes.md). All READ_SCOPE:
     // returns inspection-only state, never credentials or write capability.
     "debug.session.config",
@@ -280,6 +286,10 @@ const METHOD_SCOPE_GROUPS: Record<OperatorScope, readonly string[]> = {
     "chatQueue.add",
     "chatQueue.update",
     "chatQueue.remove",
+    // FORK 2026-12-11: the composer's unsent draft. The tier of chat.send (the page's chat connection holds it);
+    // get is WRITE too, not READ, because it answers what the owner typed and has not sent.
+    "tinker.draft.set",
+    "tinker.draft.get",
   ],
   [ADMIN_SCOPE]: [
     "channels.start",

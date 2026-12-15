@@ -129,42 +129,6 @@ body:has(> .topbar-card) #global-hint {
 #settings-menu .settings-switch-error .settings-switch-state {
   border-color: var(--red);
 }
-/* "More pages": the upstream pages that left the left column, two to a row. */
-#settings-menu h6 {
-  margin: 4px 8px 4px;
-  color: var(--muted);
-  font-size: 10px;
-  font-weight: 700;
-  letter-spacing: 0.1em;
-  text-transform: uppercase;
-}
-.settings-pages {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 2px;
-}
-#settings-menu .settings-pages button {
-  gap: 8px;
-  min-width: 0;
-  padding: 5px 8px;
-  overflow: hidden;
-  font-size: 12px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-#settings-menu .settings-pages button[aria-current="page"] {
-  background: var(--surface2);
-}
-.settings-pages svg {
-  flex: none;
-  width: 14px;
-  height: 14px;
-  fill: none;
-  stroke-width: 2;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-}
-
 /* ── a color theme ── */
 body.look-themed
   :is(
@@ -289,6 +253,51 @@ body.look-themed .rim-handle:focus-visible {
 }
 #nav-fortune {
   --look-icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 14a9 9 0 0 1 18 0c0 3-3 4-5 2l-4-4-4 4c-2 2-5 1-5-2zM12 12V8'/%3E%3C/svg%3E");
+}
+
+/* A theme other than the original hides the left column (the architect, 2026-12-13): the chat takes its 48 px, and the column
+   slides in over the page while the mouse is near the window's left edge (nav-peek.ts puts body.look-nav-peek). Only
+   with a mouse: a touch screen keeps the column where it was. The logo, the exec panel and the timeline's left
+   margin follow the column; the gateway lights come and go with it. A card open from the column keeps it out. */
+@media (hover: hover) and (pointer: fine) {
+  body.look-themed:not(.phone) #app {
+    grid-template-columns: 0px 1fr 420px;
+  }
+  body.look-themed:not(.phone) #app.right-collapsed {
+    grid-template-columns: 0px 1fr 0px;
+  }
+  body.look-themed:not(.phone) .sidebar {
+    position: fixed;
+    z-index: 66;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    width: 48px;
+    box-sizing: border-box;
+    transform: translateX(-100%);
+    visibility: hidden;
+    transition:
+      transform 200ms ease-out,
+      visibility 0s linear 200ms;
+  }
+  body.look-themed:is(.look-nav-peek, .look-nav-open):not(.phone) .sidebar,
+  body.look-themed:not(.phone) .sidebar:has(:focus-visible, [aria-expanded="true"]) {
+    transform: none;
+    visibility: visible;
+    transition: transform 200ms ease-out;
+  }
+  body.look-themed:not(.phone) .topbar .logo {
+    left: 20px;
+  }
+  body.look-themed:not(.phone) .exec-panel {
+    left: 0;
+  }
+  body.look-themed:not(.phone) .context-timeline {
+    border-left-width: 0;
+  }
+  body.look-themed:not(.phone, .look-nav-peek, .look-nav-open) .status-lights {
+    visibility: hidden;
+  }
 }
 
 /* ── big text ── */
@@ -428,7 +437,8 @@ body.look-simple:not(.phone) #look-more:hover {
 body.look-simple:not(.phone, .look-nav-open) .sidebar > .nav-sep,
 body.look-simple:not(.phone, .look-nav-open)
   .sidebar
-  > .nav-btn:not([data-tab="chat"], .nav-active) {
+  > .nav-btn:not([data-tab="chat"], .nav-active),
+body.look-simple:not(.phone, .look-nav-open) .sidebar > .nav-more > .nav-btn:not(.nav-active) {
   display: none;
 }
 body.look-simple.look-nav-open:not(.phone) .sidebar {
@@ -439,6 +449,7 @@ body.look-simple.look-nav-open:not(.phone) .sidebar {
   padding-left: 6px;
 }
 body.look-simple.look-nav-open:not(.phone) .sidebar > .nav-btn,
+body.look-simple.look-nav-open:not(.phone) .sidebar > .nav-more > .nav-btn,
 body.look-simple.look-nav-open:not(.phone) .sidebar > .nav-foot > .nav-btn {
   flex: none;
   justify-content: flex-start;
@@ -447,10 +458,12 @@ body.look-simple.look-nav-open:not(.phone) .sidebar > .nav-foot > .nav-btn {
   padding: 0 9px;
 }
 body.look-simple.look-nav-open:not(.phone) .sidebar > .nav-btn svg,
+body.look-simple.look-nav-open:not(.phone) .sidebar > .nav-more > .nav-btn svg,
 body.look-simple.look-nav-open:not(.phone) .sidebar > .nav-foot > .nav-btn svg {
   flex: none;
 }
 body.look-simple.look-nav-open:not(.phone) .sidebar > .nav-btn::after,
+body.look-simple.look-nav-open:not(.phone) .sidebar > .nav-more > .nav-btn::after,
 body.look-simple.look-nav-open:not(.phone) .sidebar > .nav-foot > .nav-btn::after {
   content: attr(data-hint);
   overflow: hidden;
@@ -627,4 +640,51 @@ body.look-simple.look-eclipse
   .chat-area:has(.attach-row > [data-attach-id^="run:"])
   .thinking-run:not(.job-run) {
   display: none;
+}
+
+/* "My assistants" at the top of the Agents view (assistants.ts, plugin config `look.assistants`). */
+#look-assistants {
+  margin-bottom: 10px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+#look-assistants > summary {
+  position: sticky;
+  top: 0;
+  padding: 7px 9px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+#look-assistants[open] > summary {
+  border-bottom: 1px solid var(--border);
+}
+#look-assistants p {
+  margin: 8px 9px 2px;
+  color: var(--muted);
+  font-size: 11px;
+}
+#look-assistants button {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  width: 100%;
+  padding: 5px 9px;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+#look-assistants button:is(:hover, :focus-visible) {
+  background: var(--border);
+}
+#look-assistants small {
+  color: var(--muted);
 }

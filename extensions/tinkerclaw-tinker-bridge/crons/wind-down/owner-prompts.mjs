@@ -48,7 +48,9 @@ const HEAD_WRAPPERS = [
 
 /** A turn no person wrote, by its opening (prompt-envelope.ts AGENT_OPENING). */
 const AGENT_OPENING =
-  /^(?:⟦(?:AGENT|OVERSEER)\b|\[System\b|\[inject(?:ed)?\b|<cross-session-message\b|<task-notification\b|<<<BEGIN_OPENCLAW_INTERNAL_CONTEXT>>>|\[Subagent Context\]|🤖)/i;
+  /^(?:⟦(?:AGENT|OVERSEER)\b|\[System\b|\[inject(?:ed)?\b|\(System\)(?:\s|$)|<cross-session-message\b|<task-notification\b|<<<BEGIN_OPENCLAW_INTERNAL_CONTEXT>>>|\[Subagent Context\]|\(AGENT\)(?:\s|$)|Agent-to-agent announce step\.|From the [^\n]+ ticket \(agent:main:tinker:[^\s)]+\), not from the architect\.|Your last turn ended on a tool result with no answer|Bug for this ticket, from the mega-chat|(?:Mega-chat|Owner|Lane [A-Z]|Butler (?:call|handoff)|Recovery note|Note from the SprintPaper release desk)\s*[:, ]|Update profile `|\*\*Jarvis:\*\*|You've hit your (?:5-hour|weekly|session) limit|🤖)/i;
+/** Claude SDK puts worker turns in a user row, with the subagent label BEFORE the Tinker stamp. */
+const SUBAGENT_CONTEXT = /<turn_context>[\s\S]*?## Subagent Context[\s\S]*?<\/turn_context>/i;
 /** A worker's own background turn (prompt-envelope.ts BG_TURN). */
 const BG_TURN = /\[bg-turn bgt-[a-z0-9-]+\]/;
 
@@ -124,8 +126,16 @@ export function ownerWords(messageText) {
   if (found.length === 0 || BG_TURN.test(messageText)) {
     return null;
   }
-  // The last stamp: the bridge's per-turn context can sit in front of it.
+  // A stamped SDK worker prompt is still a worker prompt, even if its body looks like an owner ask.
   const m = found[found.length - 1];
+  const prefix = messageText.slice(0, m.index);
+  if (
+    SUBAGENT_CONTEXT.test(prefix) ||
+    /Sender \(untrusted metadata\):\s*```json\s*\{\s*"label": "cli"/i.test(prefix)
+  ) {
+    return null;
+  }
+  // The last stamp: the bridge's per-turn context can sit in front of it.
   let body = messageText.slice(m.index + m[0].length);
   for (const re of APPENDED_BLOCKS) {
     const cut = re.exec(body);
@@ -205,7 +215,17 @@ export async function collectOwnerPrompts({ dirs, sinceMs, untilMs, timeZone }) 
         if (!message || message.role !== "user") {
           continue;
         }
-        const words = ownerWords(textOf(message.content));
+        // Cross-session sends are stamped like owner turns. Provenance, when present, wins over text.
+        if (message.provenance?.kind === "inter_session") {
+          continue;
+        }
+        const content = textOf(message.content);
+        // Claude SDK worker prompts can lack provenance and carry the same delivery stamp.
+        // Owner turns in this transport have an explicit Tinker UI sender before that stamp.
+        if (record.promptSource === "sdk" && !/"label": "Tinker UI \(webchat-ui\)"/.test(content)) {
+          continue;
+        }
+        const words = ownerWords(content);
         if (!words) {
           continue;
         }

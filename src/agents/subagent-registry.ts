@@ -9,6 +9,7 @@ import {
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import type { ContextEngine, SubagentEndReason } from "../context-engine/types.js";
 import { callGateway } from "../gateway/call.js";
+import { isGatewayShuttingDown } from "../gateway/gateway-shutdown-state.js";
 import { getAgentRunContext, onAgentEvent } from "../infra/agent-events.js";
 import { awaitBridgeReattachScan, bridgeEndedSubagentTurn } from "../infra/bridge-reattach.js";
 import { registerPendingSpawnedChildrenQuery } from "../infra/outbound/pending-spawn-query.js";
@@ -23,6 +24,7 @@ import {
   SUBAGENT_ENDED_REASON_COMPLETE,
   SUBAGENT_ENDED_REASON_ERROR,
   SUBAGENT_ENDED_REASON_KILLED,
+  SUBAGENT_RESTART_CUT_ERROR,
   type SubagentLifecycleEndedReason,
 } from "./subagent-lifecycle-events.js";
 import {
@@ -200,9 +202,10 @@ export const RESTORED_ANNOUNCE_MAX_HOLD_MS = 5 * 60_000;
 /** How long the release waits for the cc-bridge's adoption scan to say which turns it ended. */
 const RESTORED_ANNOUNCE_SCAN_WAIT_MS = 20_000;
 /** What the parent reads when the restart ended its sub-agent before it finished. */
-export const SUBAGENT_RESTART_CUT_ERROR =
-  "a gateway restart ended this sub-agent before it finished; its work is incomplete, dispatch it again";
+export { SUBAGENT_RESTART_CUT_ERROR };
 let restoredAnnounceHold: { runIds: string[]; timer: ReturnType<typeof setTimeout> } | null = null;
+/** Restored runs this boot ended as cut by the restart (restoreSubagentRunsOnce); released with the hold. */
+const restoredCutRunIds = new Set<string>();
 
 function findSessionEntryByKey(store: Record<string, SessionEntry>, sessionKey: string) {
   const direct = store[sessionKey];
@@ -579,11 +582,42 @@ const subagentLifecycleController = createSubagentRegistryLifecycleController({
 const {
   clearScheduledResumeTimers,
   completeCleanupBookkeeping,
-  completeSubagentRun,
+  completeSubagentRun: completeSubagentRunNow,
   finalizeResumedAnnounceGiveUp,
   refreshFrozenResultFromSession,
   startSubagentAnnounceCleanupFlow,
 } = subagentLifecycleController;
+
+/**
+ * FORK 2026-12-11 (bug-log `subagent-run-killed-by-restart-stays-running`) — a stopping gateway
+ * records no sub-agent end. Its close handler disposes the harnesses, so every run it cuts emits a
+ * lifecycle `end` (or the run's own `agent.wait` answers one), and this recorded the cut run as
+ * finished: the parent read its last message as the result (2026-10-09, the J1-J10 synthesis agent
+ * killed mid-tool-call). The run stays unended on disk, and the next boot ends it as cut by the
+ * restart (restoreSubagentRunsOnce). Same rule as the chat rows, session-lifecycle-state.ts.
+ */
+const completeSubagentRun: typeof completeSubagentRunNow = async (completeParams) => {
+  if (isGatewayShuttingDown()) {
+    log.info(
+      `[subagent-restore] run=${completeParams.runId} ended while the gateway stops: not recorded, the next boot ends it as cut by the restart`,
+    );
+    return;
+  }
+  await completeSubagentRunNow(completeParams);
+};
+
+/** Mark a restored run the last gateway left in flight as ended by the restart (no run takes it). */
+function markRestoredRunCutByRestart(runId: string, entry: SubagentRunRecord, now: number): void {
+  entry.endedAt = now;
+  entry.outcome = withSubagentOutcomeTiming(
+    { status: "error", error: SUBAGENT_RESTART_CUT_ERROR },
+    { startedAt: entry.startedAt, endedAt: now },
+  );
+  entry.endedReason = SUBAGENT_ENDED_REASON_ERROR;
+  log.info(
+    `[subagent-restore] run=${runId} child=${entry.childSessionKey} was in flight at the stop: ended, cut by the restart; its parent is told when this gateway is ready`,
+  );
+}
 
 function resumeSubagentRun(runId: string) {
   if (!runId || resumedRuns.has(runId)) {
@@ -733,8 +767,14 @@ export async function releaseRestoredSubagentAnnounces(
   clearTimeout(hold.timer);
   await awaitBridgeReattachScan(RESTORED_ANNOUNCE_SCAN_WAIT_MS);
   let cut = 0;
+  const cutRunIds = new Set<string>();
   for (const runId of hold.runIds) {
     const entry = subagentRuns.get(runId);
+    if (entry && restoredCutRunIds.has(runId) && owesRestoredAnnounce(entry)) {
+      cutRunIds.add(runId);
+      cut += 1;
+      continue;
+    }
     if (
       !entry ||
       !owesRestoredAnnounce(entry) ||
@@ -748,8 +788,10 @@ export async function releaseRestoredSubagentAnnounces(
       { startedAt: entry.startedAt, endedAt: entry.endedAt },
     );
     entry.endedReason = SUBAGENT_ENDED_REASON_ERROR;
+    cutRunIds.add(runId);
     cut += 1;
   }
+  restoredCutRunIds.clear();
   if (cut > 0) {
     persistSubagentRuns();
   }
@@ -757,6 +799,20 @@ export async function releaseRestoredSubagentAnnounces(
     `[subagent-restore] released ${hold.runIds.length} held announce(s), ${cut} of them for a sub-agent the restart cut source=${source}`,
   );
   for (const runId of hold.runIds) {
+    const entry = subagentRuns.get(runId);
+    if (entry && cutRunIds.has(runId)) {
+      // the whole end, as for a run that ends now: session row `failed`, task, hooks, one announce
+      void completeSubagentRun({
+        runId,
+        endedAt: entry.endedAt,
+        outcome: { status: "error", error: SUBAGENT_RESTART_CUT_ERROR },
+        reason: SUBAGENT_ENDED_REASON_ERROR,
+        sendFarewell: true,
+        accountId: entry.requesterOrigin?.accountId,
+        triggerCleanup: true,
+      });
+      continue;
+    }
     resumeSubagentRun(runId);
   }
   return hold.runIds.length;
@@ -791,6 +847,23 @@ function restoreSubagentRunsOnce(opts: { holdRestoredAnnounces?: boolean } = {})
     // Always start sweeper — session-mode runs (no archiveAtMs) also need TTL cleanup.
     startSweeper();
     const held: string[] = [];
+    if (opts.holdRestoredAnnounces === true) {
+      // FORK 2026-12-11 (bug-log `subagent-run-killed-by-restart-stays-running`): a gateway boot
+      // runs no sub-agent the last gateway had in flight (owner, 2026-11-14: the restart ends it,
+      // the parent dispatches again). Left unended, its row read `running` for hours, a wait on it
+      // ran to the 48 h agent timeout, and its announce said `timeout` with its last message as the
+      // result. Ended here, before the sweeper, the wait or orphan recovery can take it.
+      const now = Date.now();
+      for (const [runId, entry] of subagentRuns) {
+        if (typeof entry.endedAt !== "number" && entry.pauseReason !== "sessions_yield") {
+          markRestoredRunCutByRestart(runId, entry, now);
+          restoredCutRunIds.add(runId);
+        }
+      }
+      if (restoredCutRunIds.size > 0) {
+        persistSubagentRuns();
+      }
+    }
     for (const [runId, entry] of subagentRuns) {
       const hold = opts.holdRestoredAnnounces === true && owesRestoredAnnounce(entry);
       logRestoredEndedRun(runId, entry, hold);
@@ -1140,6 +1213,7 @@ export function resetSubagentRegistryForTests(opts?: { persist?: boolean }) {
     clearTimeout(restoredAnnounceHold.timer);
     restoredAnnounceHold = null;
   }
+  restoredCutRunIds.clear();
   if (listenerStop) {
     listenerStop();
     listenerStop = null;

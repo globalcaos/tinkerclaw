@@ -1,6 +1,7 @@
 // The look of the page, the part without a page: what the install set (plugin config `look`, handed over in
 // window.__TINKER_CONFIG), what this browser chose over it, the Spanish texts, and the question
 // that gets Yes/No buttons. look.ts puts it on the page; look-colors.ts holds the themes.
+import { type AssistantGroup, readAssistants } from "./assistants.js";
 import { LOOK_THEMES, type LookTheme } from "./look-colors.js";
 import { isFractalSectionText } from "./sectioned-reply.js";
 
@@ -29,6 +30,10 @@ export type LookSetting = {
   emblem: "none" | "eclipse";
   /** A tab opens at its latest row, whatever row it was left on. */
   openAtLatest: boolean;
+  /** What colors the MODELS panel: each maker's brand (as it ships) or the price tier (model-price-colors.ts). */
+  modelColors: "brand" | "price";
+  /** "My assistants" at the top of the Agents view; empty draws nothing. */
+  assistants: AssistantGroup[];
 };
 
 /** The plugin's `look` setting, or null when the install switched it off. Its values are checked by the plugin's schema. */
@@ -43,6 +48,8 @@ export function readLookSetting(raw: unknown): LookSetting | null {
     lang?: string;
     emblem?: string;
     openAtLatest?: boolean;
+    modelColors?: string;
+    assistants?: unknown;
     welcome?: { greeting?: string; shortcuts?: string[] };
   };
   if (set.enabled === false) {
@@ -64,6 +71,8 @@ export function readLookSetting(raw: unknown): LookSetting | null {
     shortcuts: (set.welcome?.shortcuts ?? []).map((s) => s.trim()).filter(Boolean),
     emblem: set.emblem === "eclipse" ? "eclipse" : "none",
     openAtLatest: set.openAtLatest === true,
+    modelColors: set.modelColors === "price" ? "price" : "brand",
+    assistants: readAssistants(set.assistants),
   };
 }
 
@@ -177,10 +186,9 @@ const SPANISH: Record<string, string> = {
   "See all steps": "Ver todos los pasos",
   "Yes/No buttons": "Botones de sí y no",
   "Notify me when it finishes": "Avisarme al terminar",
-  // The ⚙ card's switches and its list of the pages that left the side bar (settings-button.ts, 2026-12-05).
+  // The ⚙ card's switches (settings-button.ts, 2026-12-05).
   on: "sí",
   off: "no",
-  "More pages": "Más páginas",
   "The browser blocks notices for this page": "El navegador bloquea los avisos de esta página",
   "What are we doing today?": "¿Qué hacemos hoy?",
   "Let's work on": "Vamos con",
@@ -188,10 +196,14 @@ const SPANISH: Record<string, string> = {
   No: "No",
   to: "a",
   "The answer is ready": "La respuesta está lista",
+  // The Agents view (assistants.ts).
+  "My assistants": "Mis asistentes",
   // The projects.
   Projects: "Proyectos",
   "There are no projects yet.": "Todavía no hay proyectos.",
   "The projects could not be read.": "No se han podido leer los proyectos.",
+  "My files": "Mis archivos",
+  "All files, by project": "Todos los archivos, por proyecto",
   Instructions: "Instrucciones",
   "Project instructions": "Instrucciones del proyecto",
   "Fixed instructions in the project's sheet": "Instrucciones fijas en la ficha del proyecto",
@@ -215,6 +227,11 @@ const SPANISH: Record<string, string> = {
   "This chat is getting long": "Esta conversación empieza a ser larga",
   "New chat of this project": "Conversación nueva de este proyecto",
   "Hide this notice": "Ocultar este aviso",
+  // The legend of the MODELS panel colored by price (model-price-colors.ts, 2026-12-11).
+  Cheap: "Barato",
+  Mid: "Intermedio",
+  Expensive: "Caro",
+  "No price": "Sin precio",
 };
 
 export function lookText(lang: "en" | "es", english: string): string {

@@ -14,7 +14,6 @@ import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { pipeline } from "node:stream/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import zlib from "node:zlib";
 import { checkoutDrift } from "./lib/checkout-drift.mjs";
@@ -599,7 +598,6 @@ async function isGanttOwner(req) {
   return false;
 }
 const GANTT_AREA_DIR = path.join(HOME, ".openclaw", "data", "megachat-gantt");
-const GANTT_AREA_RANGES = new Set(["all", "today", "3d", "week"]);
 const GANTT_CACHE_MS = 8_000;
 const ganttRuns = new Map();
 
@@ -727,63 +725,26 @@ function handleChainRequests(url, req, res) {
   return json(res, 200, { requests: readChainRequests() });
 }
 
+// FORK 2026-12-11 (gateway routes): the area feed's checks, validation and streaming live in the mega-chat plugin
+// (lib/gantt-area-route.mjs), which the gateway serves from too; this server only says who may read here.
 async function handleGanttArea(area, url, req, res) {
-  // Opt in only on the private owner service. Loopback and action headers are not identity.
-  if (
-    !GANTT_AREA_ENABLED ||
-    !megachatOn() ||
-    REQUIRE_SEAT ||
-    req.headers["x-tinker-seat"] !== undefined
-  ) {
-    return json(res, 403, { error: "Area history is private to the owner desk" });
+  if (!ganttAreaRoute) {
+    return json(res, 503, {
+      error: `area history is off: ${MEGACHAT_ID}/lib/gantt-area-route.mjs did not load`,
+    });
   }
-  if (req.method !== "GET") {
-    res.setHeader("Allow", "GET");
-    return json(res, 405, { error: "Method not allowed" });
-  }
-  const site = req.headers["sec-fetch-site"];
-  if (!isPageCaller(req, "gantt-area") || (site !== undefined && site !== "same-origin")) {
-    return json(res, 403, { error: "Not from this page" });
-  }
-  if (!(await isGanttOwner(req))) {
-    return json(res, 403, { error: "Area history is private to the owner desk" });
-  }
-  const range = url.searchParams.get("range") ?? "all";
-  if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(area) || !GANTT_AREA_RANGES.has(range)) {
-    return json(res, 400, { error: "Invalid area or range" });
-  }
-
-  try {
-    const root = await fs.promises.realpath(GANTT_AREA_DIR);
-    const file = path.join(root, area, `${range}.json`);
-    if ((await fs.promises.realpath(file)) !== file) {
-      return json(res, 404, { error: "Area history is unavailable" });
-    }
-    // Stat and stream one open file. The indexer can replace the snapshot during a download.
-    const handle = await fs.promises.open(file, fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
-    try {
-      const stat = await handle.stat();
-      if (!stat.isFile()) return json(res, 404, { error: "Area history is unavailable" });
-      res.writeHead(200, {
-        "Content-Type": "application/json; charset=utf-8",
-        "Content-Length": stat.size,
-        "Cache-Control": "private, no-store",
-        "Cross-Origin-Resource-Policy": "same-origin",
-        "X-Content-Type-Options": "nosniff",
-      });
-      await pipeline(handle.createReadStream(), res);
-    } finally {
-      await handle.close();
-    }
-  } catch (err) {
-    if (res.destroyed) return;
-    if (err?.code === "ENOENT" || err?.code === "ENOTDIR" || err?.code === "ELOOP") {
-      return json(res, 404, { error: "Area history is unavailable" });
-    }
-    console.error("[tinker-prod-ui] Could not serve area history", err);
-    if (res.headersSent) res.destroy();
-    else json(res, 500, { error: "Could not read area history" });
-  }
+  return ganttAreaRoute.handleGanttArea(area, url, req, res, {
+    root: GANTT_AREA_DIR,
+    // Opt in only on the private owner service. Loopback and action headers are not identity.
+    open: () =>
+      GANTT_AREA_ENABLED &&
+      megachatOn() &&
+      !REQUIRE_SEAT &&
+      req.headers["x-tinker-seat"] === undefined,
+    pageCaller: () => isPageCaller(req, "gantt-area"),
+    owner: () => isGanttOwner(req),
+    log: (line, err) => console.error(`[tinker-prod-ui] ${line}`, err),
+  });
 }
 
 async function handleGantt(sub, url, req, res) {
@@ -948,6 +909,8 @@ function handleUiEvents(req, res) {
   // FORK 2026-12-06 (pending decisions): the desk's open decisions now and at every change of its store.
   // Private data: only this server's own page gets them.
   if (isOwnPage(req)) pendingApi?.pageOpened(page);
+  // FORK 2026-12-11 (tasks panel): and a nudge at every change of its task board; the page re-reads its area.
+  if (isOwnPage(req)) tasksApi?.pageOpened(page);
   const ping = setInterval(() => res.write(": ping\n\n"), 25_000);
   req.on("close", () => {
     clearInterval(ping);
@@ -1748,6 +1711,60 @@ async function handlePageLoad(req, res) {
   res.end();
 }
 
+// FORK 2026-12-13 (need: see why the read-aloud reader stopped mid-answer; Spark Chrome logged a V8 OOM 9 s after
+// ▶): the voice's failures lived only in the browser console. The page (tinker-ui voice-log.ts) now posts each one,
+// and a heap reading at ▶ and every 10th paragraph, here; this writes one `[voice] …` line to the journal.
+// Same guard and cap as the page-load report.
+const MAX_VOICE_LOG_BODY = 4096;
+
+/** The journal line for one voice report (exported shape is the page's VoiceLogLine). */
+export function voiceLogText(report) {
+  const text = (v, max) => (typeof v === "string" ? v.replace(/\s+/g, " ").slice(0, max) : null);
+  const num = (v) => (Number.isFinite(v) ? v : null);
+  const mb = (v) => (num(v) === null ? "?" : String(Math.round(v / 1048576)));
+  const used = num(report.heapUsed);
+  const limit = num(report.heapLimit);
+  const pct = used !== null && limit ? ` (${Math.round((used / limit) * 100)}%)` : "";
+  const parts = [
+    `[voice] ${text(report.kind, 10) ?? "?"}`,
+    `via=${text(report.via, 20) ?? "?"}`,
+    `len=${num(report.textLen) ?? "?"}`,
+    `heap=${mb(used)}/${mb(limit)}MB${pct}`,
+  ];
+  const extra = text(report.extra, 120);
+  if (extra) parts.push(extra);
+  const msg = text(report.msg, 600);
+  if (msg) parts.push(msg);
+  return parts.join(" ");
+}
+
+async function handleVoiceLog(req, res) {
+  if (req.method !== "POST") {
+    json(res, 405, { error: "Method not allowed" });
+    return;
+  }
+  if (!isPageCaller(req, "voice-log")) {
+    json(res, 403, { error: "A voice log can only be posted from the Tinker page" });
+    return;
+  }
+  let report;
+  try {
+    report = JSON.parse((await readRequestBody(req, MAX_VOICE_LOG_BODY)).toString("utf8"));
+  } catch (err) {
+    json(res, err?.code === "OVERFLOW" ? 413 : 400, {
+      error: err?.code === "OVERFLOW" ? "Report too large" : "Invalid JSON",
+    });
+    return;
+  }
+  if (!isPlainObject(report)) {
+    json(res, 400, { error: "Report must be a JSON object" });
+    return;
+  }
+  console.log(voiceLogText(report));
+  res.writeHead(204);
+  res.end();
+}
+
 // FORK 2026-11-11: the page's script (1.8 MB) and styles went out as they are on disk, and a rebuild
 // gives the script a new name, so every rebuild cost each device the whole file again. Packed, they are
 // a third. Packed once per file version and kept; pictures are packed already and stay as they are.
@@ -1782,6 +1799,7 @@ function pageSettings() {
             projects: {
               openPhrase: projects.openPhrase,
               longChatMessages: projects.longChatMessages,
+              ...(projects.files ? { files: projects.files } : {}),
             },
           }
         : {}),
@@ -2124,6 +2142,67 @@ try {
   );
 }
 
+// FORK 2026-12-11 (tasks panel): the Tasks panel's board (task-cards/ beside each desk file), the same way.
+let tasksApi = null;
+try {
+  const { createTasksApi } = await import(
+    pathToFileURL(path.join(MEGACHAT_DIR, "lib", "task-cards-api.mjs")).href
+  );
+  tasksApi = createTasksApi({
+    deskFileForSeat: (seat) =>
+      seat ? stateFileForSeat(seat) : REQUIRE_SEAT ? null : LEGACY_STATE_FILE,
+    seatOf: seatIdFromReq,
+    log: (line) => console.log(line),
+  });
+} catch (err) {
+  console.error(
+    `[tasks] off: ${MEGACHAT_ID}/lib/task-cards-api.mjs did not load (${err?.code ?? err?.message ?? err})`,
+  );
+}
+
+// FORK 2026-12-13 (one butler): the one "By the way" line, POST /api/bring-up (offer/glimpse/ack/undo), owner only.
+// Same-origin and a seatless desk are not identity. Require a verified owner device on every request.
+async function isBringUpOwner(req) {
+  if (REQUIRE_SEAT || req.headers["x-tinker-seat"] !== undefined || !isOwnPage(req)) return false;
+  return isGanttOwner(req);
+}
+let bringUpApi = null;
+try {
+  const { createBringUpApi } = await import(
+    pathToFileURL(path.join(MEGACHAT_DIR, "lib", "bring-up-api.mjs")).href
+  );
+  bringUpApi = createBringUpApi({
+    deskFile: () => (REQUIRE_SEAT ? null : LEGACY_STATE_FILE),
+    isOwner: isBringUpOwner,
+    log: (line) => console.log(line),
+  });
+} catch (err) {
+  console.error(
+    `[bring-up] off: ${MEGACHAT_ID}/lib/bring-up-api.mjs did not load (${err?.code ?? err?.message ?? err})`,
+  );
+}
+
+const TASKS_PATHS = new Set([
+  "/api/tasks",
+  "/api/tasks/seen",
+  "/api/tasks/dismiss",
+  "/api/tasks/restore",
+  "/api/tasks/discussed",
+  // FORK 2026-12-12 (mega-chat reminder): the per-area Auto-remind switch.
+  "/api/tasks/reminder",
+]);
+
+let ganttAreaRoute = null;
+try {
+  ganttAreaRoute = await import(
+    pathToFileURL(path.join(MEGACHAT_DIR, "lib", "gantt-area-route.mjs")).href
+  );
+} catch (err) {
+  console.error(
+    `[gantt-area] off: ${MEGACHAT_ID}/lib/gantt-area-route.mjs did not load (${err?.code ?? err?.message ?? err})`,
+  );
+}
+
 const server = http.createServer((req, res) => {
   const url = new URL(req.url ?? "/", `http://127.0.0.1:${PORT}`);
   const pathname = url.pathname;
@@ -2175,7 +2254,10 @@ const server = http.createServer((req, res) => {
       pathname === "/api/pending" ||
       pathname === "/api/pending/answer" ||
       pathname === "/api/pending/read" ||
+      pathname === "/api/pending/receipt" ||
       pathname === "/api/pending/dismiss" ||
+      TASKS_PATHS.has(pathname) ||
+      pathname === "/api/bring-up" ||
       pathname === "/api/kit-content" ||
       pathname === "/api/save-file" ||
       pathname === "/api/usage" ||
@@ -2207,6 +2289,7 @@ const server = http.createServer((req, res) => {
     pathname === "/api/pending" ||
     pathname === "/api/pending/answer" ||
     pathname === "/api/pending/read" ||
+    pathname === "/api/pending/receipt" ||
     pathname === "/api/pending/dismiss"
   ) {
     if (!pendingApi) {
@@ -2219,7 +2302,44 @@ const server = http.createServer((req, res) => {
       json(res, 503, { error: `pending decisions are off: the ${MEGACHAT_ID} plugin is disabled` });
       return;
     }
+    // FORK 2026-12-14 (one butler s2): a Read/glimpse receipt is the owner's own act, so it takes the same
+    // verified-owner-device check as /api/bring-up, on every method, before the desk or the store is read.
+    if (pathname === "/api/pending/receipt") {
+      void (async () => {
+        if (!(await isBringUpOwner(req))) {
+          json(res, 403, { error: "owner only" });
+          return;
+        }
+        await pendingApi.handle(req, res, url);
+      })();
+      return;
+    }
     void pendingApi.handle(req, res, url);
+    return;
+  }
+  // FORK 2026-12-11 (tasks panel): the board's routes, gated as the pending ones.
+  if (TASKS_PATHS.has(pathname)) {
+    if (!tasksApi) {
+      json(res, 503, {
+        error: `the tasks board is off: ${MEGACHAT_ID}/lib/task-cards-api.mjs did not load`,
+      });
+      return;
+    }
+    if (!megachatOn()) {
+      json(res, 503, { error: `the tasks board is off: the ${MEGACHAT_ID} plugin is disabled` });
+      return;
+    }
+    void tasksApi.handle(req, res, url);
+    return;
+  }
+  if (pathname === "/api/bring-up") {
+    if (!bringUpApi || !megachatOn()) {
+      json(res, 503, {
+        error: `bring-up is off: the ${MEGACHAT_ID} plugin is disabled or did not load`,
+      });
+      return;
+    }
+    void bringUpApi.handle(req, res);
     return;
   }
   if (pathname === "/api/usage") {
@@ -2260,6 +2380,10 @@ const server = http.createServer((req, res) => {
   }
   if (pathname === "/api/page-load") {
     void handlePageLoad(req, res);
+    return;
+  }
+  if (pathname === "/api/voice-log") {
+    void handleVoiceLog(req, res);
     return;
   }
   if (pathname === "/api/kit-content") {

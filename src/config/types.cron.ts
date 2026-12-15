@@ -34,6 +34,10 @@ export type CronConfig = {
   maxConcurrentRuns?: number;
   /** Default model for isolated cron agent turns when a job has no payload-level override. */
   defaultModel?: string;
+  /** Reference for `auto` cron runs: `provider/model@effort` whose AA index is the target (default xai/grok-4.6@high). */
+  autoReference?: string;
+  /** AA points either side of `autoReference` that an `auto` run may use (default 4). */
+  autoBand?: number;
   /** Override default retry policy for one-shot jobs on transient errors. */
   retry?: CronRetryConfig;
   /**

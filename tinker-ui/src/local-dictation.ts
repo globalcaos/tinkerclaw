@@ -213,19 +213,49 @@ function readTranscript(results: ArrayLike<RecognitionResult>): {
   return { finals: finals.join(" "), interim: interim.join(" ") };
 }
 
+// Errors that will not clear up by starting again: the take ends. "no-speech", "aborted" and
+// "network" only end this recognition session; its "end" event then restarts it.
+const FATAL_RECOGNITION_ERRORS = new Set([
+  "not-allowed",
+  "service-not-allowed",
+  "audio-capture",
+  "language-not-supported",
+]);
+// A session that ends this soon after it started, with no words, failed rather than heard silence.
+const FAST_END_MS = 1000;
+const MAX_FAST_ENDS = 3;
+
+function joinWords(...parts: string[]): string {
+  return parts.filter(Boolean).join(" ");
+}
+
+/**
+ * One dictation take. Chrome ends a recognition session after a few seconds of silence, so while
+ * the mic is on every natural "end" starts a new session and keeps the words already heard. Only
+ * stop(), a fatal error, or three instant failures in a row end the take, so the speaker can pause
+ * to think and go on in the same take.
+ */
 export function startLocalDictation(
   speech: LocalRecognition,
   track?: MediaStreamTrack,
   onUpdate?: (finalText: string, interim: string) => void,
+  now: () => number = Date.now,
 ) {
   let stopping = false;
   let settled = false;
-  let transcript = "";
+  let fatal = false;
+  let committed = ""; // words from sessions that already ended
+  let sessionFinals = "";
+  let sessionInterim = "";
+  let sessionStartedAt = 0;
+  let sessionHeard = false;
+  let fastEnds = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let finish!: (value: string) => void;
   const result = new Promise<string>((resolve) => {
     finish = resolve;
   });
+  const transcript = () => joinWords(committed, sessionFinals);
   const settle = (value: string) => {
     if (!settled) {
       settled = true;
@@ -233,16 +263,46 @@ export function startLocalDictation(
       finish(value);
     }
   };
+  const begin = (): boolean => {
+    sessionFinals = "";
+    sessionInterim = "";
+    sessionHeard = false;
+    sessionStartedAt = now();
+    return startRecognition(speech, track);
+  };
   speech.addEventListener("result", (event) => {
     if (settled) return;
     const { results } = event as Event & { results: ArrayLike<RecognitionResult> };
     const { finals, interim } = readTranscript(results);
-    transcript = finals;
-    onUpdate?.(finals, interim);
+    sessionFinals = finals;
+    sessionInterim = interim;
+    if (finals || interim) sessionHeard = true;
+    onUpdate?.(transcript(), interim);
   });
-  speech.addEventListener("error", () => settle(transcript));
-  speech.addEventListener("end", () => settle(transcript));
-  const started = startRecognition(speech, track);
+  speech.addEventListener("error", (event) => {
+    const code = (event as Event & { error?: string }).error;
+    if (!code || FATAL_RECOGNITION_ERRORS.has(code)) {
+      fatal = true;
+      settle(transcript());
+    }
+  });
+  speech.addEventListener("end", () => {
+    if (settled) return;
+    // Words shown as interim when the session closed stay in the take.
+    committed = joinWords(committed, sessionFinals, sessionInterim);
+    sessionFinals = "";
+    sessionInterim = "";
+    if (stopping || fatal) {
+      settle(committed);
+      return;
+    }
+    const fast = !sessionHeard && now() - sessionStartedAt < FAST_END_MS;
+    fastEnds = fast ? fastEnds + 1 : 0;
+    if (fastEnds >= MAX_FAST_ENDS || !begin()) {
+      settle(committed);
+    }
+  });
+  const started = begin();
   if (!started) {
     settle("");
   }
@@ -253,7 +313,7 @@ export function startLocalDictation(
       if (!settled && !stopping) {
         stopping = true;
         timer = setTimeout(() => {
-          settle(transcript);
+          settle(transcript());
           try {
             speech.abort();
           } catch {
@@ -263,7 +323,7 @@ export function startLocalDictation(
         try {
           speech.stop();
         } catch {
-          settle(transcript);
+          settle(transcript());
         }
       }
       return result;

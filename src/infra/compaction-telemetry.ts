@@ -171,7 +171,38 @@ export type CompactionEndEvent = CompactionEventCommon & {
   durationMs?: number;
 };
 
-export type CompactionTelemetryEvent = CompactionStartEvent | CompactionEndEvent;
+/**
+ * FORK 2026-12-13 (Thalamus economy, lane B; ~/Documents/AI_reports/thalamus-economy-2026-12-13/
+ * context-contract.md): what KIND of context a compaction replaced, for the mega-chat Gantt. Sent
+ * today only by the tinker-bridge for a cli-internal compaction (its cli-context reader's buckets
+ * just before the boundary). Token figures are ESTIMATES (chars over the anatomy estimator) whatever
+ * the event's own provenance says, so the ledger tags them shed_provenance "estimated"; they say
+ * what the summary replaced, never what was billed or saved. toolResultCount is an exact count.
+ *
+ * SCOPE (2026-12-13 live check). toolResults, conversation and injected are the messages the summary
+ * replaced: injected is the hook text, moral code, skill listing and tool deltas the messages carried
+ * (the CLI sends them again after the boundary). keptSystem is the fixed prefix sent on every call
+ * (system prompt and the first call's remainder r0, i.e. tool schemas): it is inside the CLI's
+ * tokens_before and OUTSIDE its tokens_after, which counts only the messages after the boundary. So
+ * keptSystem may exceed tokens_after, and the shed parts need not add up to tokens_dropped: that is
+ * before (whole prompt) minus after (messages only), the new summary costs tokens, and chars over the
+ * estimator undercount (on the check: all buckets 260,364 estimated vs 362,211 billed). Never scale
+ * one to match the other.
+ */
+export type CompactionShed = {
+  toolResults?: number;
+  conversation?: number;
+  injected?: number;
+  toolResultCount?: number;
+  keptSystem?: number;
+};
+
+/** The executor's own reason, when it names one: the claude CLI's compact_metadata.trigger. */
+export type CompactionReason = "auto" | "manual";
+
+export type CompactionTelemetryEvent =
+  | CompactionStartEvent
+  | (CompactionEndEvent & { reason?: CompactionReason; shed?: CompactionShed });
 
 /** Where an event goes: the global agent-event bus, plus the run-local listener when one exists. */
 export type CompactionEmitTarget = {
@@ -243,7 +274,36 @@ function publishCompactionEvent(target: CompactionEmitTarget, data: Record<strin
  * NULL, never as 0; the drop is derived once (compactionLedgerDrop), so the row and the memory add
  * the same number.
  */
-function recordCompactionLedgerEnd(target: CompactionEmitTarget, event: CompactionEndEvent): void {
+/**
+ * The lane-B fields of one ledger row (context-contract.md): flat, declared, absent-not-zero. A
+ * shed snapshot is only ever taken from a transcript the CLI keeps whole (the pre-boundary records
+ * stay in its .jsonl), so a row with one is `recoverable: "transcript"`.
+ */
+function compactionShedFields(
+  event: CompactionEndEvent & { reason?: CompactionReason; shed?: CompactionShed },
+): Record<string, unknown> {
+  const fields: Record<string, unknown> = {};
+  if (event.reason === "auto" || event.reason === "manual") {
+    fields.reason = event.reason;
+  }
+  const shed = event.shed;
+  if (!shed) {
+    return fields;
+  }
+  putMeasured(fields, "shed_tool_results", shed.toolResults);
+  putMeasured(fields, "shed_conversation", shed.conversation);
+  putMeasured(fields, "shed_injected", shed.injected);
+  putMeasured(fields, "shed_tool_result_count", shed.toolResultCount);
+  putMeasured(fields, "kept_system", shed.keptSystem);
+  fields.shed_provenance = "estimated";
+  fields.recoverable = "transcript";
+  return fields;
+}
+
+function recordCompactionLedgerEnd(
+  target: CompactionEmitTarget,
+  event: CompactionEndEvent & { reason?: CompactionReason; shed?: CompactionShed },
+): void {
   const atMs = Date.now();
   const sessionKey = target.sessionKey?.trim() || undefined;
   const tokensBefore = compactionTokenCount(event.tokensBefore);
@@ -263,7 +323,12 @@ function recordCompactionLedgerEnd(target: CompactionEmitTarget, event: Compacti
     n1: tokensBefore ?? null,
     n2: tokensAfter ?? null,
     n3: droppedTokens ?? null,
-    fields: { trigger: event.trigger, lane: event.lane, provenance: event.provenance },
+    fields: {
+      trigger: event.trigger,
+      lane: event.lane,
+      provenance: event.provenance,
+      ...compactionShedFields(event),
+    },
   });
   if (sessionKey !== undefined) {
     noteCompactionLedgerEnd(sessionKey, { trigger: event.trigger, completed, droppedTokens, atMs });

@@ -161,6 +161,15 @@ export type SessionEntry = {
   sessionFile?: string;
   /** Parent session key that spawned this session (used for sandbox session-tool scoping). */
   spawnedBy?: string;
+  /**
+   * FORK 2026-12-13 (role ledger + role policy shadow): the chat that asked for this subagent (the spawn CLI's --chat,
+   * default $TC_SESSION_KEY). spawnedBy names the headless sink when the CLI runs without --parent, so this is the only
+   * durable link from a ticket's fan-out to its ticket. Telemetry in shadow; in enforce it decides which spawns are
+   * eligible for the role policy pick (agent-command.ts, the objective argument). A session reset
+   * (auto-reply/reply/session.ts, session-reset-service.ts) carries spawnedBy but not this field: the spawn then reads
+   * as unknown-owner and is excluded, which fails closed.
+   */
+  chatSessionKey?: string;
   /** Workspace inherited by spawned sessions and reused on later turns for the same child session. */
   spawnedWorkspaceDir?: string;
   /** Explicit parent session linkage for dashboard-created child sessions. */

@@ -14,6 +14,7 @@
  */
 
 import { APPENDED_PROMPT_BLOCKS, withoutLeadingPromptBlocks } from "./appended-prompt-blocks.js";
+import { stripTapMarker } from "./tap-marker.js";
 
 /** The web chat's header in front of a prompt it relays: `Sender (untrusted metadata):` and a fenced JSON block. */
 const SENDER_BLOCK = /^\s*Sender \(untrusted metadata\):\s*```json[\s\S]*?```\s*/;
@@ -40,7 +41,9 @@ const AGENT_LABEL = /^\s*⟦[^⟧\n]*⟧/;
  * runtime's internal context, a subagent's task, or an agent's older 🤖 self-wake. The set tinker-ui paints blue.
  */
 const AGENT_OPENING =
-  /^(?:⟦(?:AGENT|OVERSEER)\b|\[System\b|\[inject(?:ed)?\b|<cross-session-message\b|<task-notification\b|<<<BEGIN_OPENCLAW_INTERNAL_CONTEXT>>>|\[Subagent Context\]|🤖)/i;
+  /^(?:⟦(?:AGENT|OVERSEER)\b|\[System\b|\[inject(?:ed)?\b|<cross-session-message\b|<task-notification\b|<<<BEGIN_OPENCLAW_INTERNAL_CONTEXT>>>|\[Subagent Context\]|🤖|Agent-to-agent announce step\.)/i;
+/** FORK 2026-12-14 (green announce rows): sessions_send's fixed prompt for the announce turn (sessions-send-tool.a2a.ts). */
+export const A2A_ANNOUNCE_PROMPT = "Agent-to-agent announce step.";
 /** The marker a worker's own background turn carries to the chat that takes it (tinker-bridge unprompted-turn.ts). */
 const BG_TURN = /\[bg-turn bgt-[a-z0-9-]+\]/;
 
@@ -97,7 +100,9 @@ export function ownerWords(prompt: string | undefined): string | undefined {
   if (!prompt || isAgentPrompt(prompt)) {
     return undefined;
   }
-  const words = stripPromptEnvelope(prompt);
+  // FORK 2026-12-13 (tap marker): a tap's "🔘 Sent by a tap on the button …" line is the page's, not his; the words the
+  // button sent stay (tap-marker.ts).
+  const words = stripTapMarker(stripPromptEnvelope(prompt)).trim();
   return words === "" ? undefined : words;
 }
 

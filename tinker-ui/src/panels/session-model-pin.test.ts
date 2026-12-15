@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { serverPinOf, servedLabelIdOf, type PinRow } from "./session-model-pin.js";
+import { lastNamedAnswerModel } from "../chat-rail.js";
+import {
+  autoModelPickerSummary,
+  serverPinOf,
+  servedLabelIdOf,
+  type PinRow,
+} from "./session-model-pin.js";
 
 /** A row that has ANSWERED (so `model` is populated) but carries NO durable pin. */
 const SERVED_UNPINNED: PinRow = { model: "claude-opus-5", modelProvider: "anthropic" };
@@ -105,5 +111,40 @@ describe("servedLabelIdOf", () => {
     };
     expect(serverPinOf(row, false).id).toBe("xai/grok-4.6");
     expect(servedLabelIdOf(row)).toBe("claude-code/claude-opus-5");
+  });
+});
+
+describe("Auto picker summary", () => {
+  const opus = "claude-code/claude-opus-5-5";
+  const fable = { model: "claude-fable-5-2", modelProvider: "claude-code" };
+  const name = (id: string) => id;
+
+  it("keeps the configured primary separate from the observed model and from selection", () => {
+    const running = { model: "gpt-6.2-sol", provider: "codex", running: true };
+    expect(autoModelPickerSummary(opus, { exhausted: true }, running, name)).toBe(
+      `Configured primary: ${opus} (route out of quota at last reading) · Running: codex/gpt-6.2-sol`,
+    );
+    expect(serverPinOf(fable).id).toBe("");
+  });
+
+  it("labels historical Fable separately only when a real answer named it", () => {
+    const answer = lastNamedAnswerModel([
+      { role: "assistant", model: fable.model, provider: fable.modelProvider },
+      { role: "assistant", model: opus, _isPhaseTiming: true },
+    ]);
+    expect(answer).not.toBeNull();
+    expect(autoModelPickerSummary(opus, null, { ...answer!, running: false }, name)).toBe(
+      `Configured primary: ${opus} · Last named answer: claude-code/claude-fable-5-2`,
+    );
+  });
+
+  it("does not infer quota headroom or a served model when data is missing", () => {
+    const answer = lastNamedAnswerModel([{ role: "user", model: opus }, { role: "assistant" }]);
+    expect(answer).toBeNull();
+    expect(autoModelPickerSummary(opus, null, null, name)).toBe(`Configured primary: ${opus}`);
+    expect(autoModelPickerSummary(undefined, null, null, name)).toBe("");
+    expect(autoModelPickerSummary(opus, { disconnected: true }, null, name)).toBe(
+      `Configured primary: ${opus} (sign-in unavailable)`,
+    );
   });
 });

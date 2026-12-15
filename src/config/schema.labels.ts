@@ -727,6 +727,8 @@ export const FIELD_LABELS: Record<string, string> = {
   "cron.store": "Cron Store Path",
   "cron.maxConcurrentRuns": "Cron Max Concurrent Runs",
   "cron.defaultModel": "Cron Default Model",
+  "cron.autoReference": "Cron Auto Reference Model",
+  "cron.autoBand": "Cron Auto Intelligence Band",
   "cron.retry": "Cron Retry Policy",
   "cron.retry.maxAttempts": "Cron Retry Max Attempts",
   "cron.retry.backoffMs": "Cron Retry Backoff (ms)",

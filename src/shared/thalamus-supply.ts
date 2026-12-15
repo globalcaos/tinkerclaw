@@ -368,6 +368,30 @@ export function effectiveCost(
   return cost * (1 + lambda * supply.shadow);
 }
 
+/** A supply's pace as the feed prints it: `-1 pts` is behind an even pace to its reset (room to burn), `+5.1 pts` ahead. */
+export function pacePoints(shadow: number): string {
+  const n = Math.round(shadow * 1000) / 10;
+  return `${n > 0 ? "+" : ""}${n} pts`;
+}
+
+/** The pace of a supply only when a window binds it; `undefined` = unknown, never "has room". */
+export function knownPace(state: SupplyState | undefined): number | undefined {
+  return state?.binding ? state.shadow : undefined;
+}
+
+/** `openai -1 pts vs anthropic +5.1 pts`, in the order given; a supply with no known pace prints `?`. */
+export function formatSupplyPace(
+  ids: readonly SupplyId[],
+  supplies: ReadonlyMap<SupplyId, SupplyState>,
+): string {
+  return ids
+    .map((id) => {
+      const pace = knownPace(supplies.get(id));
+      return `${id} ${pace === undefined ? "?" : pacePoints(pace)}`;
+    })
+    .join(" vs ");
+}
+
 /**
  * Which supply should carry the LEAVES of a fan-out.
  *

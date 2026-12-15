@@ -31,6 +31,8 @@
  *   openai / openai-codex /  developers.openai.com/api/docs/guides/latest-model
  *   codex                    (fetched 2026-08-27): GPT-5.6 = none·low·medium·high
  *                            ·xhigh·max. Older GPT-5.x keep the plugin allow-list.
+ *                            GPT-6.x: low·medium·high·xhigh·max, no minimal
+ *                            (our ChatGPT seat's own 400 list, 2026-12-13).
  *   github-copilot           extensions/github-copilot/index.ts — the RESELLER's
  *                            ladder, not the lab's. Unchanged: we can only send
  *                            what Copilot exposes.
@@ -85,6 +87,20 @@ const CLAUDE_EFFORT_5 = ["low", "medium", "high", "xhigh", "max"];
 const CLAUDE_EFFORT_46 = ["low", "medium", "high", "max"]; // Sonnet 4.6 / Opus 4.6: max, no xhigh
 const OPENAI_BASE = ["minimal", "low", "medium", "high"];
 const OPENAI_56 = ["low", "medium", "high", "xhigh", "max"]; // GPT-5.6: no minimal; max is new
+/** GPT-6 family. Seat probe 2026-12-13 (chatgpt.com/backend-api/codex, all 8 seat models): low·medium·high·xhigh·max
+ *  accepted, `minimal` refused ("not supported with the model"). AA scores low→max for every one of them. */
+const OPENAI_6 = ["low", "medium", "high", "xhigh", "max"];
+const GPT_6_RE = /^gpt-6(?:\.\d+)?(?:-|$)/;
+
+function gpt6Ladder(id: string, route: string): EffortLadder | undefined {
+  if (!GPT_6_RE.test(id)) return undefined;
+  return {
+    kind: "graded",
+    levels: [...OPENAI_6],
+    defaultLevel: "medium",
+    note: `${route} GPT-6 reasoning effort: low→max, no minimal (seat probe 2026-12-13)`,
+  };
+}
 
 /** extensions/openai/openai-provider.ts:62 — verbatim. */
 const OPENAI_XHIGH_IDS = [
@@ -175,6 +191,8 @@ export function resolveProviderEffortLadder(provider: string, modelId: string): 
   }
 
   if (p === "openai") {
+    const g6 = gpt6Ladder(id, "OpenAI");
+    if (g6) return g6;
     if (/gpt-5\.6|gpt-5-6/.test(id)) {
       return {
         kind: "graded",
@@ -191,6 +209,8 @@ export function resolveProviderEffortLadder(provider: string, modelId: string): 
   }
 
   if (p === "openai-codex") {
+    const g6 = gpt6Ladder(id, "OpenAI Codex");
+    if (g6) return g6;
     if (/gpt-5\.6|gpt-5-6/.test(id)) {
       return {
         kind: "graded",
@@ -207,6 +227,8 @@ export function resolveProviderEffortLadder(provider: string, modelId: string): 
   }
 
   if (p === "codex") {
+    const g6 = gpt6Ladder(id, "Codex CLI");
+    if (g6) return g6;
     if (/gpt-5\.6|gpt-5-6/.test(id)) {
       return {
         kind: "graded",

@@ -187,6 +187,13 @@ export const THALAMUS_ANCHOR_KEY = "claude-code/claude-opus-5";
 // drifting up the dial.
 export const THALAMUS_RESERVED_RE = /fable|astra/i;
 
+export const THALAMUS_CHAT_FIRST_KEY = "claude-code/claude-opus-5-5";
+
+/** Fable remains in the manual catalog, but cannot take an automatic turn. */
+export function isManualOnlyThalamusModel(key: string): boolean {
+  return /(?:^|[/.:-])(?:claude-)?fable(?:$|[/.:-])/i.test(key.slice(key.indexOf("/") + 1));
+}
+
 export function isReservedKey(key: string): boolean {
   return THALAMUS_RESERVED_RE.test(key);
 }
@@ -199,7 +206,8 @@ export function isReservedKey(key: string): boolean {
  */
 export const THALAMUS_PEERS: readonly (readonly [string, string])[] = [
   ["claude-code/claude-opus-5-5", "openai-codex/gpt-6.2-sol"],
-  ["claude-code/claude-fable-5-2", "openai-codex/gpt-6.2-astra"],
+  // FORK 2026-12-12 20:10 (the owner): the Astra side is Astra 6.3 on the ChatGPT seat (AA medium 57.2), never 6.2.
+  ["claude-code/claude-fable-5-2", "openai-codex/gpt-6.3-astra"],
   // FORK 2026-12-08 18:27 (GPT first): Terra stands in for Sonnet (catalog AA 51.4 vs 54.7). Haiku has NO peer:
   // the newest Luna scores 27.9 against Haiku's 36.5, too far below to call it the same tier.
   ["claude-code/claude-sonnet-5-5", "openai-codex/gpt-6.1-terra"],
@@ -714,6 +722,8 @@ export type ThalamusRouteParams = {
   /** The architect's suggestion for this dial stop (model, and effort). Applies on Auto turns only; the caller
    *  passes it only when its rung survived the vetoes. */
   suggestion?: RouteSuggestion;
+  /** Eligible chat primary; task routing still chooses effort, not a rival model. */
+  preferredKey?: string;
 };
 
 function fmtRung(r: FrontierRung): string {
@@ -783,6 +793,24 @@ export function thalamusRoute(params: ThalamusRouteParams): ThalamusRoute | unde
       ` → ${fmtRung(biasRung)} (idx ${biasRung.smart.toFixed(1)}, €${biasRung.cost.toPrecision(3)}/task)` +
       (anchorOpts.allowReserved && isReservedKey(biasRung.key) ? " · reserved model opened" : ""),
   };
+  if (params.preferredKey) {
+    const preferred = suggestionRung(
+      params.rungs,
+      {
+        key: params.preferredKey,
+        effort:
+          params.suggestion?.key === params.preferredKey ? params.suggestion.effort : undefined,
+      },
+      biasRung,
+    );
+    if (preferred) {
+      return {
+        ...base,
+        rung: preferred,
+        reason: `first eligible Auto chat model → ${fmtRung(preferred)} · ${base.reason}`,
+      };
+    }
+  }
   const band = params.rungs.filter(
     (r) =>
       r.smart >= target &&

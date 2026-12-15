@@ -1,4 +1,5 @@
 import { isRedundantResellerRoute } from "../../../src/shared/reseller-route-policy.js";
+import { OPENROUTER_BALANCE_USD } from "./unroutable-models.generated.js";
 
 // One catalog boundary for every surface where the owner can see or select a model.
 // Added 2026-09-22 after Opus 4.8 was present in config and SMART MODELS but absent
@@ -7,9 +8,65 @@ import { isRedundantResellerRoute } from "../../../src/shared/reseller-route-pol
 // and More. A configured model now survives or is rejected here once, then both the
 // picker and panel consume the same result. Change this predicate only when a route is
 // genuinely unusable on BOTH surfaces (Copilot rows and redundant reseller routes).
+// Explicit visibility holdout; the route and existing pins remain valid.
+// 2026-12-12 (the architect 20:08, his second ask): Astra 6.2 still reached a list as `codex/gpt-6.2-astra`, the id its turns
+// run under, which the old three-id list did not name. Match the MODEL, whatever the route: the last path segment,
+// dots read as dashes. A job that pins it still runs; no list offers it.
+const HELD_OUT_MODELS = new Set(["gpt-6-2-astra"]);
+// 2026-12-13 (the architect 12:30): the Kimi models are back in the picker. The 12-12 cleanup had held Kimi out on every
+// route, though his 10:53 order never named it. Cost stays guarded where it belongs: a Kimi pin
+// still needs his own click (paidModelOk), and Auto, fallbacks and tickets never route to it (isPayPerTokenModel).
+export function isPickerVisibilityHoldout(id: string): boolean {
+  const tail = id.replace(/^aa:/, "").split("/").pop() ?? "";
+  return HELD_OUT_MODELS.has(tail.toLowerCase().replace(/\./g, "-"));
+}
+
+// 2026-12-12 (the architect 20:09): an open-weight model earns its row when we can run it, or when it is free of the
+// US-style refusals every US model has. So an open-weight model from a US lab that we cannot route is dropped. The
+// unroutable (greyed) list is cut at its source, unroutable_models.py; this covers a CONFIGURED one whose route is
+// down. Configured OpenRouter and DeepInfra routes carry open-weight models only (isResellerRoute), the lab is the
+// org in the id, and the route is down while the OpenRouter balance is at or under zero. Computed, so a model whose
+// route comes back shows again. Abliterated and uncensored builds keep their row.
+const US_OPEN_LAB_ORGS =
+  /^(meta|meta-llama|meta-models|facebook|google|openai|nvidia|microsoft|ibm-granite|allenai|liquid|liquidai|databricks|snowflake|arcee-ai|primeintellect|prime-intellect|servicenow-ai|amazon|xai-org)$/i;
+const UNCENSORED_BUILD = /abliterat|uncensor|hermes|dolphin|1776/i;
+export function isUsOpenWeightUnroutable(
+  id: string,
+  openRouterBalanceUsd: number | null = OPENROUTER_BALANCE_USD,
+): boolean {
+  const [route, org = ""] = id.split("/");
+  if (!US_OPEN_LAB_ORGS.test(org) || UNCENSORED_BUILD.test(id)) return false;
+  return route === "openrouter" && openRouterBalanceUsd !== null && openRouterBalanceUsd <= 0;
+}
+
+/**
+ * The short "when it comes back" line a spent model's chip shows (2026-12-12, the architect: he must know
+ * before he taps whether a model will run; the phone has no hover). Same day: "13:57"; within a week:
+ * "Mon 13:57"; later: "14 Dec". Empty when the instant is unknown or already past.
+ */
+export function spentBackLabel(
+  resetIso: string | null | undefined,
+  nowMs: number,
+  timeZone?: string,
+): string {
+  const at = resetIso ? Date.parse(resetIso) : Number.NaN;
+  if (!Number.isFinite(at) || at <= nowMs) return "";
+  const part = (o: Intl.DateTimeFormatOptions) =>
+    new Intl.DateTimeFormat("en-GB", { timeZone, ...o }).format(new Date(at));
+  const day = (ms: number) => new Intl.DateTimeFormat("en-CA", { timeZone }).format(new Date(ms));
+  const time = part({ hour: "2-digit", minute: "2-digit", hour12: false });
+  if (day(at) === day(nowMs)) return time;
+  if (at - nowMs < 6 * 86_400_000) return `${part({ weekday: "short" })} ${time}`;
+  return part({ day: "numeric", month: "short" });
+}
+
 export function modelCatalogIdsForPickerAndPanel(ids: Iterable<string>): string[] {
   return [...new Set(ids)].filter(
-    (id) => !id.startsWith("github-copilot/") && !isRedundantResellerRoute(id),
+    (id) =>
+      !id.startsWith("github-copilot/") &&
+      !isRedundantResellerRoute(id) &&
+      !isPickerVisibilityHoldout(id) &&
+      !isUsOpenWeightUnroutable(id),
   );
 }
 
@@ -61,8 +118,13 @@ export function panelIdsDownToCopilot(idsSmartestFirst: string[]): string[] {
     idsSmartestFirst.filter((id) => id.startsWith(PAID_OPEN_PREFIX)).slice(0, PAID_OPEN_KEPT),
   );
   // Spark models run on local hardware and may have no intelligence score.
+  // 2026-12-12 (the architect): Haiku stays in the picker under the cut: the fastest model on the Claude seat.
   return idsSmartestFirst.filter(
-    (id, at) => at <= i || paidOpen.has(id) || id.startsWith("spark-ollama/"),
+    (id, at) =>
+      at <= i ||
+      paidOpen.has(id) ||
+      id.startsWith("spark-ollama/") ||
+      id.startsWith("claude-code/claude-haiku-"),
   );
 }
 

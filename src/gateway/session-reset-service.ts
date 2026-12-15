@@ -41,6 +41,7 @@ import {
   parseAgentSessionKey,
 } from "../routing/session-key.js";
 import { abortChatRunById, type ChatAbortOps } from "./chat-abort.js";
+import { getPromptLedger } from "./prompt-ledger.js";
 import { ErrorCodes, errorShape } from "./protocol/index.js";
 import {
   archiveSessionTranscriptsDetailed,
@@ -332,6 +333,11 @@ export async function endSessionTurns(params: {
   const sessionKeys = uniqueKeyForms([keys.requestedKey, keys.canonicalKey, ...keys.storeKeys]);
   const queueKeys = uniqueKeyForms([...sessionKeys, keys.sessionId]);
   const abortedRunIds: string[] = [];
+  // FORK 2026-12-11 (lifecycles.md L4c, prompt ledger): a session a human deleted or reset owes no
+  // reply. Settled before the aborts below, so a turn they end is not kept as a failure to retry
+  // and no prompt of the old conversation is replayed into the fresh one. Excepted runs (a typed
+  // /new's own prompt) settle by themselves.
+  getPromptLedger().sessionEnded(sessionKeys, exceptRunIds);
 
   // 2. Backlog: one `aborted` per dropped prompt, under ITS prompt key (C11).
   const cleared = clearSessionResetRuntimeState(queueKeys);

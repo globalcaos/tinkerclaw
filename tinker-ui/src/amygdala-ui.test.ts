@@ -1368,7 +1368,9 @@ describe("proof holds: folded, never in the tail, released with one click (2026-
     expect(await ui.handleClick(el)).toBe(true);
     await ui.handleClick(el);
     expect(sendPrompt).toHaveBeenCalledTimes(1);
-    expect(sendPrompt).toHaveBeenCalledWith("allow JEV-0A1B2C");
+    expect(sendPrompt).toHaveBeenCalledWith(
+      '🔘 Sent by a tap on the button "Allow"\nallow JEV-0A1B2C',
+    );
     expect(ui.afterRun(userRow(9_000), userRow(20_000))).toContain("Allowed ✓");
   });
 

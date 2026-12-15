@@ -2,6 +2,7 @@
 // window.__TINKER_CONFIG), the icons, and what a chat opened from a project carries on its tab. projects.ts puts them on the
 // page; the sheets are read and saved by the plugin (extensions/tinkerclaw-tinker/projects.ts).
 import { sameSessionKey } from "./panels/tab-resync.js";
+import { type FilesSetting, readFilesSetting } from "./projects-files.js";
 import type { TitleKind } from "./tab-title-policy.js";
 
 export type ProjectsSetting = {
@@ -9,6 +10,8 @@ export type ProjectsSetting = {
   openPhrase: string;
   /** Messages after which the notice appears, 0 for never. */
   longChatMessages: number;
+  /** The "My files" row at the top of the list (projects-files.ts); absent: no row. */
+  files?: FilesSetting;
 };
 
 /** The plugin's `projects` setting, or null: without one there is no list. Its values are checked by the plugin's schema. */
@@ -16,10 +19,12 @@ export function readProjectsSetting(raw: unknown): ProjectsSetting | null {
   if (!raw) {
     return null;
   }
-  const set = raw as Partial<ProjectsSetting>;
+  const set = raw as Partial<ProjectsSetting> & { files?: unknown };
+  const files = readFilesSetting(set.files);
   return {
     openPhrase: set.openPhrase ?? "Project {name}: ",
     longChatMessages: set.longChatMessages ?? 30,
+    ...(files ? { files } : {}),
   };
 }
 

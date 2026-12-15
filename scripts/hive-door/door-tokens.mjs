@@ -25,6 +25,7 @@ import {
   addPerson,
   loadRows,
   newToken,
+  newTokenId,
   saveRows,
   seedSeats,
   sha256Hex,
@@ -107,6 +108,7 @@ switch (cmd) {
     const token = newToken();
     r.hash = sha256Hex(token);
     r.token = token;
+    r.tokenId = newTokenId(); // cookies made with the old token stop working
     r.status = "active";
     r.rotatedAt = new Date().toISOString();
     delete r.revokedAt;
@@ -140,8 +142,10 @@ switch (cmd) {
   }
   case "remember": {
     const token = fs.readFileSync(0, "utf8").trim();
-    const r = rememberToken(rows, args[0], token);
-    saveRows(tableFile, rows);
+    // Read the table again: the copy loaded above may predate a change made while stdin was open.
+    const current = loadRows(tableFile);
+    const r = rememberToken(current, args[0], token);
+    saveRows(tableFile, current);
     console.log(`kept the current token for ${r.displayName} (${r.tokenId}); value not printed`);
     break;
   }

@@ -53,6 +53,15 @@ describe("routeCall: a hand-picked model", () => {
     expect(d.applied).toBe(false);
   });
 
+  it("keeps an auto pick and names its kind and pace reason (2026-12-13)", () => {
+    const reason = "pace: openai -1 pts vs anthropic +5.1 pts → claude-code/claude-opus-5-5@high";
+    const paced = routeCall(callParams({ autoPicked: { reason, kind: "pace-auto" } }))!;
+    expect(paced.switch).toEqual({ kind: "keep", reason: "pace-auto" });
+    expect(paced.reason).toBe(reason);
+    const cron = routeCall(callParams({ autoPicked: { reason: "cron-auto pace: x" } }))!;
+    expect(cron.switch).toEqual({ kind: "keep", reason: "cron-auto" });
+  });
+
   it("still returns a decision for a hand-picked model that is not on the board", () => {
     const d = routeCall(
       callParams({ handPicked: true, incumbentKey: "ollama/llama3", incumbentEffort: "" }),

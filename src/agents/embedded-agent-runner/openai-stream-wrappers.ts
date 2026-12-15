@@ -9,7 +9,10 @@ import {
   resolveCodexNativeSearchActivation,
 } from "../codex-native-web-search-core.js";
 import { flattenCompletionMessagesToStringContent } from "../openai-completions-string-content.js";
-import { resolveOpenAIReasoningEffortForModel } from "../openai-reasoning-effort.js";
+import {
+  resolveOpenAIReasoningEffortForModel,
+  supportsOpenAIReasoningEffort,
+} from "../openai-reasoning-effort.js";
 import {
   applyOpenAIResponsesPayloadPolicy,
   resolveOpenAIResponsesPayloadPolicy,
@@ -114,7 +117,11 @@ function resolveOpenAIThinkingPayloadEffort(params: {
   payloadObj: Record<string, unknown>;
   thinkingLevel: ThinkLevel;
 }) {
-  const mapped = mapThinkingLevelToReasoningEffort(params.thinkingLevel);
+  // "max" is sent as "max" only to a model that takes it (GPT-6, 2026-12-13); others keep the old xhigh.
+  const mapped =
+    params.thinkingLevel === "max" && supportsOpenAIReasoningEffort(params.model, "max")
+      ? "max"
+      : mapThinkingLevelToReasoningEffort(params.thinkingLevel);
   if (mapped !== "minimal" || !hasResponsesWebSearchTool(params.payloadObj.tools)) {
     return mapped;
   }

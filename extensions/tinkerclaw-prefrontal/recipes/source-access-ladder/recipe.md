@@ -3,13 +3,16 @@ schema: "kit/1.0"
 slug: "source-access-ladder"
 title: "Source Access Ladder — probe cheapest-first before declaring a block"
 summary: "Before telling the requester a source is unreachable, climb the access ladder from cheapest to most intrusive and PROBE each rung live. A stored 'this path is dead' is a dated observation, not a property of the world, and re-testing it costs seconds while asking the human costs a turn."
-version: "1.0.0"
+version: "1.1.0"
 owner: "globalcaos"
 license: "MIT"
 category: "operations"
 tags:
   [
     "blocked",
+    "CVPR paper",
+    "CVF Open Access",
+    "404",
     "403",
     "503",
     "captcha",
@@ -44,7 +47,8 @@ testing rungs in cost order rather than by trusting what the docs say about them
 
 ## When to Use
 
-- A fetch returns 403, 503, a CAPTCHA, an empty result set, or a stale-session error.
+- A fetch returns 403, 404, 503, a CAPTCHA, an empty result set, or a stale-session error.
+- You have a CVPR title and year but no verified paper URL.
 - A skill, doc or memory says a given path "is dead" / "always 503s" / "needs a shared tab".
 - You are about to write "I could not access X" or "please share a tab / paste credentials".
 
@@ -71,6 +75,18 @@ first-party API or paid connector; then anything that borrows the human's live b
 last, asking the human to act. Probe each rung with the smallest possible request and read the
 actual response — a status code and a byte count separate a wall from a working path in one
 command. Do not skip a rung because a doc says it is dead; that is precisely the claim under test.
+
+For a 404, check the publisher's index before trying another address or a login.
+For CVPR, run this from the recipe directory (Python 3.9+, `pdftotext` for `--find`):
+
+```sh
+python3 -I cvpr.py '2017:Feature Pyramid Networks for Object Detection' '2018:PWC-Net' --find 'nearest neighbor' --find 'each merged map' --find 'cost volume layer'
+```
+
+The command matches a full title or a unique title before a colon. It prints the listed
+abstract and PDF links. `--find` also shows up to 12 matching lines per PDF with page numbers.
+Check the paper in context before citing it: lines from adjacent columns can run together.
+A missing or ambiguous title calls for a citation check, not a substitute paper.
 
 ### 3. Distinguish WHICH endpoint is blocked
 
@@ -111,6 +127,8 @@ The observation is only worth what it cost if it reaches disk.
 - If the honest answer is that the source cannot be accessed within the rules, that IS the deliverable. Report it.
 
 ## Failures Overcome
+
+- 2026-12-14: A plausible CVPR 2021 URL returned 404. The title was absent from the proceedings. Resolve the title first and use the PDF in that entry. Follow only listed day links: the 2018 index returns an error page with HTTP 200 for an unlisted `?day=all`.
 
 - A skill's own description asserted that unauthenticated fetching was permanently dead, on evidence gathered weeks earlier. With the stored session bot-walled, the requester was asked to share a browser tab and the turn ended blocked. The next morning a three-line unauthenticated probe returned full pages AND full search results — the cheapest rung had been working the whole time, and nobody had retested it because the note sounded certain.
 - A health probe reported the session OK while the very next request hit the bot wall, twice in one session: the probe exercised an endpoint the task never used.

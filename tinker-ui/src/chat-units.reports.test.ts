@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   buildChatUnits,
   isReportOpener,
+  opensAnswerWithActs,
   reportExchanges,
   type ChatUnitDeps,
   type ReportDeps,
@@ -97,6 +98,16 @@ describe("which openings make a report", () => {
     expect(isReportOpener(say("a", WAKE), textOf)).toBe(false);
     expect(isReportOpener(user("a", WAKE, { _rewoundExchange: true }), textOf)).toBe(false);
   });
+
+  // 2026-12-11 (the architect 21:57): the buttons go under EVERY answer; his own prompt opens an exchange with acts too.
+  it("acts: any prompt opens an exchange with Dismiss and Discuss, his own included; never a reply or a rewind", () => {
+    expect(opensAnswerWithActs(user("a", WAKE), textOf)).toBe(true);
+    expect(opensAnswerWithActs(user("a", "[System] The gateway restarted."), textOf)).toBe(true);
+    expect(opensAnswerWithActs(user("a", "how is the parts order going?"), textOf)).toBe(true);
+    expect(opensAnswerWithActs(say("a", WAKE), textOf)).toBe(false);
+    expect(opensAnswerWithActs(result("r1"), textOf)).toBe(false);
+    expect(opensAnswerWithActs(user("a", "hi", { _rewoundExchange: true }), textOf)).toBe(false);
+  });
 });
 
 describe("buildChatUnits — report acts", () => {
@@ -108,21 +119,29 @@ describe("buildChatUnits — report acts", () => {
     expect(html(rows, { reports: reports().deps })).not.toBe(plain); // the mega view draws them
   });
 
-  it("a complete report gets the two buttons right after its answer; an answer to his prompt gets none", () => {
+  it("every complete answer gets the two buttons right after it, a report and an answer to his prompt alike", () => {
     const units = buildChatUnits(rows, deps({ reports: reports().deps }));
     const keys = units.map((u) => u.key);
     const at = keys.indexOf("u:a2");
     expect(keys[at + 1]).toBe("report-acts:u:a2");
     expect(units[at + 1].html).toContain(`data-report-key="${reportKey(ANSWER)}"`);
     expect(units[at + 1].html).toContain('<div class="report-acts">');
-    expect(units.filter((u) => u.html.includes("report-acts"))).toHaveLength(1);
-    expect(keys).not.toContain("report-acts:u:a1");
+    expect(units.filter((u) => u.html.includes("report-acts"))).toHaveLength(2);
+    // a one-line answer to his prompt still names a subject: it gets them too
+    expect(keys[keys.indexOf("u:a1") + 1]).toBe("report-acts:u:a1");
+    expect(units[keys.indexOf("u:a1") + 1].html).toContain(`data-report-key="${reportKey("hi")}"`);
   });
 
   it("the page's data: the key, the answer's source, the opening unit, the title and where it came from", () => {
     const r = reports();
     buildChatUnits(rows, deps({ reports: r.deps }));
-    expect(r.seen.map((x) => x.report)).toEqual([null, reportKey(ANSWER)]);
+    expect(r.seen.map((x) => x.report)).toEqual([reportKey("hi"), reportKey(ANSWER)]);
+    expect(r.seen[0].found).toMatchObject({
+      openerUnit: "u:u1",
+      title: "hi",
+      from: "",
+      folded: false,
+    });
     expect(r.seen[1].found).toMatchObject({
       key: reportKey(ANSWER),
       source: ANSWER,
@@ -138,9 +157,11 @@ describe("buildChatUnits — report acts", () => {
       rows,
       deps({ reports: reports().deps, streamRunId: "r", streamMsgUid: "a2" }),
     );
-    expect(streaming.some((u) => u.html.includes("report-acts"))).toBe(false);
+    expect(streaming.some((u) => u.key === "report-acts:u:a2")).toBe(false);
+    // the earlier answer to his prompt is complete: it keeps its buttons while the later one streams
+    expect(streaming.some((u) => u.key === "report-acts:u:a1")).toBe(true);
     const going = buildChatUnits(rows, deps({ reports: reports({ tailInFlight: true }).deps }));
-    expect(going.some((u) => u.html.includes("report-acts"))).toBe(false);
+    expect(going.some((u) => u.key === "report-acts:u:a2")).toBe(false);
     // An earlier report is complete even while a later turn runs.
     const later = [...rows, user("u2", "and now?")];
     const r = buildChatUnits(later, deps({ reports: reports({ tailInFlight: true }).deps }));
@@ -191,7 +212,7 @@ describe("buildChatUnits — report acts", () => {
     expect(fold).toContain('<span class="report-folded-from">📦 Parts order</span>');
     expect(fold).toContain('<div class="report-body" hidden>');
     expect(fold).toContain('data-uid="w1"'); // the opening row is folded with it, kept hidden
-    expect(r.seen.find((x) => x.found)?.found?.folded).toBe(true);
+    expect(r.seen.find((x) => x.report === reportKey(ANSWER))?.found?.folded).toBe(true);
   });
 
   // FORK 2026-12-06 (report acts, round 2): the wake's task line is the gist; a butler's mark brings its reason.
@@ -238,7 +259,7 @@ describe("buildChatUnits — report acts", () => {
     expect(keys).toContain("report:u:w1");
     expect(keys).not.toContain("u:w1");
     expect(keys).not.toContain("u:w2");
-    expect(r.seen.map((x) => x.report)).toEqual([null, reportKey(ANSWER)]);
+    expect(r.seen.map((x) => x.report)).toEqual([reportKey("hi"), reportKey(ANSWER)]);
     expect(r.seen[1].found?.openerUnit).toBe("u:w1");
     // An agent row followed by his own prompt stays an exchange of its own.
     const own = reports();
@@ -246,16 +267,19 @@ describe("buildChatUnits — report acts", () => {
       [user("w1", WAKE), user("u2", "what now?"), say("a2", "this")],
       deps({ reports: own.deps }),
     );
-    expect(own.seen.map((x) => x.report)).toEqual([null, null]);
+    expect(own.seen.map((x) => x.report)).toEqual([null, reportKey("this")]);
   });
 
   it("reportExchanges: a chat the page does not show gives the same exchanges, read from its rows", () => {
     const run = [user("u1", "hello"), say("a1", "hi"), user("w1", WAKE), say("a2", ANSWER)];
     expect(reportExchanges(run, textOf, false).map((x) => x.report)).toEqual([
-      null,
+      reportKey("hi"),
       reportKey(ANSWER),
     ]);
-    expect(reportExchanges(run, textOf, true).map((x) => x.report)).toEqual([null, null]);
+    expect(reportExchanges(run, textOf, true).map((x) => x.report)).toEqual([
+      reportKey("hi"),
+      null,
+    ]);
   });
 
   it("a fold error line shows under the buttons", () => {
@@ -319,7 +343,10 @@ describe("buildChatUnits — Full answer", () => {
 
   it("drawn for the row's ⟦FROM⟧ key when it is one of the area's tickets, after Discuss", () => {
     const html = acts(`${HEAD}\n⟦FROM⟧ ${KEY}\n⟦TASK⟧ find a cheaper supplier`);
-    expect(html).toContain(`data-report-discuss>Discuss</button>${FULL}</div>`);
+    // FORK 2026-12-13 (response receipts): the receipt hint follows the buttons (CSS draws it at the row's left)
+    expect(html).toContain(
+      `data-report-discuss>Discuss</button>${FULL}<span class="report-receipt"`,
+    );
   });
 
   it("not drawn for a key that is not this area's ticket, nor without the area's list", () => {

@@ -48,6 +48,8 @@ export type {
   CompactionLane,
   CompactionPhase,
   CompactionProvenance,
+  CompactionReason,
+  CompactionShed,
   CompactionStartEvent,
   CompactionTelemetryEvent,
   CompactionTrigger,

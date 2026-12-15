@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   coveredDigestLines,
   createFractalDeferrer,
+  deferredPromptRunIds,
   FRACTAL_DEFER_MAX_MS,
   FRACTAL_DEFERRED_KEY,
   FRACTAL_WAKE_GRACE_MS,
@@ -415,6 +416,7 @@ describe("Fractal waits for background tasks too (2026-10-25)", () => {
         longjobs: 0,
         background: 0,
         why: "wake-ended",
+        runs: ["p1", "bg-turn-bgt-4-y"],
       },
     ]);
   });
@@ -516,5 +518,39 @@ describe("Fractal deferral: pieces", () => {
     expect(lines).toContain("- Turn 1 (owner prompt):");
     expect(lines).toContain("- Turn 2 (wake: a long job or background task ended):");
     expect(lines).toContain("  - No tool calls.");
+  });
+});
+
+describe("the record of what a fire covers (2026-12-13)", () => {
+  it("a fire at once reports the prompts a follow-up run answered; a task-over reports every run", async () => {
+    const storage = memoryStorage();
+    const { h, deferrer } = harness(storage);
+    await deferrer.armedRunEnded({
+      runId: "f1",
+      sessionKey: CHAT,
+      armedAt: 1,
+      aliases: ["q1", "q2"],
+    });
+    expect(h.reports.at(-1)).toMatchObject({
+      decision: "fired",
+      parentRunId: "f1",
+      aliases: ["q1", "q2"],
+    });
+    expect(h.fired.at(-1)?.aliases).toEqual(["q1", "q2"]);
+
+    h.jobs = [job()];
+    await deferrer.armedRunEnded({ runId: "p1", sessionKey: CHAT, armedAt: 5 });
+    await deferrer.armedRunEnded({ runId: "p2", sessionKey: CHAT, armedAt: 6, aliases: ["q3"] });
+    // While held, both prompts (and the one p2 answered) wait for the task.
+    expect([...deferredPromptRunIds(storage)].toSorted()).toEqual(["p1", "p2", "q3"]);
+    h.clock += 10_000;
+    h.jobs = [];
+    deferrer.turnEnded(terminal("longjob-9-x"));
+    await deferrer.check();
+    const over = h.reports.find((r) => r.decision === "task-over");
+    expect(over).toMatchObject({ parentRunId: "p2" });
+    expect(over?.aliases?.toSorted()).toEqual(["p1", "q3"]);
+    expect(over?.runs).toEqual(["p1", "p2", "longjob-9-x"]);
+    expect(deferredPromptRunIds(storage).size).toBe(0);
   });
 });

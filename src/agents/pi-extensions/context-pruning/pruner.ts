@@ -252,13 +252,69 @@ ${tail}`;
   return { ...msg, content: [asText(trimmed + note)] };
 }
 
-export function pruneContextMessages(params: {
+/**
+ * FORK 2026-12-13 (Thalamus economy, lane B): what one pass changed, for the `context.evict` row.
+ * Chars are this file's own estimate inputs (CHARS_PER_TOKEN_ESTIMATE turns them into tokens).
+ */
+export type ContextPruneReport = {
+  trimmed: number;
+  cleared: number;
+  charsBefore: number;
+  charsAfter: number;
+};
+
+export const CONTEXT_PRUNE_CHARS_PER_TOKEN = CHARS_PER_TOKEN_ESTIMATE;
+
+type PruneParams = {
   messages: AgentMessage[];
   settings: EffectiveContextPruningSettings;
   ctx: Pick<ExtensionContext, "model">;
   isToolPrunable?: (toolName: string) => boolean;
   contextWindowTokensOverride?: number;
-}): AgentMessage[] {
+};
+
+export function pruneContextMessages(params: PruneParams): AgentMessage[] {
+  return pruneContextMessagesWithReport(params).messages;
+}
+
+/** The same pass, plus its report; `report` is absent when nothing changed. */
+export function pruneContextMessagesWithReport(params: PruneParams): {
+  messages: AgentMessage[];
+  report?: ContextPruneReport;
+} {
+  let trimmed = 0;
+  let cleared = 0;
+  let charsBefore = 0;
+  let charsAfter = 0;
+  const messages = runPrune(params, {
+    trim: () => {
+      trimmed += 1;
+    },
+    clear: (wasTrimmed) => {
+      cleared += 1;
+      if (wasTrimmed) {
+        trimmed -= 1;
+      }
+    },
+    totals: (before, after) => {
+      charsBefore = before;
+      charsAfter = after;
+    },
+  });
+  if (messages === params.messages) {
+    return { messages };
+  }
+  return { messages, report: { trimmed, cleared, charsBefore, charsAfter } };
+}
+
+type PruneCounters = {
+  trim: () => void;
+  /** wasTrimmed: this pass had already trimmed the same message, so it moves from trim to clear. */
+  clear: (wasTrimmed: boolean) => void;
+  totals: (before: number, after: number) => void;
+};
+
+function runPrune(params: PruneParams, count: PruneCounters): AgentMessage[] {
   const { messages, settings, ctx } = params;
   const contextWindowTokens =
     typeof params.contextWindowTokensOverride === "number" &&
@@ -323,10 +379,12 @@ export function pruneContextMessages(params: {
       next = messages.slice();
     }
     next[i] = updated as unknown as AgentMessage;
+    count.trim();
   }
 
   const outputAfterSoftTrim = next ?? messages;
   ratio = totalChars / charWindow;
+  count.totals(totalCharsBefore, totalChars);
   if (ratio < settings.hardClearRatio) {
     return outputAfterSoftTrim;
   }
@@ -363,11 +421,14 @@ export function pruneContextMessages(params: {
     if (!next) {
       next = messages.slice();
     }
+    const wasTrimmed = next !== null && next[i] !== messages[i];
     next[i] = cleared as unknown as AgentMessage;
+    count.clear(wasTrimmed);
     const afterChars = estimateMessageChars(cleared as unknown as AgentMessage);
     totalChars += afterChars - beforeChars;
     ratio = totalChars / charWindow;
   }
+  count.totals(totalCharsBefore, totalChars);
 
   return next ?? messages;
 }

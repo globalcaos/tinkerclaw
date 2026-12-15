@@ -17,6 +17,8 @@
 //
 // Kept pure and DOM-free so it is unit-testable: app.ts owns only the markup.
 
+import { recallRestText, splitRecallPack } from "./recall-line.js";
+
 /**
  * The prefix every injected system prompt carries.
  *
@@ -53,13 +55,10 @@ const THALAMUS_ADVICE =
 /**
  * FORK 2026-10-13 — total-recall's retrieval pack (`## Retrieved Memory Context`, then the memory bank and the humour
  * block) is stored in front of a turn that arrives through the `agent` RPC. The 15:36 restart report reached the architect's
- * chat as ~9k characters of pack plus `[System] …`, drawn green as if he had typed it. The pack ends where the
- * gateway's delivery stamp starts, so the cut goes to the first stamp at a line start.
+ * chat as ~9k characters of pack plus `[System] …`, drawn green as if he had typed it.
  */
-// Two heads (2026-10-13 census, 3 days of sessions): the pack starts with `## From the Shared Memory Bank` when the
-// session itself recalled nothing, and that one hid two `⟦AGENT⟧` prompts and four subagent briefs.
-const RECALL_PACK_HEAD = /^\s*## (?:Retrieved Memory Context|From the Shared Memory Bank)\b/;
-const STAMP_AT_LINE_START = /\n\[(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) \d{4}-\d{2}-\d{2} [^\]]*\]\s*/;
+// FORK 2026-12-13 (recall line): the cut is recall-line.ts splitRecallPack (the seam rule shared with the gateway): the
+// LAST stamp or cron mark line, not the first stamp, so cron turns and old packs quoting a stamp cut right too.
 /** `[System]`, or `[System · name]` from a producer that names itself. */
 const SYSTEM_MARK = /^\[System(?:\s*[·:]\s*([^\]]+))?\]/;
 
@@ -78,11 +77,11 @@ const KNOWN_SENDERS: [RegExp, string][] = [
 /**
  * The stored text with a leading total-recall pack and the delivery stamp after it cut off; unchanged otherwise.
  * chat.history already drops the stamp from typed turns, so a `⟦AGENT⟧` or `[System]` mark leads here as it does there.
+ * A pack with no stamp or cron mark after it is all context: "" (a Queued lead alone stays).
  */
 export function stripRecallPack(text: string): string {
-  if (!RECALL_PACK_HEAD.test(text)) return text;
-  const stamp = STAMP_AT_LINE_START.exec(text);
-  return stamp ? text.slice(stamp.index + stamp[0].length) : text;
+  const split = splitRecallPack(text);
+  return split ? recallRestText(split) : text;
 }
 
 function unwrap(text: string): { rest: string; advice?: string } {

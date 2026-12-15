@@ -8,7 +8,9 @@ type Segment = {
   start: number;
   end: number | null;
   status: string;
-  domain: string;
+  domain: string | null;
+  /** "transcript": a piece rebuilt from the chat log (no timed run); absent = a recorded run. */
+  evidence?: string;
   summary: string;
   model: string | null;
   pictures: Picture[];
@@ -23,8 +25,39 @@ type Ask = {
   end: number | null;
   state: string;
   result: string;
+  /** The family of this ask (feed addition 2026-12-11); absent in older snapshots. */
+  domain?: string | null;
 };
-type Lane = {
+export type Strand = {
+  id: string;
+  kind: string;
+  label: string;
+  start: number;
+  end: number | null;
+  status: string;
+  domain: string | null;
+};
+/** One context event of a chat (thalamus economy 2026-12-13, C-wire.md): tool results evicted or the context
+ * compacted. Null or an empty record means unknown, never zero. Sizes are context space, not tokens billed. */
+export type ContextEvent = {
+  at: number;
+  action: "eviction" | "compaction";
+  reason: string | null;
+  before: number | null;
+  after: number | null;
+  unit: string | null;
+  estimated: boolean | null;
+  kept: Record<string, number | null>;
+  removed: Record<string, number | null>;
+  recoverable: boolean | null;
+  /** Optional: context freed in tokens (B's n3 for a compaction, n2 for an eviction); same estimate status. */
+  freed?: number | null;
+  /** What each size counts. Both absent on older records (contextScopes); null means unknown. */
+  beforeScope?: ContextScope;
+  afterScope?: ContextScope;
+};
+export type ContextScope = "prompt" | "messages" | null;
+export type Lane = {
   id: string;
   kind: string;
   parent?: string;
@@ -32,6 +65,9 @@ type Lane = {
   title: string;
   state: string;
   domain: string;
+  source?: string;
+  strands?: Strand[];
+  contextEvents?: ContextEvent[];
   firstAt: number;
   lastAt: number;
   asks: Ask[];
@@ -47,7 +83,7 @@ type Lane = {
     notBeforeAt?: number | null;
   }[];
 };
-type Feed = {
+export type Feed = {
   planCoverage?: { registered: number; readable: number };
   contract: number;
   area: { name: string };
@@ -55,7 +91,12 @@ type Feed = {
   domains: { id: string; name: string; color: string; what: string; workedMs: number }[];
   lanes: Lane[];
   links: {
+    id?: string;
     kind: string;
+    /** dispatch only: the butler's routing reason, when a record holds it. */
+    reason?: string;
+    /** report only: the report's title. */
+    title?: string;
     from: { lane: string; at: number };
     to: { lane: string; at: number };
     note: string;
@@ -216,6 +257,225 @@ export function outcomeLine(counts: Record<string, number>) {
     .map((k) => `${counts[k]} ${k}${counts[k] > 1 ? "s" : ""}`)
     .join(" \u00b7 ");
 }
+// ── Families (the architect 2026-12-11 18:13): colour is the family and nothing else. A bar takes its family's hue,
+// each piece inside it the hue of the ask it served, and state is drawn by fill, stripes or outline.
+export const OTHER = "other";
+export const BURN = "burn";
+export const NEUTRAL = "#968a7a";
+export const MAX_FAMILIES = 7;
+export type Family = {
+  key: string;
+  name: string;
+  color: string;
+  /** Tickets of this family that show in the range (a bar, to do, or pending items). */
+  tasks: number;
+  /** Open work: running tasks, tasks not started, and pending items. */
+  open: number;
+  /** The domain ids drawn under this key (more than one for "Other"). */
+  members: string[];
+};
+/** Open work of one ticket: 1 when running, plus its pending items (or 1 when it is to do with none). */
+export function laneOpen(l: Pick<Lane, "pending">, t: Pick<Task, "status">) {
+  return (t.status === "running" ? 1 : 0) + (l.pending.length || (t.status === "todo" ? 1 : 0));
+}
+/** The families on screen: at most `max` chips; the smallest by tasks in range fold into "Other" (grey), as do
+ * tickets with no known family. Burn-queue lanes are no family: they get their own grey group, no chip. */
+export function familiesOf(
+  domains: Pick<Feed["domains"][number], "id" | "name" | "color">[],
+  lanes: Lane[],
+  tasks: Map<string, Pick<Task, "status">>,
+  inRange: (l: Lane) => boolean,
+  max = MAX_FAMILIES,
+) {
+  const all = new Map<string, Family>(
+    domains.map((d) => [
+      d.id,
+      {
+        key: d.id,
+        name: d.name,
+        color: d.color,
+        tasks: 0,
+        open: 0,
+        members: [d.id],
+      },
+    ]),
+  );
+  const stray: Family = {
+    key: OTHER,
+    name: "Other",
+    color: NEUTRAL,
+    tasks: 0,
+    open: 0,
+    members: [],
+  };
+  for (const l of lanes) {
+    if (l.kind !== "ticket" || l.source === "burn-queue") continue;
+    const f = all.get(l.domain) ?? stray,
+      t = tasks.get(l.id);
+    if (inRange(l)) f.tasks++;
+    if (t) f.open += laneOpen(l, t);
+  }
+  const order = [...all.values()].sort((a, b) => b.tasks - a.tasks || b.open - a.open);
+  const strays = stray.tasks > 0 || stray.open > 0;
+  const room = order.length + (strays ? 1 : 0) > max ? max - 1 : order.length;
+  const keep = order.slice(0, room),
+    folded = order.slice(room);
+  const list = [...keep];
+  if (folded.length || strays) {
+    for (const f of folded) {
+      stray.tasks += f.tasks;
+      stray.open += f.open;
+      stray.members.push(f.key);
+    }
+    list.push(stray);
+  }
+  const shown = new Set(keep.map((f) => f.key));
+  const keyOf = (domain: string | null | undefined) =>
+    domain != null && shown.has(domain) ? domain : OTHER;
+  const byKey = new Map(list.map((f) => [f.key, f]));
+  const color = (key: string) => byKey.get(key)?.color ?? NEUTRAL;
+  return {
+    list,
+    keyOf,
+    color,
+    /** The hue a domain id is drawn in (folded and unknown ones are grey). */
+    hue: (domain: string | null | undefined) => color(keyOf(domain)),
+    groupOf: (l: Lane) => (l.source === "burn-queue" ? BURN : keyOf(l.domain)),
+  };
+}
+/** The ticket's asks by family, its own family first: from `asks[].domain`, else from the pieces' families
+ * (one per ask) when the feed predates that field. */
+export function purity(l: Lane) {
+  const counts = new Map<string | null, number>(),
+    inc = (k: string | null) => counts.set(k, (counts.get(k) ?? 0) + 1);
+  if (l.asks.some((a) => a.domain !== undefined)) for (const a of l.asks) inc(a.domain ?? null);
+  else {
+    const seen = new Map<string, string | null>();
+    for (const s of l.segments) if (!seen.has(s.ask)) seen.set(s.ask, s.domain ?? null);
+    for (const v of seen.values()) inc(v);
+  }
+  return [...counts]
+    .map(([domain, n]) => ({ domain, n }))
+    .sort((a, b) => +(b.domain === l.domain) - +(a.domain === l.domain) || b.n - a.n);
+}
+/** "Kitchen and garden 7 of 9 asks · Gantt 2" */
+export function purityLine(
+  shares: { domain: string | null; n: number }[],
+  name: (id: string | null) => string,
+) {
+  const total = shares.reduce((a, s) => a + s.n, 0);
+  return shares
+    .map((s, i) =>
+      i
+        ? `${name(s.domain)} ${s.n}`
+        : `${name(s.domain)} ${s.n} of ${total} ask${total === 1 ? "" : "s"}`,
+    )
+    .join(" · ");
+}
+/** The family a split sent work to, and whether it is off-family: the dispatched ask (the ticket's first ask
+ * at or after the dispatch) belongs to another family than the receiving row; for a ticket→ticket split, the
+ * two rows' families differ. Unknown families never count as off. */
+export function splitFamily(
+  link: Pick<Link, "from" | "to">,
+  lane: Lane,
+  source: Pick<Lane, "kind" | "domain"> | undefined,
+) {
+  if (source && source.kind !== "trunk")
+    return {
+      family: lane.domain,
+      off: !!source.domain && !!lane.domain && source.domain !== lane.domain,
+    };
+  const ask = [...lane.asks].sort((a, b) => a.start - b.start).find((a) => a.start >= link.from.at);
+  const family =
+    (ask &&
+      (ask.domain !== undefined
+        ? ask.domain
+        : lane.segments.find((s) => s.ask === ask.id)?.domain)) ||
+    lane.domain;
+  return { family, off: !!family && !!lane.domain && family !== lane.domain };
+}
+/** Strands stacked in as few tracks as they need (first fit by start). */
+export function packStrands(strands: Strand[], now: number) {
+  const ends: number[] = [];
+  return [...strands]
+    .sort((a, b) => a.start - b.start)
+    .map((s) => {
+      let track = ends.findIndex((e) => e <= s.start);
+      if (track < 0) track = ends.push(0) - 1;
+      ends[track] = s.end ?? now;
+      return { strand: s, track };
+    });
+}
+/** The most strands running at once and the middle of the first stretch where that happens. */
+export function widestOverlap(spans: { start: number; end: number | null }[], now: number) {
+  const ev = spans
+    .flatMap((s) => [
+      [s.start, 1],
+      [s.end ?? now, -1],
+    ])
+    .sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  let n = 0,
+    best = 0,
+    at = 0;
+  ev.forEach(([t, d], i) => {
+    n += d;
+    if (n > best) {
+      best = n;
+      at = (t + (ev[i + 1]?.[0] ?? t)) / 2;
+    }
+  });
+  return { n: best, at };
+}
+/** How many workers ran at once (pieces + strands), per family, as steps between change points. */
+export function widthSteps(spans: { start: number; end: number; key: string }[]) {
+  const points = [...new Set(spans.flatMap((s) => [s.start, s.end]))].sort((a, b) => a - b);
+  const steps: { a: number; b: number; by: Map<string, number>; n: number }[] = [];
+  let max = 0;
+  for (let i = 0; i + 1 < points.length; i++) {
+    const a = points[i],
+      b = points[i + 1],
+      by = new Map<string, number>();
+    let n = 0;
+    for (const s of spans)
+      if (s.start <= a && s.end >= b) {
+        by.set(s.key, (by.get(s.key) ?? 0) + 1);
+        n++;
+      }
+    if (n) steps.push({ a, b, by, n });
+    max = Math.max(max, n);
+  }
+  return { steps, max };
+}
+/** Light or dark ink for text and icons on a hue, by relative luminance. */
+export function inkFor(hex: string) {
+  const v = hex.replace("#", "");
+  const c = [0, 2, 4].map((i) => parseInt(v.slice(i, i + 2), 16) / 255);
+  const [r, g, b] = c.map((x) => (x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4));
+  const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  // Contrast against near-white (#fffaf0) vs dark wood (#2b2118): pick the larger.
+  return 1.05 / (lum + 0.05) >= (lum + 0.05) / 0.0655 ? "#fffaf0" : "#2b2118";
+}
+/** Mix a hue toward another colour (0 = the hue, 1 = the other). */
+/** A computed colour as #rrggbb; anything else (empty, rgb(), a name) gives the fallback. */
+export function hexOr(value: string, fallback: string) {
+  const v = value.trim();
+  return /^#[0-9a-f]{6}$/i.test(v) ? v : fallback;
+}
+export function mix(hex: string, toward: string, k: number) {
+  const p = (h: string) => [0, 2, 4].map((i) => parseInt(h.replace("#", "").slice(i, i + 2), 16));
+  const a = p(hex),
+    b = p(toward);
+  return (
+    "#" +
+    a
+      .map((x, i) =>
+        Math.round(x + (b[i] - x) * k)
+          .toString(16)
+          .padStart(2, "0"),
+      )
+      .join("")
+  );
+}
 // The icon at the end of a task bar: the strongest thing it produced, proved by a recorded result.
 const CUE_ICONS: Record<string, string> = {
   commit:
@@ -233,6 +493,164 @@ export function cueIcon(kind: string) {
   i.innerHTML = CUE_ICONS[kind] ?? "";
   return i;
 }
+// ── Context events (thalamus economy 2026-12-13): a mark on the chat's row where its context was cut down.
+// The publisher sends words from a fixed vocabulary (context-contract.md); this map gives each its plain name.
+// A key not in the map shows as its own words only when it is a plain token; anything else shows as "unlisted",
+// so no free text from a record reaches the page.
+export const CONTEXT_WORDS: Record<string, string> = {
+  eviction: "Old tool results dropped",
+  compaction: "Context compacted",
+  tokens: "tokens",
+  // Reasons (C-feed-checks.md, from context-contract.md).
+  auto: "context near its limit",
+  manual: "asked by hand (/compact)",
+  "cli-internal": "the CLI's own compaction",
+  "pi-auto": "automatic compaction",
+  queued: "queued compaction",
+  overflow: "context overflow",
+  timeout: "timeout",
+  evict: "eviction",
+  preemptive: "before the limit (preemptive)",
+  "cache-cold": "prompt cache gone cold",
+};
+/** Keys inside kept/removed (C-feed-checks.md): token keys are always estimates; the rest are counts. */
+export const CONTEXT_KEYS: Record<string, { name: string; tokens: boolean }> = {
+  systemTokens: { name: "system part", tokens: true },
+  toolResultTokens: { name: "tool-result text", tokens: true },
+  conversationTokens: { name: "conversation", tokens: true },
+  injectedTokens: { name: "injected text", tokens: true },
+  tokens: { name: "tool-result text", tokens: true },
+  toolResults: { name: "tool results", tokens: false },
+  trimmed: { name: "cut to head and tail", tokens: false },
+  cleared: { name: "replaced by a placeholder", tokens: false },
+};
+export const CONTEXT_NOTE = "Context space in the chat, not tokens billed or saved.";
+export function contextWord(key: string | null | undefined) {
+  if (key == null || key === "") return null;
+  const k = String(key);
+  if (Object.prototype.hasOwnProperty.call(CONTEXT_WORDS, k)) return CONTEXT_WORDS[k];
+  return /^[a-z][a-z0-9]*([_.-][a-z0-9]+){0,5}$/i.test(k) && k.length <= 40
+    ? k.replace(/[_.-]+/g, " ")
+    : "unlisted";
+}
+const num = (n: number) => n.toLocaleString("en");
+const estWord = (e: boolean | null) =>
+  e === true ? " (estimate)" : e === false ? " (measured)" : " (estimate or measure unknown)";
+/** What the two sizes count. A record with neither field is read by what wrote it: the CLI's compaction
+ * measures the whole prompt before and the messages after; a manual one is known to be that only when it
+ * carries the CLI record's estimates. An eviction measures the messages both times. */
+export function contextScopes(e: ContextEvent): { before: ContextScope; after: ContextScope } {
+  const known = (v: ContextScope | undefined) => (v === "prompt" || v === "messages" ? v : null);
+  if (e.beforeScope !== undefined || e.afterScope !== undefined)
+    return { before: known(e.beforeScope), after: known(e.afterScope) };
+  if (e.action === "eviction") return { before: "messages", after: "messages" };
+  const cli =
+    e.reason === "cli-internal" ||
+    e.reason === "auto" ||
+    e.kept?.systemTokens != null ||
+    ["toolResultTokens", "conversationTokens", "injectedTokens"].some(
+      (k) => e.removed?.[k] != null,
+    );
+  return cli ? { before: "prompt", after: "messages" } : { before: null, after: null };
+}
+/** Only two sizes of one known scope may be subtracted or joined by an arrow. */
+const comparable = (e: ContextEvent) => {
+  const s = contextScopes(e);
+  return s.before != null && s.before === s.after;
+};
+const SCOPE_WORDS = { prompt: "whole prompt", messages: "messages only" };
+/** "120,000 → 40,000 tokens (estimate)", or two labelled sizes when they count different or unknown things. */
+export function contextSize(e: ContextEvent) {
+  const side = (n: number | null) => (n == null ? "unknown" : num(n));
+  if (e.before == null && e.after == null) return "Size before and after unknown";
+  const unit = contextWord(e.unit) ?? "units unknown";
+  if (comparable(e))
+    return `Size ${side(e.before)} → ${side(e.after)} ${unit}${estWord(e.estimated)}`;
+  const s = contextScopes(e),
+    one = (name: string, n: number | null, scope: ContextScope) =>
+      `${name} (${scope ? SCOPE_WORDS[scope] : "scope unknown"}): ${n == null ? "unknown" : `${num(n)} ${unit}`}`;
+  return `${one("Before", e.before, s.before)} · ${one("After", e.after, s.after)}${estWord(e.estimated)}`;
+}
+/** "Freed about 80,000 tokens of context (estimate)", or "" when the feed has no figure. */
+export function contextFreed(e: ContextEvent) {
+  return e.freed == null || !comparable(e)
+    ? ""
+    : `Freed ${num(e.freed)} tokens of context${estWord(e.estimated)}`;
+}
+/** "tool results 4 · conversation ~9,000 tokens (estimated)"; an empty record is "unknown", never none. */
+export function contextCounts(
+  rec: Record<string, number | null> | null | undefined,
+  skip: string[] = [],
+) {
+  const entries = Object.entries(rec ?? {}).filter(([k]) => !skip.includes(k));
+  if (!entries.length) return "unknown";
+  return entries
+    .map(([k, v]) => {
+      const key = Object.prototype.hasOwnProperty.call(CONTEXT_KEYS, k) ? CONTEXT_KEYS[k] : null,
+        name = key?.name ?? contextWord(k);
+      if (v == null) return `${name} unknown`;
+      return key?.tokens ? `${name} ~${num(v)} tokens (estimated)` : `${name} ${num(v)}`;
+    })
+    .join(" · ");
+}
+/** Removed keys not shown, so an eviction's freed figure is not said twice. */
+const removedSkip = (e: ContextEvent) =>
+  e.action === "eviction" && contextFreed(e) ? ["tokens"] : [];
+/** The kept system part is in a whole-prompt size and not in a messages-only one: say so. */
+function contextKept(e: ContextEvent) {
+  const s = contextScopes(e),
+    outside = e.kept?.systemTokens != null && s.before === "prompt" && s.after === "messages";
+  return `${contextCounts(e.kept)}${outside ? " (outside the after size)" : ""}`;
+}
+export function contextRecover(r: boolean | null) {
+  return r === true
+    ? "Recoverable: the originals are kept"
+    : r === false
+      ? "Not recoverable"
+      : "Recoverable: unknown";
+}
+/** The card lines for one event, full detail. */
+export function contextLines(e: ContextEvent) {
+  return [
+    `${contextWord(e.action)} · ${when(e.at)}`,
+    `Why: ${contextWord(e.reason) ?? "not recorded"}`,
+    contextSize(e),
+    contextFreed(e),
+    `Kept: ${contextKept(e)}`,
+    `Removed: ${contextCounts(e.removed, removedSkip(e))}`,
+    contextRecover(e.recoverable),
+  ].filter(Boolean);
+}
+/** One short line for an event inside a crowded mark. */
+export function contextShort(e: ContextEvent) {
+  return [
+    `${when(e.at)} ${e.action === "eviction" ? "dropped" : "compacted"}`,
+    contextWord(e.reason) ?? "why not recorded",
+    contextSize(e).replace(/^Size /, ""),
+    contextFreed(e).replace(/^Freed/, "freed"),
+    `kept ${contextKept(e)}`,
+    `removed ${contextCounts(e.removed, removedSkip(e))}`,
+    contextRecover(e.recoverable).replace("Recoverable: the originals are kept", "recoverable"),
+  ]
+    .filter(Boolean)
+    .join(" · ");
+}
+/** Events closer than `gap` pixels share one mark. Nothing is merged or dropped: equal events stay two events. */
+export function contextClusters(events: ContextEvent[], px: (t: number) => number, gap = 10) {
+  const out: { x: number; events: ContextEvent[] }[] = [];
+  for (const e of [...events].sort((a, b) => a.at - b.at)) {
+    const x = px(e.at),
+      last = out[out.length - 1];
+    if (last && x - px(last.events[last.events.length - 1].at) < gap) last.events.push(e);
+    else out.push({ x, events: [e] });
+  }
+  return out;
+}
+/** The mark's shape: eviction, compaction, or mixed when one mark holds both. */
+export function contextKind(events: Pick<ContextEvent, "action">[]) {
+  const kinds = new Set(events.map((e) => e.action));
+  return kinds.size === 1 ? [...kinds][0] : "mixed";
+}
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, cls = "", text = "") {
   const e = document.createElement(tag);
   e.className = cls;
@@ -242,6 +660,8 @@ function el<K extends keyof HTMLElementTagNameMap>(tag: K, cls = "", text = "") 
 export function mountAreaGantt(
   host: HTMLElement,
   areaId: string,
+  /** The house token for the gateway's route (megachat-api-headers.ts); the page server needs none. */
+  authHeaders: () => Record<string, string>,
   openSession: (session: string, turn: string | null) => void,
 ): () => void {
   const root = el("section", "ag-chart"),
@@ -253,6 +673,7 @@ export function mountAreaGantt(
     preset = "week",
     sort = "recent",
     quiet = false,
+    focus: string | null = null,
     zoom = 1,
     offset = 0,
     aborted = false,
@@ -261,7 +682,8 @@ export function mountAreaGantt(
     frame = 0;
   // On a touch screen a tap shows a bar's card and a second tap opens its chat; Back closes an open card first.
   let lastPointer = "mouse",
-    tipFor: Element | null = null;
+    tipFor: Element | null = null,
+    pinned = false;
   root.addEventListener(
     "pointerdown",
     (e) => {
@@ -273,16 +695,122 @@ export function mountAreaGantt(
   root.addEventListener("keydown", () => (lastPointer = "key"), true);
   const back = (event: Event) => {
     if (tip.hidden) return;
-    hide();
+    close();
     event.preventDefault();
   };
   window.addEventListener("area-gantt-back", back);
+  // A pinned card (context marks) scrolls and takes focus; it closes on Back, Escape, Tab or a press outside.
+  const outside = (e: Event) => {
+    const at = e.target as Node;
+    if (pinned && !tip.contains(at) && !tipFor?.contains(at)) hide();
+  };
+  const keys = (e: KeyboardEvent) => {
+    if (!pinned || (e.key !== "Escape" && !(e.key === "Tab" && e.target === tip))) return;
+    e.preventDefault();
+    e.stopPropagation();
+    close();
+  };
+  document.addEventListener("pointerdown", outside, true);
+  document.addEventListener("keydown", keys, true);
   const expanded = new Set<string>();
   let drag: { x: number; offset: number; width: number; range: number } | null = null,
-    suppress = false;
+    suppress = false,
+    feedRange = 0,
+    trackEl: HTMLElement | null = null,
+    pinch: { dist: number; zoom: number } | null = null;
+  /** Where a screen x falls on the time track, 0 (left) to 1 (right). */
+  const atX = (clientX: number) => {
+    const rect = trackEl?.getBoundingClientRect();
+    return rect && rect.width ? Math.max(0, Math.min(1, (clientX - rect.left) / rect.width)) : 0.5;
+  };
+  /** Zoom to `z` keeping the time under `at` in place: from the feed's whole span down to ten minutes. */
+  const zoomAt = (z: number, at: number) => {
+    if (!feedRange) return;
+    const next = Math.max(1, Math.min(Math.max(1, feedRange / (10 * minute)), z));
+    offset += (feedRange / zoom - feedRange / next) * (1 - at);
+    zoom = next;
+    cancelAnimationFrame(frame);
+    frame = requestAnimationFrame(draw);
+  };
+  // Two fingers pinch time around their middle; one finger keeps panning and scrolling as before.
+  const fingers = (e: TouchEvent) => {
+    const [a, b] = [e.touches[0], e.touches[1]];
+    return {
+      dist: Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY),
+      mid: (a.clientX + b.clientX) / 2,
+    };
+  };
+  // A redraw detaches the touched elements, and the browser keeps sending the gesture to them; a detached
+  // element no longer bubbles to window. So the move and end listeners sit on the touched elements themselves.
+  const held = new Set<EventTarget>();
+  const release = () => {
+    for (const t of held) {
+      t.removeEventListener("touchmove", pinchMove as EventListener);
+      t.removeEventListener("touchend", pinchEnd as EventListener);
+      t.removeEventListener("touchcancel", pinchEnd as EventListener);
+    }
+    held.clear();
+  };
+  const pinchStart = (e: TouchEvent) => {
+    if (e.touches.length !== 2 || !(e.target as Element).closest?.(".ag-scroll")) return;
+    drag = null;
+    suppress = true;
+    pinch = { dist: Math.max(1, fingers(e).dist), zoom };
+    release();
+    for (const t of [e.touches[0].target, e.touches[1].target]) {
+      if (held.has(t)) continue;
+      held.add(t);
+      t.addEventListener("touchmove", pinchMove as EventListener, { passive: false });
+      t.addEventListener("touchend", pinchEnd as EventListener);
+      t.addEventListener("touchcancel", pinchEnd as EventListener);
+    }
+  };
+  const pinchMove = (e: TouchEvent) => {
+    if (!pinch || e.touches.length !== 2) return;
+    e.preventDefault();
+    const f = fingers(e);
+    zoomAt(pinch.zoom * (f.dist / pinch.dist), atX(f.mid));
+  };
+  const pinchEnd = (e: TouchEvent) => {
+    if (pinch && e.touches.length < 2) {
+      pinch = null;
+      release();
+      setTimeout(() => (suppress = false), 0);
+    }
+  };
+  root.addEventListener("touchstart", pinchStart, { passive: true });
+  // A new skin repaints the chart at once: the theme rewrites :root's variables and the body's classes.
+  const skinKey = () =>
+    [
+      document.documentElement.style.getPropertyValue("--surface"),
+      document.body.classList.contains("look-themed"),
+      document.body.classList.contains("look-light"),
+    ].join("|");
+  let skinWas = skinKey();
+  const reskin = new MutationObserver(() => {
+    const k = skinKey();
+    if (k === skinWas) return;
+    skinWas = k;
+    cancelAnimationFrame(frame);
+    frame = requestAnimationFrame(draw);
+  });
+  reskin.observe(document.documentElement, { attributes: true, attributeFilter: ["style"] });
+  reskin.observe(document.body, { attributes: true, attributeFilter: ["class"] });
   const hide = () => {
     tip.hidden = true;
     tipFor = null;
+    pinned = false;
+    tip.classList.remove("pinned");
+    tip.removeAttribute("tabindex");
+  };
+  /** Hide, and give the keyboard back to the mark when the card held it (without reopening it). */
+  const close = () => {
+    const from = tipFor as HTMLElement | null,
+      held = document.activeElement === tip;
+    hide();
+    if (!held || !from?.isConnected) return;
+    from.focus({ preventScroll: true });
+    hide();
   };
   function card(
     target: Element,
@@ -290,8 +818,10 @@ export function mountAreaGantt(
     lines: string[],
     click?: () => void,
     extra: () => HTMLElement[] = () => [],
+    pins = false,
   ) {
     const show = (x: number, y: number) => {
+      hide();
       tip.replaceChildren(
         el("strong", "", title),
         ...lines.filter(Boolean).map((s) => el("div", "", s)),
@@ -301,6 +831,7 @@ export function mountAreaGantt(
       tipFor = target;
       tip.style.left = Math.max(4, Math.min(innerWidth - tip.offsetWidth - 6, x + 12)) + "px";
       tip.style.top = Math.max(4, Math.min(innerHeight - tip.offsetHeight - 6, y + 12)) + "px";
+      tip.scrollTop = 0;
     };
     const below = () => {
       const r = target.getBoundingClientRect();
@@ -308,27 +839,29 @@ export function mountAreaGantt(
     };
     target.addEventListener("pointerenter", (e) => {
       const p = e as PointerEvent;
-      if (p.pointerType !== "touch") show(p.clientX, p.clientY);
+      if (p.pointerType !== "touch" && !pinned) show(p.clientX, p.clientY);
     });
     target.addEventListener("pointerleave", (e) => {
-      if ((e as PointerEvent).pointerType !== "touch") hide();
+      if ((e as PointerEvent).pointerType !== "touch" && !pinned) hide();
     });
     target.addEventListener("focus", () => {
       if (lastPointer !== "touch") below();
     });
     target.addEventListener("blur", () => {
-      if (lastPointer !== "touch") hide();
+      if (lastPointer !== "touch" && !pinned) hide();
     });
     target.addEventListener("click", () => {
       if (suppress) return;
+      if (pins) {
+        if (!pinned || tipFor !== target) below();
+        pinned = true;
+        tip.classList.add("pinned");
+        tip.tabIndex = 0;
+        tip.focus({ preventScroll: true });
+        return;
+      }
       if (lastPointer === "touch" && tipFor !== target) {
         below();
-        const lane = (target as HTMLElement).dataset.lane;
-        root.querySelectorAll(".ag-overlay .hot").forEach((e) => e.classList.remove("hot"));
-        if (lane)
-          root
-            .querySelectorAll(`.ag-overlay [data-lane="${CSS.escape(lane)}"]`)
-            .forEach((e) => e.classList.add("hot"));
         return;
       }
       click?.();
@@ -349,7 +882,7 @@ export function mountAreaGantt(
         signal: ctrl.signal,
         credentials: "same-origin",
         mode: "same-origin",
-        headers: { "X-Tinker-Action": "gantt-area" },
+        headers: { ...authHeaders(), "X-Tinker-Action": "gantt-area" },
         cache: "no-store",
       });
       if (!r.ok) throw Error("Timeline unavailable");
@@ -378,10 +911,16 @@ export function mountAreaGantt(
       end = Math.max(d.range.from + 1, d.range.to, ...(d.totals.running ? [now] : [])),
       range = end - d.range.from,
       width = range / zoom;
+    feedRange = range;
     offset = Math.max(0, Math.min(range - width, offset));
     const to = end - offset,
       from = to - width;
-    const old = root.querySelector(".ag-scroll")?.scrollTop || 0;
+    // The phone scrolls the chart itself. Rebuilding the rows can reset both scrollports.
+    const chartTop = root.scrollTop,
+      chartLeft = root.scrollLeft,
+      boardScroll = root.querySelector(".ag-scroll"),
+      boardTop = boardScroll?.scrollTop ?? 0,
+      boardLeft = boardScroll?.scrollLeft ?? 0;
     hide();
     root.replaceChildren();
     const head = el("header", "ag-head");
@@ -400,20 +939,7 @@ export function mountAreaGantt(
     head.append(metrics);
     root.append(head);
     const phone = document.body.classList.contains("phone");
-    const domains = new Map(d.domains.map((v) => [v.id, v])),
-      key = el("div", "ag-key");
-    for (const [k, t] of [
-      ["done", "Done"],
-      ["running", "Running"],
-      ["todo", "To do"],
-      ["split", "Split off by the butler"],
-      ["merge", "Merged back"],
-    ]) {
-      const item = el("span", "ag-key-" + k);
-      item.append(el("i"), document.createTextNode(t));
-      key.append(item);
-    }
-    root.append(key);
+    const domains = new Map(d.domains.map((v) => [v.id, v]));
     const tools = el("nav", "ag-tools");
     for (const [k, t] of [
       ["today", "Today"],
@@ -449,32 +975,110 @@ export function mountAreaGantt(
       draw();
     };
     if (phone) {
-      const zoomBy = (f: number) => () => {
-        const z = Math.max(1, Math.min(512, zoom * f));
-        offset += (width - range / z) / 2;
-        zoom = z;
-        draw();
-      };
-      const out = button("\u2212", zoomBy(1 / 1.6)),
+      const zoomBy = (f: number) => () => zoomAt(zoom * f, 0.5);
+      const out = button("−", zoomBy(1 / 1.6)),
         inn = button("+", zoomBy(1.6));
       out.ariaLabel = "Zoom out";
       inn.ariaLabel = "Zoom in";
-      tools.append(sel, out, inn, el("small", "", "Drag to pan \u00b7 tap a bar"));
-    } else tools.append(sel, el("small", "", "Wheel to zoom \u00b7 drag to pan"));
-    root.append(tools);
+      tools.append(sel, out, inn, el("small", "", "Pinch to zoom · drag to pan"));
+    } else
+      tools.append(sel, el("small", "", "Sideways wheel or Shift+wheel to zoom · drag to pan"));
     const notice = planNotice(
       d.planCoverage,
       d.lanes.reduce((n, l) => n + l.pending.filter((p) => p.kind === "planned").length, 0),
     );
-    if (notice) root.append(el("p", "ag-plan-notice", notice));
     const work: [number, number][] = [];
     for (const l of d.lanes) for (const s of l.segments) work.push([s.start, s.end ?? now]);
     const scale = foldedScale(from, to, work),
       x = (t: number) => scale.x(t) * 100;
     const tasks = new Map(d.lanes.map((l) => [l.id, taskOf(l, d.links, now)]));
+    const lanesById = new Map(d.lanes.map((l) => [l.id, l]));
     const rows: Lane[] = [],
       children = new Map<string, Lane[]>(),
       shows = (t: Task) => t.start != null && t.start <= to && t.end >= from;
+    // Ranked over the feed's range, not the zoomed view, so chips and groups keep their place while zooming.
+    const fams = familiesOf(d.domains, d.lanes, tasks, (l) => {
+      const t = tasks.get(l.id)!;
+      return (
+        (t.start != null && t.start <= end && t.end >= d.range.from) ||
+        t.status === "todo" ||
+        l.pending.length > 0
+      );
+    });
+    if (focus && !fams.list.some((f) => f.key === focus)) focus = null;
+    const famName = (id: string | null) =>
+      id == null ? "No family" : (domains.get(id)?.name ?? id);
+    const laneHue = (l: Lane) =>
+      l.kind === "trunk" || l.source === "burn-queue" ? NEUTRAL : fams.hue(l.domain);
+    // Tints mix toward the chart's own paper and ink, which follow the Tinker skin (look-themed).
+    const skin = getComputedStyle(root),
+      paper = hexOr(skin.getPropertyValue("--paper"), "#fcf7ed"),
+      dark = document.body.classList.contains("look-themed")
+        ? hexOr(skin.getPropertyValue("--wood"), "#2b1d10")
+        : "#2b1d10";
+    const paint = (e: HTMLElement | SVGElement, hue: string) => {
+      e.style.setProperty("--hue", hue);
+      e.style.setProperty("--edge", mix(hue, dark, 0.28));
+      e.style.setProperty("--tint", mix(hue, paper, 0.55));
+      e.style.setProperty("--ink", inkFor(hue));
+      e.style.setProperty("--wash", mix(hue, paper, 0.84));
+    };
+    // The legend acts: a chip per family with its open work; a click shows that family alone (the rest dimmed).
+    const legend = el("div", "ag-families");
+    legend.setAttribute("role", "toolbar");
+    legend.ariaLabel = "Families";
+    for (const f of fams.list) {
+      const chip = button(
+        "",
+        () => {
+          focus = focus === f.key ? null : f.key;
+          draw();
+          // Bring the chosen family's group into view, just under the butler's row.
+          const sc = root.querySelector<HTMLElement>(".ag-scroll"),
+            band =
+              focus && root.querySelector<HTMLElement>(`.ag-band[data-fam="${CSS.escape(focus)}"]`),
+            butler = root.querySelector<HTMLElement>(".ag-trunk");
+          if (sc && band) {
+            if (sc.scrollHeight > sc.clientHeight + 1)
+              sc.scrollTop = Math.max(
+                0,
+                band.offsetTop - (butler ? butler.offsetTop + butler.offsetHeight : 0),
+              );
+            // The phone scrolls the whole chart, not the board.
+            else
+              root.scrollTop +=
+                band.getBoundingClientRect().top - root.getBoundingClientRect().top - 8;
+          }
+        },
+        focus === f.key,
+      );
+      chip.className = "ag-fam" + (focus === f.key ? " selected" : "");
+      chip.setAttribute("aria-pressed", String(focus === f.key));
+      paint(chip, f.color);
+      chip.append(el("i"), el("span", "", f.name), el("b", "", String(f.open)));
+      chip.title =
+        `${f.name}: ${f.open} open (running, to do and pending)` +
+        (f.members.length > 1 ? ` · ${f.members.map(famName).join(", ")}` : "");
+      legend.append(chip);
+    }
+    if (focus) legend.append(button("Show all", () => ((focus = null), draw())));
+    root.append(legend);
+    const key = el("div", "ag-key");
+    for (const [k, t] of [
+      ["done", "Done"],
+      ["running", "Running"],
+      ["todo", "To do"],
+      ["failed", "Failed"],
+      ["strand", "Sub-agents"],
+      ["ctx-eviction", "Old tool results dropped"],
+      ["ctx-compaction", "Context compacted"],
+    ]) {
+      const item = el("span", "ag-key-" + k);
+      item.append(el("i"), document.createTextNode(t));
+      key.append(item);
+    }
+    root.append(key, tools);
+    if (notice) root.append(el("p", "ag-plan-notice", notice));
     for (const l of d.lanes)
       if (l.parent) {
         const a = children.get(l.parent) || [];
@@ -485,32 +1089,43 @@ export function mountAreaGantt(
       rows.push(l);
       if (expanded.has(l.id)) children.get(l.id)?.forEach(add);
     };
-    // Running first, then work not started, then what is done.
+    // Grouped by family; inside a group running first, then work not started, then what is done.
     const order = { running: 0, todo: 1, failed: 2, done: 2 };
+    const groupRank = new Map(
+      [...fams.list.map((f) => f.key), OTHER, BURN].map((k, i) => [k, i] as const),
+    );
     const tickets = d.lanes
       .filter((l) => l.kind === "ticket")
       .sort((a, b) => {
         const ta = tasks.get(a.id)!,
           tb = tasks.get(b.id)!;
         return (
+          groupRank.get(fams.groupOf(a))! - groupRank.get(fams.groupOf(b))! ||
           order[ta.status] - order[tb.status] ||
           (sort === "start" ? (ta.start ?? 0) - (tb.start ?? 0) : tb.end - ta.end)
         );
       });
     d.lanes.filter((l) => l.kind === "trunk").forEach(add);
     let hidden = 0;
+    const bands = new Map<string, string>();
+    let lastGroup = "";
+    // A chat with context events in view keeps its row even when it has no piece of work there.
+    const ctxIn = (l: Lane) => (l.contextEvents ?? []).some((e) => e.at >= from && e.at <= to);
     for (const l of tickets) {
       const t = tasks.get(l.id)!;
-      if (!shows(t) && t.status !== "todo" && !l.pending.length) {
+      if (!shows(t) && t.status !== "todo" && !l.pending.length && !ctxIn(l)) {
         hidden++;
         if (!quiet) continue;
       }
+      const g = fams.groupOf(l);
+      if (g !== lastGroup) bands.set(l.id, (lastGroup = g));
       add(l);
     }
     const scroll = el("div", "ag-scroll"),
       board = el("div", "ag-board");
     scroll.append(board);
     root.append(scroll);
+    let zebra = 0;
     const row = (label: HTMLElement) => {
       const r = el("div", "ag-row"),
         track = el("div", "ag-track"),
@@ -519,7 +1134,7 @@ export function mountAreaGantt(
       board.append(r);
       return { r, track, future };
     };
-    const axis = row(el("small", "ag-label", phone ? "TASK" : "TASK \u00b7 WHY IT WAS SPLIT OFF"));
+    const axis = row(el("small", "ag-label", phone ? "TASK" : "TASK · WHY IT WAS SPLIT OFF"));
     axis.r.classList.add("ag-axis");
     const tickCount = Math.max(2, Math.floor(axis.track.clientWidth / (phone ? 80 : 125)));
     const nearNow = now >= from && Math.abs(now - to) < minute;
@@ -551,19 +1166,84 @@ export function mountAreaGantt(
       axis.track.append(tick);
     }
     axis.future.textContent = phone ? "TO DO" : "TO DO NEXT";
+    const ns = "http://www.w3.org/2000/svg";
+    const w = axis.track.clientWidth,
+      px = (t: number) => (w * x(t)) / 100;
+    const clip = (t: number) => Math.max(0, Math.min(100, x(Math.max(from, Math.min(to, t)))));
+    // How wide the work ran: workers at once (pieces + sub-agent strands), stacked by family hue.
+    {
+      const spans: { start: number; end: number; key: string }[] = [];
+      for (const l of d.lanes) {
+        if (l.kind === "trunk") continue;
+        for (const s of l.segments)
+          spans.push({
+            start: s.start,
+            end: s.end ?? now,
+            key: fams.keyOf(s.domain),
+          });
+        for (const s of l.strands ?? [])
+          spans.push({
+            start: s.start,
+            end: s.end ?? now,
+            key: fams.keyOf(s.domain ?? l.domain),
+          });
+      }
+      const inView = spans
+        .filter((s) => s.end > from && s.start < to)
+        .map((s) => ({
+          ...s,
+          start: Math.max(from, s.start),
+          end: Math.min(to, s.end),
+        }));
+      const { steps, max } = widthSteps(inView);
+      const strip = row(el("small", "ag-label", phone ? "AT ONCE" : "WORKERS AT ONCE"));
+      strip.r.classList.add("ag-strip");
+      if (max) {
+        const g = document.createElementNS(ns, "svg"),
+          h = 20,
+          unit = h / max,
+          keys = [...fams.list.map((f) => f.key), OTHER];
+        g.setAttribute("viewBox", `0 0 ${Math.max(1, w)} ${h}`);
+        g.setAttribute("preserveAspectRatio", "none");
+        for (const s of steps) {
+          let y = h;
+          for (const k of keys) {
+            const n = s.by.get(k);
+            if (!n) continue;
+            const rect = document.createElementNS(ns, "rect");
+            rect.setAttribute("x", String(px(s.a)));
+            rect.setAttribute("width", String(Math.max(0.5, px(s.b) - px(s.a))));
+            rect.setAttribute("y", String((y -= n * unit)));
+            rect.setAttribute("height", String(n * unit));
+            rect.setAttribute("fill", fams.color(k));
+            rect.dataset.fam = k;
+            if (focus && k !== focus) rect.classList.add("dim");
+            g.append(rect);
+          }
+        }
+        strip.track.append(g);
+        strip.future.textContent = `max ${max}`;
+        card(strip.track, "Workers at once", [
+          "Pieces of work and sub-agents running at the same time, in their family's colour.",
+          `At most ${max} at once in this view.`,
+        ]);
+      }
+    }
+    const chipMin = Math.min(220, Math.round(8 + 30 * Math.log2(zoom)));
     const maxPlan = Math.max(
       1,
       ...rows.map((l) => l.pending.reduce((a, p) => a + (p.estimateMs || 0), 0)),
     );
-    const ns = "http://www.w3.org/2000/svg",
-      svg = document.createElementNS(ns, "svg");
-    const clip = (t: number) => Math.max(0, Math.min(100, x(Math.max(from, Math.min(to, t)))));
+    const rowEls = new Map<string, HTMLElement>();
     for (const l of rows) {
       const kids = children.get(l.id),
         t = tasks.get(l.id)!,
         trunk = l.kind === "trunk",
+        hue = laneHue(l),
+        group = trunk ? "" : fams.groupOf(l),
+        dim = !!focus && !trunk && group !== focus,
         label = button(
-          `${kids?.length ? (expanded.has(l.id) ? "\u25be " : "\u25b8 ") : ""}${l.title}`,
+          `${kids?.length ? (expanded.has(l.id) ? "▾ " : "▸ ") : ""}${l.title}`,
           () => {
             if (kids?.length) {
               expanded.has(l.id) ? expanded.delete(l.id) : expanded.add(l.id);
@@ -571,7 +1251,34 @@ export function mountAreaGantt(
             } else if (t.open) openSession(t.open.session, t.open.turn);
           },
         );
+      const bandKey = bands.get(l.id);
+      if (bandKey) {
+        const f = fams.list.find((v) => v.key === bandKey),
+          band = el("div", "ag-band");
+        paint(band, bandKey === BURN ? NEUTRAL : fams.color(bandKey));
+        band.dataset.fam = bandKey;
+        band.append(el("span", "", bandKey === BURN ? "Burn queue" : (f?.name ?? "Other")));
+        band.classList.toggle("ag-dim", !!focus && bandKey !== focus);
+        board.append(band);
+        zebra = 0;
+      }
       label.className = "ag-label";
+      const shares = trunk || l.source === "burn-queue" ? [] : purity(l),
+        pure = shares.length ? purityLine(shares, famName) : "";
+      if (shares.length) {
+        const mark = el("span", "ag-purity");
+        for (const s of shares) {
+          const part = el("i");
+          part.style.flexGrow = String(s.n);
+          part.style.background = fams.hue(s.domain);
+          mark.append(part);
+        }
+        mark.addEventListener("click", (e) => {
+          if (lastPointer === "touch") e.stopPropagation();
+        });
+        label.prepend(mark);
+        card(mark, l.title, [pure, "Asks of this ticket by family, its own first."]);
+      }
       label.append(
         el(
           "small",
@@ -589,12 +1296,10 @@ export function mountAreaGantt(
         cell.append(label, link);
       }
       const { r, track, future } = row(cell);
-      r.onpointerenter = () =>
-        svg
-          .querySelectorAll(`[data-lane="${CSS.escape(l.id)}"]`)
-          .forEach((e) => e.classList.add("hot"));
-      r.onpointerleave = () =>
-        svg.querySelectorAll(".hot").forEach((e) => e.classList.remove("hot"));
+      rowEls.set(l.id, r);
+      paint(r, hue);
+      r.classList.toggle("ag-alt", !trunk && zebra++ % 2 === 1);
+      r.classList.toggle("ag-dim", dim);
       r.classList.toggle("ag-child", l.kind === "child");
       r.classList.toggle("ag-trunk", trunk);
       if (trunk) {
@@ -606,24 +1311,54 @@ export function mountAreaGantt(
         }
       } else if (t.start != null && shows(t)) {
         const v = domains.get(l.domain),
-          b = el("button", "ag-task " + t.status);
+          b = el("button", "ag-task " + t.status),
+          left = clip(t.start),
+          barW = clip(t.end) - left;
         b.type = "button";
         b.ariaLabel = `${l.title}: ${t.status}`;
         b.dataset.lane = l.id;
-        b.style.left = clip(t.start) + "%";
-        b.style.width = clip(t.end) - clip(t.start) + "%";
+        b.style.left = left + "%";
+        b.style.width = barW + "%";
+        // Drift: each piece in the hue of the family its ask belongs to; the frame keeps the ticket's.
+        const segs = l.segments.filter((s) => (s.end ?? now) >= from && s.start <= to);
+        for (const s of segs) {
+          if (barW <= 0) break;
+          const a = clip(s.start),
+            z = clip(s.end ?? now),
+            piece = el("i", "ag-piece" + (s.evidence === "transcript" ? " transcript" : ""));
+          piece.style.left = ((a - left) / barW) * 100 + "%";
+          piece.style.width = ((z - a) / barW) * 100 + "%";
+          piece.style.background = fams.hue(s.domain);
+          b.append(piece);
+        }
         if (t.outcome) {
           const icon = cueIcon(t.outcome);
           icon.classList.add("ag-outcome");
           b.append(icon);
         }
         track.append(b);
+        const fromLog = segs.filter((s) => s.evidence === "transcript").length,
+          drift = new Map<string, number>();
+        for (const s of l.segments)
+          if (s.domain && s.domain !== l.domain)
+            drift.set(s.domain, (drift.get(s.domain) ?? 0) + 1);
         card(
           b,
           l.title,
           [
             t.why,
-            `${when(t.start)} \u2192 ${t.status === "running" ? "now" : when(t.end)} \u00b7 ${span(t.worked)} of work in ${t.turns} turn${t.turns === 1 ? "" : "s"}`,
+            `${when(t.start)} → ${t.status === "running" ? "now" : when(t.end)} · ${span(t.worked)} of work in ${t.turns} turn${t.turns === 1 ? "" : "s"}`,
+            pure,
+            drift.size
+              ? "Pieces for other families: " +
+                [...drift].map(([k, n]) => `${famName(k)} ${n}`).join(", ")
+              : "",
+            fromLog
+              ? `${fromLog === segs.length ? "All pieces" : `${fromLog} of ${segs.length} pieces`} from the chat log`
+              : "",
+            (l.strands ?? []).length
+              ? `${l.strands!.length} sub-agent${l.strands!.length === 1 ? "" : "s"}, ${widestOverlap(l.strands!, now).n} at once at most`
+              : "",
             t.rounds > 1 ? `Sent back to work ${t.rounds} times by the butler` : "",
             outcomeLine(t.counts),
             t.models.join(", "),
@@ -632,14 +1367,88 @@ export function mountAreaGantt(
           () => {
             if (!v) return [];
             const chip = el("div", "ag-tip-domain", v.name);
-            chip.style.setProperty("--ink", v.color);
+            chip.style.setProperty("--ink", fams.hue(v.id));
             return [chip];
           },
+        );
+      }
+      // Parallel sub-agents: one thin strand each under the bar, a failed one ends in red.
+      const strands = (l.strands ?? []).filter((s) => (s.end ?? now) >= from && s.start <= to);
+      if (strands.length) {
+        r.classList.add("ag-has-strands");
+        for (const { strand: s, track: k } of packStrands(strands, now)) {
+          const a = clip(s.start),
+            z = clip(s.end ?? now),
+            line = el("i", "ag-strand " + s.status);
+          line.dataset.lane = l.id;
+          line.style.left = a + "%";
+          line.style.width = Math.max(0.3, z - a) + "%";
+          line.style.top = 34 + Math.min(k, 3) * 3 + "px";
+          line.style.background = fams.hue(s.domain ?? l.domain);
+          line.tabIndex = 0;
+          track.append(line);
+          card(line, s.label, [
+            s.kind === "longjob" ? "Long job" : "Sub-agent",
+            `${when(s.start)} → ${s.end == null ? "now" : when(s.end)} · ${span((s.end ?? now) - s.start)}`,
+            {
+              running: "Running",
+              done: "Done",
+              failed: "Failed",
+              cut: "Stopped",
+            }[s.status] ?? s.status,
+          ]);
+        }
+        const wide = widestOverlap(strands, now);
+        if (wide.n > 1) {
+          const xn = el("small", "ag-xn", `×${wide.n}`);
+          xn.style.left = clip(wide.at) + "%";
+          track.append(xn);
+        }
+      }
+      // Context events: one small mark per moment above the bar; shape = what happened, never colour.
+      const ctxEvents = (l.contextEvents ?? []).filter((e) => e.at >= from && e.at <= to);
+      for (const c of contextClusters(ctxEvents, px, phone ? 16 : 11)) {
+        const n = c.events.length,
+          kind = contextKind(c.events),
+          mark = el("button", "ag-ctx " + kind),
+          drops = c.events.filter((e) => e.action === "eviction").length;
+        mark.type = "button";
+        mark.dataset.lane = l.id;
+        mark.dataset.count = String(n);
+        mark.style.left = clip(c.events[0].at) + "%";
+        mark.append(el("i"));
+        if (n > 1) mark.append(el("b", "", String(n)));
+        const what =
+          n === 1
+            ? contextWord(kind)!
+            : [drops && `${drops} dropped`, n - drops && `${n - drops} compacted`]
+                .filter(Boolean)
+                .join(", ");
+        mark.ariaLabel = `Context of ${l.title}: ${what}, ${when(c.events[0].at)}${n > 1 ? `, ${n} events` : ""}`;
+        mark.addEventListener("click", (e) => e.stopPropagation());
+        track.append(mark);
+        card(
+          mark,
+          n === 1 ? `Context: ${l.title}` : `Context: ${l.title}, ${n} events`,
+          n <= 3
+            ? c.events
+                .flatMap((e, i) => [...(n > 1 ? [`— ${i + 1} of ${n}`] : []), ...contextLines(e)])
+                .concat(CONTEXT_NOTE)
+            : [
+                ...c.events.map((e, i) => `${i + 1}. ${contextShort(e)}`),
+                "Zoom in to separate them.",
+                CONTEXT_NOTE,
+              ],
+          undefined,
+          undefined,
+          true,
         );
       }
       for (const p of l.pending) {
         const b = el("button", "ag-pending " + p.kind, p.title);
         if (p.estimateMs) b.style.width = (100 * p.estimateMs) / maxPlan + "%";
+        // Zoomed in, every chip gets room for its words (the column scrolls sideways).
+        if (zoom > 1) b.style.minWidth = chipMin + "px";
         future.append(b);
         card(b, p.title, [
           p.detail,
@@ -647,11 +1456,13 @@ export function mountAreaGantt(
           p.estimateMs != null ? "Estimate " + span(p.estimateMs) : p.kind,
         ]);
       }
-      if (t.status === "todo" && !l.pending.length)
+      if (t.status === "todo" && !l.pending.length && !ctxIn(l))
         future.append(el("span", "ag-pending todo", "Not started"));
     }
     const overlay = el("div", "ag-overlay");
     board.append(overlay);
+    const top = rows.length ? rowEls.get(rows[0].id)!.offsetTop : 0;
+    overlay.style.top = top + "px";
     for (const b of scale.bands.filter((b) => b.fold)) {
       const fold = el("i", "ag-fold");
       fold.style.left = x(b.a) + "%";
@@ -664,67 +1475,6 @@ export function mountAreaGantt(
       if (!nearNow) mark.append(el("b", "ag-now-label", "NOW"));
       overlay.append(mark);
     }
-    // One split curve from the butler to the start of each task, one merge curve from its end back.
-    overlay.append(svg);
-    const indexes = new Map(rows.map((l, i) => [l.id, i]));
-    const w = axis.track.clientWidth,
-      px = (t: number) => (w * x(t)) / 100,
-      inside = (t: number) => t >= from && t <= to;
-    const curve = (lane: string, kind: string, d: string, title: string, lines: string[]) => {
-      const path = document.createElementNS(ns, "path");
-      path.setAttribute("d", d);
-      path.setAttribute("class", kind);
-      path.dataset.lane = lane;
-      svg.append(path);
-      card(path, title, lines);
-    };
-    const node = (kind: string, cx: number, cy: number) => {
-      const c = document.createElementNS(ns, "circle");
-      c.setAttribute("cx", String(cx));
-      c.setAttribute("cy", String(cy));
-      c.setAttribute("r", "3.5");
-      c.setAttribute("class", kind);
-      svg.append(c);
-    };
-    for (const l of rows) {
-      const t = tasks.get(l.id)!,
-        at = indexes.get(l.id)!,
-        y = at * 46 + 23;
-      if (t.start == null || !shows(t)) continue;
-      const s = t.split,
-        from_ = s && indexes.get(s.from.lane);
-      if (s && from_ != null && inside(s.from.at)) {
-        const sx = px(s.from.at),
-          sy = from_ * 46 + 23,
-          ex = px(Math.max(from, t.start));
-        curve(
-          l.id,
-          "split",
-          `M${sx} ${sy} C${sx} ${y},${sx} ${y},${ex} ${y}`,
-          `Split off: ${l.title}`,
-          [t.why, when(s.from.at)],
-        );
-        node("split", sx, sy);
-      }
-      const m = t.merge,
-        to_ = m && indexes.get(m.to.lane);
-      if (m && to_ != null && inside(m.to.at)) {
-        const sx = px(Math.min(to, t.end)),
-          ex = px(m.to.at),
-          ey = to_ * 46 + 23;
-        curve(
-          l.id,
-          "merge",
-          `M${sx} ${y} C${ex} ${y},${ex} ${y},${ex} ${ey}`,
-          `Merged back: ${l.title}`,
-          [
-            whyLine(m.note.replace(/^.*?reported back:\s*/, "").replace(/^.*?finished:\s*/, "")),
-            when(m.to.at),
-          ],
-        );
-        node("merge", ex, ey);
-      }
-    }
     if (hidden)
       root.append(
         button(`${quiet ? "Hide" : "Show"} ${hidden} quiet chats`, () => {
@@ -732,24 +1482,33 @@ export function mountAreaGantt(
           draw();
         }),
       );
-    scroll.scrollTop = old;
+    scroll.scrollTop = boardTop;
+    scroll.scrollLeft = boardLeft;
+    root.scrollTop = chartTop;
+    root.scrollLeft = chartLeft;
+    trackEl = axis.track;
+    // Sideways wheel (trackpad swipe, or Shift+wheel) zooms time around the pointer; the plain wheel scrolls rows.
     scroll.onwheel = (e) => {
       if (!(e.target as Element).closest(".ag-track")) return;
+      const sideways = Math.abs(e.deltaX) > Math.abs(e.deltaY);
+      if (!sideways && !e.shiftKey) return;
       e.preventDefault();
-      const rect = axis.track.getBoundingClientRect(),
-        at = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)),
-        z = Math.max(1, Math.min(512, zoom * (e.deltaY < 0 ? 1.4 : 1 / 1.4)));
-      offset += (width - range / z) * (1 - at);
-      zoom = z;
-      draw();
+      const d =
+        (sideways ? e.deltaX : e.deltaY) * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 400 : 1);
+      zoomAt(zoom * Math.exp(-Math.max(-300, Math.min(300, d)) * 0.0035), atX(e.clientX));
     };
     scroll.onpointerdown = (e) => {
       if (e.button === 0 && (e.target as Element).closest(".ag-track"))
-        drag = { x: e.clientX, offset, width: axis.track.clientWidth, range: width };
+        drag = {
+          x: e.clientX,
+          offset,
+          width: axis.track.clientWidth,
+          range: width,
+        };
     };
   }
   const move = (e: PointerEvent) => {
-    if (!drag || (Math.abs(e.clientX - drag.x) < 4 && !suppress)) return;
+    if (!drag || pinch || (Math.abs(e.clientX - drag.x) < 4 && !suppress)) return;
     suppress = true;
     offset = drag.offset + ((e.clientX - drag.x) * drag.range) / drag.width;
     cancelAnimationFrame(frame);
@@ -775,11 +1534,15 @@ export function mountAreaGantt(
     clearInterval(poll);
     clearInterval(tick);
     cancelAnimationFrame(frame);
+    reskin.disconnect();
+    release();
     window.removeEventListener("pointermove", move);
     window.removeEventListener("pointerup", up);
     window.removeEventListener("pointercancel", up);
     window.removeEventListener("resize", draw);
     window.removeEventListener("area-gantt-back", back);
+    document.removeEventListener("pointerdown", outside, true);
+    document.removeEventListener("keydown", keys, true);
     tip.remove();
     root.remove();
   };

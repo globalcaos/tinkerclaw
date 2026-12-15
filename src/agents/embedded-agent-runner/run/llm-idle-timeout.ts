@@ -2,6 +2,7 @@ import type { StreamFn } from "@mariozechner/pi-agent-core";
 import { streamSimple } from "@mariozechner/pi-ai";
 import { DEFAULT_LLM_IDLE_TIMEOUT_SECONDS } from "../../../config/agent-timeout-defaults.js";
 import type { OpenClawConfig } from "../../../config/types.openclaw.js";
+import { type RestartAwareTimer, setRestartAwareTimeout } from "../../../infra/restart-drain.js";
 import { createStreamIteratorWrapper } from "../../stream-iterator-wrapper.js";
 import type { EmbeddedRunTrigger } from "./params.js";
 
@@ -103,11 +104,15 @@ export function streamWithIdleTimeout(
       (stream as { [Symbol.asyncIterator]: typeof originalAsyncIterator })[Symbol.asyncIterator] =
         function () {
           const iterator = originalAsyncIterator();
-          let idleTimer: NodeJS.Timeout | null = null;
+          let idleTimer: RestartAwareTimer | null = null;
 
+          // FORK 2026-12-11 (lifecycles.md L4b; bug-log `drain-waits-then-kills`): a restart drain
+          // freezes a cc-bridge worker at the end of an API call, where its heartbeat pushes nothing,
+          // and holds it up to 10 minutes. This window then ran out on every held turn ("LLM request
+          // timed out."). While a drain is active it does not expire; a release gives a full window.
           const createTimeoutPromise = (): Promise<never> => {
             return new Promise((_, reject) => {
-              idleTimer = setTimeout(() => {
+              idleTimer = setRestartAwareTimeout(() => {
                 const error = new Error(
                   `LLM idle timeout (${Math.floor(timeoutMs / 1000)}s): no response from model`,
                 );
@@ -119,7 +124,7 @@ export function streamWithIdleTimeout(
 
           const clearTimer = () => {
             if (idleTimer) {
-              clearTimeout(idleTimer);
+              idleTimer.clear();
               idleTimer = null;
             }
           };

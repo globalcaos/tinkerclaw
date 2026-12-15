@@ -1,12 +1,21 @@
 import { paidModelRefusal } from "../../agents/paid-model-admission.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
+import { readThalamusBoard } from "../../infra/thalamus-board.js";
+import { pickCronAutoModel } from "../../shared/thalamus-cron-auto.js";
+import {
+  SECOND_OPINION_ONLY_SUPPLIES,
+  UNFUNDED_BY_DEFAULT_SUPPLIES,
+  type SupplyId,
+} from "../../shared/thalamus-supply.js";
 import type { CronJob } from "../types.js";
 import {
   DEFAULT_MODEL,
   DEFAULT_PROVIDER,
   getModelRefStatus,
+  isThinkingLevelSupported,
   loadModelCatalog,
   normalizeModelSelection,
+  normalizeThinkLevel,
   resolveAllowedModelRef,
   resolveConfiguredModelRef,
   resolveHooksGmailModel,
@@ -36,6 +45,8 @@ export type ResolveCronModelSelectionResult =
       ok: true;
       provider: string;
       model: string;
+      /** Set when the model came from `auto`: the effort Thalamus picked and why. */
+      auto?: { effort: string; reason: string };
     }
   | {
       ok: false;
@@ -53,6 +64,50 @@ function formatCronModelRejection(
     return `${source} '${modelOverride}' rejected by agents.defaults.models allowlist: ${modelRef}`;
   }
   return `${source} '${modelOverride}' rejected: ${error}`;
+}
+
+/** `auto` (any case) asks Thalamus for the model at run time instead of naming one. */
+export function isCronAutoModel(raw: string | undefined): boolean {
+  return raw?.trim().toLowerCase() === "auto";
+}
+
+/**
+ * The model for a cron run on `auto` (the architect, 2026-12-13): closest to the reference in intelligence, on the
+ * subscription supply furthest behind an even pace to its reset. See src/shared/thalamus-cron-auto.ts.
+ */
+export function resolveCronAutoModel(
+  cfg: OpenClawConfig,
+  nowMs = Date.now(),
+  supportsEffort?: (key: string, effort: string) => boolean,
+):
+  | { ok: true; provider: string; model: string; effort: string; reason: string }
+  | { ok: false; error: string } {
+  const board = readThalamusBoard(cfg, nowMs);
+  if (!board) return { ok: false, error: "cron-auto: no model publishes an intelligence index" };
+  const excluded = new Set<SupplyId>([
+    ...(process.env.OPENCLAW_THALAMUS_ALLOW_OPENROUTER === "on"
+      ? []
+      : UNFUNDED_BY_DEFAULT_SUPPLIES),
+    ...(process.env.OPENCLAW_THALAMUS_ALLOW_GOOGLE === "on" ? [] : SECOND_OPINION_ONLY_SUPPLIES),
+  ]);
+  const pick = pickCronAutoModel({
+    rungs: board.rungs,
+    supplies: board.supplies,
+    reference: cfg.cron?.autoReference,
+    band: cfg.cron?.autoBand,
+    cooling: board.cooling as ReadonlySet<string> | undefined,
+    excludedSupplies: excluded,
+    supportsEffort,
+  });
+  if (!pick.ok) return { ok: false, error: pick.reason };
+  const slash = pick.rung.key.indexOf("/");
+  return {
+    ok: true,
+    provider: pick.rung.key.slice(0, slash),
+    model: pick.rung.key.slice(slash + 1),
+    effort: pick.rung.effort,
+    reason: pick.reason,
+  };
 }
 
 export async function resolveCronModelSelection(
@@ -93,8 +148,12 @@ export async function resolveCronModelSelection(
   }
 
   let cronDefaultModelApplied = false;
+  let autoRequested = false;
   const cronDefaultModel = params.cfg.cron?.defaultModel?.trim();
-  if (cronDefaultModel) {
+  if (isCronAutoModel(cronDefaultModel)) {
+    autoRequested = true;
+    cronDefaultModelApplied = true;
+  } else if (cronDefaultModel) {
     const resolvedCronDefault = resolveAllowedModelRef({
       cfg: params.cfgWithAgentDefaults,
       catalog: await loadCatalogOnce(),
@@ -141,7 +200,10 @@ export async function resolveCronModelSelection(
 
   const modelOverrideRaw = params.payload.kind === "agentTurn" ? params.payload.model : undefined;
   const modelOverride = typeof modelOverrideRaw === "string" ? modelOverrideRaw.trim() : undefined;
-  if (modelOverride !== undefined && modelOverride.length > 0) {
+  if (isCronAutoModel(modelOverride)) {
+    autoRequested = true;
+  } else if (modelOverride !== undefined && modelOverride.length > 0) {
+    autoRequested = false;
     const resolvedOverride = resolveAllowedModelRef({
       cfg: params.cfgWithAgentDefaults,
       catalog: await loadCatalogOnce(),
@@ -157,6 +219,43 @@ export async function resolveCronModelSelection(
     }
     provider = resolvedOverride.ref.provider;
     model = resolvedOverride.ref.model;
+  }
+
+  // `auto` loses to a Gmail hook's own model (that block ran after it) and to a named payload.model.
+  if (hooksGmailModelApplied && !isCronAutoModel(modelOverride)) autoRequested = false;
+  let auto: { effort: string; reason: string } | undefined;
+  if (autoRequested) {
+    const autoCatalog = await loadCatalogOnce();
+    const picked = resolveCronAutoModel(params.cfg, Date.now(), (key, effort) => {
+      const level = normalizeThinkLevel(effort);
+      const slash = key.indexOf("/");
+      return (
+        !level ||
+        isThinkingLevelSupported({
+          provider: key.slice(0, slash),
+          model: key.slice(slash + 1),
+          level,
+          catalog: autoCatalog,
+        })
+      );
+    });
+    if (!picked.ok) return { ok: false, error: picked.error };
+    const resolvedAuto = resolveAllowedModelRef({
+      cfg: params.cfgWithAgentDefaults,
+      catalog: await loadCatalogOnce(),
+      raw: `${picked.provider}/${picked.model}`,
+      defaultProvider: resolvedDefault.provider,
+      defaultModel: resolvedDefault.model,
+    });
+    if ("error" in resolvedAuto) {
+      return {
+        ok: false,
+        error: `cron-auto picked ${picked.provider}/${picked.model}: ${resolvedAuto.error}`,
+      };
+    }
+    provider = resolvedAuto.ref.provider;
+    model = resolvedAuto.ref.model;
+    auto = { effort: picked.effort, reason: picked.reason };
   }
 
   if (!modelOverride && !hooksGmailModelApplied && !cronDefaultModelApplied) {
@@ -184,5 +283,6 @@ export async function resolveCronModelSelection(
       ? params.payload.approvedPaidModel
       : undefined,
   );
-  return refusal ? { ok: false, error: refusal } : { ok: true, provider, model };
+  if (refusal) return { ok: false, error: refusal };
+  return auto ? { ok: true, provider, model, auto } : { ok: true, provider, model };
 }

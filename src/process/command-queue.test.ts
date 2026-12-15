@@ -27,10 +27,12 @@ let enqueueCommandInLane: CommandQueueModule["enqueueCommandInLane"];
 let GatewayDrainingError: CommandQueueModule["GatewayDrainingError"];
 let getActiveTaskCount: CommandQueueModule["getActiveTaskCount"];
 let getQueueSize: CommandQueueModule["getQueueSize"];
+let LanePriority: CommandQueueModule["LanePriority"];
 let markGatewayDraining: CommandQueueModule["markGatewayDraining"];
 let resetAllLanes: CommandQueueModule["resetAllLanes"];
 let resetCommandQueueStateForTest: CommandQueueModule["resetCommandQueueStateForTest"];
 let setCommandLaneConcurrency: CommandQueueModule["setCommandLaneConcurrency"];
+let setCommandLaneReserve: CommandQueueModule["setCommandLaneReserve"];
 let waitForActiveTasks: CommandQueueModule["waitForActiveTasks"];
 
 function createDeferred(): { promise: Promise<void>; resolve: () => void } {
@@ -65,10 +67,12 @@ describe("command queue", () => {
       GatewayDrainingError,
       getActiveTaskCount,
       getQueueSize,
+      LanePriority,
       markGatewayDraining,
       resetAllLanes,
       resetCommandQueueStateForTest,
       setCommandLaneConcurrency,
+      setCommandLaneReserve,
       waitForActiveTasks,
     } = await import("./command-queue.js"));
   });
@@ -448,5 +452,97 @@ describe("command queue", () => {
       release();
       commandQueueA.resetAllLanes();
     }
+  });
+
+  // FORK 2026-12-11: owner-first priority and the owner reserve (command-queue.ts LanePriority).
+  it("hands a freed slot to the owner's task before older background tasks", async () => {
+    const lane = "prio-order";
+    setCommandLaneConcurrency(lane, 1);
+    const gate = createDeferred();
+    const order: string[] = [];
+    const first = enqueueCommandInLane(lane, async () => {
+      await gate.promise;
+      order.push("first");
+    });
+    const bg1 = enqueueCommandInLane(lane, async () => void order.push("bg1"), {
+      priority: LanePriority.Background,
+    });
+    const bg2 = enqueueCommandInLane(lane, async () => void order.push("bg2"), {
+      priority: LanePriority.Background,
+    });
+    const owner = enqueueCommandInLane(lane, async () => void order.push("owner"), {
+      priority: LanePriority.Owner,
+    });
+    gate.resolve();
+    await Promise.all([first, bg1, bg2, owner]);
+    expect(order).toEqual(["first", "owner", "bg1", "bg2"]);
+  });
+
+  it("keeps reserved slots free for owner tasks", async () => {
+    const lane = "prio-reserve";
+    setCommandLaneConcurrency(lane, 3);
+    setCommandLaneReserve(lane, 1);
+    const gate = createDeferred();
+    const started: string[] = [];
+    const hold = (id: string) => async () => {
+      started.push(id);
+      await gate.promise;
+    };
+    const tasks = [
+      enqueueCommandInLane(lane, hold("bg1"), { priority: LanePriority.Background }),
+      enqueueCommandInLane(lane, hold("bg2"), { priority: LanePriority.Background }),
+      enqueueCommandInLane(lane, hold("bg3"), { priority: LanePriority.Background }),
+    ];
+    expect(started).toEqual(["bg1", "bg2"]);
+    tasks.push(enqueueCommandInLane(lane, hold("owner"), { priority: LanePriority.Owner }));
+    expect(started).toEqual(["bg1", "bg2", "owner"]);
+    gate.resolve();
+    await Promise.all(tasks);
+    expect(started).toEqual(["bg1", "bg2", "owner", "bg3"]);
+  });
+
+  it("never reserves the last slot of a lane", async () => {
+    const lane = "prio-reserve-clamp";
+    setCommandLaneConcurrency(lane, 1);
+    setCommandLaneReserve(lane, 5);
+    await expect(
+      enqueueCommandInLane(lane, async () => "ran", { priority: LanePriority.Side }),
+    ).resolves.toBe("ran");
+  });
+
+  it("moves a long-waiting task ahead of newer work of its aged class", async () => {
+    const lane = "prio-aging";
+    setCommandLaneConcurrency(lane, 1);
+    let now = 1_000_000;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      const gate = createDeferred();
+      const order: string[] = [];
+      const first = enqueueCommandInLane(lane, async () => {
+        await gate.promise;
+      });
+      const side = enqueueCommandInLane(lane, async () => void order.push("side"), {
+        priority: LanePriority.Side,
+      });
+      // Two classes gained in eleven minutes: Side now ranks with a fresh Normal task and, older, goes first.
+      now += 11 * 60_000;
+      const normal = enqueueCommandInLane(lane, async () => void order.push("normal"));
+      gate.resolve();
+      await Promise.all([first, side, normal]);
+      expect(order).toEqual(["side", "normal"]);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it("keeps first-come order when no task names a priority, under a reserve too", async () => {
+    const lane = "prio-fifo";
+    setCommandLaneConcurrency(lane, 2);
+    setCommandLaneReserve(lane, 1);
+    const order: number[] = [];
+    await Promise.all(
+      [1, 2, 3, 4].map((id) => enqueueCommandInLane(lane, async () => void order.push(id))),
+    );
+    expect(order).toEqual([1, 2, 3, 4]);
   });
 });

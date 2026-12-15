@@ -37,6 +37,7 @@ import {
   resolveProviderXHighThinking,
 } from "../plugins/provider-thinking.js";
 import type { ProviderThinkingProfile } from "../plugins/provider-thinking.types.js";
+import { resolveProviderEffortLadder } from "../shared/provider-effort-ladders.js";
 import {
   normalizeOptionalLowercaseString,
   normalizeOptionalString,
@@ -130,6 +131,34 @@ function appendProfileLevel(profile: ResolvedThinkingProfile, id: ThinkLevel) {
   profile.levels = profile.levels.toSorted((a, b) => a.rank - b.rank);
 }
 
+const OPENAI_FAMILY_PROVIDERS = new Set(["openai", "openai-codex", "codex"]);
+
+// When the active plugin registry cannot answer for an OpenAI-family route (registry empty,
+// swapped for a scoped one, or a provider entry without hooks), the base ladder stops at
+// `high` and a GPT-6 / GPT-5.6 max or xhigh request was silently clamped to high (store and
+// turn, 2026-12-14). Use the shared vendor ladder instead, but only for models whose ladder
+// reaches `max`; every other model keeps the old fallback.
+function resolveOpenAiFamilyLadderProfile(
+  provider: string,
+  modelId: string,
+): ResolvedThinkingProfile | undefined {
+  if (!OPENAI_FAMILY_PROVIDERS.has(provider)) {
+    return undefined;
+  }
+  const ladder = resolveProviderEffortLadder(provider, modelId);
+  if (ladder.kind !== "graded" || !ladder.levels.includes("max")) {
+    return undefined;
+  }
+  const levels: RankedThinkingLevelOption[] = [];
+  for (const raw of ["off", ...ladder.levels]) {
+    const id = normalizeThinkLevel(raw);
+    if (id) {
+      levels.push({ id, label: id, rank: THINKING_LEVEL_RANKS[id] });
+    }
+  }
+  return { levels: levels.toSorted((a, b) => a.rank - b.rank) };
+}
+
 export function resolveThinkingProfile(params: {
   provider?: string | null;
   model?: string | null;
@@ -153,6 +182,13 @@ export function resolveThinkingProfile(params: {
     if (normalized.levels.length > 0) {
       return normalized;
     }
+  }
+  const openAiFamilyProfile = resolveOpenAiFamilyLadderProfile(
+    context.normalizedProvider,
+    context.modelId,
+  );
+  if (openAiFamilyProfile) {
+    return openAiFamilyProfile;
   }
 
   const defaultLevel = resolveProviderDefaultThinkingLevel({

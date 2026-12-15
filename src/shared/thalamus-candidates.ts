@@ -306,6 +306,8 @@ export type ThalamusCandidatesParams = {
   suggestedModelKey?: string;
   /** Verified peer of the dial suggestion, admitted under the same ceiling exception. */
   suggestedPeerKey?: string;
+  /** First Auto chat model, subject to all vetoes except the relative-price ceiling. */
+  preferredKey?: string;
   /**
    * OPTIONAL PER-TASK BASIS. `provider/model` key -> average OUTPUT tokens to
    * complete ONE task on that model, or undefined when the caller's table has no
@@ -580,6 +582,7 @@ export function thalamusCandidates(params: ThalamusCandidatesParams): ThalamusCa
     if (
       row.key !== params.suggestedModelKey &&
       row.key !== params.suggestedPeerKey &&
+      row.key !== params.preferredKey &&
       ceiling !== undefined &&
       row.effectiveCost !== undefined &&
       row.effectiveCost > ceiling

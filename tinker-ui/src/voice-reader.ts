@@ -7,6 +7,7 @@
 
 import {
   getVoiceRate,
+  lastVoicePath,
   pauseVoiceNow,
   prepareInBrowser,
   resumeVoiceNow,
@@ -15,6 +16,7 @@ import {
   speakText,
   stopVoiceNow,
 } from "./voice-in-browser.js";
+import { voiceHeap } from "./voice-log.js";
 
 /** A block an answer is read by: paragraphs, list items, titles, quotes, table cells. */
 const BLOCK = "p, li, h1, h2, h3, h4, h5, h6, blockquote, td, th, dd, dt";
@@ -232,7 +234,18 @@ export function initVoiceReader(opts: {
     playing = true;
     paint();
     let how: "start" | "jump" | "advance" | "none" = entry;
+    // FORK 2026-12-13 (the reader stopped mid-reading; a V8 OOM 9 s after ▶): a heap line at ▶ and every 10th
+    // paragraph, so a climb toward the limit shows in tinker-prod-ui's journal.
+    let said10 = 0;
+    const heapLine = (why: string) =>
+      voiceHeap(
+        lastVoicePath()?.via ?? "none",
+        speakableText(textAt(index)).length,
+        `${why} para=${index + 1}/${blocks.length}`,
+      );
+    heapLine(entry);
     while (my === gen && index < blocks.length) {
+      if (said10 > 0 && said10 % 10 === 0) heapLine("every10");
       mark(how);
       prepareInBrowser(speakableText(textAt(index + 1))); // the next paragraph is made while this one plays
       const said = await speakText(textAt(index), () => my === gen);
@@ -245,6 +258,7 @@ export function initVoiceReader(opts: {
       // The next paragraph is brought into view only while he is still looking at this one.
       how = onScreen(blocks[index]) ? "advance" : "none";
       index++;
+      said10++;
     }
     if (my === gen) stop();
   };

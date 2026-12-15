@@ -73,16 +73,33 @@ def membership(state=STATE):
         open_tabs.add(key)
     for area, root in roots.items():
         owner[root] = area
-    sessions = load(SESSIONS / 'sessions.cold.json', {}) | load(SESSIONS / 'sessions.json', {})
-    runs = load(state / 'subagents' / 'runs.json', {}).get('runs', {}).values()
-    parents = {r['childSessionKey']: r.get('requesterSessionKey') for r in runs if r.get('childSessionKey')}
+    sessions = {**load(SESSIONS / 'sessions.cold.json', {}), **load(SESSIONS / 'sessions.json', {})}
+    runs = [r for r in load(state / 'subagents' / 'runs.json', {}).get('runs', {}).values()
+            if isinstance(r, dict) and r.get('childSessionKey')]
+    # A run's parent is its requester, else the chat it was asked from (an orchestrator requests for a chat).
+    candidates = {r['childSessionKey']: [k for k in (r.get('requesterSessionKey'), r.get('chatSessionKey')) if k]
+                  for r in runs}
+    labels = {r['childSessionKey']: r['label'] for r in runs if isinstance(r.get('label'), str) and r['label'].strip()}
+    # The run record times a sub-agent strand: anatomy writes a row only when a turn ends.
+    timing = {}
+    for r in runs:
+        start = r.get('startedAt') or r.get('createdAt')
+        if isinstance(start, (int, float)):
+            outcome = r.get('outcome') if isinstance(r.get('outcome'), dict) else {}
+            timing[r['childSessionKey']] = {'start': int(start), 'end': r.get('endedAt'),
+                                            'status': outcome.get('status'),
+                                            'timeoutMs': (r.get('runTimeoutSeconds') or 0) * 1000}
     for key, entry in sessions.items():
-        if ':subagent:' in key and key not in parents and entry.get('spawnedBy'):
-            parents[key] = entry['spawnedBy']
+        if ':subagent:' in key and key not in candidates and entry.get('spawnedBy'):
+            candidates[key] = [entry['spawnedBy']]
+    parents = {}
     for _ in range(4):  # children of children
-        for child, parent in parents.items():
-            if parent in owner and child not in owner:
-                owner[child] = owner[parent]
+        for child, keys in candidates.items():
+            parent = next((k for k in keys if k in owner), None)
+            if parent:
+                parents[child] = parent
+                if child not in owner:
+                    owner[child] = owner[parent]
     cwd_dirs = [d for d in CC_LOGS.glob('-home-user--openclaw-jarvis-workspace*') if d.is_dir()]
     cc_logs = cc_logs_by_session(load(state / 'tinker-bridge' / 'session-map.json', {}), cwd_dirs)
     for key, area in owner.items():
@@ -103,6 +120,10 @@ def membership(state=STATE):
             'paths': sorted(set(paths)),
             'ccPaths': cc_logs.get(entry.get('sessionId'), []),
         }
+        if key in labels:
+            areas[area]['members'][key]['label'] = labels[key]
+        if key in timing:
+            areas[area]['members'][key]['run'] = timing[key]
     return areas
 
 

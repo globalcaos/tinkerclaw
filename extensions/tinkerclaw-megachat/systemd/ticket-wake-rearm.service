@@ -1,0 +1,22 @@
+# Install (user unit; edit the checkout path and node if yours differ):
+#   cp ticket-wake-rearm.service ~/.config/systemd/user/ && systemctl --user daemon-reload && systemctl --user enable ticket-wake-rearm.service
+#
+# Starts again, once per boot, every ticket wake (ticket-wake-<key>.service) a reboot removed: it waits until the
+# gateway answers /readyz (at most 10 min), then runs `openclaw-ticket.mjs rearm`. The mega-chat plugin runs the
+# same rearm at every gateway start; running both is safe (a live unit is left alone).
+# Bug-log `ticket-wake-dies-with-its-process` (2026-12-11).
+[Unit]
+Description=Re-arm the ticket wakes after a boot
+After=openclaw-gateway.service network-online.target
+Wants=openclaw-gateway.service
+
+[Service]
+Type=oneshot
+Environment=OPENCLAW_GATEWAY_URL=http://127.0.0.1:18789
+Environment=TINKERCLAW_CHECKOUT=%h/src/tinkerclaw
+ExecStartPre=/usr/bin/env node -e "const u=(process.env.OPENCLAW_GATEWAY_URL||'http://127.0.0.1:18789')+'/readyz';const end=Date.now()+600000;(async()=>{for(;;){try{if((await fetch(u)).ok)process.exit(0)}catch{}if(Date.now()>end){console.error('gateway not ready at '+u);process.exit(1)}await new Promise(r=>setTimeout(r,2000))}})()"
+ExecStart=/usr/bin/env node ${TINKERCLAW_CHECKOUT}/extensions/tinkerclaw-megachat/cli/openclaw-ticket.mjs rearm
+TimeoutStartSec=15min
+
+[Install]
+WantedBy=default.target

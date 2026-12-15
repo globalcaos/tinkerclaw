@@ -44,8 +44,13 @@ vi.mock("openclaw/plugin-sdk/fork-telemetry", async (importOriginal) => ({
   emitCompactionTelemetry: (...args: unknown[]) => harness.emitCompactionTelemetry(...args),
 }));
 
+import type { CliContextReader } from "./cli-context.js";
 import type { CcStreamStdoutLine } from "./protocol.js";
-import { createClaudeCodeStreamFn, createCompactionLineReader } from "./stream.js";
+import {
+  createClaudeCodeStreamFn,
+  createCompactionLineReader,
+  withCompactionShed,
+} from "./stream.js";
 
 // FORK 2026-09-24 (A3, TINKER_UI_DESIGN_BIBLE/context-window-panel.md §6.1, finding F3a) — the
 // claude CLI's OWN compaction, heard by the bridge and published through the A1 owner.
@@ -162,6 +167,7 @@ const EXACT_END = {
   phase: "end",
   completed: true,
   ...CLI,
+  reason: "auto",
   tokensBefore: 167_500,
   tokensAfter: 21_300,
   durationMs: 142_000,
@@ -171,6 +177,55 @@ function readAll(lines: CcStreamStdoutLine[]) {
   const reader = createCompactionLineReader();
   return lines.flatMap((line) => reader.read(line));
 }
+
+describe("withCompactionShed (Thalamus economy lane B)", () => {
+  const SHED = { toolResults: 300, conversation: 40, toolResultCount: 2, keptSystem: 1_780 };
+  const stubReader = (opts: { before: number; after: number; throws?: boolean }) => {
+    let count = opts.before;
+    const calls: string[] = [];
+    const reader = {
+      refresh: () => {
+        calls.push("refresh");
+        if (opts.throws) {
+          throw new Error("disk");
+        }
+        count = opts.after;
+      },
+      compose: () => undefined,
+      itemised: () => undefined,
+      boundaryCount: () => {
+        calls.push("count");
+        return count;
+      },
+      shedSince: (before: number) => {
+        calls.push(`shedSince:${before}`);
+        return SHED;
+      },
+    } as CliContextReader;
+    return { reader, calls };
+  };
+
+  it("adds the reader's pre-boundary snapshot to a completed end, counting BEFORE refresh", () => {
+    const { reader, calls } = stubReader({ before: 3, after: 4 });
+    const [end] = readAll([BOUNDARY]);
+    expect(withCompactionShed(end, () => reader)).toStrictEqual({ ...EXACT_END, shed: SHED });
+    expect(calls).toEqual(["count", "refresh", "shedSince:3"]);
+  });
+
+  it("leaves a start, an incomplete end, a missing reader and a failing read untouched", () => {
+    const [start] = readAll([COMPACTING]);
+    expect(withCompactionShed(start, () => stubReader({ before: 0, after: 1 }).reader)).toBe(start);
+    const [failed] = readAll([compactStatus("failed")]);
+    expect(withCompactionShed(failed, () => stubReader({ before: 0, after: 1 }).reader)).toBe(
+      failed,
+    );
+    const [end] = readAll([BOUNDARY]);
+    expect(withCompactionShed(end, () => undefined)).toBe(end);
+    expect(
+      withCompactionShed(end, () => stubReader({ before: 0, after: 1, throws: true }).reader),
+    ).toBe(end);
+  });
+});
 
 describe("createCompactionLineReader (A3, pure)", () => {
   it("maps one compaction to one start and one end with the CLI's exact numbers", () => {
@@ -208,7 +263,7 @@ describe("createCompactionLineReader (A3, pure)", () => {
       compactMetadata: { preTokens: 167_500, postTokens: 21_300, durationMs: 142_000 },
     });
     expect(readAll([partial, camelCase])).toStrictEqual([
-      { phase: "end", completed: true, ...CLI, tokensBefore: 0 },
+      { phase: "end", completed: true, ...CLI, reason: "manual", tokensBefore: 0 },
       { phase: "end", completed: true, ...CLI },
     ]);
   });

@@ -28,10 +28,11 @@ export type WhatsmeowClient = {
 
 // Lazy holder for the createClient function from the optional module.
 // biome-ignore lint/suspicious/noExplicitAny: optional module
-let _createClient: ((opts: { store: string; binaryPath?: string }) => WhatsmeowClient) | null =
-  null;
+let _createClient:
+  | ((opts: { store: string; binaryPath?: string; commandTimeout?: number }) => WhatsmeowClient)
+  | null = null;
 async function loadCreateClient(): Promise<
-  (opts: { store: string; binaryPath?: string }) => WhatsmeowClient
+  (opts: { store: string; binaryPath?: string; commandTimeout?: number }) => WhatsmeowClient
 > {
   if (_createClient) {
     return _createClient;
@@ -228,6 +229,12 @@ export interface CreateWmClientOptions {
   storePath?: string;
   onQr?: (code: string) => void;
   verbose?: boolean;
+  /**
+   * FORK 2026-12-13: per-command timeout of the Node client (whatsmeow-node defaults to 30 s).
+   * The QR login sends `waitForConnection(120_000)`, which the 30 s guard cut short, so every
+   * login failed 30 s after its QR appeared ("Command … timed out") unless scanned in that window.
+   */
+  commandTimeoutMs?: number;
 }
 
 const WM_CHILD_STREAMS = ["stdin", "stdout", "stderr"] as const;
@@ -328,7 +335,11 @@ export async function createWmClient(opts: CreateWmClientOptions = {}): Promise<
   if (binaryPath) {
     logger.info({ binaryPath }, "whatsmeow: using binary override");
   }
-  const client = createClient(binaryPath ? { store: storePath, binaryPath } : { store: storePath });
+  const client = createClient({
+    store: storePath,
+    ...(binaryPath ? { binaryPath } : {}),
+    ...(opts.commandTimeoutMs ? { commandTimeout: opts.commandTimeoutMs } : {}),
+  });
 
   // ── QR events ──
   if (opts.onQr) {

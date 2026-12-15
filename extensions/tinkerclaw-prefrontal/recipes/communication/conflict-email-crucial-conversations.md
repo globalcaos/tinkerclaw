@@ -3,9 +3,12 @@ schema: recipe/1.0
 id: conflict-email-crucial-conversations
 title: Conflict Email — Crucial Conversations
 category: communication
-summary: "Draft high-stakes emails to a configurable conflict circle using Crucial Conversations: separate facts from villain stories, protect mutual purpose and respect, contrast the feared change with the actual intent, then end with one explicit action."
+summary: "Draft a difficult email for a configured recipient. Separate records from assent, authority from influence. Check what is already settled. Keep private questions out of forwardable material. For an open appointment, present evidence and scope before asking who takes responsibility."
 triggers:
   [
+    "correu familiar delicat",
+    "private reply with a shareable agenda",
+    "correu privat amb ordre del dia",
     "conflict email",
     "difficult email",
     "sensitive family email",
@@ -83,6 +86,10 @@ Read `{{profile_file}}`, resolve `{{recipient}}`, then read the conversation old
 - the status, role or workflow they may feel is threatened;
 - the sender's actual intended outcome;
 - the one action needed after the clarification.
+
+First compare the previous draft with the sender’s latest instructions. Remove invitations to conversations already held and issues the sender has set aside. Coordinate with confirmed supporters instead of asking them to agree again. Keep questions about a suspected obstacle in the private reply, phrased as questions, not findings.
+
+For disputed decisions, read each first-person claim of agreement, approval or signature against the sender’s own account. Minutes alone establish what the minutes say. Attribute that statement to the record; do not make it the sender’s admission. Keep any differing recollection separate and ask for the specific point to be checked. Do not infer invalidity, a formal right or anyone’s motive from the disagreement.
 
 Do not draft from the sender's angry paraphrase alone. It is evidence of stakes and motive drift, not evidence about the recipients' exact words.
 
@@ -178,6 +185,10 @@ Then give one implementation instruction. Avoid a bouquet of recommendations, rh
 **Tools:** exec, browser
 **Done when:** The correct thread contains an unsent, signature-safe, rendered draft.
 
+If one person receives a private answer and others need a document, do not use reply-all. Check the sole recipient and empty Cc/Bcc. Put only the shareable content in a separate attachment. Tell the recipient to circulate only that file. For an open assignment, present the evidence, duties and limits before the final question about who takes responsibility. Do not prefill a candidate. Check the source of any selection criteria.
+
+Read the proposed attachment on its own. Check each private point, deferred topic and supplied passage against its intended audience. Verify the exact text above the draft signature and compare the downloaded attachment byte-for-byte with the reviewed file. Check any companion presentation separately, including role descriptions on the printed chart. Do not attach the working copy unless requested.
+
 Follow `outlook-email-reply` for recipients, reply anchor, HTML structure, signature/CID preservation and visual verification. Content quality and Outlook integrity are separate gates; both must pass.
 
 ## Constraints
@@ -194,7 +205,7 @@ Follow `outlook-email-reply` for recipients, reply anchor, HTML structure, signa
 - A heated first ask with a list of points gets a skeleton first: one line per block, in the sender's order, in chat. The full draft goes into the mail client only after he confirms the skeleton. Heat in the request is venting, so the skeleton is where tone and content get settled.
 - Language fixes cover real errors only (spelling, a non-word, a wrong relative or a wrong preposition). A construction that is correct but unusual is his register: "X però és", a closing formula or a verb form he chose stays as he wrote it.
 - In a group thread, responsibility can be placed through a list of roles instead of names ("whoever contracts the plan, whoever approves it…"). Everyone recognises the roles, and no single reader is accused, so nobody has to defend themselves. Offer this before naming people.
-- In a group conflict, draft one's To and CC match the audience of the last sent mail in that thread (or the whole group if there is no last send). State the private-vs-watched trade-off in one line in chat. Never send only to the person the sender is angry with so they will vent. 2026-11-23: a draft addressed to one person only came back with the rest of the group added by hand. Keep a colleague's support in the mail; never leave a "[X days]" blank — write a phrase that needs no number.
+- For a reply intended for the group, draft one's To and CC match the audience of the last sent mail in that thread (or the whole group if there is no last send). State the private-vs-watched trade-off in one line in chat. Never send only to the person the sender is angry with so they will vent. 2026-11-23: a draft addressed to one person only came back with the rest of the group added by hand. Keep a colleague's support in the mail; never leave a "[X days]" blank — write a phrase that needs no number.
 
 - A hint about someone else's performance is phrased as shared regret about the outcome ("it is a pity that in a month no satisfactory option was found"), never as a causal chain of dates and consequences that the reader can trace back to them. The facts can stay; the arrow pointing at a person goes.
 - A purchase request in a conflict thread carries every component the sender required earlier in the thread (a second disk, a charger), each checked against the vendor spec for the exact model (slot count, form factor) before the draft goes in. A single-option request still lists all its parts.
@@ -206,6 +217,8 @@ Follow `outlook-email-reply` for recipients, reply anchor, HTML structure, signa
 
 ## Failures Overcome
 
+- **2026-12-13:** A draft combined a personal request with meeting proposals. The next revision clarified that a conversation had already taken place and an item was now out of scope. Steps 1 and 8 check what remains open and separate the private answer from the document for circulation.
+- **2026-12-13:** A draft treated a recorded vote as the sender’s personal agreement. Step 1 now checks who supplied each claim before putting it in the sender’s voice.
 - **2026-08-28 — anonymized AI/CV compliance thread:** the thread was initially answered as a generic operational disagreement. The effective version first affirmed the authority-sensitive recipient's concern for the implementer's judgment, then contrasted “not replacing the implementer” with “AI is already in use,” and finally gave the implementer one change: the automatic legal footnote.
 - **2026-08-28 — shareability correction:** personal names, relationships and exclusions were initially hardcoded into this recipe. They now live only in `{{profile_file}}`; the recipe is portable logic.
 - Fake warmth that exposes AI authorship and weakens the sender politically.

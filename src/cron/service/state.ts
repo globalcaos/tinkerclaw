@@ -158,6 +158,8 @@ export type CronServiceState = {
   warnedMissingSessionTargetJobIds: Set<string>;
   storeLoadedAtMs: number | null;
   storeFileMtimeMs: number | null;
+  /** Pending re-runs of runs cut by the last gateway stop (see restart-rerun.ts). */
+  restartRerunTimers: Set<ReturnType<typeof setTimeout>>;
 };
 
 export function createCronServiceState(deps: CronServiceDeps): CronServiceState {
@@ -171,6 +173,7 @@ export function createCronServiceState(deps: CronServiceDeps): CronServiceState 
     warnedMissingSessionTargetJobIds: new Set<string>(),
     storeLoadedAtMs: null,
     storeFileMtimeMs: null,
+    restartRerunTimers: new Set(),
   };
 }
 

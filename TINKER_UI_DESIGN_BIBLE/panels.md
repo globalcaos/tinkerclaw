@@ -25,6 +25,8 @@ verify:
     cmd: cd "${BIBLE_DIR:-$HOME/src/tinkerclaw/TINKER_UI_DESIGN_BIBLE}/.." && node --test scripts/hive-door/acl.case.test.mjs
   - name: hive door shared Main (DOOR_SHARED_MAIN, 2026-11-24) — one chat is everyone's Main when it is set, and "*" in visibleTo lets every seat see a chat
     cmd: cd "${BIBLE_DIR:-$HOME/src/tinkerclaw/TINKER_UI_DESIGN_BIBLE}/.." && node --test scripts/hive-door/acl.shared-main.test.mjs
+  - name: hive door revocation (2026-12-14) — a revoked or rotated token ends that person's open sessions and sockets, and an unparsable request target gets 400
+    cmd: cd "${BIBLE_DIR:-$HOME/src/tinkerclaw/TINKER_UI_DESIGN_BIBLE}/.." && node --test scripts/hive-door/door.revocation.test.mjs
   - name: hive door WebSocket upgrade is checked against the origin allow-list (2026-11-20) — an unlisted origin is refused before the gateway sees it
     cmd: cd "${BIBLE_DIR:-$HOME/src/tinkerclaw/TINKER_UI_DESIGN_BIBLE}/.." && node --test scripts/hive-door/ws-allowlist.test.mjs
   - name: multi-user USERS panel sits at the bottom of the right rail, hidden by default, opened only for admins (2026-10-06)

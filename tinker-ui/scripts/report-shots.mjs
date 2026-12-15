@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
  * report-shots: proof of Dismiss (Read until round 1) and Discuss on the butler's reports in a mega-chat (2026-12-06), in a real browser with
- * no real gateway. A report is an exchange of an area's root chat whose opening row the owner did not type (an
- * `⟦AGENT:…⟧` wake, a `[System]` row); its complete answer carries `.report-acts` (Read, Discuss). Read folds the
+ * no real gateway. A report is an exchange of an area's root chat opened by a prompt: since round 4 (2026-12-11) his
+ * own too, besides an `⟦AGENT:…⟧` wake or a `[System]` row; its complete answer carries `.report-acts` (Read, Discuss). Read folds the
  * whole exchange to one `.report-folded` line, kept in the pending store's `_read.json` and sent to every open page;
  * Discuss types the answer's title and its topics (its hidden `points` block) into the composer, sending nothing.
  *
@@ -25,9 +25,9 @@
  * Round 3 (Full answer, 2026-12-06): tool-writes-line, full-buttons, full-tap, foreign-key, gist. A ticket's wake names
  * its ticket on a `⟦FROM⟧` line (contract C7, written by the REAL armWake, its `run` a recorder); under a report the
  * page can tie to one of the area's tickets (that key, else the one ticket whose title is the wake's label) a third
- * button, Full answer, puts that ticket's chat on screen and sends nothing; a key the area does not list opens
- * nothing; at 480 px or less a folded line drops its time and gives the title 60 % of the line. Where the opened chat
- * lands (its end, the last answer's start, or where he had scrolled) is printed, not asserted.
+ * button, Full answer, shows that ticket's whole answer over the mega-chat (§5.8BN since 2026-12-07: the answer peek,
+ * closed by Escape, ✕ or its dim layer; "Open its chat" in its foot is the way in) and sends nothing; a key the area
+ * does not list opens nothing; at 480 px or less a folded line drops its time and gives the title 60 % of the line.
  * Pictures (PNG, in --out): report-desktop-open, report-desktop-folded, report-phone-open, report-phone-folded,
  * report-phone-discuss, report-desktop-discuss, report-night, report-linen, and the extra report-stream-open,
  * report-stream-done, report-unread-before, report-unread-after; round 2: report-desktop-wake, report-phone-wake,
@@ -43,6 +43,7 @@ import { createServer, request as httpRequest } from "node:http";
 import { createRequire } from "node:module";
 import net from "node:net";
 import { dirname, join, resolve } from "node:path";
+import { Readable } from "node:stream";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -80,7 +81,16 @@ const skip = (what) => {
   const line = `SKIP ${current ? `${current.name}: ` : ""}${what}`;
   console.log(line);
 };
+// FORK 2026-12-13 (response receipts): `--only a,b` runs only the named steps (the others print SKIP).
+const ONLY = arg("only", "")
+  .split(",")
+  .map((x) => x.trim())
+  .filter(Boolean);
 async function step(name, fn) {
+  if (ONLY.length && !ONLY.includes(name)) {
+    console.log(`SKIP ${name} (--only)`);
+    return;
+  }
   current = { name, checks: [] };
   steps.push(current);
   console.log(`\n── ${name} ──`);
@@ -622,6 +632,7 @@ const servedBundle = () =>
   null;
 const streams = new Set();
 const readPosts = []; // every POST /api/pending/read body
+const receiptBodies = []; // FORK 2026-12-13: every POST /api/pending/receipt body, with its arrival time
 const pendingPosts = []; // round 3: every POST to a pending route (Full answer must make none)
 const json = (res, status, body) =>
   res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
@@ -631,8 +642,36 @@ const front = createServer(async (req, res) => {
     if (url.pathname === "/api/pending/read" && req.method === "POST") {
       readPosts.push(Date.now());
     }
-    if (req.method === "POST") {
+    const isReceipt = url.pathname === "/api/pending/receipt" && req.method === "POST";
+    if (req.method === "POST" && !isReceipt) {
       pendingPosts.push(url.pathname);
+    }
+    // FORK 2026-12-13 (response receipts): keep the receipt's body for the checks, then hand the same bytes to the
+    // real route. A glimpse is the page's own dwell rule, not an act of a tap, so it is not one of `pendingPosts`
+    // (the older steps check that a tap posts nothing); his tick and its Undo are.
+    if (isReceipt) {
+      const chunks = [];
+      for await (const c of req) {
+        chunks.push(c);
+      }
+      const buf = Buffer.concat(chunks);
+      let body = { bad: true };
+      try {
+        body = JSON.parse(buf.toString("utf8"));
+      } catch {
+        // kept as bad
+      }
+      receiptBodies.push({ at: Date.now(), ...body });
+      if (body?.state !== "glimpsed") {
+        pendingPosts.push(url.pathname);
+      }
+      const again = Readable.from([buf]);
+      again.method = req.method;
+      again.headers = req.headers;
+      again.url = req.url;
+      if (await api.handle(again, res, url)) {
+        return;
+      }
     }
     if (await api.handle(req, res, url)) {
       return;
@@ -1387,7 +1426,8 @@ function checkReports(s, where) {
   for (const e of EX) {
     const x = exIn(s, e.n);
     const shownActs = x?.acts.filter((a) => a.shown) ?? [];
-    if (e.report) {
+    // 2026-12-11 (round 4): every answered exchange gets the buttons, an answer to his own prompt too.
+    if (e.report || e.answer) {
       const a = shownActs[0];
       check(
         shownActs.length === 1 &&
@@ -1415,7 +1455,7 @@ function checkReports(s, where) {
     } else {
       check(
         (x?.acts.length ?? 0) === 0,
-        `${where}: exchange ${e.n} (an answer to his own prompt) shows no .report-acts`,
+        `${where}: exchange ${e.n} (no answer yet) shows no .report-acts`,
         `${x?.acts.length ?? "?"} acts`,
       );
     }
@@ -1648,8 +1688,8 @@ await step("buttons-only-on-reports", async () => {
   await waitFeed(A.page, FEED1, "back to the root");
   const back = await probe(A.page, FEED1);
   check(
-    back.view === "mega" && back.acts.filter((a) => a.shown).length === 4,
-    "back in the mega-chat: the four reports have their buttons again",
+    back.view === "mega" && back.acts.filter((a) => a.shown).length === 5,
+    "back in the mega-chat: the five answers (four reports and his own prompt's, round 4) have their buttons again",
     `view=${back.view} acts=${back.acts.length}`,
   );
 });
@@ -1764,7 +1804,7 @@ await step("phone", async () => {
       [`${a.owner}/Discuss`, a.discuss?.box.h ?? 0],
     ]);
   check(
-    small.length === 8 && small.every(([, h]) => h >= 40),
+    small.length === 10 && small.every(([, h]) => h >= 40), // five answers since round 4
     "both buttons of every report are at least 40 px high",
     small.map(([n, h]) => `${n}:${r0(h)}`).join(" "),
   );
@@ -2883,8 +2923,9 @@ await step("butler-fold-opens", async () => {
 // ── report-key ──
 await step("report-key", async () => {
   for (const [root, area, spec, n] of [
-    [ROOT2, "Area two", FEED2, FEED2.length],
-    [ROOT1, "Area one", FEED1, 4],
+    // round 4 (2026-12-11): his own prompts' answers have keys too ("How is Area two?", exchange 1 of Area one)
+    [ROOT2, "Area two", FEED2, FEED2.length + 1],
+    [ROOT1, "Area one", FEED1, 5],
   ]) {
     if (root === ROOT1) {
       await toArea1(D2);
@@ -2917,7 +2958,7 @@ await step("report-key", async () => {
 let D3 = null;
 let Q3 = null;
 const TASK = "⟦TASK⟧";
-const FULL_TIP = "Open this answer in its own chat";
+const FULL_TIP = "Show the whole answer here, over the mega-chat"; // §5.8BN (2026-12-07)
 // The ticket each report of the two mega-chats must name (null: two buttons only). Area one's ticket wakes and
 // Area two's command report have no ⟦FROM⟧ line: their label is the title of exactly one ticket of their area.
 const WANT_FULL2 = { 1: k("a2shelf"), 11: KEY_W1, 12: KEY_W2, 13: null, 14: null };
@@ -3020,20 +3061,6 @@ const chatView = (page, opts) =>
       last: opts.last ?? null,
     },
   );
-/** Where an opened chat's pane stands against its last answer (check 7: told, not asserted). */
-const landing = (v) => {
-  if (!v.first || !v.last) {
-    return `the last answer's words not found (first ${!!v.first}, last ${!!v.last})`;
-  }
-  const inPane = (r) => r.y >= v.pane.y - 1 && r.b <= v.pane.b + 1;
-  const atEnd = v.sh - v.ch - v.top <= 4;
-  return (
-    `${atEnd ? "at the feed's end" : `${r0(v.sh - v.ch - v.top)} px above the feed's end`}; ` +
-    `the last answer's start ${inPane(v.first) ? "ON screen" : v.first.b < v.pane.y ? "above the pane" : "below the pane"} (y ${r0(v.first.y - v.pane.y)}), ` +
-    `its end ${inPane(v.last) ? "ON screen" : v.last.b < v.pane.y ? "above the pane" : "below the pane"} (y ${r0(v.last.y - v.pane.y)}); ` +
-    `pane ${r0(v.pane.h)} px, scrollTop ${r0(v.top)} of ${r0(v.sh - v.ch)}; the row at the pane's top: ${JSON.stringify(v.rowTop)}`
-  );
-};
 /** Back to the mega-chat as a person would: the head's "‹ Area two", else the area's tab. Returns the way taken. */
 async function goBack(X) {
   const pick = async (sel) =>
@@ -3353,8 +3380,56 @@ await step("full-buttons", async () => {
   }
 });
 
-// ── full-tap (checks 3 and 7): W1 by its key, W2 by its title; nothing sent; back; where the chat lands ──
-const landed = {};
+// ── full-tap (checks 3 and 7, rewritten 2026-12-11 for §5.8BN): Full answer shows the ticket's whole answer over the
+// mega-chat (#answer-peek, openAnswerPeek) and never switches chat; W1 by its key, W2 by its title; nothing sent; the
+// peek closes by Escape, ✕ and its dim layer; "Open its chat" in its foot is the way into the ticket. ──
+/** The answer peek as the page draws it (answer-peek.ts peekHtml). */
+const peekOf = (page) =>
+  page.evaluate(() => {
+    const el = document.getElementById("answer-peek");
+    const dlg = el?.querySelector(".peek");
+    const r = dlg?.getBoundingClientRect();
+    const box = (sel) => {
+      const e = el?.querySelector(sel);
+      const b = e?.getBoundingClientRect();
+      return b && b.height > 0
+        ? { x: b.left, y: b.top, w: b.width, h: b.height, b: b.bottom, r: b.right }
+        : null;
+    };
+    return {
+      shown: !!el && !el.hidden && !!r && r.height > 0,
+      state: /peek--(\w+)/.exec(dlg?.className ?? "")?.[1] ?? null,
+      title: el?.querySelector(".peek-title")?.textContent.trim() ?? "",
+      body: el?.querySelector(".peek-body")?.textContent ?? "",
+      focusIn: !!el && el.contains(document.activeElement),
+      dlg: r ? { x: r.left, y: r.top, b: r.bottom, r: r.right } : null,
+      x: box(".peek-x"),
+      open: box(".peek-open"),
+      vw: innerWidth,
+      vh: innerHeight,
+    };
+  });
+const peekReady = async (X) =>
+  until(async () => {
+    const p = await peekOf(X.page);
+    return p.shown && p.state === "ready" ? p : null;
+  }, 6000);
+const peekGone = async (X) => until(async () => ((await peekOf(X.page)).shown ? null : true), 3000);
+/** A point on the dim layer outside the dialog, or null when the dialog fills the screen. */
+const dimPoint = (p) => {
+  const d = p.dlg;
+  for (const [x, y] of [
+    [8, 8],
+    [p.vw - 8, 8],
+    [8, p.vh - 8],
+    [p.vw - 8, p.vh - 8],
+  ]) {
+    if (!d || x < d.x || x > d.r || y < d.y || y > d.b) {
+      return { x: x - 1, y: y - 1, w: 2, h: 2 };
+    }
+  }
+  return null;
+};
 await step("full-tap", async () => {
   for (const X of [D3, Q3]) {
     const where = whereOf(X);
@@ -3376,27 +3451,30 @@ await step("full-tap", async () => {
     await X.page.evaluate(() => document.activeElement?.blur());
     const before = await probe(X.page, FEED2);
     const side0 = sideState();
-    const signs = {
-      tabId: "tab-a2signs",
-      has: [SIGNS_ASK, "Step one of the aisle signs"],
-      hasNot: ["All twelve signs are printed large", "Quiet so far."],
-      first: SIGNS_FIRST,
-      last: SIGNS_LAST,
+    const asBefore = async (what) => {
+      const back = await probe(X.page, FEED2);
+      const sameKeys = JSON.stringify(back.reportKeys) === JSON.stringify(before.reportKeys);
+      const acts = (s) =>
+        JSON.stringify(
+          s.acts.filter((a) => a.shown).map((a) => [a.owner, a.order, a.full?.key ?? null]),
+        );
+      const comp = await composerOf(X.page);
+      check(
+        back.view === "mega" &&
+          back.active === "tab-a2root" &&
+          sameKeys &&
+          acts(back) === acts(before) &&
+          back.foldedShown.length === 0 &&
+          comp.value === DRAFT,
+        `${where}: ${what}: the mega-chat is as it was (same keys, same buttons, none folded, his words in the composer)`,
+        `view=${back.view} active=${back.active} keys same=${sameKeys} buttons same=${acts(back) === acts(before)} folded=${back.foldedShown.length} composer=${JSON.stringify(comp.value)}`,
+      );
     };
-    const signsOpen = async () => {
-      const r = await until(async () => {
-        const v = await chatView(X.page, signs);
-        return v.view === "ticket" && v.active === "tab-a2signs" && v.has.every(Boolean) ? v : null;
-      }, 6000);
-      await X.page.waitForTimeout(800);
-      return r.v
-        ? { v: await chatView(X.page, signs), ms: r.ms }
-        : { v: await chatView(X.page, signs), ms: null };
-    };
-    // The first tap: W1, named by its ⟦FROM⟧ key.
+
+    // W1, named by its ⟦FROM⟧ key.
     await tapAct(X, FEED2, W1.n, "full");
-    const o1 = await signsOpen();
-    const v = o1.v;
+    const r1 = await peekReady(X);
+    const p1 = r1.v ?? (await peekOf(X.page));
     const taps = await X.page.evaluate(() => window.__fullTaps.slice());
     check(
       taps.length === 1 && taps[0] === KEY_W1,
@@ -3404,30 +3482,29 @@ await step("full-tap", async () => {
       JSON.stringify(taps),
     );
     check(
-      o1.ms !== null && v.view === "ticket" && v.active === "tab-a2signs",
-      `${where}: a tap on W1's Full answer puts the ticket's chat on screen (ticket view, its tab active)`,
-      `${o1.ms ?? "never"} ms; view=${v.view} active=${v.active}`,
+      r1.v !== null,
+      `${where}: a tap on W1's Full answer opens the answer peek over the mega-chat`,
+      `${r1.v ? r1.ms : "never"} ms; shown=${p1.shown} state=${p1.state}`,
     );
     check(
-      v.head.shown &&
-        v.head.text.includes("the aisle signs, large print") &&
-        v.head.text.includes("Area two"),
-      `${where}: the head names the ticket under its area`,
-      `shown=${v.head.shown} ${JSON.stringify(v.head.text)}`,
+      p1.title.includes("the aisle signs, large print"),
+      `${where}: the peek names the ticket`,
+      JSON.stringify(p1.title),
     );
-    if (X.phone) {
-      console.log(`  phone: the rail's card of the ticket: ${JSON.stringify(v.card)}`);
-    } else {
-      check(
-        !!v.card && v.card.sel && v.card.current === "true",
-        `${where}: the tickets rail marks its card as the one on screen`,
-        JSON.stringify(v.card),
-      );
-    }
     check(
-      v.has.every(Boolean) && !v.hasNot.some(Boolean) && v.acts === 0,
-      `${where}: the feed holds the ticket's own rows, none of the mega-chat's, and no report buttons`,
-      `has ${JSON.stringify(v.has)} mega rows ${JSON.stringify(v.hasNot)} acts ${v.acts}`,
+      p1.body.includes(SIGNS_FIRST) &&
+        p1.body.includes(SIGNS_LAST) &&
+        !p1.body.includes(SIGNS_ASK) &&
+        !p1.body.includes("Step one of the aisle signs") &&
+        !p1.body.includes("Quiet so far."),
+      `${where}: the peek holds the ticket's whole last answer, not its prompts or the mega-chat's rows`,
+      `first=${p1.body.includes(SIGNS_FIRST)} last=${p1.body.includes(SIGNS_LAST)} ask=${p1.body.includes(SIGNS_ASK)} older=${p1.body.includes("Step one of the aisle signs")}`,
+    );
+    const under = await probe(X.page, FEED2);
+    check(
+      under.view === "mega" && under.active === "tab-a2root",
+      `${where}: Full answer never switches chat: the mega-chat stays on screen under the peek`,
+      `view=${under.view} active=${under.active}`,
     );
     await X.page.waitForTimeout(400);
     const side1 = sideState();
@@ -3436,85 +3513,50 @@ await step("full-tap", async () => {
       `${where}: nothing sent, nothing filed, nothing marked`,
       sideDiff(side0, side1),
     );
-    check(
-      v.composer === "" && !(v.draftKey ?? "").includes(DRAFT),
-      `${where}: the ticket's composer holds its own (empty) draft; the mega-chat's words were not carried into it`,
-      `composer ${JSON.stringify(v.composer)} placeholder ${JSON.stringify(v.placeholder)}`,
-    );
-    if (v.first && v.last) {
-      check(
-        v.last.b - v.first.y > v.pane.h,
-        `${where}: (the scene of check 7) the ticket's last answer is taller than the pane`,
-        `answer ${r0(v.last.b - v.first.y)} px, pane ${r0(v.pane.h)} px`,
-      );
-    }
-    landed[`${where} first open`] = landing(v);
-    console.log(`  ${where}: W1's chat, first open: ${landed[`${where} first open`]}`);
     await shot(X, "opened");
-    // He scrolls the ticket's chat up and leaves it (check 7's scene).
-    await scrollBy(X.page, -Math.round(v.ch * 1.6));
-    const up = await chatView(X.page, signs);
-    landed[`${where} scrolled to`] =
-      `scrollTop ${r0(up.top)} of ${r0(up.sh - up.ch)}; top row ${JSON.stringify(up.rowTop)}`;
-    console.log(`  ${where}: scrolled up to ${landed[`${where} scrolled to`]}`);
-    const way = await goBack(X);
-    const back = await probe(X.page, FEED2);
-    const comp = await composerOf(X.page);
-    const sameKeys = JSON.stringify(back.reportKeys) === JSON.stringify(before.reportKeys);
-    const sameActs =
-      JSON.stringify(
-        back.acts.filter((a) => a.shown).map((a) => [a.owner, a.order, a.full?.key ?? null]),
-      ) ===
-      JSON.stringify(
-        before.acts.filter((a) => a.shown).map((a) => [a.owner, a.order, a.full?.key ?? null]),
-      );
+    // Escape closes it; focus does not stay in the gone dialog.
+    await X.page.keyboard.press("Escape");
+    const g1 = await peekGone(X);
+    const f1 = await peekOf(X.page);
     check(
-      !!way &&
-        back.view === "mega" &&
-        back.active === "tab-a2root" &&
-        sameKeys &&
-        sameActs &&
-        back.foldedShown.length === 0,
-      `${where}: back to the mega-chat (${way ?? "no way found"}): the reports are as they were (same keys, same buttons, none folded)`,
-      `view=${back.view} keys same=${sameKeys} buttons same=${sameActs} folded=${back.foldedShown.length}`,
+      g1.v !== null && !f1.focusIn,
+      `${where}: Escape closes the peek, and focus leaves it`,
+      `${g1.v ? g1.ms : "never"} ms; focus in peek=${f1.focusIn}`,
     );
-    check(
-      comp.value === DRAFT,
-      `${where}: the mega-chat's composer still holds his words`,
-      JSON.stringify(comp.value),
-    );
-    // The second tap on W1 (check 7): where does the chat he had scrolled up in land?
+    await asBefore("after Escape");
+
+    // W1 again, closed by ✕.
     await tapAct(X, FEED2, W1.n, "full");
-    const o2 = await signsOpen();
-    landed[`${where} second open`] = landing(o2.v);
-    console.log(
-      `  ${where}: W1's chat, opened again after he scrolled up: ${landed[`${where} second open`]}`,
-    );
+    const r2 = await peekReady(X);
     await shot(X, "opened-again");
-    await goBack(X);
-    // W2: the title fallback.
+    const x2 = (r2.v ?? (await peekOf(X.page))).x;
+    if (x2) {
+      await hit(X, x2, "peek ✕");
+    }
+    const g2 = await peekGone(X);
+    check(
+      r2.v !== null && !!x2 && g2.v !== null,
+      `${where}: opened again, the peek closes by its ✕`,
+      `open=${r2.v !== null} ✕=${!!x2} closed=${g2.v !== null}`,
+    );
+
+    // W2: the title fallback, closed by the dim layer.
     const side2 = sideState();
     await tapAct(X, FEED2, W2.n, "full");
-    const count = {
-      tabId: "tab-a2count",
-      has: ["Count the stock in the back room.", "Every shelf of the back room is counted"],
-      hasNot: ["Counted: 412 boxes in the back room", "Quiet so far."],
-    };
-    const r2 = await until(async () => {
-      const x = await chatView(X.page, count);
-      return x.view === "ticket" && x.active === "tab-a2count" && x.has.every(Boolean) ? x : null;
-    }, 6000);
-    const v2 = r2.v ?? (await chatView(X.page, count));
+    const r3 = await peekReady(X);
+    const p3 = r3.v ?? (await peekOf(X.page));
     const taps2 = await X.page.evaluate(() => window.__fullTaps.slice());
     check(
-      r2.v !== null && taps2.at(-1) === KEY_W2,
-      `${where}: a tap on W2's Full answer (no ⟦FROM⟧ line, its label one ticket's title) opens that ticket's chat`,
-      `${r2.ms} ms; key ${taps2.at(-1)}; view=${v2.view} active=${v2.active}`,
+      r3.v !== null && taps2.at(-1) === KEY_W2 && p3.title.includes("the stock count"),
+      `${where}: a tap on W2's Full answer (no ⟦FROM⟧ line, its label one ticket's title) shows that ticket's answer`,
+      `${r3.v ? r3.ms : "never"} ms; key ${taps2.at(-1)}; title ${JSON.stringify(p3.title)}`,
     );
     check(
-      v2.head.shown && v2.head.text.includes("the stock count") && !v2.hasNot.some(Boolean),
-      `${where}: its head names the ticket, its feed is the ticket's own`,
-      `${JSON.stringify(v2.head.text)}; mega rows ${JSON.stringify(v2.hasNot)}`,
+      p3.body.includes("Every shelf of the back room is counted") &&
+        !p3.body.includes("Count the stock in the back room.") &&
+        !p3.body.includes("Counted: 412 boxes in the back room"),
+      `${where}: its peek holds the ticket's own answer, not its prompt or the butler's report`,
+      JSON.stringify(p3.body.trim().slice(0, 90)),
     );
     await X.page.waitForTimeout(400);
     const side3 = sideState();
@@ -3526,15 +3568,44 @@ await step("full-tap", async () => {
     if (X.phone) {
       await shot(X, "opened-w2");
     }
-    const way2 = await goBack(X);
-    const back2 = await probe(X.page, FEED2);
+    const dim = dimPoint(p3);
+    if (dim) {
+      await hit(X, dim, "peek dim layer");
+    } else if (p3.x) {
+      await hit(X, p3.x, "peek ✕ (the dialog fills the screen)");
+    }
+    const g3 = await peekGone(X);
     check(
-      back2.view === "mega" &&
-        FEED2.every((e) => isOpen(back2, e.n)) &&
-        (await composerOf(X.page)).value === DRAFT,
-      `${where}: back again (${way2}): every report open, his words still in the composer`,
-      `view=${back2.view} folded=${back2.foldedShown.length}`,
+      g3.v !== null,
+      `${where}: the peek closes by ${dim ? "a tap on its dim layer" : "its ✕ (no dim layer is free on this screen)"}`,
+      `${g3.v ? g3.ms : "never"} ms`,
     );
+    await asBefore("after W2's peek");
+
+    // "Open its chat" in the peek's foot is his way into the ticket.
+    await tapAct(X, FEED2, W1.n, "full");
+    const r4 = await peekReady(X);
+    const o = (r4.v ?? (await peekOf(X.page))).open;
+    if (o) {
+      await hit(X, o, "peek Open its chat");
+    }
+    const signs = {
+      tabId: "tab-a2signs",
+      has: [SIGNS_ASK, "Step one of the aisle signs"],
+      hasNot: ["All twelve signs are printed large", "Quiet so far."],
+    };
+    const r5 = await until(async () => {
+      const v = await chatView(X.page, signs);
+      return v.view === "ticket" && v.active === "tab-a2signs" && v.has.every(Boolean) ? v : null;
+    }, 6000);
+    const v5 = r5.v ?? (await chatView(X.page, signs));
+    check(
+      !!o && r5.v !== null && !v5.hasNot.some(Boolean) && !(await peekOf(X.page)).shown,
+      `${where}: "Open its chat" closes the peek and puts the ticket's own chat on screen`,
+      `button=${!!o} ${r5.v ? r5.ms : "never"} ms; view=${v5.view} active=${v5.active}`,
+    );
+    const way = await goBack(X);
+    await asBefore(`back (${way ?? "no way found"})`);
     await clearComposer(X);
   }
 });
@@ -3633,10 +3704,11 @@ await step("foreign-key", async () => {
         `${where}: the tap reached the forged button`,
         JSON.stringify(taps),
       );
+      const pk = await peekOf(X.page);
       check(
-        v.view === "mega" && v.active === "tab-a2root" && !v.hasNot[0],
-        `${where}: nothing opens: the page stays on Area two's mega-chat`,
-        `view=${v.view} active=${v.active} parts list rows=${v.hasNot[0]}`,
+        v.view === "mega" && v.active === "tab-a2root" && !v.hasNot[0] && !pk.shown,
+        `${where}: nothing opens: no answer peek, the page stays on Area two's mega-chat`,
+        `view=${v.view} active=${v.active} parts list rows=${v.hasNot[0]} peek=${pk.shown}`,
       );
       const side1 = sideState();
       check(
@@ -3752,13 +3824,502 @@ await step("gist", async () => {
   D3 = null;
   Q3 = null;
 });
-console.log(
-  `\nwhere the opened chat landed (check 7, told, not asserted):\n${Object.entries(landed)
-    .map(([k2, v]) => `  ${k2}: ${v}`)
-    .join("\n")}`,
-);
 console.log(`\nthe sweep's section:\n${sweepSection.join("\n") || "(none)"}`);
 console.log(`the ticket tool's gateway calls: ${JSON.stringify(toolCalls)}`);
+
+// ══ FORK 2026-12-13 (response receipts): unseen → glimpsed after the dwell, the Read tick on every device, Dismiss ══
+// reads and folds, a butler's fold is "not read by you", a new answer is unread again, an offline tick sends once.
+const RECEIPTS_FILE = join(PDIR, "_receipts.json");
+/** A row's words as the page reads them (report-acts.ts rowText): its text blocks joined by newlines. */
+const rowWordsOf = (r) =>
+  (Array.isArray(r?.content) ? r.content : [])
+    .filter((b) => b?.type === "text")
+    .map((b) => String(b.text ?? ""))
+    .join("\n");
+/** A clean slate for the receipt steps: no receipt, no fold (throwaway data in the run's scratch). */
+async function resetReceipts() {
+  rmSync(RECEIPTS_FILE, { force: true });
+  rmSync(READ_FILE, { force: true });
+  await sleep(700);
+}
+const receiptsOnDisk = () => {
+  try {
+    return JSON.parse(readFileSync(RECEIPTS_FILE, "utf8"));
+  } catch {
+    return null;
+  }
+};
+/** Every report node of the feed (not a copy in a folded body): its key, folded or not, hint, tick, box. */
+const reportNodes = (page) =>
+  page.evaluate(() =>
+    [...document.querySelectorAll("#messages [data-report-key]")]
+      .filter((n) => !n.closest(".report-body"))
+      .map((n) => {
+        const r = n.getBoundingClientRect();
+        const tick = n.querySelector("input[data-report-tick]");
+        const tb = tick?.closest("label")?.getBoundingClientRect();
+        const read = n.querySelector(".report-read")?.getBoundingClientRect();
+        const line = n.querySelector(".report-folded")?.getBoundingClientRect();
+        const hints = n.querySelectorAll(".report-receipt");
+        return {
+          key: n.dataset.reportKey,
+          folded: n.classList.contains("report-fold"),
+          hints: hints.length,
+          hint: hints[0]?.getAttribute("data-receipt") ?? null,
+          hintText: hints[0]?.textContent ?? null,
+          ticked: tick ? tick.checked : null,
+          err: n.querySelector(".report-err")?.textContent ?? null,
+          box: { y: r.top, b: r.bottom },
+          tick: tb ? { x: tb.left, y: tb.top, w: tb.width, h: tb.height } : null,
+          read: read ? { x: read.left, y: read.top, w: read.width, h: read.height } : null,
+          line: line ? { x: line.left, y: line.top, w: line.width, h: line.height } : null,
+          acts: (() => {
+            const a = n.querySelector(".report-acts");
+            if (!a) {
+              return null;
+            }
+            const kids = [...a.children].map((c) => c.getBoundingClientRect());
+            const mid = (k) => (k.top + k.bottom) / 2;
+            const first = kids[0];
+            const rows = kids.every((k) => mid(k) > first.top && mid(k) < first.bottom) ? 1 : 2;
+            return { rows };
+          })(),
+        };
+      }),
+  );
+const nodeOf = async (X, key) => (await reportNodes(X.page)).find((x) => x.key === key) ?? null;
+const bodiesSince = (t0) => receiptBodies.filter((b) => b.at >= t0);
+/** His receipt on `key` in the store, whichever form of the root's session key the page wrote. */
+const diskReceipt = (key) =>
+  Object.values(receiptsOnDisk()?.receipts ?? {}).find((byKey) => byKey?.[key])?.[key] ?? null;
+async function freshMega(name, spec) {
+  const X = await openPage(name, spec);
+  await toArea1(X);
+  await X.page.bringToFront();
+  return X;
+}
+/** The first open report on screen with its tick inside the feed's pane (scrolled into view when needed). */
+async function openReportInView(X) {
+  let list = (await reportNodes(X.page)).filter((x) => !x.folded && x.tick);
+  const target = list.at(-1);
+  if (!target) {
+    throw new Error(`${X.name}: no open report`);
+  }
+  await X.page.evaluate((k) => {
+    [...document.querySelectorAll("#messages .report-end")]
+      .find((n) => n.dataset.reportKey === k)
+      ?.scrollIntoView({ block: "center" });
+  }, target.key);
+  await X.page.waitForTimeout(500);
+  list = await reportNodes(X.page);
+  return list.find((x) => x.key === target.key);
+}
+/** Taps one control of report `key` ("tick", "read", "line"), measured right before the tap; returns what was hit. */
+async function tapReport(X, key, what) {
+  await X.page.waitForTimeout(300);
+  const n = await nodeOf(X, key);
+  const b = n?.[what];
+  if (!b) {
+    throw new Error(`${X.name}: report ${key} has no ${what}`);
+  }
+  const x = b.x + b.w / 2;
+  const y = b.y + b.h / 2;
+  const under = await X.page.evaluate(
+    ({ x, y }) => {
+      const e = document.elementFromPoint(x, y);
+      return e ? `${e.tagName.toLowerCase()}.${[...e.classList].join(".")}` : "nothing";
+    },
+    { x, y },
+  );
+  console.log(
+    `  ${X.name}: tap ${what} of ${key.slice(0, 12)} at ${Math.round(x)},${Math.round(y)} on ${under}`,
+  );
+  if (X.phone) {
+    await X.page.touchscreen.tap(x, y);
+  } else {
+    await X.page.mouse.click(x, y);
+  }
+  return under;
+}
+/** Exchange 2's answer ("Ordered from the near supplier"): its key, and its head scrolled to the pane's middle. */
+const EX2_WORDS = "Ordered from the near supplier";
+async function ex2HeadInView(X) {
+  await X.page.evaluate((w) => {
+    [...document.querySelectorAll("#messages .msg")]
+      .filter((m) => m.textContent.includes(w))
+      .at(-1)
+      ?.scrollIntoView({ block: "center" });
+  }, EX2_WORDS);
+  await X.page.waitForTimeout(500);
+  const ans = HIST.get(ROOT1).find(
+    (r) => r.role === "assistant" && rowWordsOf(r).includes(EX2_WORDS),
+  );
+  return store.reportKeyOf(rowWordsOf(ans));
+}
+let RD = null; // the receipts' desktop page
+let RQ = null; // the receipts' phone page
+
+await step("receipts-glimpse", async () => {
+  await resetReceipts();
+  RD = await freshMega("rc-desktop", DESKTOP);
+  RQ = await freshMega("rc-phone", PHONE);
+  const focus = await RD.page.evaluate(() => [document.visibilityState, document.hasFocus()]);
+  console.log(`  rc-desktop: visibility ${focus[0]}, hasFocus ${focus[1]}`);
+  for (const X of [RD, RQ]) {
+    const nodes = await reportNodes(X.page);
+    check(
+      nodes.length > 0 &&
+        nodes.every((x) => x.hints === 1 && x.hint === "unseen" && x.ticked === false),
+      `${X.name}: every report shows one "unseen" hint and an unticked Read box`,
+      JSON.stringify(nodes.map((x) => [x.hints, x.hint, x.ticked])),
+    );
+  }
+  // No trusted input on either page yet: no glimpse, however long the reports sit in view.
+  const t0 = Date.now();
+  await sleep(4_000);
+  check(
+    bodiesSince(t0).length === 0,
+    "no input in 30 s: no glimpse is sent",
+    `${bodiesSince(t0).length}`,
+  );
+  // One key press on the desktop page (a trusted input that changes nothing).
+  // At the feed's bottom only the tail of the long last answer shows: no head is in view, no glimpse is due.
+  // Exchange 2's head to the middle of the pane, then one key press (a trusted input that changes nothing).
+  const key2 = await ex2HeadInView(RD);
+  const t1 = Date.now();
+  await RD.page.keyboard.press("Shift");
+  const got = await until(() => bodiesSince(t1).length > 0, 8_000, 100);
+  const sent = bodiesSince(t1);
+  check(
+    got.v === true && bodiesSince(t1).some((b) => b.key === key2),
+    "after an input, the report whose head stays in view (exchange 2) is glimpsed",
+    `${got.ms} ms ${JSON.stringify(bodiesSince(t1).map((b) => b.key))}`,
+  );
+  check(
+    sent.length > 0 && sent.every((b) => b.state === "glimpsed") && sent[0].at - t1 >= 2_400,
+    "the first glimpse comes after the 2.5 s dwell, never sooner",
+    `${sent.length ? sent[0].at - t1 : "-"} ms`,
+  );
+  await sleep(3_000);
+  const all = bodiesSince(t1);
+  const perKey = new Map();
+  for (const b of all) {
+    perKey.set(b.key, (perKey.get(b.key) ?? 0) + 1);
+  }
+  check(
+    [...perKey.values()].every((n) => n === 1),
+    "one glimpse per key per page life",
+    JSON.stringify([...perKey]),
+  );
+  for (const X of [RD, RQ]) {
+    const r = await until(async () => {
+      const nodes = await reportNodes(X.page);
+      return [...perKey.keys()].every((k) => nodes.find((x) => x.key === k)?.hint === "glimpsed");
+    }, 5_000);
+    const nodes = await reportNodes(X.page);
+    check(
+      r.v === true && nodes.every((x) => x.hints === 1),
+      `${X.name}: the glimpsed reports show "👁 glimpsed" (the phone too), one hint each`,
+      JSON.stringify(nodes.map((x) => [x.key.slice(0, 10), x.hint, x.hints])),
+    );
+  }
+  check(
+    bodiesSince(t1).every((b) => typeof b.id === "string" && b.id.length >= 8),
+    "each receipt carries an id",
+  );
+  // A redraw from a store event (an unrelated mark) adds no second hint and flips nothing.
+  const before = await reportNodes(RD.page);
+  store.setRead(PDIR, "agent:main:tinker:unrelated", "rp:zz", true, Date.now());
+  await sleep(1_200);
+  const after = await reportNodes(RD.page);
+  check(
+    JSON.stringify(after.map((x) => [x.key, x.hint, x.hints, x.ticked])) ===
+      JSON.stringify(before.map((x) => [x.key, x.hint, x.hints, x.ticked])),
+    "a redraw keeps every hint and tick as it was, one hint per report",
+  );
+  check(
+    (await reportNodes(RQ.page)).every((x) => x.acts === null || x.acts.rows === 1),
+    "rc-phone: the hint, the Read box, Dismiss and Discuss sit on one row",
+    JSON.stringify((await reportNodes(RQ.page)).map((x) => x.acts?.rows)),
+  );
+  await moveAway(RD);
+  await shot(RD, "receipts-glimpsed");
+  await shot(RQ, "receipts-glimpsed");
+});
+
+await step("receipts-fast-scroll", async () => {
+  await resetReceipts();
+  for (const X of [RD, RQ]) {
+    await X?.ctx.close();
+  }
+  RD = null;
+  RQ = null;
+  const F = await freshMega("rc-scroll", DESKTOP);
+  const box = await F.page.evaluate(() => {
+    const r = document.getElementById("messages").getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2, h: r.height };
+  });
+  await F.page.mouse.move(box.x, box.y);
+  const t0 = Date.now();
+  for (let i = 0; i < 28; i++) {
+    await F.page.mouse.wheel(0, i % 2 ? -box.h * 0.8 : box.h * 0.8);
+    await sleep(150);
+  }
+  const during = bodiesSince(t0).length;
+  await ex2HeadInView(F);
+  check(
+    during === 0,
+    "scrolling faster than a screen a second: no glimpse",
+    `${during} sent in ${Date.now() - t0} ms`,
+  );
+  const t1 = Date.now();
+  await F.page.keyboard.press("Shift");
+  const r = await until(() => bodiesSince(t1).length > 0, 8_000);
+  check(r.v === true, "the feed at rest again: the glimpse comes", `${r.ms} ms`);
+  await F.ctx.close();
+});
+
+await step("receipts-hidden-tab", async () => {
+  await resetReceipts();
+  const H = await freshMega("rc-hidden", DESKTOP);
+  await ex2HeadInView(H);
+  await H.page.evaluate(() => {
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "hidden" });
+  });
+  const t0 = Date.now();
+  await H.page.keyboard.press("Shift");
+  await sleep(4_500);
+  check(bodiesSince(t0).length === 0, "a hidden tab: no glimpse", `${bodiesSince(t0).length}`);
+  await H.page.evaluate(() => {
+    delete document.visibilityState;
+  });
+  const t1 = Date.now();
+  await H.page.keyboard.press("Shift");
+  const r = await until(() => bodiesSince(t1).length > 0, 8_000);
+  check(r.v === true, "visible again: the glimpse comes", `${r.ms} ms`);
+  await H.ctx.close();
+});
+
+await step("receipts-tick", async () => {
+  await resetReceipts();
+  RD = await freshMega("rc-tick-desktop", DESKTOP);
+  RQ = await freshMega("rc-tick-phone", PHONE);
+  const target = await openReportInView(RD);
+  const t0 = Date.now();
+  await tapReport(RD, target.key, "tick");
+  await sleep(250);
+  const now = await nodeOf(RD, target.key);
+  check(
+    now?.ticked === true && now.hint === "read" && !now.folded,
+    "desktop: the tick shows at once, the hint reads ✓ read, the report stays open",
+    JSON.stringify(now && [now.ticked, now.hint, now.folded]),
+  );
+  const reads = () => bodiesSince(t0).filter((b) => b.key === target.key && b.state === "read");
+  await until(() => reads().length > 0, 3_000);
+  check(reads().length === 1, "one POST read for the tick", `${reads().length}`);
+  const onPhone = await until(async () => (await nodeOf(RQ, target.key))?.ticked === true, 5_000);
+  const q = await nodeOf(RQ, target.key);
+  check(
+    onPhone.v === true && q.hint === "read" && !q.folded,
+    "the phone (another device) shows it ticked and read, still open",
+    `${onPhone.ms} ms`,
+  );
+  check(diskReceipt(target.key)?.state === "read", "_receipts.json holds his read for that key");
+  await moveAway(RD);
+  await shot(RD, "receipts-ticked");
+  await RQ.page.evaluate((k) => {
+    [...document.querySelectorAll("#messages .report-end")]
+      .find((n) => n.dataset.reportKey === k)
+      ?.scrollIntoView({ block: "center" });
+  }, target.key);
+  await RQ.page.waitForTimeout(400);
+  await shot(RQ, "receipts-ticked");
+  // Untick on the phone: the Undo, on both devices.
+  const t1 = Date.now();
+  await tapReport(RQ, target.key, "tick");
+  const un = await until(async () => (await nodeOf(RD, target.key))?.ticked === false, 5_000);
+  const d = await nodeOf(RD, target.key);
+  check(
+    un.v === true && d.hint !== "read" && bodiesSince(t1).some((b) => b.state === "none"),
+    "unticking on the phone undoes it on the desktop too (POST none)",
+    JSON.stringify([d && [d.ticked, d.hint], bodiesSince(t1).map((b) => b.state)]),
+  );
+});
+
+await step("receipts-dismiss", async () => {
+  const target = await openReportInView(RQ);
+  const t0 = Date.now();
+  await tapReport(RQ, target.key, "read");
+  const folded = await until(async () => (await nodeOf(RD, target.key))?.folded === true, 5_000);
+  const q = await nodeOf(RQ, target.key);
+  const d = await nodeOf(RD, target.key);
+  check(
+    q?.folded && q.hint === "read" && folded.v && d.hint === "read",
+    "Dismiss on the phone folds the report on both devices, its line reads ✓ read",
+    JSON.stringify([q?.folded, q?.hint, d?.folded, d?.hint]),
+  );
+  check(
+    bodiesSince(t0).filter((b) => b.key === target.key).length === 0 &&
+      diskReceipt(target.key)?.state === "read",
+    "the read receipt came with the fold (POST read), not as a second request",
+  );
+  await shot(RQ, "receipts-dismissed");
+  await moveAway(RD);
+  await shot(RD, "receipts-dismissed");
+  // He opens the folded line on the desktop: the fold goes, the tick stays.
+  await tapReport(RD, target.key, "line");
+  const opened = await until(async () => (await nodeOf(RQ, target.key))?.folded === false, 5_000);
+  const d2 = await nodeOf(RD, target.key);
+  const q2 = await nodeOf(RQ, target.key);
+  check(
+    opened.v && !d2.folded && d2.ticked === true && q2.ticked === true,
+    "opening the folded line keeps the Read tick on both devices",
+    JSON.stringify([d2.folded, d2.ticked, q2.folded, q2.ticked]),
+  );
+  await moveAway(RD);
+  await shot(RD, "receipts-reopened");
+});
+
+await step("receipts-butler-fold", async () => {
+  await resetReceipts();
+  await RD.page.reload({ waitUntil: "domcontentloaded" });
+  await waitFeed(RD.page, FEED1, "rc reload");
+  await RD.page.waitForTimeout(2_500);
+  await RQ.page.reload({ waitUntil: "domcontentloaded" });
+  await waitFeed(RQ.page, FEED1, "rc reload");
+  await RQ.page.waitForTimeout(2_500);
+  const nodes = await reportNodes(RD.page);
+  const target = nodes.filter((x) => !x.folded).at(0);
+  const r = await runTool(ROOT1, ["report", "collapse", target.key, "--why", "obsolete"]);
+  check(r.code === 0, "the butler's report collapse folds it", r.err.join(" "));
+  const f = await until(async () => (await nodeOf(RD, target.key))?.folded === true, 5_000);
+  const d = await nodeOf(RD, target.key);
+  check(
+    f.v && d.hints === 1 && d.hint === "unseen" && /not read by you/.test(d.hintText ?? ""),
+    'a butler\'s fold says "not read by you"',
+    JSON.stringify([d.hint, d.hintText]),
+  );
+  check(
+    receiptsOnDisk() === null || !diskReceipt(target.key),
+    "the butler's fold wrote no receipt",
+  );
+  const list = await runTool(ROOT1, ["report", "list", "--all", "--json"]);
+  const row = reportsJson(list)?.find((x) => x.key === target.key);
+  check(
+    row?.state === "collapsed" && row.receipt === "unseen",
+    "report list --json: collapsed, receipt unseen",
+    JSON.stringify(row && [row.state, row.receipt]),
+  );
+  await RD.page.evaluate((k) => {
+    [...document.querySelectorAll("#messages .report-fold")]
+      .find((n) => n.dataset.reportKey === k)
+      ?.scrollIntoView({ block: "center" });
+  }, target.key);
+  await moveAway(RD);
+  await shot(RD, "receipts-butler-fold");
+  await RQ.page.evaluate((k) => {
+    [...document.querySelectorAll("#messages .report-fold")]
+      .find((n) => n.dataset.reportKey === k)
+      ?.scrollIntoView({ block: "center" });
+  }, target.key);
+  await RQ.page.waitForTimeout(400);
+  await shot(RQ, "receipts-butler-fold");
+});
+
+await step("receipts-new-answer", async () => {
+  await resetReceipts();
+  // Exchange 2's answer, one row: its key is the store's reportKeyOf over its words (the page's own key).
+  const rows = HIST.get(ROOT1);
+  const ans = rows.find(
+    (x) => x.role === "assistant" && rowWordsOf(x).includes("Ordered from the near supplier"),
+  );
+  const oldText = rowWordsOf(ans);
+  const oldKey = store.reportKeyOf(oldText);
+  store.setReceipt(PDIR, ROOT1, oldKey, "read", Date.now(), { id: "rc-test-old-0001" });
+  await RD.page.reload({ waitUntil: "domcontentloaded" });
+  await waitFeed(RD.page, FEED1, "rc reload");
+  await RD.page.waitForTimeout(2_500);
+  const was = await nodeOf(RD, oldKey);
+  check(
+    was?.ticked === true && was.hint === "read",
+    "the old answer shows read",
+    JSON.stringify(was && [was.ticked, was.hint]),
+  );
+  ans.content = [{ type: "text", text: `${oldText}\n\nUpdate: the washers came too.` }];
+  const newKey = store.reportKeyOf(rowWordsOf(ans));
+  await RD.page.reload({ waitUntil: "domcontentloaded" });
+  await waitFeed(RD.page, FEED1, "rc reload");
+  await RD.page.waitForTimeout(2_500);
+  const now = await nodeOf(RD, newKey);
+  check(
+    newKey !== oldKey &&
+      now &&
+      now.ticked === false &&
+      now.hint !== "read" &&
+      !(await nodeOf(RD, oldKey)),
+    "a new answer text is a new key: unread again, the old receipt does not apply",
+    JSON.stringify(now && [now.ticked, now.hint]),
+  );
+  await RD.page.evaluate((k) => {
+    [...document.querySelectorAll("#messages .report-end")]
+      .find((n) => n.dataset.reportKey === k)
+      ?.scrollIntoView({ block: "center" });
+  }, newKey);
+  await moveAway(RD);
+  await shot(RD, "receipts-new-answer");
+  ans.content = [{ type: "text", text: oldText }];
+});
+
+await step("receipts-offline", async () => {
+  await resetReceipts();
+  await RD.page.reload({ waitUntil: "domcontentloaded" });
+  await waitFeed(RD.page, FEED1, "rc reload");
+  await RD.page.waitForTimeout(2_500);
+  const target = await openReportInView(RD);
+  await RD.ctx.setOffline(true);
+  const t0 = Date.now();
+  await tapReport(RD, target.key, "tick");
+  await sleep(1_500);
+  const n = await nodeOf(RD, target.key);
+  const queue = await RD.page.evaluate(() =>
+    JSON.parse(localStorage.getItem("report-receipts:queue") || "[]"),
+  );
+  const mine = queue.filter((q) => q.key === target.key && q.state === "read");
+  check(
+    n?.ticked === true && !n.err && mine.length === 1,
+    "offline: the tick shows, no error, one read waits in the queue",
+    JSON.stringify([n?.ticked, n?.err, mine.length]),
+  );
+  check(
+    bodiesSince(t0).filter((b) => b.key === target.key).length === 0,
+    "offline: nothing reached the server",
+  );
+  await RD.ctx.setOffline(false);
+  await RD.page.evaluate(() => window.dispatchEvent(new Event("online")));
+  const r = await until(() => diskReceipt(target.key)?.state === "read", 8_000);
+  await sleep(1_500);
+  const reads = bodiesSince(t0).filter((b) => b.key === target.key && b.state === "read");
+  check(r.v === true, "back online: the read reaches the store", `${r.ms} ms`);
+  check(
+    reads.length >= 1 && new Set(reads.map((b) => b.id)).size === 1 && reads[0].id === mine[0].id,
+    "it went with the queued id (a resend would carry the same one)",
+    JSON.stringify(reads.map((b) => b.id)),
+  );
+  check(
+    Object.keys(receiptsOnDisk()?.ids ?? {}).filter((id) => id === mine[0].id).length === 1 &&
+      apiLog.filter((l) => /receipt .* read now=read/.test(l)).length >= 1,
+    "the store took that id once",
+  );
+  const left = await RD.page.evaluate(() =>
+    JSON.parse(localStorage.getItem("report-receipts:queue") || "[]"),
+  );
+  check(left.length === 0, "the queue is empty", JSON.stringify(left));
+  for (const X of [RD, RQ]) {
+    await X?.ctx.close();
+  }
+  RD = null;
+  RQ = null;
+});
 
 // ── the end ──
 console.log(`\nkeys: ${JSON.stringify(keys)}`);

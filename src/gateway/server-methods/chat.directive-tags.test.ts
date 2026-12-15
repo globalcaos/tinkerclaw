@@ -6,6 +6,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ModelCatalogEntry } from "../../agents/model-catalog.types.js";
 import type { MsgContext } from "../../auto-reply/templating.js";
 import {
+  PROMPT_LEDGER_BOOT_WINDOW_MS,
+  PromptLedger,
+  setPromptLedgerForTest,
+} from "../prompt-ledger.js";
+import {
   GATEWAY_CLIENT_CAPS,
   GATEWAY_CLIENT_MODES,
   GATEWAY_CLIENT_NAMES,
@@ -44,6 +49,7 @@ const mockState = vi.hoisted(() => ({
       replyToId?: string;
       replyToCurrent?: boolean;
       isReasoning?: boolean;
+      isError?: boolean;
     };
   }>,
   dispatchError: null as Error | null,
@@ -3099,5 +3105,81 @@ describe("chat directive tag stripping for non-streaming final payloads", () => 
         },
       });
     });
+  });
+});
+
+// FORK 2026-12-14 (refused-turn-keeps-prompt): a turn refused before any run started (a
+// pay-per-token model with no approval, twice that afternoon) wrote only its red error row. The
+// typed prompt reached no transcript, so a reload showed an error that answered nothing, and the
+// text was gone. It is written now when nothing else will write it: the failure is terminal (a
+// recoverable one is re-sent by the page's retry ladder under a fresh key) and the prompt ledger
+// has settled it (a restart-touched failure waits for a re-run, whose runner writes the row).
+describe("chat.send keeps the typed prompt when its turn fails before any run", () => {
+  const PAID_REFUSAL =
+    "⚠️ Agent failed before reply: refused: deepinfra/Qwen/Qwen3.8-2.4T-A95B is pay-per-token; explicit owner approval is required (--paid).\nLogs: openclaw logs --follow";
+
+  afterEach(() => {
+    mockState.dispatchedReplies = [];
+    setPromptLedgerForTest(undefined);
+  });
+
+  function installLedger(uptimeMs: number) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-refused-prompt-ledger-"));
+    setPromptLedgerForTest(
+      new PromptLedger({ dir, log: { info: () => {}, warn: () => {} }, uptimeMs: () => uptimeMs }),
+    );
+  }
+
+  function transcriptMessages(): Array<Record<string, unknown>> {
+    return fs
+      .readFileSync(mockState.transcriptPath, "utf-8")
+      .split(/\r?\n/)
+      .filter((line) => line.trim())
+      .map((line) => JSON.parse(line) as { type?: string; message?: Record<string, unknown> })
+      .filter((entry) => entry.type === "message" && entry.message)
+      .map((entry) => entry.message as Record<string, unknown>);
+  }
+
+  async function sendRefused(idempotencyKey: string, errorText: string) {
+    mockState.dispatchedReplies = [
+      { kind: "block", payload: { text: "Model set to deepinfra/Qwen/Qwen3.8-2.4T-A95B." } },
+      { kind: "final", payload: { text: errorText, isError: true } },
+    ];
+    await runNonStreamingChatSend({
+      context: createChatContext(),
+      respond: vi.fn(),
+      idempotencyKey,
+      message: "the owner's long prompt",
+    });
+  }
+
+  it("writes the prompt before the error when the refusal is terminal and settled", async () => {
+    createTranscriptFixture("openclaw-chat-send-refused-prompt-");
+    installLedger(PROMPT_LEDGER_BOOT_WINDOW_MS + 60_000);
+    await sendRefused("idem-refused-paid", PAID_REFUSAL);
+
+    const messages = transcriptMessages();
+    expect(messages.map((m) => m.role)).toEqual(["user", "assistant"]);
+    expect(messages[0]).toMatchObject({
+      content: "the owner's long prompt",
+      idempotencyKey: "idem-refused-paid",
+    });
+    expect(JSON.stringify(messages[1])).toContain("pay-per-token");
+  });
+
+  it("leaves a recoverable failure to the page's retry ladder", async () => {
+    createTranscriptFixture("openclaw-chat-send-refused-ratelimit-");
+    installLedger(PROMPT_LEDGER_BOOT_WINDOW_MS + 60_000);
+    await sendRefused("idem-refused-429", "⚠️ Agent failed before reply: 429 rate limit exceeded.");
+
+    expect(transcriptMessages().map((m) => m.role)).toEqual(["assistant"]);
+  });
+
+  it("leaves a prompt the ledger will re-run to that run", async () => {
+    createTranscriptFixture("openclaw-chat-send-refused-waiting-");
+    installLedger(1_000);
+    await sendRefused("idem-refused-waiting", PAID_REFUSAL);
+
+    expect(transcriptMessages().map((m) => m.role)).toEqual(["assistant"]);
   });
 });

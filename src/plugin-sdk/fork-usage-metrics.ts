@@ -14,6 +14,7 @@
  */
 
 export {
+  CLAUDE_SEAT_MAX_AGE_MS,
   getBillingRouteView,
   getGrokSeatAvailability,
   setBillingSeatReader,

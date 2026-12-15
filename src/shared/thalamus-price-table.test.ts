@@ -47,8 +47,22 @@ describe("thalamus price table: Anthropic list prices", () => {
     expect(read("claude-code/claude-opus-5-5")).toBeCloseTo(0.2, 10);
     expect(read("claude-code/claude-opus-5")).toBeCloseTo(0.5, 10);
     expect(read("claude-code/claude-fable-5-1")).toBeCloseTo(0.25, 10);
-    expect(read("claude-code/claude-sonnet-5-5")).toBeCloseTo(0.2, 10);
+    expect(read("claude-code/claude-sonnet-5-5")).toBeCloseTo(0.1, 10);
+    expect(cachePolicyFor("claude-code/claude-sonnet-5-5")?.readMult).toBe(0.05);
     expect(read("claude-code/claude-haiku-4-5")).toBeCloseTo(0.1, 10);
+  });
+
+  it("prices Haiku 5.5 by prompt length: base up to 100,000 tokens, the higher tier only over it", () => {
+    expect(ratesFor("claude-code/claude-haiku-5-5", 100_000)).toEqual({
+      inputPerMTok: 0.1,
+      outputPerMTok: 0.5,
+      cacheReadPerMTok: 0.1 * 0.1,
+    });
+    expect(ratesFor("claude-code/claude-haiku-5-5", 100_001)).toEqual({
+      inputPerMTok: 0.5,
+      outputPerMTok: 2.5,
+      cacheReadPerMTok: 0.05,
+    });
   });
 
   it("does not let Fable 5.1 match the Fable 5 row, or the reverse", () => {

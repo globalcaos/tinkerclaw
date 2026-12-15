@@ -20,6 +20,10 @@ export type ContextPruningRuntimeValue = {
   /** FORK: drop thinking blocks during pruning when the active replay policy requires it. */
   dropThinkingBlocks?: boolean;
   lastCacheTouchAt?: number | null;
+  /** FORK 2026-12-13 (lane B): the chat whose `context.evict` rows this runtime writes. */
+  sessionKey?: string;
+  /** FORK 2026-12-13 (lane B): sticky.ts's key; the session id, so /new starts clean. */
+  stickyKey?: string;
 };
 
 // Important: this relies on Pi passing the same SessionManager object instance into

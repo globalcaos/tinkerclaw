@@ -47,6 +47,13 @@ describe("the install's setting", () => {
     expect(readLookSetting({ openAtLatest: true })!.openAtLatest).toBe(true);
   });
 
+  it("colors the models panel by brand unless the install says by price", () => {
+    expect(readLookSetting(undefined)!.modelColors).toBe("brand");
+    expect(readLookSetting({ modelColors: "brand" })!.modelColors).toBe("brand");
+    expect(readLookSetting({ modelColors: "rainbow" })!.modelColors).toBe("brand");
+    expect(readLookSetting({ modelColors: "price" })!.modelColors).toBe("price");
+  });
+
   it("takes the greeting and the shortcuts as written, without the blank ones", () => {
     const welcome = { greeting: " Good morning ", shortcuts: ["Garden", " ", "Invoices "] };
     expect(readLookSetting({ welcome })).toMatchObject({

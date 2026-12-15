@@ -610,6 +610,41 @@ describe("initPhoneMode", () => {
       );
     });
 
+    // FORK 2026-12-12 (mega-chat reminder): the Auto-remind switch shows exactly with Tasks, from the page's state.
+    it("shows the Auto-remind switch with Tasks only, checked from the state, and reports a turn", () => {
+      const remind = () => header().querySelector<HTMLElement>(".phone-remind")!;
+      const input = () => header().querySelector<HTMLInputElement>("#phone-remind")!;
+      const tasks = () => header().querySelector<HTMLElement>("#phone-tasks")!;
+      let state: { on: boolean; file: string | null } | null = null;
+      deps.toggleChart = vi.fn();
+      deps.toggleTasks = vi.fn();
+      deps.reminder = () => state;
+      deps.setReminder = vi.fn();
+      ctl.render();
+      // tab-a is no area's root: no Tasks, no switch
+      expect(tasks().hidden).toBe(true);
+      expect(remind().hidden).toBe(true);
+      deps.areaGroups = () => [
+        { id: "work", name: "Work", icon: "🏭", tabIds: ["tab-a"], rootId: "tab-a" },
+      ];
+      ctl.render();
+      expect(tasks().hidden).toBe(false);
+      expect(remind().hidden).toBe(false);
+      expect(tasks().nextElementSibling).toBe(remind());
+      expect(input().disabled).toBe(true); // unread
+      state = { on: true, file: "/tmp/r.md" };
+      ctl.render();
+      expect(input().disabled).toBe(false);
+      expect(input().checked).toBe(true);
+      expect(remind().dataset.hint).toContain("/tmp/r.md");
+      input().click();
+      expect(deps.setReminder).toHaveBeenCalledWith(false);
+      // without the Tasks panel there is no switch either
+      deps.toggleTasks = undefined;
+      ctl.render();
+      expect(remind().hidden).toBe(true);
+    });
+
     it("the chat list plus and header alias both request a mega-chat", () => {
       ctl.toggleSheet(true);
       sheet().querySelector<HTMLElement>('[data-phone-act="new"]')!.click();
@@ -749,6 +784,43 @@ describe("initPhoneMode", () => {
         // the click a browser may send at the end of a swipe that started on the tab
         nav.click();
         expect(isOn("phone-left-open")).toBe(true);
+      });
+
+      // 2026-12-11: an exec swipe moved only the tab and the Graphs panel came in after the finger lifted, so on the
+      // phone the drawer looked empty while it was pulled, unlike the other drawers.
+      it("an exec swipe slides the Graphs panel in under the finger, its tab on the rim, like the other drawers", () => {
+        const { app } = stubRimExec();
+        const panel = document.createElement("aside");
+        panel.id = "exec-panel";
+        app.appendChild(panel);
+        deps.execPanel = vi.fn(() => panel);
+        const y = Math.round(window.innerHeight * 0.75);
+        const w = window.innerWidth;
+        const x1 = Math.round(w * 0.5);
+        document.dispatchEvent(pointer("pointerdown", 5, y, 0));
+        document.dispatchEvent(pointer("pointermove", 30, y + 2, 50));
+        document.dispatchEvent(pointer("pointermove", x1, y + 4, 400));
+        // the panel's right edge is under the finger (x1 - 5 px in), the tab on that edge
+        const m = /^translateX\((-?[\d.]+)px\)$/.exec(panel.style.transform);
+        expect(m).not.toBeNull();
+        expect(w + Number(m![1])).toBeCloseTo(x1 - 5, 0);
+        expect(panel.style.visibility).toBe("visible");
+        expect(tab("phone-tab-exec").style.transform).toBe(`translateX(${x1 - 5}px)`);
+        document.dispatchEvent(pointer("pointerup", x1, y + 4, 600));
+        expect(app.classList.contains("exec-mode")).toBe(true);
+        expect(panel.style.transform).toBe("");
+        expect(panel.style.visibility).toBe("");
+        // a short, slow pull lets go: closed again, nothing left on the panel
+        document.getElementById("rim-exec")!.click();
+        expect(app.classList.contains("exec-mode")).toBe(false);
+        document.dispatchEvent(pointer("pointerdown", 5, y, 5000));
+        document.dispatchEvent(pointer("pointermove", 30, y + 2, 5050));
+        document.dispatchEvent(pointer("pointermove", 60, y + 2, 5600));
+        expect(panel.style.transform).not.toBe("");
+        document.dispatchEvent(pointer("pointerup", 60, y + 2, 5900));
+        expect(app.classList.contains("exec-mode")).toBe(false);
+        expect(panel.style.transform).toBe("");
+        expect(panel.style.visibility).toBe("");
       });
 
       it("the exec tab presses #rim-exec, lights the 🎯 alias, and Back closes exec after the drawers", () => {

@@ -7,6 +7,11 @@
  * tool outputs (>1 KB by default).
  */
 
+import {
+  APPENDED_PROMPT_BLOCKS,
+  splitRecallPack,
+  withoutLeadingPromptBlocks,
+} from "../../shared/appended-prompt-blocks.js";
 import { createArtifactStore } from "./artifact-store.js";
 import { createEventStore, estimateTokens } from "./event-store.js";
 import type { EventKind, MemoryEvent } from "./event-types.js";
@@ -66,6 +71,32 @@ function extractToolCalls(
           ? (c["arguments"] as Record<string, unknown>)
           : {},
     }));
+}
+
+// FORK 2026-12-13 (recall line): a user turn reaches the store with total-recall's pack and the prompt wrappers
+// around the owner's words, so the next pack retrieved the old packs, nested again and again. Only his words are kept.
+const TURN_CONTEXT_BLOCK = /<turn_context>[\s\S]*?<\/turn_context>/g;
+const RECALL_PACK_HEAD = /## (?:Retrieved Memory Context|From the Shared Memory Bank)/;
+
+/**
+ * The owner's words of a stored user turn: the recall pack (seam rule), the leading prompt blocks, every
+ * `<turn_context>` block and the appended blocks cut off. Null when nothing is left or a pack head survives.
+ */
+export function userMessageToStore(text: string): string | null {
+  let s = text;
+  const split = splitRecallPack(s);
+  if (split) {
+    s = split.rest;
+  }
+  s = withoutLeadingPromptBlocks(s).replace(TURN_CONTEXT_BLOCK, "");
+  for (const re of APPENDED_PROMPT_BLOCKS) {
+    const m = re.exec(s);
+    if (m) {
+      s = s.slice(0, m.index);
+    }
+  }
+  s = s.trim();
+  return s === "" || RECALL_PACK_HEAD.test(s) ? null : s;
 }
 
 /** Default threshold above which tool output is externalised to the artifact store. */
@@ -245,7 +276,21 @@ export function createIngestionPipeline(config: IngestionPipelineConfig): Ingest
     eventStore,
 
     ingestUserMessage(text, turnId) {
-      return append("user_message", text, turnId);
+      // FORK 2026-12-13 (recall line): nothing of a pack or a wrapper is stored; a turn with no words left is not.
+      const words = userMessageToStore(text);
+      if (words === null) {
+        return {
+          id: "",
+          timestamp: new Date().toISOString(),
+          turnId,
+          sessionKey,
+          kind: "user_message",
+          content: "",
+          tokens: 0,
+          metadata: { importance: importanceFor("user_message") },
+        };
+      }
+      return append("user_message", words, turnId);
     },
 
     ingestAssistantMessage(text, turnId) {

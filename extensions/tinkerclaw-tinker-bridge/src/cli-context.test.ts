@@ -390,6 +390,60 @@ describe("cli-context: r0, the remainder the transcript never records", () => {
   });
 });
 
+describe("cli-context: what a compaction shed (Thalamus economy lane B)", () => {
+  const BEFORE = [
+    attachment("prompt_snapshot", { systemPrompt: [`${sized("Persona.", 700)}${moral(350)}`] }),
+    attachment("hook_additional_context", { content: [moral(700)], hookEvent: "SessionStart" }),
+    userRecord(sized("Hello.", 70)),
+    ...assistant("msg_1", [{ type: "text", text: sized("Hi.", 70) }], usageOf(0, 2_000, 0)),
+    toolResult("toolu_1", sized("output", 350)),
+    toolResult("toolu_2", sized("listing", 700)),
+  ];
+  const BOUNDARY = {
+    type: "system",
+    subtype: "compact_boundary",
+    compactMetadata: { trigger: "auto", preTokens: 2_400 },
+  };
+
+  it("snapshots the buckets a boundary resets, read by the refresh after the count", () => {
+    const file = writeTranscript(BEFORE);
+    const reader = createCliContextReader(file);
+    reader.refresh();
+    const before = reader.boundaryCount();
+    expect(before).toBe(0);
+    fs.appendFileSync(
+      file,
+      jsonl([BOUNDARY, userRecord(sized("Summary.", 70), { isCompactSummary: true })]),
+    );
+    reader.refresh();
+    expect(reader.boundaryCount()).toBe(1);
+    // toolResults (350 + 700) / 3.5 = 300; conversation 20 (assistant) + 20 (the prompt);
+    // injected = the hook's moral code inside the messages, 700 / 3.5 = 200 (not part of kept);
+    // kept = system 200 + its moral 100 + r0 (2,000 - 200 - 100 - 200 hook moral - 20 prompt = 1,480).
+    expect(reader.shedSince(before)).toEqual({
+      toolResults: 300,
+      conversation: 40,
+      injected: 200,
+      toolResultCount: 2,
+      keptSystem: 200 + 100 + 1_480,
+    });
+  });
+
+  it("when the transcript has not caught up, the context read so far is the pre-boundary one", () => {
+    const reader = createCliContextReader(writeTranscript(BEFORE));
+    reader.refresh();
+    const before = reader.boundaryCount();
+    reader.refresh();
+    expect(reader.shedSince(before)).toMatchObject({ toolResults: 300, toolResultCount: 2 });
+  });
+
+  it("a reader that read nothing has no snapshot", () => {
+    const reader = createCliContextReader(path.join(dir, "missing.jsonl"));
+    reader.refresh();
+    expect(reader.shedSince(0)).toBeUndefined();
+  });
+});
+
 describe("cli-context: incremental reads", () => {
   const LINES = [
     attachment("prompt_snapshot", { systemPrompt: [sized("You are Jarvis.", 700)] }),

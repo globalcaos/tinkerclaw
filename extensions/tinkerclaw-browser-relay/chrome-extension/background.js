@@ -113,20 +113,21 @@ function isLoopbackHostName(host) {
   return h === "localhost" || h === "::1" || h === "::ffff:127.0.0.1" || /^127\./.test(h);
 }
 
-async function getRelayHost() {
-  const stored = await chrome.storage.local.get(["relayHost"]);
+function relayHostOf(stored) {
   const raw = String(stored.relayHost || "").trim();
   return raw || DEFAULT_HOST;
 }
 
-async function getRelayPort() {
-  const stored = await chrome.storage.local.get(["relayPort"]);
-  const raw = stored.relayPort;
-  const n = Number.parseInt(String(raw || ""), 10);
+function relayPortOf(stored) {
+  const n = Number.parseInt(String(stored.relayPort || ""), 10);
   if (!Number.isFinite(n) || n <= 0 || n > 65535) {
     return DEFAULT_PORT;
   }
   return n;
+}
+
+async function getRelayHost() {
+  return relayHostOf(await chrome.storage.local.get(["relayHost"]));
 }
 
 async function getRelayBrowserId() {
@@ -138,35 +139,6 @@ async function getRelayBrowserId() {
   const id = crypto.randomUUID();
   await chrome.storage.local.set({ relayBrowserId: id });
   return id;
-}
-
-async function getRelayToken(host) {
-  // Try stored token first
-  const stored = await chrome.storage.local.get(["relayToken"]);
-  if (stored.relayToken) {
-    return stored.relayToken;
-  }
-
-  // The relay only waives the token for a chrome-extension:// origin arriving over
-  // loopback (extension-relay.ts upgrade handler). A remote relay always demands one,
-  // so never pretend an empty token is fine there.
-  if (!isLoopbackHostName(host ?? DEFAULT_HOST)) {
-    return "";
-  }
-
-  // Auto-discover: probe the relay status endpoint (no auth needed for status)
-  const port = await getRelayPort();
-  try {
-    const resp = await fetch(`http://${host ?? DEFAULT_HOST}:${port}/extension/status`);
-    if (resp.ok) {
-      // Relay is up and doesn't require token for extension connections
-      // (loopback + chrome-extension:// origin is sufficient)
-      return "";
-    }
-  } catch {
-    // Relay not reachable — will retry on connect
-  }
-  return "";
 }
 
 // ---------------------------------------------------------------------------
@@ -251,14 +223,36 @@ async function removeTabFromGroup(tabId) {
 // Persistence — shared tab IDs survive service worker restarts
 // ---------------------------------------------------------------------------
 
+// Tab ids are reused from one browser session to the next, so the saved ids live in
+// chrome.storage.session (kept across worker restarts, wiped when the browser closes). A list left
+// in storage.local by an older version could point at unrelated tabs now: it is dropped.
+//
+// The "Tinker Shared" group is how shares come back after the browser restarts (session restore
+// brings the group back). It is read only in the first minute of a browser session: later, a tab in
+// the group may be one the user dragged there, or one Chrome put there because it was opened from a
+// link in a shared tab, and neither was shared with a click.
+const GROUP_RESTORE_WINDOW_MS = 60_000;
+
 async function saveSharedTabs() {
   const tabIds = Array.from(tabs.keys());
-  await chrome.storage.local.set({ tinkerSharedTabs: tabIds });
+  await chrome.storage.session.set({ tinkerSharedTabs: tabIds });
+}
+
+async function groupRestoreAllowed() {
+  const { tinkerGroupRestoreUntil } = await chrome.storage.session.get("tinkerGroupRestoreUntil");
+  if (typeof tinkerGroupRestoreUntil === "number") {
+    return Date.now() < tinkerGroupRestoreUntil;
+  }
+  await chrome.storage.session.set({
+    tinkerGroupRestoreUntil: Date.now() + GROUP_RESTORE_WINDOW_MS,
+  });
+  return true;
 }
 
 async function restoreSharedTabs() {
+  await chrome.storage.local.remove("tinkerSharedTabs");
   // Strategy 1: Try restoring by saved tab IDs (same browser session)
-  const { tinkerSharedTabs } = await chrome.storage.local.get("tinkerSharedTabs");
+  const { tinkerSharedTabs } = await chrome.storage.session.get("tinkerSharedTabs");
   if (tinkerSharedTabs && Array.isArray(tinkerSharedTabs)) {
     for (const tabId of tinkerSharedTabs) {
       try {
@@ -274,22 +268,24 @@ async function restoreSharedTabs() {
   }
 
   // Strategy 2: Find tabs in existing "Tinker Shared" group (survives browser restart)
-  try {
-    const groups = await chrome.tabGroups.query({ title: TAB_GROUP_NAME });
-    for (const group of groups) {
-      const groupTabs = await chrome.tabs.query({ groupId: group.id });
-      for (const tab of groupTabs) {
-        if (tab.id && !tabs.has(tab.id)) {
-          try {
-            await attachTab(tab.id, { skipAttachedEvent: true });
-          } catch {
-            // Tab may not be attachable (chrome:// pages, etc.)
+  if (await groupRestoreAllowed()) {
+    try {
+      const groups = await chrome.tabGroups.query({ title: TAB_GROUP_NAME });
+      for (const group of groups) {
+        const groupTabs = await chrome.tabs.query({ groupId: group.id });
+        for (const tab of groupTabs) {
+          if (tab.id && !tabs.has(tab.id)) {
+            try {
+              await attachTab(tab.id, { skipAttachedEvent: true });
+            } catch {
+              // Tab may not be attachable (chrome:// pages, etc.)
+            }
           }
         }
       }
+    } catch {
+      // tabGroups API might not be available
     }
-  } catch {
-    // tabGroups API might not be available
   }
 
   await saveSharedTabs(); // Clean up stale IDs
@@ -326,10 +322,13 @@ async function findRelayPort(host, basePort) {
 
 /** Host, port and token of the relay set in the options. */
 async function resolveRelay() {
-  const host = await getRelayHost();
-  const basePort = await getRelayPort();
-  const port = await findRelayPort(host, basePort);
-  const token = await getRelayToken(host);
+  // One read for all three: a relay saved between two reads would pair one relay's host with the
+  // other relay's token, and the token would go to the wrong host.
+  const stored = await chrome.storage.local.get(["relayHost", "relayPort", "relayToken"]);
+  const host = relayHostOf(stored);
+  const port = await findRelayPort(host, relayPortOf(stored));
+  // The relay waives the token only for a chrome-extension:// origin arriving over loopback.
+  const token = String(stored.relayToken || "");
   if (!token && !isLoopbackHostName(host)) {
     throw new Error(
       `Relay host ${host} is not loopback, so the relay requires a token. ` +
@@ -385,6 +384,18 @@ async function ensureRelayConnection() {
         clearTimeout(t);
         reject(new Error(`WebSocket closed (${ev.code} ${ev.reason || "no reason"})`));
       });
+    }).catch((err) => {
+      // A socket that opens after we gave up would have no message handler and would make the
+      // next ensureRelayConnection() believe the relay is connected.
+      if (relayWs === ws) {
+        relayWs = null;
+      }
+      try {
+        ws.close();
+      } catch {
+        // already closed
+      }
+      throw err;
     });
 
     ws.addEventListener("message", (event) => void onRelayMessage(String(event.data || "")));
@@ -594,15 +605,22 @@ async function attachTab(tabId, opts = {}) {
   }
   const debuggee = { tabId };
   await chrome.debugger.attach(debuggee, "1.3");
-  await chrome.debugger.sendCommand(debuggee, "Page.enable").catch(() => {});
-
-  const info = /** @type {any} */ (
-    await chrome.debugger.sendCommand(debuggee, "Target.getTargetInfo")
-  );
-  const targetInfo = info?.targetInfo;
-  const targetId = String(targetInfo?.targetId || "").trim();
-  if (!targetId) {
-    throw new Error("Target.getTargetInfo returned no targetId");
+  let targetInfo;
+  let targetId;
+  try {
+    await chrome.debugger.sendCommand(debuggee, "Page.enable").catch(() => {});
+    const info = /** @type {any} */ (
+      await chrome.debugger.sendCommand(debuggee, "Target.getTargetInfo")
+    );
+    targetInfo = info?.targetInfo;
+    targetId = String(targetInfo?.targetId || "").trim();
+    if (!targetId) {
+      throw new Error("Target.getTargetInfo returned no targetId");
+    }
+  } catch (err) {
+    // Do not leave the debugger on a tab the extension no longer tracks.
+    await chrome.debugger.detach(debuggee).catch(() => {});
+    throw err;
   }
 
   const sessionId = `tc-tab-${nextSession++}`;
@@ -981,10 +999,11 @@ function reattachTabWithBackoff(tabId, backoffMs = 1000) {
   reattachTimers.set(tabId, { timer });
 }
 
-// Reasons Chrome reports when the TAB itself is gone — a real, permanent end of
-// the share. Everything else (canceled_by_user, replaced_with_devtools, or an
-// undefined reason from a service-worker recycle) is treated as transient.
-const PERMANENT_DETACH_REASONS = new Set(["target_closed", "tab_closed"]);
+// Reasons that end the share for good: the tab is gone, or the user pressed Cancel on Chrome's
+// "started debugging this browser" bar (canceled_by_user), which must not be undone by a re-attach.
+// Everything else (replaced_with_devtools, or an undefined reason from a service-worker recycle)
+// is treated as transient.
+const PERMANENT_DETACH_REASONS = new Set(["target_closed", "tab_closed", "canceled_by_user"]);
 
 function onDebuggerDetach(source, reason) {
   const tabId = source.tabId;
@@ -1025,15 +1044,18 @@ function onDebuggerDetach(source, reason) {
 // Action click — toggle sharing for the active tab
 // ---------------------------------------------------------------------------
 
-async function connectOrToggleForActiveTab() {
-  const [active] = await chrome.tabs.query({ active: true, currentWindow: true });
-  const tabId = active?.id;
+// Chrome passes the tab whose icon was clicked; asking for the active tab later could pick another.
+async function toggleTab(clicked) {
+  const tabId = clicked?.id;
   if (!tabId) {
     return;
   }
 
+  // A tab that is shared, being shared, or re-attaching ("…") is unshared by a click. Sharing it
+  // again would attach the debugger twice and lose track of the first attach.
   const existing = tabs.get(tabId);
-  if (existing?.state === "connected") {
+  if (existing) {
+    existing.cancelled = true; // a share still in flight stops at its next step
     // Unshare
     await removeTabFromGroup(tabId);
     await detachTab(tabId, "toggle");
@@ -1044,7 +1066,8 @@ async function connectOrToggleForActiveTab() {
   }
 
   // Share
-  tabs.set(tabId, { state: "connecting" });
+  const claim = { state: "connecting" };
+  tabs.set(tabId, claim);
   setBadge(tabId, "connecting");
   void chrome.action
     .setTitle({
@@ -1055,12 +1078,25 @@ async function connectOrToggleForActiveTab() {
 
   try {
     await ensureRelayConnection();
+    if (claim.cancelled) {
+      return; // clicked again (unshared) while connecting
+    }
     await attachTab(tabId);
+    if (claim.cancelled) {
+      // Unshared while the debugger was attaching: that detach came too early to take effect.
+      await detachTab(tabId, "toggle");
+      await saveSharedTabs();
+      updateGlobalBadge();
+      return;
+    }
     await addTabToGroup(tabId);
     await saveSharedTabs();
     updateGlobalBadge();
     await ensureKeepAlive();
   } catch (err) {
+    if (claim.cancelled) {
+      return; // unshared meanwhile; detachTab already cleaned up
+    }
     tabs.delete(tabId);
     setBadge(tabId, "error");
     void chrome.action
@@ -1074,7 +1110,7 @@ async function connectOrToggleForActiveTab() {
   }
 }
 
-chrome.action.onClicked.addListener(() => void connectOrToggleForActiveTab());
+chrome.action.onClicked.addListener((tab) => void toggleTab(tab));
 
 // ---------------------------------------------------------------------------
 // Tab removal cleanup — if user closes a shared tab
@@ -1210,20 +1246,53 @@ for (const ms of [3000, 10000, 30000]) {
 // FORK 2026-10-15 — Tinker page → local helper (see tinker-bridge.js). Only messages from this
 // extension's own content script on a /tinker/ page reach the helper; only three actions pass.
 const LOCAL_HELPER = "com.tinkerclaw.local";
-chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  if (!message || !message.tinkerLocal) return false;
-  if (sender.id !== chrome.runtime.id || !/\/tinker\//.test(sender.url || "")) {
-    sendResponse({ ok: false, error: "not from a Tinker page" });
+
+// The content script runs on any site with /tinker/ in its path, so the page itself proves nothing.
+// Only Tinker served from this machine (loopback) or from the gateway set as relay host may reach the
+// helper, matched on the parsed host and path, never on a substring of the URL.
+function isLoopbackPageHost(hostname) {
+  const h = hostname.replace(/^\[|\]$/g, "");
+  return h === "localhost" || h === "::1" || /^127(\.\d{1,3}){3}$/.test(h);
+}
+
+async function isTinkerPage(url) {
+  let page;
+  try {
+    page = new URL(url || "");
+  } catch {
     return false;
   }
+  if (!["http:", "https:"].includes(page.protocol) || !page.pathname.startsWith("/tinker/")) {
+    return false;
+  }
+  const host = page.hostname.toLowerCase();
+  if (isLoopbackPageHost(host)) {
+    return true;
+  }
+  const relayHost = (await getRelayHost()).toLowerCase().replace(/^\[|\]$/g, "");
+  return host.replace(/^\[|\]$/g, "") === relayHost;
+}
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (!message || !message.tinkerLocal) return false;
   const msg = message.tinkerLocal;
   if (!["ping", "open", "play"].includes(msg && msg.action)) {
     sendResponse({ ok: false, error: "unknown action" });
     return false;
   }
-  chrome.runtime.sendNativeMessage(LOCAL_HELPER, msg, (res) => {
-    const err = chrome.runtime.lastError;
-    sendResponse(err ? { ok: false, error: err.message, noHelper: true } : res);
+  if (sender.id !== chrome.runtime.id) {
+    sendResponse({ ok: false, error: "not from a Tinker page" });
+    return false;
+  }
+  void isTinkerPage(sender.url).then((trusted) => {
+    if (!trusted) {
+      sendResponse({ ok: false, error: "not from a Tinker page" });
+      return;
+    }
+    chrome.runtime.sendNativeMessage(LOCAL_HELPER, msg, (res) => {
+      const err = chrome.runtime.lastError;
+      sendResponse(err ? { ok: false, error: err.message, noHelper: true } : res);
+    });
   });
   return true; // answer comes asynchronously
 });

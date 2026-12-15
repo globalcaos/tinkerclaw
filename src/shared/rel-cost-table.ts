@@ -420,6 +420,7 @@ export const REL_COST_TABLE: { modelMatch: RegExp; relCost: number }[] = [
   { modelMatch: /ling-3\.0-flash/i, relCost: 0.063 }, // $0.021/$0.063 OR, ctx 262k
   { modelMatch: /ling-3\.1-flash/i, relCost: 0.9 }, // re-checked 2026-12-08 live endpoints. $0.3/$0.9 Ant Digital cheapest (was $0.225, +300%). Earlier: re-checked 2026-11-26 live endpoints. $0.075/$0.225 Ant Digital, the only seat (was $0.18, +25%). Earlier: re-checked 2026-11-21 live endpoints. $0.06/$0.18 Novita (was $0.045/$0.135, +33%). Earlier: re-checked 2026-11-07 live endpoints. $0.045/$0.135 Novita cheapest (was DeepInfra $0.075/$0.225, -40%: Novita now undercuts it, may revert), ctx 262k. Earlier: $0.075/$0.225 OR (Novita, only seller), read live 2026-10-14; OR listed it at $0 until the day before
   { modelMatch: /longcat-2\.0/i, relCost: 1.2 }, // $0.300/$1.200 OR, ctx 1.05M
+  { modelMatch: /step-5(?!-preview)/i, relCost: 2.7 }, // 2026-12-14 live OpenRouter Step 5: $1.00/$2.70
   { modelMatch: /step-5-preview/i, relCost: 2.7 }, // 2026-11-21 live endpoints. $1.00/$2.70 StepFun fp8 and Featherless fp4 (had no row, so it drew at the 2.58 default)
   { modelMatch: /mistral-large-4/i, relCost: 2.1 }, // 2026-11-21 live endpoints. $0.70/$2.10 Mistral, 100% uptime (had no row, so it drew at the 2.58 default)
 
@@ -487,6 +488,9 @@ export const REL_COST_TABLE: { modelMatch: RegExp; relCost: number }[] = [
   // FORK 2026-11-18: gpt-6.2-astra ($8 in / $40 out) and gpt-6.2-sol ($2 in / $10 out), OpenRouter
   // live catalog. Seat probe on chatgpt.com/backend-api/codex: both → OK; -9-9 controls → 400.
   // The gpt-6-astra / gpt-6-sol rows below do NOT match the dotted 6.2 ids, so each needs its pair.
+  // FORK 2026-12-12: gpt-6.3-astra, $8 in / $40 out (OpenRouter live catalog openai/gpt-6.3-astra, same as 6.2).
+  { modelMatch: /openai-codex\/.*gpt-6\.3-astra/i, relCost: seatRelCost("openai", 40) }, // ChatGPT seat, $40 out
+  { modelMatch: /gpt-6\.3-astra/i, relCost: 40.0 }, // metered list fallback — $8 in / $40 out
   { modelMatch: /openai-codex\/.*gpt-6\.2-astra/i, relCost: seatRelCost("openai", 40) }, // ChatGPT Plus seat, $40 out
   { modelMatch: /gpt-6\.2-astra/i, relCost: 40.0 }, // metered list fallback — $8 in / $40 out
   { modelMatch: /openai-codex\/.*gpt-6\.2-sol/i, relCost: seatRelCost("openai", 10) }, // ChatGPT Plus seat, $10 out

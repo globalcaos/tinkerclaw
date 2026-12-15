@@ -53,6 +53,32 @@ workflow journals every 15 s (`gantt.py live`, in memory, the plan file is never
   and the bars of workflows the plan already lists.
 - `attach PLAN.json` gives a chat its tab by hand (another plan, another chat); `detach` drops it.
 
+## The mega-chat Gantt: families, drift, routing, parallel work (2026-12-11)
+
+The owner, 2026-12-11 18:13, asked to see how the butler keeps each ticket's subject, splits and
+merges work, and runs sub-agents, with a colour per family. Spec of record:
+`~/Documents/AI_reports/megachat-gantt-2026-12-09/SPEC.md` (change log). Feed contract:
+`extensions/tinkerclaw-megachat/gantt/AREA-FEED.md`. Page: bible §5.8BP.
+
+- **Colour = family, nothing else.** Families live in `~/.openclaw/data/megachat-gantt-domains/<area>.json`
+  (`domains[].{id,name,color}`, 4 to 7 per area, the chart folds the rest into "Other"). State is the fill:
+  done solid, running moving stripes, to do dashed outline, failed red edge.
+- **Change a family by hand:** edit that file, keep the ids and colours of families that survive, and
+  bump its `version` (the projection cache keys on it; without the bump the old ids stay). A rerun of
+  `gantt_area_domains.py` spends a Claude seat: run it by hand, once per area, never on a timer.
+  The Tasks panel reads the same file (`domains`, `lanes`, `asks`): tell its ticket when ids change.
+- **Drift:** `segments[].domain` and `asks[].domain` carry the ask's family; the chart draws each piece in
+  its family and a purity mark per ticket.
+- **Strands** come only from records: sub-agents from `~/.openclaw/subagents/runs.json` (start, end,
+  outcome; a run never closed is cut at its own timeout; anatomy has no row until a turn ends), long
+  jobs from `~/.openclaw/canvas/documents/lj-*/state.json` (the timer unit passes `--longjobs`).
+- **Known gap:** the butler's routing reason (`links[].reason`) has no record yet; it is computed in
+  `lib/ticket-coordination.mjs` `route()` and printed by `openclaw-ticket plan` only. Split cards show the
+  brief until `cmdSend` writes a marker the feed can read.
+- **Check the live feed:** `python3 -I -c` over `~/.openclaw/data/megachat-gantt/<area>/today.json`:
+  count `lanes[].strands` by `kind`, pieces with `domain`, `links` with `title`. Check the page with the
+  shots script: `node tinker-ui/scripts/area-gantt-shots.mjs --out <dir>` (synthetic feed, 34 checks).
+
 ### The machines panel
 
 The principal asked for it the same day: a small section listing the machines the project uses,

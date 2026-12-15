@@ -132,3 +132,81 @@ body.phone #messages .report-fold {
     min-width: 3em;
   }
 }
+/* FORK 2026-12-13 (response receipts, tinker-ui.md §5.8BM): his receipt on a report, at the row's left ("unseen",
+   "👁 glimpsed" dim, "✓ read"), and the Read tick, a 40 px target like the buttons. The tick does not fold. On the
+   folded line the hint sits before the time; a butler's fold says "not read by you" until he acts. */
+#messages .report-acts .report-receipt {
+  order: -1;
+  margin-right: auto;
+  align-self: center;
+}
+#messages .report-receipt {
+  flex: none;
+  font-size: 0.8em;
+  color: var(--muted);
+  white-space: nowrap;
+}
+#messages .report-receipt[data-receipt="glimpsed"] {
+  opacity: 0.7;
+}
+#messages .report-receipt[data-receipt="read"] {
+  color: var(--accent);
+}
+#messages .report-tick {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 40px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--muted);
+  font-size: 0.85em;
+  cursor: pointer;
+}
+#messages .report-tick:hover {
+  background: var(--surface2);
+  color: var(--text);
+  border-color: var(--accent);
+}
+#messages .report-tick input {
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+#messages .report-tick:has(input:checked) {
+  color: var(--text);
+  border-color: var(--accent);
+}
+#messages .report-tick:has(input:focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+/* The phone: one row for the hint, the tick, Dismiss and Discuss; tighter padding so it fits at 412 px. */
+@media (max-width: 480px) {
+  #messages .report-acts {
+    gap: 6px;
+  }
+  #messages :is(.report-read, .report-discuss, .report-full) {
+    min-width: 0;
+    padding: 0 10px;
+  }
+  #messages .report-tick {
+    padding: 0 8px;
+  }
+}
+/* The hint is an icon and a word. "unseen" shows its word alone; on a narrow row that also carries Full answer the word
+   goes and the icon stays (○, 👁, ✓), so the row keeps to one line at 412 px. The title still names the state. */
+#messages .report-receipt[data-receipt="unseen"] .report-receipt-icon {
+  display: none;
+}
+@media (max-width: 480px) {
+  #messages .report-acts:has(.report-full) .report-receipt-word {
+    display: none;
+  }
+  #messages .report-acts:has(.report-full) .report-receipt[data-receipt="unseen"] .report-receipt-icon {
+    display: inline;
+  }
+}

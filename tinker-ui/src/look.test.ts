@@ -148,19 +148,16 @@ describe("the page's own words", () => {
     expect(look.text("Send")).toBe("Enviar");
   });
 
-  it("in Spanish: the ⚙ card's switches and its More pages", () => {
+  it("in Spanish: the ⚙ card's switches", () => {
     const look = startLook(readLookSetting({ lang: "es" })!, () => {});
     look.mount();
     mountSettingsButton($(".nav-foot"), {
       text: look.text,
       switches: [{ id: "sw", icon: "🔊", label: "Voice", on: () => true, set: () => {} }],
-      pages: () => [...document.querySelectorAll<HTMLElement>("#nav-more .nav-btn")],
       openConfig: () => {},
     });
     $("#nav-settings").click();
     expect($("#sw").textContent).toBe("🔊Vozsí");
-    expect($("#settings-menu h6").textContent).toBe("Más páginas");
-    expect($(".settings-pages button").textContent).toBe("Configuración");
   });
 
   it("in English: as they were", () => {
@@ -215,7 +212,10 @@ describe("Yes/No", () => {
     expect(buttons()).toEqual(["Sí, adelante", "No"]);
     expect($("#look-yesno").nextElementSibling!.className).toBe("chat-input");
     $("#look-yesno button").click();
-    expect(sent).toEqual(["Sí, adelante (a: «¿Lo envío?»)"]);
+    // FORK 2026-12-13 (tap marker): the tap says so on its first line, with the label the button showed.
+    expect(sent).toEqual([
+      '🔘 Sent by a tap on the button "Sí, adelante"\nSí, adelante (a: «¿Lo envío?»)',
+    ]);
     expect(buttons()).toEqual([]);
   });
 
@@ -366,7 +366,7 @@ describe("look.css", () => {
 
   it("changes nothing on a page without the look: every rule needs a class or an element look.ts adds", () => {
     const own =
-      /body\.look-|\.look-welcome|#look-(more|yesno)|#settings-menu|\.settings-|\.topbar-card|^(from|to|[\d%,\s]+)$/;
+      /body\.look-|\.look-welcome|#look-(more|yesno|assistants)|#settings-menu|\.settings-|\.topbar-card|^(from|to|[\d%,\s]+)$/;
     const selectors = [...css.matchAll(/([^{}]+)\{/g)].map((m) => m[1].trim());
     const loose = selectors.filter((s) => !s.startsWith("@") && !own.test(s));
     // The icons themselves: a variable that only a themed page reads.

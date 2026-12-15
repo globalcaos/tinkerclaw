@@ -65,6 +65,12 @@ This directory IS the bible. The monolithic `TINKER_UI_DESIGN_BIBLE.md` was spli
    - "what are the buttons under an agent's question (a ```choices block), when are they live, and what does a tap send?" → `tinker-ui.md` §5.8BJ
    - "what is the panel at the top of the mega-chat, where do its decisions come from, and where does a tap on one of its options go?" → `tinker-ui.md` §5.8BK
    - "what are Dismiss (it was Read) and Discuss under a report in the mega-chat, what does Dismiss fold, what does a butler's fold show, what does the wake's ⟦TASK⟧ line become, and what does Discuss type into the composer?" → `tinker-ui.md` §5.8BM
+   - "what is the Tasks panel beside the Gantt, where do its cards come from, what makes a card Blocked, To check or Verified, what is a dropped step, what do Dismiss, Discuss, Daa and the ⏰ step note do there, and where do stale card sentences get listed?" → `tinker-ui.md` §5.8BQ
+   - "what sends the ⏰ Reminder into a mega-chat, when does it fire, where is its prompt, and what does the Auto-remind switch do?" → `tinker-ui.md` §5.8BR
+   - "what is the blue 🧠 Memory recall line or the ⏱ Cron line in a chat, how do I turn recall off for a chat or every chat, why did recall repeat itself, and how do I change the reminder interval?" → `tinker-ui.md` §5.8BS
+   - "why are recall and Auto-remind one switch, where is its on/off stored, why does the mega-chat head show only an icon, a number and a toggle, and where did the ⏰ go (long press)?" → `tinker-ui.md` §5.8BT
+   - "where does an area's hourly job live now that no cron job may post into a mega-chat, what happens on a pay-per-token pin, and why did cron turns draw as long green blocks twice?" → `tinker-ui.md` §5.8BU
+   - "why does a claimed step no longer turn Dropped, who wakes a ticket that stopped with its step going, what resumes a ticket that failed, why did a silent root get a 🤖 line, and how do I sweep another area now?" → `tinker-ui.md` §5.8BV
    - "why does the chat open where it does / when does it follow the last line / where does a tab, a reload or a restart put me / why did an opened fold close?" → `tinker-ui.md` §5.20 (the viewport map)
    - "which panel is visible when / how do tabs and Dev↔Exec interact / what hides what?" → `panels.md`
    - "how does a panel/tab/button remember its collapsed or pressed state across a reload?" → `ui-persistence.md`

@@ -164,7 +164,8 @@ function subscriptionOnly(
 }
 
 export const PRICE_TABLE: readonly ModelPrice[] = [
-  // Anthropic list prices. Cache hits: 0.1x base, 0.05x on Opus 5.5, 0.025x on Fable 5.1 and Mythos 5.1.
+  // Anthropic list prices. Cache hits: 0.1x base, 0.05x on Opus 5.5 and Sonnet 5.5, 0.025x on Fable 5.2/5.1 and Mythos.
+  // Re-read 2026-12-13 (platform.claude.com/docs/en/about-claude/pricing): Sonnet 5.5 was wrongly 0.1x here.
   anthropic("claude-fable-5-2", /^claude-fable-5-2$/, 8, 40, 0.025), // OpenRouter 2026-11-10: cache read $0.20/M
   anthropic("claude-fable-5-1", /^claude-fable-5-1$/, 10, 50, 0.025),
   anthropic("claude-fable-5", /^claude-fable-5$/, 10, 50, 0.1),
@@ -174,11 +175,21 @@ export const PRICE_TABLE: readonly ModelPrice[] = [
   anthropic("claude-opus-4-7", /^claude-opus-4-7$/, 5, 25, 0.1),
   anthropic("claude-opus-4-6", /^claude-opus-4-6$/, 5, 25, 0.1),
   anthropic("claude-opus-4-5", /^claude-opus-4-5$/, 5, 25, 0.1),
-  anthropic("claude-sonnet-5-5", /^claude-sonnet-5-5$/, 2, 10, 0.1),
+  anthropic("claude-sonnet-5-5", /^claude-sonnet-5-5$/, 2, 10, 0.05),
   anthropic("claude-sonnet-5", /^claude-sonnet-5$/, 2, 10, 0.1),
   anthropic("claude-sonnet-4-6", /^claude-sonnet-4-6$/, 3, 15, 0.1),
   anthropic("claude-sonnet-4-5", /^claude-sonnet-4-5$/, 3, 15, 0.1),
-  anthropic("claude-haiku-5-5", /^claude-haiku-5-5$/, 0.1, 0.5, 0.1), // up to 100k prompt; $0.50/$2.50 above
+  {
+    // Priced by prompt length: a request whose prompt (cache reads and writes included) is OVER 100,000 tokens
+    // pays $0.50 / $2.50, cache hit $0.05, on all its tokens. "Over" is strict, hence 100_001 (2026-12-13 page).
+    ...anthropic("claude-haiku-5-5", /^claude-haiku-5-5$/, 0.1, 0.5, 0.1),
+    longContext: {
+      aboveTokens: 100_001,
+      inputPerMTok: 0.5,
+      outputPerMTok: 2.5,
+      cacheReadPerMTok: 0.05,
+    },
+  },
   anthropic("claude-haiku-4-5", /^claude-haiku-4-5(-\d+)?$/, 1, 5, 0.1),
 
   // xAI. Cached input: $0.50 on grok-4.7 and 4.6, $0.30 on grok-4.5, both doubling above 200k.

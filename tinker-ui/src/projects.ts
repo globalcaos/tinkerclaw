@@ -3,6 +3,7 @@
 // when one gets long. app.ts starts it only on an install that switched it on; without it nothing here runs.
 // Its styles are styles/projects.css.
 import { openProjectWindow } from "./project-window.js";
+import { filesRow } from "./projects-files.js";
 import {
   type Project,
   projectEmoji,
@@ -117,7 +118,9 @@ export function startProjects(setting: ProjectsSetting, page: ProjectsPage): Pro
           ? "Projects"
           : "There are no projects yet.",
     );
-    list.replaceChildren(title, ...projects.map(row));
+    // "My files" goes right under the heading, above every project.
+    const files = setting.files ? [filesRow(setting.files, t, () => show(false))] : [];
+    list.replaceChildren(title, ...files, ...projects.map(row));
   }
 
   async function load(): Promise<void> {

@@ -82,6 +82,71 @@ function isWithinResumeCooldown(ageMs: number | undefined): boolean {
   return ageMs !== undefined && ageMs < RESUME_COOLDOWN_MS;
 }
 
+/**
+ * FORK 2026-12-11 (lifecycles.md "Prompts owed a reply (the ledger)"): what this boot's recovery
+ * decided per session, read by the prompt ledger's boot replay (gateway/prompt-ledger-replay.ts) so
+ * it never pays a prompt into a session recovery is still resuming. Read-only exposure: nothing in
+ * recovery reads these back.
+ */
+export type MainRecoveryVerdict = "resumed" | "dispatched" | "failed" | "idle" | "cooldown";
+const recoveryVerdicts = new Map<string, MainRecoveryVerdict>();
+let recoveryRetryArmed = false;
+let resolveRecoveryPassEnded: (() => void) | undefined;
+const recoveryPassEnded = new Promise<void>((resolve) => {
+  resolveRecoveryPassEnded = resolve;
+});
+
+/** Resolves once this process's first main-session recovery pass has ended (any result). */
+export function whenMainSessionRecoveryPassEnded(): Promise<void> {
+  return recoveryPassEnded;
+}
+
+export function getMainSessionRecoveryVerdict(sessionKey: string): MainRecoveryVerdict | undefined {
+  return recoveryVerdicts.get(sessionKey);
+}
+
+// FORK 2026-12-11 (bug-log `ledger-replayed-ahead-of-recovery`): recovery resumes the interrupted
+// sessions one at a time. On 2026-12-11 17:50 six sessions took 140 s; the ledger's boot replay stops
+// waiting for the pass at 120 s, found the last session in the queue idle with no verdict, and sent
+// its prompt again 11 s before recovery resumed that same turn. So while the first pass is scheduled
+// and has not ended, a session with no verdict yet is pending: recovery may still reach it.
+let recoveryPassScheduled = false;
+let recoveryFirstPassEnded = false;
+
+/**
+ * True while recovery may still send a resume into this session: its first pass has not ended and has
+ * not decided this session yet, or a failed resume will be tried again by recovery's own retry.
+ */
+export function isMainSessionRecoveryPending(sessionKey: string): boolean {
+  const verdict = recoveryVerdicts.get(sessionKey);
+  if (recoveryPassScheduled && !recoveryFirstPassEnded) {
+    return verdict === undefined || verdict === "failed";
+  }
+  return recoveryRetryArmed && verdict === "failed";
+}
+
+function noteRecoveryPassEnded(retryArmed: boolean): void {
+  recoveryRetryArmed = retryArmed;
+  recoveryFirstPassEnded = true;
+  resolveRecoveryPassEnded?.();
+}
+
+/** Test seam: the pending test's inputs, set the way a boot sets them. */
+export function __setMainSessionRecoveryStateForTest(state: {
+  scheduled: boolean;
+  firstPassEnded: boolean;
+  retryArmed?: boolean;
+  verdicts?: Record<string, MainRecoveryVerdict>;
+}): void {
+  recoveryPassScheduled = state.scheduled;
+  recoveryFirstPassEnded = state.firstPassEnded;
+  recoveryRetryArmed = state.retryArmed ?? false;
+  recoveryVerdicts.clear();
+  for (const [key, verdict] of Object.entries(state.verdicts ?? {})) {
+    recoveryVerdicts.set(key, verdict);
+  }
+}
+
 function shouldSkipMainRecovery(entry: SessionEntry, sessionKey: string): boolean {
   if (typeof entry.spawnDepth === "number" && entry.spawnDepth > 0) {
     return true;
@@ -98,6 +163,61 @@ function shouldSkipMainRecovery(entry: SessionEntry, sessionKey: string): boolea
   return (
     isSubagentSessionKey(sessionKey) || isCronSessionKey(sessionKey) || isAcpSessionKey(sessionKey)
   );
+}
+
+/**
+ * FORK 2026-12-13 — a Fractal reflection session (`agent:<id>:fractal:<P>`). Its prompt is the reflection's whole
+ * brief, and the generic resume text is not it: on 12-12 and 12-13, 13 Fractals cut by a restart got only "Resume
+ * it", answered "nothing to resume", and their cards showed "Open to load the reflection." with nothing in it.
+ * Recovery now sends such a session nothing. The prompt ledger holds the Fractal's own prompt and re-sends it with
+ * its own key (gateway/prompt-ledger-replay.ts); when the ledger does not hold it, a `lost` row tells the page to fire
+ * it again once (infra/fractal/prompt-state.ts). A held cc-bridge worker is still reattached as before: that turn goes
+ * on by itself, with nothing sent.
+ */
+export type FractalRecoveryDeps = {
+  /** Whether the prompt ledger holds this key (it then re-sends it after the recovery pass). */
+  ledgerHolds: (key: string) => boolean;
+  /** Write a Fractal decision row (`lost`). */
+  note: (row: { decision: "lost"; sessionKey: string; parentRunId: string }) => Promise<void>;
+};
+
+export function fractalParentOfSessionKey(sessionKey: string): string | null {
+  const rest = parseAgentSessionKey(sessionKey)?.rest ?? "";
+  if (!rest.startsWith("fractal:")) {
+    return null;
+  }
+  const parent = rest.slice("fractal:".length);
+  return parent && !parent.includes(":") ? parent : null;
+}
+
+async function settleCutFractal(params: {
+  storePath: string;
+  sessionKey: string;
+  parentRunId: string;
+  fractal?: FractalRecoveryDeps;
+}): Promise<void> {
+  const key = `fractal-${params.parentRunId}`;
+  let held = false;
+  try {
+    held = params.fractal?.ledgerHolds(key) ?? false;
+  } catch (err) {
+    log.warn(`prompt ledger lookup failed for ${key}: ${String(err)}`);
+  }
+  await markSessionFailed({
+    storePath: params.storePath,
+    sessionKey: params.sessionKey,
+    reason: held
+      ? "Fractal cut by the restart; the prompt ledger sends its own prompt again"
+      : "Fractal cut by the restart; its prompt is not in the ledger, the page fires it again",
+    abortedLastRun: false,
+  });
+  if (!held) {
+    await params.fractal?.note({
+      decision: "lost",
+      sessionKey: params.sessionKey,
+      parentRunId: params.parentRunId,
+    });
+  }
 }
 
 function sessionIdFromLockPath(lockPath: string): string | undefined {
@@ -819,6 +939,7 @@ export async function markRestartAbortedMainSessionsFromLocks(params: {
 async function recoverStore(params: {
   storePath: string;
   resumedSessionKeys: Set<string>;
+  fractal?: FractalRecoveryDeps;
 }): Promise<{ recovered: number; failed: number; skipped: number }> {
   const result = { recovered: 0, failed: 0, skipped: 0 };
   let store: Record<string, SessionEntry>;
@@ -841,6 +962,19 @@ async function recoverStore(params: {
       continue;
     }
     if (params.resumedSessionKeys.has(sessionKey)) {
+      result.skipped++;
+      continue;
+    }
+    // FORK 2026-12-13 — never the generic resume into a Fractal session (FractalRecoveryDeps says why).
+    const fractalParent = fractalParentOfSessionKey(sessionKey);
+    if (fractalParent && !bridgeReattachFor(sessionKey)) {
+      await settleCutFractal({
+        storePath: params.storePath,
+        sessionKey,
+        parentRunId: fractalParent,
+        fractal: params.fractal,
+      });
+      recoveryVerdicts.set(sessionKey, "idle");
       result.skipped++;
       continue;
     }
@@ -974,6 +1108,7 @@ async function recoverStore(params: {
     if (!dangling && isIdleCompletedTail(messages, entry.startedAt)) {
       log.info(`skipping resume; last turn already completed (idle): ${sessionKey}`);
       await settleIdleSession({ storePath: params.storePath, sessionKey });
+      recoveryVerdicts.set(sessionKey, "idle");
       result.skipped++;
       continue;
     }
@@ -1002,6 +1137,7 @@ async function recoverStore(params: {
       log.info(
         `skipping resume; a resume was already dispatched ${ageMs}ms ago (boot-storm window ${RESUME_COOLDOWN_MS}ms): ${sessionKey}`,
       );
+      recoveryVerdicts.set(sessionKey, "cooldown");
       result.skipped++;
       continue;
     }
@@ -1032,6 +1168,7 @@ async function recoverStore(params: {
       rebootedAt: rebootedAtMs(newestTimestampMs(messages), hostBootedAtMs()),
     });
     const resumed = verdict !== "failed";
+    recoveryVerdicts.set(sessionKey, verdict);
     if (dangling) {
       // FORK 2026-07-31 — close the ledger entry opened at detection time so the
       // forced mid-tool resume is auditable end-to-end (detected → resumed /
@@ -1060,6 +1197,7 @@ export async function recoverRestartAbortedMainSessions(
   params: {
     stateDir?: string;
     resumedSessionKeys?: Set<string>;
+    fractal?: FractalRecoveryDeps;
   } = {},
 ): Promise<{ recovered: number; failed: number; skipped: number }> {
   const result = { recovered: 0, failed: 0, skipped: 0 };
@@ -1074,6 +1212,7 @@ export async function recoverRestartAbortedMainSessions(
     const storeResult = await recoverStore({
       storePath: path.join(sessionsDir, "sessions.json"),
       resumedSessionKeys,
+      fractal: params.fractal,
     });
     result.recovered += storeResult.recovered;
     result.failed += storeResult.failed;
@@ -1088,6 +1227,23 @@ export async function recoverRestartAbortedMainSessions(
   return result;
 }
 
+/** The gateway's own ledger and decision record; undefined when they cannot load (a cut Fractal then counts as lost). */
+async function defaultFractalRecoveryDeps(): Promise<FractalRecoveryDeps | undefined> {
+  try {
+    const [{ getPromptLedger }, { noteFractalDecision }] = await Promise.all([
+      import("../gateway/prompt-ledger.js"),
+      import("../infra/fractal/prompt-state.js"),
+    ]);
+    return {
+      ledgerHolds: (key) => getPromptLedger().get(key) !== undefined,
+      note: (row) => noteFractalDecision(row),
+    };
+  } catch (err) {
+    log.warn(`Fractal recovery deps unavailable: ${String(err)}`);
+    return undefined;
+  }
+}
+
 export function scheduleRestartAbortedMainSessionRecovery(
   params: {
     delayMs?: number;
@@ -1098,19 +1254,27 @@ export function scheduleRestartAbortedMainSessionRecovery(
   const initialDelay = params.delayMs ?? DEFAULT_RECOVERY_DELAY_MS;
   const maxRetries = params.maxRetries ?? MAX_RECOVERY_RETRIES;
   const resumedSessionKeys = new Set<string>();
+  recoveryPassScheduled = true;
 
   const attemptRecovery = (attempt: number, delay: number) => {
     setTimeout(() => {
-      void recoverRestartAbortedMainSessions({
-        stateDir: params.stateDir,
-        resumedSessionKeys,
-      })
+      void defaultFractalRecoveryDeps()
+        .then((fractal) =>
+          recoverRestartAbortedMainSessions({
+            stateDir: params.stateDir,
+            resumedSessionKeys,
+            fractal,
+          }),
+        )
         .then((result) => {
-          if (result.failed > 0 && attempt < maxRetries) {
+          const retry = result.failed > 0 && attempt < maxRetries;
+          noteRecoveryPassEnded(retry);
+          if (retry) {
             attemptRecovery(attempt + 1, delay * RETRY_BACKOFF_MULTIPLIER);
           }
         })
         .catch((err) => {
+          noteRecoveryPassEnded(attempt < maxRetries);
           if (attempt < maxRetries) {
             log.warn(`main-session restart recovery failed: ${String(err)}`);
             attemptRecovery(attempt + 1, delay * RETRY_BACKOFF_MULTIPLIER);

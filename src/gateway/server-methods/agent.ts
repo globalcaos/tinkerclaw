@@ -14,6 +14,7 @@ import {
   normalizeSpawnedRunMetadata,
   resolveIngressWorkspaceOverrideForSpawnedRun,
 } from "../../agents/spawned-context.js";
+import { getSubagentRunEndedByRestart } from "../../agents/subagent-registry-read.js";
 import { resolveAgentTimeoutMs } from "../../agents/timeout.js";
 import {
   resolveBareResetBootstrapFileAccess,
@@ -1355,6 +1356,21 @@ export const agentHandlers: GatewayRequestHandlers = {
         stopReason: cachedGatewaySnapshot.stopReason,
         livenessState: cachedGatewaySnapshot.livenessState,
         yielded: cachedGatewaySnapshot.yielded,
+      });
+      return;
+    }
+
+    // FORK 2026-12-11 (bug-log `subagent-run-killed-by-restart-stays-running`): a sub-agent run a
+    // gateway restart ended never emits an event here, so a wait on it ran to its timeout and the
+    // parent waited again (2026-10-09: four waits, 2.5 h). Answer it now, with the restart named.
+    const endedByRestart = getSubagentRunEndedByRestart(runId);
+    if (endedByRestart) {
+      respond(true, {
+        runId,
+        status: "error",
+        startedAt: endedByRestart.startedAt,
+        endedAt: endedByRestart.endedAt,
+        error: endedByRestart.outcome?.error,
       });
       return;
     }

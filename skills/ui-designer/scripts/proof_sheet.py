@@ -11,19 +11,55 @@ Usage:
   proof_sheet.py logo.svg [more.svg ...] -o proof.png [--bg "#FFFFFF,#000000,#1B2A4A"]
                  [--widths 96,160,320,720] [--blur 3]
 
-Needs cairosvg and Pillow.
+Needs Pillow, plus cairosvg or (fallback) PyGObject with GdkPixbuf's SVG loader.
 """
 import argparse, io, re, sys
 
-import cairosvg
+try:
+    import cairosvg
+except ModuleNotFoundError as e:
+    if e.name != "cairosvg":
+        raise
+    cairosvg = None
 from PIL import Image, ImageDraw, ImageFilter
 
 PAD, GAP, LABEL_W = 24, 18, 230
 
 
+def _gdk_backend():
+    """(GdkPixbuf, Gio) when PyGObject with GdkPixbuf is installed, else None."""
+    try:
+        import gi
+        gi.require_version("GdkPixbuf", "2.0")
+        from gi.repository import GdkPixbuf, Gio
+    except ModuleNotFoundError as e:
+        if e.name != "gi":
+            raise
+        return None
+    except ValueError:  # gi present, GdkPixbuf typelib absent
+        return None
+    if not any("image/svg+xml" in fmt.get_mime_types() and not fmt.is_disabled()
+               for fmt in GdkPixbuf.Pixbuf.get_formats()):
+        return None
+    return GdkPixbuf, Gio
+
+
 def render(svg_text, width):
-    png = cairosvg.svg2png(bytestring=svg_text.encode(), output_width=width)
-    return Image.open(io.BytesIO(png)).convert("RGBA")
+    svg_bytes = svg_text.encode()
+    if cairosvg is not None:
+        png = cairosvg.svg2png(bytestring=svg_bytes, output_width=width)
+        return Image.open(io.BytesIO(png)).convert("RGBA")
+    gdk = _gdk_backend()
+    if gdk is None:
+        sys.exit("proof_sheet.py: no SVG renderer. Install cairosvg (pip install cairosvg) "
+                 "or PyGObject with GdkPixbuf and librsvg.")
+    GdkPixbuf, Gio = gdk
+    stream = Gio.MemoryInputStream.new_from_data(svg_bytes, None)
+    pb = GdkPixbuf.Pixbuf.new_from_stream_at_scale(stream, width, -1, True, None)
+    mode = "RGBA" if pb.get_has_alpha() else "RGB"
+    w, h = pb.get_width(), pb.get_height()
+    img = Image.frombytes(mode, (w, h), pb.get_pixels(), "raw", mode, pb.get_rowstride())
+    return img.convert("RGBA")
 
 
 def one_colour(svg_text, colour):
@@ -70,7 +106,8 @@ def main():
     widths = [int(w) for w in a.widths.split(",")]
     rows = []
     for path in a.svgs:
-        svg = open(path).read()
+        with open(path, encoding="utf-8") as source:
+            svg = source.read()
         name = path.rsplit("/", 1)[-1]
         for bg in bgs:
             fg = "#000000" if luminance(bg) > 0.5 else "#FFFFFF"

@@ -86,6 +86,21 @@ export function withoutSecretHandleIds(text: string): string {
   return text.includes("[[SECRET:") ? text.replace(SECRET_HANDLE_RE, "[[SECRET]]") : text;
 }
 
+/**
+ * FORK 2026-12-13 (each cron turn in one area drew twice) — a value the log redactor masks is the same value
+ * masked or not. A stored row can carry `TC_SESSION_KEY=agent:…7y75` (the redactor's ENV-style rule,
+ * src/logging/redact.ts, keeps 6 + … + 4) while the claude-cli copy keeps `agent:main:tinker:mxaz7y75`, so the texts
+ * differed and the import drew as a second copy (agent:main:tinker:mxaz7y75, rows 12:27:08 and 12:27:13). Running the
+ * redactor on both sides does not help: it is not idempotent (a masked value under 18 chars becomes `***`). So every
+ * value of that rule reads as one placeholder. Only for comparison: nothing is rewritten.
+ */
+const ENV_SECRET_VALUE_RE =
+  /\b([A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD))\b\s*[=:]\s*(["']?)[^\s"'\\]+\2/g;
+
+export function withoutRedactableValues(text: string): string {
+  return text.replace(ENV_SECRET_VALUE_RE, "$1=…");
+}
+
 function extractComparableText(message: unknown): string | undefined {
   return memoised(comparableTextCache, message, () => extractComparableTextUncached(message));
 }
@@ -143,7 +158,9 @@ function extractComparableTextUncached(message: unknown): string | undefined {
       visible = visible.slice(0, htmlInjectionStart);
     }
   }
-  const normalized = withoutSecretHandleIds(visible).replace(/\s+/g, " ").trim();
+  const normalized = withoutRedactableValues(withoutSecretHandleIds(visible))
+    .replace(/\s+/g, " ")
+    .trim();
   return normalized || undefined;
 }
 

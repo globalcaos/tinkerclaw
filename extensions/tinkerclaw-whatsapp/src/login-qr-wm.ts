@@ -7,8 +7,10 @@ import { randomUUID } from "node:crypto";
 import { danger, info, success } from "openclaw/plugin-sdk/runtime-env";
 import type { RuntimeEnv } from "openclaw/plugin-sdk/runtime-env";
 import { resolveWhatsAppAccount } from "./accounts.js";
+import { getActiveWebListener } from "./active-listener.js";
 import { renderQrPngBase64 } from "./qr-image.js";
 import { createWmClient, disconnectWmClient, type WhatsmeowClient } from "./session-wm.js";
+import { backupStoreBeforeDelete, pairingDeleteRefusal } from "./store-guard.js";
 
 interface ActiveWmLogin {
   accountId: string;
@@ -23,6 +25,8 @@ interface ActiveWmLogin {
 }
 
 const ACTIVE_LOGIN_TTL_MS = 3 * 60_000;
+// Longer than the 120 s waitForConnection below, so the Node client does not cut it at 30 s.
+const LOGIN_COMMAND_TIMEOUT_MS = 150_000;
 const activeLogins = new Map<string, ActiveWmLogin>();
 
 function isLoginFresh(login: ActiveWmLogin): boolean {
@@ -55,6 +59,20 @@ export async function startWebLoginWithQr(
   const { loadConfig: _loadConfig } = await import("openclaw/plugin-sdk/config-runtime");
   const cfg = _loadConfig();
   const account = resolveWhatsAppAccount({ cfg, accountId: opts.accountId });
+  const authDirResolved = (await import("openclaw/plugin-sdk/text-runtime")).resolveUserPath(
+    account.authDir,
+  );
+
+  // FORK 2026-12-13: never start a pairing over a store that still holds a device
+  // (store-guard.ts). The refusal comes back as the message the Channels tab shows.
+  const refusal = pairingDeleteRefusal({
+    authDir: authDirResolved,
+    connected: Boolean(getActiveWebListener(account.accountId)),
+  });
+  if (refusal) {
+    runtime.log(info(`WhatsApp relink refused: ${refusal}`));
+    return { message: refusal };
+  }
 
   // Re-use a fresh login if one exists — NEVER kill an active login just because
   // force=true was sent by the UI's refresh poll
@@ -81,6 +99,8 @@ export async function startWebLoginWithQr(
         );
         const { unlinkSync, existsSync } = await import("node:fs");
         if (existsSync(resolvedStore)) {
+          const copy = await backupStoreBeforeDelete(authDirResolved);
+          runtime.log(info(`WhatsApp store backed up to ${copy}`));
           unlinkSync(resolvedStore);
           runtime.log(info("Cleared stale whatsmeow store after failed pairing."));
         }
@@ -144,6 +164,8 @@ export async function startWebLoginWithQr(
     try {
       const { unlinkSync, existsSync } = await import("node:fs");
       if (existsSync(resolvedStore)) {
+        const copy = await backupStoreBeforeDelete(authDirResolved);
+        runtime.log(info(`WhatsApp store backed up to ${copy}`));
         unlinkSync(resolvedStore);
         runtime.log(info("Cleared stale whatsmeow store for fresh pairing."));
       }
@@ -165,6 +187,7 @@ export async function startWebLoginWithQr(
   try {
     client = await createWmClient({
       verbose: opts.verbose,
+      commandTimeoutMs: LOGIN_COMMAND_TIMEOUT_MS,
       onQr: (code) => {
         const current = activeLogins.get(account.accountId);
         if (current) {
@@ -262,6 +285,7 @@ export async function startWebLoginWithQr(
       // Create a fresh client — it will load the saved credentials from the store
       const freshClient = await createWmClient({
         verbose: opts.verbose,
+        commandTimeoutMs: LOGIN_COMMAND_TIMEOUT_MS,
       });
 
       // Update the login entry with the new client

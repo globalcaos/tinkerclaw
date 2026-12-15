@@ -22,8 +22,9 @@
 // and had replayed the whole turn. Muted voice = the buzz alone. Pure parts: answersDue, spokenLine.
 // 2026-11-21: the wake is the buzz ALONE. Jarvis speaks only on the focused page with the
 // answering chat open; the line waits there until he opens that chat.
-// 2026-12-01: unless the phone's "speak new answers while I am away" switch is on (tinker-ui Config): then
-// the buzz is followed by the answer's line, the Pi's own wav (awayLine).
+// 2026-12-01 to 2026-12-13: the phone's "speak new answers while I am away" switch added the answer's line after
+// the buzz. 2026-12-13 (the architect: an automatic line starts only when he is active on Tinker): a locked phone has nobody
+// active on the page, so the wake is the buzz alone whatever that switch says (tinker-ui voice-presence.ts).
 //
 //   node scripts/phone-door/phone-badge.mjs          (unit phone-badge.service)
 //   PHONE_BADGE_DRY=1 node …                         print the count, send nothing, exit
@@ -143,23 +144,6 @@ export function unreadTabs(uiState, endedAt) {
 export function spokenLine(text) {
   const m = /\*\*Jarvis:\*\*\s*\*([^\n]+?)\*(?:\s|$)/.exec(String(text ?? ""));
   return m ? m[1].trim().slice(0, 500) : "";
-}
-
-/**
- * 2026-12-01 (the architect: a phone left on a tab may speak its new answers, by a switch of its own): the line to
- * play on a locked phone, or null. `lines` = lines.jsonl rows, `heard` = ids already said on some screen.
- * The newest line of that chat made during the turn (id = its epoch ms, at or after `since`), not yet heard.
- */
-export function awayLine(lines, heard, tail, since) {
-  let best = null;
-  for (const l of lines) {
-    if (!l || typeof l.id !== "string" || !/^\d+\.wav$/.test(l.id) || heard.has(l.id)) continue;
-    if (typeof l.session !== "string" || !keyMatches(l.session, tail)) continue;
-    const at = Number.parseInt(l.id, 10);
-    if (at < since || (best && at <= Number.parseInt(best.id, 10))) continue;
-    best = l;
-  }
-  return best;
 }
 
 /**
@@ -323,41 +307,8 @@ async function main() {
         );
         continue; // the page is on screen: it buzzes itself as the answer lands
       }
+      // 2026-12-13 (presence gate): no line on a locked phone, whatever the old away switch says: the buzz alone.
       const said = {};
-      // 2026-12-01: the phone's "speak new answers while I am away" switch (tinker-ui Config, shared page
-      // state). On, and the voice not muted: the answer's line is played as the Pi's own wav, the same voice
-      // the PC speaks, and marked heard so no other screen says it again.
-      try {
-        const ui = readJson(STATE_FILE, {});
-        const muted =
-          readJson(path.join(HOME, ".openclaw", "data", "jarvis-muted.json"), {}).muted === true;
-        if (ui?.choices?.["voice:away:phone"] === "on" && !muted) {
-          const heardFile = path.join(VOICE_DIR, "heard.txt");
-          let heard = [];
-          try {
-            heard = fs.readFileSync(heardFile, "utf8").split("\n").filter(Boolean);
-          } catch {
-            heard = [];
-          }
-          const rows = fs
-            .readFileSync(path.join(VOICE_DIR, "lines.jsonl"), "utf8")
-            .split("\n")
-            .flatMap((raw) => {
-              try {
-                return raw.trim() ? [JSON.parse(raw)] : [];
-              } catch {
-                return [];
-              }
-            });
-          const line = awayLine(rows, new Set(heard), d.tail, d.startedAt);
-          if (line) {
-            said.wav = `/tinker/api/jarvis-voice/${line.id}`;
-            fs.writeFileSync(heardFile, [...heard, line.id].slice(-100).join("\n") + "\n");
-          }
-        }
-      } catch (err) {
-        log(`away line for ${d.tail} not found: ${String(err?.message ?? err).slice(0, 160)}`);
-      }
       let status = "no phone";
       try {
         // 2026-11-21: no voice off screen. The locked phone buzzes; the line waits for its
@@ -384,8 +335,6 @@ async function main() {
           else {
             // an app with no content pack: the two verbs themselves
             await invoke("jarvis.buzz", {});
-            if (said.wav) await invoke("jarvis.play", { url: said.wav });
-            else if (said.text) await invoke("jarvis.say", { text: said.text });
             status = "ok";
           }
         }

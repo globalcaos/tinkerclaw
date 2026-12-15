@@ -179,10 +179,13 @@ function formatEvent(event: MemoryEvent): string {
 function rankCandidates(ftsResults: SearchResult[], taskId: string | undefined): ScoredEvent[] {
   // Task-conditioned scoring — amplify / discount by task context.
   const taskState = createDefaultTaskState(taskId ?? "default");
-  const scored: ScoredEvent[] = ftsResults.map((r) => ({
-    event: r.event,
-    score: taskConditionedScore(r.event, r.score, taskState),
-  }));
+  // FORK 2026-12-13 (recall line): skipped before ranking, so an old pack takes no part in the MMR either.
+  const scored: ScoredEvent[] = ftsResults
+    .filter((r) => !isInjectedContext(r.event.content))
+    .map((r) => ({
+      event: r.event,
+      score: taskConditionedScore(r.event, r.score, taskState),
+    }));
   // Sort by score descending before MMR so the greedy first pick is best.
   scored.sort((a, b) => b.score - a.score);
   // MMR deduplication — diversity-aware reranking (λ=0.7).
@@ -199,6 +202,22 @@ function rankCandidates(ftsResults: SearchResult[], taskId: string | undefined):
 export function isProviderRefusal(content: string): boolean {
   const t = content.trimStart();
   return t.startsWith("API Error:") || t.startsWith("__ERR_ENV__");
+}
+
+/**
+ * FORK 2026-12-13 (recall line): an event that carries an injected pack or a prompt wrapper is never put back into
+ * a pack. User turns were stored with the pack in front, so each pack retrieved the packs before it, nested again
+ * and again. Old rows stay in the store; they are only skipped here, for the session pack and the shared bank alike.
+ */
+const INJECTED_MARKERS = [
+  "## Retrieved Memory Context",
+  "## From the Shared Memory Bank",
+  "<turn_context>",
+  "<!-- TINKERCLAW chat-row contract -->",
+] as const;
+
+export function isInjectedContext(content: string): boolean {
+  return INJECTED_MARKERS.some((m) => content.includes(m));
 }
 
 function formatPack(reranked: ScoredEvent[], maxTokens: number): string {

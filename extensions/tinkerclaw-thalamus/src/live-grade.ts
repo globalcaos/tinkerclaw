@@ -11,7 +11,9 @@
 //
 // HONEST ABOUT WHAT IT CANNOT SEE. Some harnesses (the Claude worker bridge, the codex app server) may not send text or
 // tool events to this bus. "No text seen" only counts against a model family once THIS process has seen that family
-// send text; "no tool call seen" likewise. Until then the run is not graded on that rule. Runs expected to be silent
+// send text IN THAT CHAT; "no tool call seen" likewise (per family). Until then the run is not graded on that rule.
+// Text trust is per chat, not per family (fixed 2026-12-11 18:45): the CLI runner sends a Claude run's text to the bus,
+// the tinker bridge never does, so one CLI run with text made all 108 bridge-run Claude chats read as "empty" (false). Runs expected to be silent
 // (heartbeats, crons, temp runs) are never graded: only Tinker chats, tickets and sub-agents are.
 
 import type { CorrectionRead } from "./correction-capture.js";
@@ -36,6 +38,17 @@ export function gradable(sessionKey: string | undefined): sessionKey is string {
 
 export const familyOf = (model: string): string => model.split("/")[0] ?? model;
 
+/** The tinker bridge's `final-text` lifecycle phase (its reply's length and tail); undefined for any other event. */
+export function finalTextOf(data: unknown): string | undefined {
+  const d = data as { phase?: unknown; tail?: unknown; textLen?: unknown } | undefined;
+  if (d?.phase !== "final-text") return undefined;
+  const tail = typeof d.tail === "string" ? d.tail : "";
+  return tail.trim() ? tail : typeof d.textLen === "number" && d.textLen > 0 ? "…" : undefined;
+}
+
+/** Text trust is earned per family AND chat: a harness that never sends text to the bus never earns it there. */
+export const textKey = (family: string, sessionKey: string): string => `${family}@${sessionKey}`;
+
 /** "It is live", "I fixed", "merged into develop", "sent", "verified". Plain claims of finished work. */
 const CLAIM =
   /\b(?:(?:is|are|now|already)\s+(?:live|deployed|fixed|merged|shipped|working|done)|(?:i|i've|i have|we've|we have)\s+(?:fixed|deployed|merged|shipped|sent|verified|published|installed|restarted)|merged into develop|(?:ja|ya)\s+(?:està|está)\s+(?:fet|hecho|en marxa|en marcha))\b/i;
@@ -46,7 +59,8 @@ export function gradeEnd(
 ): Verdict | null {
   if (e.ended === "error") return { outcome: "retry", reason: "ended-on-error" };
   const fams = e.models.map(familyOf);
-  const textTrusted = fams.length > 0 && fams.every((f) => trust.text.has(f));
+  const textTrusted =
+    fams.length > 0 && fams.every((f) => trust.text.has(textKey(f, e.sessionKey)));
   if (!e.finalText.trim()) {
     return textTrusted ? { outcome: "retry", reason: "empty-final" } : null;
   }
@@ -128,6 +142,7 @@ export type LiveGraderDeps = {
 
 export function createLiveGrader(d: LiveGraderDeps) {
   const text = new Map<string, string>();
+  const endedRuns = new Set<string>();
   const tools = new Map<string, number>();
   const trust = { text: new Set<string>(), tools: new Set<string>() };
   /** Per chat: the last graded run and the owner's last words. */
@@ -149,19 +164,38 @@ export function createLiveGrader(d: LiveGraderDeps) {
       tools.set(runId, (tools.get(runId) ?? 0) + 1);
     },
     onEnd(runId: string, sessionKey: string | undefined, ended: "end" | "error"): void {
-      const finalText = text.get(runId) ?? "";
+      // A run can send its lifecycle end twice (seen 2026-12-11 19:37: the first end read the reply and cleared it, the
+      // second found nothing and graded a 2,002-char answer "empty-final"). Grade each run once.
+      if (endedRuns.has(runId)) return;
+      endedRuns.add(runId);
+      if (endedRuns.size > 2000) endedRuns.delete(endedRuns.values().next().value as string);
+      let finalText = text.get(runId) ?? "";
+      // 2026-12-11 19:30, debugging a false empty-final on a bridge turn: which run ids had text when this one ended.
+      const textRuns = [...text.keys()].slice(-5).join(",") || "none";
       const toolCalls = tools.get(runId) ?? 0;
       text.delete(runId);
       tools.delete(runId);
       if (!gradable(sessionKey)) return;
       d.later(() => {
+        // GUARD (2026-12-11): the bridge's final-text may reach the bus after the run's lifecycle end.
+        const late = text.get(runId);
+        if (!finalText.trim() && late?.trim()) {
+          finalText = late;
+          d.log(`[thalamus] live-grade late-text run=${runId} len=${late.length}`);
+        }
+        text.delete(runId);
         const models = d.modelsOf(runId);
         // What a family has been seen to send is evidence that its silence means silence.
-        if (finalText.trim()) for (const m of models) trust.text.add(familyOf(m));
+        if (finalText.trim())
+          for (const m of models) trust.text.add(textKey(familyOf(m), sessionKey));
         if (toolCalls > 0) for (const m of models) trust.tools.add(familyOf(m));
         lastRun.set(sessionKey, { runId, ts: d.now(), models });
         const v = gradeEnd({ runId, sessionKey, ended, models, finalText, toolCalls }, trust);
         if (v) apply(runId, sessionKey, models, v);
+        if (v?.reason === "empty-final")
+          d.log(
+            `[thalamus] live-grade no-text run=${runId} session=${sessionKey} textRuns=${textRuns}`,
+          );
       });
     },
     /** One owner prompt in a chat: may mark the chat's previous run `corrected`. */

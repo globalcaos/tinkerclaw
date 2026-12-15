@@ -89,6 +89,13 @@ export async function logoutChannelAccount(params: {
 }): Promise<ChannelLogoutPayload> {
   const resolvedAccountId = resolveChannelGatewayAccountId(params);
   const account = params.plugin.config.resolveAccount(params.cfg, resolvedAccountId);
+  // FORK 2026-12-13: refuse before stopping, so a refused logout leaves the channel running.
+  const refusal = await params.plugin.gateway?.credentialDeleteRefusal?.({
+    accountId: resolvedAccountId,
+  });
+  if (refusal) {
+    throw new Error(refusal);
+  }
   await params.context.stopChannel(params.channelId, resolvedAccountId);
   const result = await params.plugin.gateway?.logoutAccount?.({
     cfg: params.cfg,

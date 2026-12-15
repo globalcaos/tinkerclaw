@@ -24,6 +24,12 @@
 // the Android Back key.
 
 import { mountPanelHandle } from "../panels/panel-handle.js";
+import {
+  reminderHint,
+  reminderSwitchHtml,
+  tasksBadgeHtml,
+  type ReminderState,
+} from "../tasks-wiring.js";
 import { ZEN_ICON_PATHS, zenTitleHtml } from "../zen-link.js";
 import { closePdfReader, openPdfReader, showPdfReader } from "./pdf-reader.js";
 
@@ -48,6 +54,11 @@ export interface PhoneModeDeps {
   newMegaChat(): void;
   /** Make the sessions panel ready to show (expanded); phone mode opens the drawer around it. */
   openSessions(): void;
+  /**
+   * FORK 2026-12-11 — the exec (Graphs) panel, built closed on first use, as the desktop handle builds it before its
+   * first opening. An edge swipe slides it in under the finger like the other drawers. Absent: only the tab follows.
+   */
+  execPanel?(): HTMLElement | null;
   /** The desktop tab's right-click menu (rename, auto-name, clone, chain, delete), at x/y. */
   openTabMenu?(id: string, x: number, y: number): void;
   /** The desktop logo's "New session": the viewed chat starts a fresh session. */
@@ -66,6 +77,14 @@ export interface PhoneModeDeps {
   closeChart?(): boolean;
   reportChartVisibility?(detail: string): void;
   reportChartTap?(detail: string): void;
+  /** FORK 2026-12-11 (tasks panel): the area's board of tasks, shown with the Gantt button; Back closes it first. */
+  toggleTasks?(id: string): void;
+  closeTasks?(): boolean;
+  /** The board's new count and dot for the button, or null (nothing read). */
+  tasksBadge?(): { count: number; dot: "red" | "gold" | null; total: number } | null;
+  /** FORK 2026-12-12 (mega-chat reminder): the Auto-remind switch of the root's area; null while unread. */
+  reminder?(): ReminderState | null;
+  setReminder?(on: boolean): void;
   areaGroups?(): readonly PhoneAreaGroup[] | null;
   /**
    * FORK 2026-12-06 — what waits for the owner in an area, read from the pending panel's own list (tinker-ui.md
@@ -288,6 +307,8 @@ type Drag = {
   axis: "x" | "y" | null;
   width: number;
   el: HTMLElement;
+  /** "exec" only: the panel that follows the finger (deps.execPanel), once the drag is ours. */
+  panel: HTMLElement | null;
   progress: number;
   samples: Array<{ x: number; t: number }>;
 };
@@ -335,7 +356,13 @@ export function initPhoneMode(
     `<span class="phone-caret" aria-hidden="true">▾</span>` +
     // FORK 2026-10-27 — another chat has an unread result: the dropdown is where to find it.
     `<span class="phone-unread-dot phone-unread-elsewhere" aria-label="unread result in another chat" hidden></span></button>` +
-    `<button type="button" class="phone-gantt" id="phone-gantt" aria-controls="phone-area-chart" hidden>Gantt</button>` +
+    // FORK 2026-12-13 (compact head, the architect 11:49): the Gantt is its icon (phone.css glyph), Tasks its number,
+    // Auto-remind its toggle (long press: the interval).
+    `<button type="button" class="phone-gantt" id="phone-gantt" aria-label="Gantt" aria-controls="phone-area-chart" hidden></button>` +
+    // FORK 2026-12-11 (tasks panel): Tasks beside the Gantt, the same chats; its badge is drawn in render().
+    `<button type="button" class="phone-gantt phone-tasks" id="phone-tasks" aria-controls="phone-tasks-pane" hidden><span class="tasks-btn-badge"></span></button>` +
+    // FORK 2026-12-12 (mega-chat reminder): the Auto-remind switch right of Tasks, shown with it.
+    reminderSwitchHtml({ id: "phone-remind", state: null, phone: true, hidden: true }) +
     // FORK 2026-10-19 (the architect: phone app) — the trip corner lives here inside the Jarvis app, so no
     // floating button covers the chat. Hidden in a plain browser (no JarvisNative).
     `<button type="button" class="phone-hbtn" id="phone-trip-btn" aria-label="Trip" hidden>✈</button>` +
@@ -667,6 +694,21 @@ export function initPhoneMode(
     const group = chartGroups?.find((g) => g.rootId === activeId);
     gantt.hidden = !group || !deps.toggleChart;
     if (group) gantt.setAttribute("aria-label", `${group.name} Gantt`);
+    // FORK 2026-12-11 (tasks panel): the Gantt's own rule, so desk and phone show it together.
+    const tasks = header.querySelector<HTMLButtonElement>("#phone-tasks")!;
+    tasks.hidden = !group || !deps.toggleTasks;
+    if (group) tasks.setAttribute("aria-label", `${group.name} tasks`);
+    const tasksBadge = tasks.querySelector<HTMLElement>(".tasks-btn-badge")!;
+    const badgeHtml = tasksBadgeHtml((group && deps.tasksBadge?.()) || { count: 0, dot: null });
+    if (tasksBadge.innerHTML !== badgeHtml) tasksBadge.innerHTML = badgeHtml;
+    // FORK 2026-12-12 (mega-chat reminder): the switch shows exactly with Tasks; its state from the page's cache.
+    const remind = header.querySelector<HTMLElement>(".phone-remind")!;
+    remind.hidden = tasks.hidden;
+    const remindState = remind.hidden ? null : (deps.reminder?.() ?? null);
+    const remindInput = remind.querySelector<HTMLInputElement>("#phone-remind")!;
+    remindInput.checked = Boolean(remindState?.on);
+    remindInput.disabled = !remindState;
+    remind.dataset.hint = reminderHint(remindState);
     // Temporary handset diagnostic: only the eligibility flags and whether the button can be hit.
     if (deps.reportChartVisibility) {
       win.cancelAnimationFrame(chartReportFrame);
@@ -902,7 +944,14 @@ export function initPhoneMode(
   };
   // The PDF reader layer sits over everything, so Back closes it first.
   const back = (): boolean =>
-    closePdfReader(doc) || (active ? closeAll() || deps.closeChart?.() || closeExec() : false);
+    closePdfReader(doc) ||
+    (active ? closeAll() || deps.closeTasks?.() || deps.closeChart?.() || closeExec() : false);
+
+  // FORK 2026-12-12 (mega-chat reminder): a turn of the Auto-remind switch.
+  const onHeaderChange = (e: Event): void => {
+    const input = e.target as HTMLInputElement;
+    if (input.id === "phone-remind") deps.setReminder?.(input.checked);
+  };
 
   // ── clicks ──
   const onHeaderClick = (e: Event): void => {
@@ -913,6 +962,10 @@ export function initPhoneMode(
       closeAll();
       showChatView();
       deps.toggleChart?.(deps.getActiveTabId());
+    } else if (btn.id === "phone-tasks") {
+      closeAll();
+      showChatView();
+      deps.toggleTasks?.(deps.getActiveTabId());
     } else if (btn.id === "phone-menu-btn") {
       if (leftOpen) closeAll();
       else openDrawer("left");
@@ -1171,6 +1224,7 @@ export function initPhoneMode(
           ? Math.min(vw * 0.8, 320)
           : el.getBoundingClientRect().width || Math.min(vw * 0.8, 320),
       el,
+      panel: null,
       progress: startOpen ? 1 : 0,
       samples: [{ x: e.clientX, t: e.timeStamp }],
     };
@@ -1186,8 +1240,13 @@ export function initPhoneMode(
           : execTab.el;
   const applyDrag = (d: Drag): void => {
     if (d.target === "exec") {
-      // No drawer: exec mode's tab follows the finger, then the panel comes in on release.
-      d.el.style.transform = `translateX(${Math.max(0, d.progress * d.width)}px)`;
+      // 2026-12-11: the panel slides in under the finger, its tab on the panel's rim, as the other drawers do. Before,
+      // only the tab moved and the panel came in on release, so the drawer looked empty while it was pulled.
+      const rim = Math.max(0, d.progress * d.width);
+      d.el.style.transform = `translateX(${Math.min(rim, win.innerWidth - 18)}px)`;
+      if (d.panel) {
+        d.panel.style.transform = `translateX(${rim - d.width}px)`;
+      }
       return;
     }
     const off = (1 - d.progress) * d.width * 1.05;
@@ -1220,6 +1279,14 @@ export function initPhoneMode(
       } else {
         // the exec tab's own slide (phone.css) would trail the finger
         d.el.style.transition = "none";
+        // The panel is the screen's width (phone.css): built closed if new, shown, unclipped, no slide of its own.
+        d.panel = deps.execPanel?.() ?? null;
+        if (d.panel) {
+          d.width = win.innerWidth;
+          d.panel.style.transition = "none";
+          d.panel.style.clipPath = "none";
+          d.panel.style.visibility = "visible";
+        }
       }
     }
     d.progress = dragProgress(d.side, d.startOpen, dx, d.width);
@@ -1255,6 +1322,12 @@ export function initPhoneMode(
       if (open) {
         setExec(true);
       }
+      // Back to the stylesheet, which slides it the rest of the way open, or back out.
+      if (d.panel) {
+        for (const prop of ["transform", "transition", "clip-path", "visibility"]) {
+          d.panel.style.removeProperty(prop);
+        }
+      }
       return;
     }
     backdrop.style.opacity = "";
@@ -1283,6 +1356,7 @@ export function initPhoneMode(
     typeof MutationObserver === "function" ? new MutationObserver(() => syncClasses()) : null;
 
   header.addEventListener("click", onHeaderClick);
+  header.addEventListener("change", onHeaderChange);
   sheet.addEventListener("click", onSheetClick);
   sheet.addEventListener("pointerdown", onSheetPointerDown, { passive: true });
   backdrop.addEventListener("click", onBackdropClick);
@@ -1357,6 +1431,7 @@ export function initPhoneMode(
     destroy: () => {
       setActive(false);
       header.removeEventListener("click", onHeaderClick);
+      header.removeEventListener("change", onHeaderChange);
       sheet.removeEventListener("click", onSheetClick);
       sheet.removeEventListener("pointerdown", onSheetPointerDown);
       backdrop.removeEventListener("click", onBackdropClick);
