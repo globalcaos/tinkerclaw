@@ -65,6 +65,7 @@ import {
   vaultSeatEvidence,
   weekOwner,
 } from "./src/claude-accounts.js";
+import { codexSubscriptionEvidence } from "./src/codex-subscription.js";
 
 /**
  * Anthropic OAuth profile IDs to poll for usage.
@@ -1117,6 +1118,78 @@ export default function register(api: OpenClawPluginApi) {
   // starts fetching immediately and must already know which profiles to poll
   // and where (if anywhere) the operator's Google key lives.
   const config = api.config as Record<string, unknown>;
+  // Access-only clones use the pushed OAuth login directly. Read quota with that
+  // same credential and invalidate the evidence as soon as the token changes.
+  const codexEndpoint = "https://chatgpt.com/backend-api/codex";
+  const codexCredential = () => {
+    const provider = api.config.models?.providers?.["openai-codex"];
+    if (
+      provider?.baseUrl !== codexEndpoint ||
+      provider.api !== "openai-codex-responses" ||
+      provider.apiKey ||
+      provider.headers ||
+      provider.models.some((model) => model.headers || (model.api && model.api !== provider.api)) ||
+      api.config.agents?.list?.length
+    ) {
+      return;
+    }
+    const profiles = Object.entries(ensureAuthProfileStore().profiles).filter(
+      ([, profile]) => profile.provider === "openai-codex",
+    );
+    if (profiles.length !== 1) return;
+    const [id, profile] = profiles[0];
+    const order = api.config.auth?.order?.["openai-codex"];
+    if (order && (order.length !== 1 || order[0] !== id)) return;
+    if (
+      profile.type !== "oauth" ||
+      profile.refresh ||
+      !profile.access ||
+      !profile.accountId ||
+      !(profile.expires > Date.now())
+    ) {
+      return;
+    }
+    const account = createHash("sha256")
+      .update(profile.accountId)
+      .update("\\0")
+      .update(profile.access)
+      .digest("hex");
+    return { access: profile.access, accountId: profile.accountId, account };
+  };
+  let codexEvidence: ReturnType<typeof codexSubscriptionEvidence>;
+  async function refreshCodexEvidence() {
+    try {
+      const credential = codexCredential();
+      if (!credential) return;
+      const response = await fetch("https://chatgpt.com/backend-api/wham/usage", {
+        headers: {
+          Authorization: `Bearer ${credential.access}`,
+          "ChatGPT-Account-Id": credential.accountId,
+          "User-Agent": "CodexBar",
+          Accept: "application/json",
+        },
+        redirect: "error",
+        signal: AbortSignal.timeout(10_000),
+      });
+      codexEvidence = response.ok
+        ? codexSubscriptionEvidence(await response.json(), credential.account, Date.now())
+        : undefined;
+      if (!response.ok) log(`[budget-panel] Codex quota HTTP ${response.status}`);
+    } catch {
+      codexEvidence = undefined;
+      log("[budget-panel] Codex subscription quota read failed");
+    }
+  }
+  setBillingSeatReader("openai-codex", (endpoint) => {
+    if (endpoint !== codexEndpoint || !codexEvidence) return;
+    const credential = codexCredential();
+    if (credential?.account !== codexEvidence.account) return;
+    return {
+      route: { provider: "openai-codex", endpoint, auth: "oauth", account: credential.account },
+      evidence: codexEvidence,
+    };
+  });
+
   setBillingSeatReader("xai", (endpoint) => {
     const provider = api.config.models?.providers?.xai;
     if (!endpoint || endpoint !== provider?.baseUrl || provider.apiKey || process.env.XAI_API_KEY)
@@ -1262,6 +1335,7 @@ export default function register(api: OpenClawPluginApi) {
         const work = Promise.all([
           fetchAllClaudeUsage(log),
           collectExtraUsage(log, readChatgptFile),
+          refreshCodexEvidence(),
         ]);
         const outcome = await Promise.race([work, deadline]);
         if (outcome === "timeout") {
