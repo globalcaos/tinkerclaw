@@ -66,6 +66,7 @@ import {
   weekOwner,
 } from "./src/claude-accounts.js";
 import { codexSubscriptionEvidence } from "./src/codex-subscription.js";
+import { grokCreditsUsagePercent } from "./src/grok-credits.js";
 
 /**
  * Anthropic OAuth profile IDs to poll for usage.
@@ -973,12 +974,9 @@ async function fetchXaiQuota(
     // fields only when an older server omits it.
     const limitCents = Number(cfg?.monthlyLimit?.val ?? 0);
     const usedCents = Number(cfg?.used?.val ?? 0);
-    const pct =
-      typeof cfg?.creditUsagePercent === "number"
-        ? cfg.creditUsagePercent
-        : limitCents > 0
-          ? (usedCents / limitCents) * 100
-          : null;
+    const fetchedAtMs = Date.now();
+    const creditsPct = grokCreditsUsagePercent(cfg, fetchedAtMs);
+    const pct = creditsPct ?? (limitCents > 0 ? (usedCents / limitCents) * 100 : null);
     if (pct == null || !Number.isFinite(pct)) {
       log("[budget-panel] xAI billing: no usage percentage in response; skipping");
       xaiCache = { account, data: null, ts: Date.now() };
@@ -986,7 +984,6 @@ async function fetchXaiQuota(
     }
     const rawCap: unknown = cfg?.onDemandCap?.val;
     const cap = typeof rawCap === "number" && Number.isFinite(rawCap) ? rawCap : undefined;
-    const fetchedAtMs = Date.now();
     const data: XaiQuota = {
       usage_pct: Math.min(100, Math.max(0, pct)),
       period_type: String(cfg?.currentPeriod?.type ?? "")
@@ -1010,7 +1007,7 @@ async function fetchXaiQuota(
       ts: fetchedAtMs,
       // UI fallback percentages are not attestation. Only accept the credits ledger.
       evidence:
-        typeof cfg?.creditUsagePercent === "number"
+        creditsPct !== undefined
           ? {
               route: "grok-cli",
               account,
